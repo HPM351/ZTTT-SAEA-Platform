@@ -195,8 +195,8 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                     extremum_type = t_cfg.get('extremum_type', 'min')
 
                     data = extract_freq_point(res, t_path, target_freq, use_interp)
-                    val = data.get('value', 0.0)
-                    metrics[t_name] = val * multiplier
+                    val = data.get('value') if data.get('valid', False) else None
+                    metrics[t_name] = val * multiplier if val is not None else None
                     metrics[f'{t_name}_actual_freq'] = data.get('actual_freq', 0.0)
                     metrics[f'{t_name}_curve'] = data.get('curve')
 
@@ -208,14 +208,17 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                         metrics[f'{t_name}_extremum_val'] = extremum_val * multiplier
                         metrics[f'{t_name}_extremum_freq'] = extremum_freq
                         # 检查指定频率点是否是极值点(允许0.1GHz的容差)
-                        is_extremum = abs(target_freq - extremum_freq) < 0.1
-                        metrics[f'{t_name}_is_extremum'] = 1.0 if is_extremum else 0.0
+                        if extremum_data.get('valid', False):
+                            is_extremum = abs(target_freq - extremum_freq) < 0.1
+                            metrics[f'{t_name}_is_extremum'] = 1.0 if is_extremum else 0.0
+                        else:
+                            metrics[f'{t_name}_is_extremum'] = None
 
                 # 规则 E:时域稳态求平均 (默认兜底)
                 else:
                     data = get_time_domain_metric(res, t_path, stable_time)
-                    val = data.get('mean', 0.0)
-                    metrics[t_name] = val * multiplier
+                    val = data.get('mean') if data.get('valid', False) else None
+                    metrics[t_name] = val * multiplier if val is not None else None
                     metrics[f'{t_name}_curve'] = data.get('curve')
                     # 提取双轨波动率,且绝对波动必须同频乘以用户的量纲!
                     metrics[f'{t_name}_fluc_rel'] = data.get('fluc_rel', 0.0)
@@ -227,7 +230,7 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 print(f"⚠️ 指标 [{t_name}] 提取失败，已设为兜底值 0.0。原因: {inner_e}", flush=True)
 
                 # 给一个兜底的数值,防止后续计分器因为找不到 Key 报错
-                metrics[t_name] = 0.0
+                metrics[t_name] = None
 
                 # 如果这个指标前端需要画曲线,塞一个空的曲线数据进去,防止前端 ECharts 渲染崩溃
                 if extract_method in ['freq_peak', 'time_mean', 'bandwidth', 'freq_point', '0d_scalar']:

@@ -2,31 +2,23 @@
   <div class="cst-container" :class="isDarkMode ? 'dark-mode' : 'light-mode'">
     <div class="sidebar">
       <div class="sidebar-header">
-        <n-space align="center">
-          <h2
-            style="
-              margin: 0;
-              font-weight: 700;
-              letter-spacing: 1px;
-              display: flex;
-              align-items: center;
-              gap: 8px;
-            "
-          >
-            <n-icon color="#22a87a"><BrainCircuit /></n-icon>
-            代理辅助平台
-          </h2>
-        </n-space>
-        <n-space align="center">
+        <div class="sidebar-meta-row">
+          <span class="sidebar-eyebrow">NEURAL SURROGATE</span>
           <n-tag
             :type="isRunning ? 'primary' : 'default'"
             round
             :bordered="false"
-            size="large"
+            size="medium"
           >
             {{ isRunning ? "AI 引擎运转中" : "系统空闲" }}
           </n-tag>
-        </n-space>
+        </div>
+        <div class="sidebar-title-row">
+          <h2>
+            <n-icon color="#22a87a"><BrainCircuit /></n-icon>
+            代理辅助平台
+          </h2>
+        </div>
       </div>
 
       <n-scrollbar style="flex: 1; min-height: 0; padding-right: 16px">
@@ -134,12 +126,7 @@
             </n-form-item>
             <div
               v-if="config.algo.useAdaptiveMut"
-              style="
-                padding: 12px;
-                background: rgba(0, 0, 0, 0.15);
-                border-radius: 8px;
-                border: 1px dashed var(--n-border-color);
-              "
+              class="strategy-phase-panel"
             >
               <div
                 style="
@@ -232,14 +219,13 @@
                 style="display: flex; flex-direction: column"
               >
                 <div
+                  class="topology-flow-panel"
                   style="
                     display: flex;
                     align-items: center;
                     justify-content: center;
                     gap: 8px;
-                    background: rgba(255, 255, 255, 0.05);
                     padding: 8px;
-                    border-radius: 6px;
                   "
                 >
                   <n-tag type="info" size="small" :bordered="false" strong>
@@ -417,13 +403,7 @@
 
           <div
             v-if="hasFrequencyTarget"
-            style="
-              margin-bottom: 16px;
-              padding: 12px;
-              background: rgba(34, 168, 122, 0.1);
-              border-radius: 8px;
-              border: 1px solid rgba(34, 168, 122, 0.3);
-            "
+            class="frequency-target-panel"
           >
             <div
               style="
@@ -1352,7 +1332,7 @@
       :bordered="false"
       size="huge"
     >
-      <div style="margin-bottom: 16px; padding: 12px 16px; background: rgba(34, 168, 122, 0.08); border-radius: 8px; border: 1px solid rgba(34, 168, 122, 0.2);">
+      <div class="validation-intro-panel">
         <span style="font-size: 14px; color: var(--n-text-color); line-height: 1.6;">
           <n-icon color="#22a87a" style="transform: translateY(2px); margin-right: 4px;"><Info /></n-icon>
           <b>双轨验证机制</b>：在此配置 CST 真机校验时的提取路径与容忍底线。当代理模型的高分个体送入CST后，若触发以下红线（如时域起伏过大、频域模式不纯），将被视为无效解并执行强力惩罚，随后进入网络微调。
@@ -1388,14 +1368,7 @@
           <div
             v-for="(target, index) in config.online.targetsList"
             :key="target.name"
-            :style="{
-              marginBottom: '16px',
-              padding: '20px',
-              backgroundColor: isDarkMode ? 'rgba(0, 0, 0, 0.15)' : 'rgba(255, 255, 255, 0.5)',
-              borderRadius: '10px',
-              border: isDarkMode ? '1px solid rgba(255, 255, 255, 0.06)' : '1px solid rgba(0, 0, 0, 0.05)',
-              boxShadow: isDarkMode ? 'inset 0 1px 1px rgba(255, 255, 255, 0.03)' : '0 2px 12px rgba(0, 0, 0, 0.02)'
-            }"
+            class="validation-target-card"
           >
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
             <div style="font-size: 14px; font-weight: bold; color: #22a87a; display: flex; align-items: center; gap: 6px;">
@@ -1445,13 +1418,7 @@
             </n-grid>
 
             <div
-              style="
-                background: rgba(34, 168, 122, 0.05);
-                padding: 12px;
-                border-radius: 8px;
-                border: 1px dashed rgba(34, 168, 122, 0.3);
-                margin-bottom: 16px;
-              "
+              class="validation-soft-panel"
             >
               <div style="font-size: 14px; font-weight: bold; color: #22a87a; margin-bottom: 12px;">
                 柔性归一化与基准设定
@@ -1497,12 +1464,7 @@
             </div>
 
             <div
-              style="
-                background: rgba(245, 158, 11, 0.05);
-                padding: 12px;
-                border-radius: 8px;
-                border: 1px dashed rgba(245, 158, 11, 0.3);
-              "
+              class="validation-hard-panel"
             >
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
                 <span style="font-size: 14px; font-weight: bold; color: #f59e0b;">刚性拦截 (触发即判为死区解)</span>
@@ -1647,7 +1609,8 @@ const showOnlineConfigModal = ref(false);
 const isModelLoaded = ref(false);
 const currentModelKey = ref(null);
 const API_BASE = "/api";
-const WS_BASE = `ws://${window.location.host}/api/nn/ws`;
+const WS_PROTOCOL = window.location.protocol === "https:" ? "wss" : "ws";
+const WS_BASE = `${WS_PROTOCOL}://${window.location.host}/api/nn/ws`;
 const onlineLogs = ref([]);
 const modalFrostedStyle = computed(() => ({
   width: '850px',
@@ -1940,10 +1903,10 @@ const updateParallelChartAxes = () => {
         {
           name: "个体",
           type: "parallel",
-          lineStyle: { width: 1.5, opacity: 0.15 },
+          lineStyle: { width: 2, opacity: 0.2 },
           data: currentData,
           emphasis: {
-            lineStyle: { width: 3, opacity: 1, color: "#22a87a" },
+            lineStyle: { width: 3.5, opacity: 1, color: "#22a87a" },
           },
         },
       ],
@@ -2001,6 +1964,8 @@ watch(
   { immediate: true }
 );
 let wsClient = null;
+let reconnectTimer = null;
+let isPageUnmounting = false;
 // 预测数据
 
 // 确保整个文件里下面这行代码只出现一次！
@@ -2247,6 +2212,7 @@ onMounted(async () => {
 
                     if (islandState) {
                       islandState.NeuralNet.isRunning = true;
+                      islandState.NeuralNet.taskId = activeTaskId;
                       islandState.NeuralNet.modelName = activeTaskId;
                       islandState.NeuralNet.isOnlineLearning = true;
                       islandState.NeuralNet.abortFn = stopOptimization;
@@ -2270,8 +2236,7 @@ onMounted(async () => {
                   onNegativeClick: async () => {
                      await fetch(`${API_BASE}/stop_optimization/${activeTaskId}`, { method: 'POST' });
                      message.success("✅ 终止指令已发送给后台引擎。");
-                     isRunning.value = false;
-                     if (islandState) islandState.NeuralNet.isRunning = false;
+                     resetNeuralRuntime();
                   }
                 });
               }
@@ -2359,7 +2324,11 @@ const loadModel = async () => {
       }
 
       if (configObj.outputs && configObj.outputs.length > 0) {
-        scanZ.value = configObj.outputs[0].name;
+        const firstScanOutput = configObj.outputs.find((output) => {
+          const outputName = output.name.toLowerCase();
+          return !outputName.includes("logit") && !outputName.includes("class");
+        });
+        scanZ.value = firstScanOutput?.name || null;
       }
 
       isModelLoaded.value = true;
@@ -2436,32 +2405,84 @@ const clearAllData = () => {
     boxplotChart.setOption({ xAxis: { data: [] }, series: [{ data: [] }] });
 };
 
-const connectWebSocket = (taskId) => {
-  if (wsClient) wsClient.close();
-  
-  wsClient = new WebSocket(`ws://${window.location.host}/api/nn/ws/monitor/${taskId}`);
+const resetNeuralRuntime = () => {
+  if (reconnectTimer) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (wsClient) {
+    const activeSocket = wsClient;
+    wsClient = null;
+    activeSocket.close();
+  }
+  isRunning.value = false;
+  currentTaskId.value = null;
+  if (islandState) {
+    islandState.NeuralNet.isRunning = false;
+    islandState.NeuralNet.taskId = null;
+    islandState.NeuralNet.progress = 0;
+    islandState.NeuralNet.abortFn = null;
+  }
+};
 
-  wsClient.onopen = () => {
+const scheduleWebSocketReconnect = (taskId) => {
+  if (
+    isPageUnmounting ||
+    !isRunning.value ||
+    currentTaskId.value !== taskId
+  ) {
+    return;
+  }
+  if (reconnectTimer) window.clearTimeout(reconnectTimer);
+  reconnectTimer = window.setTimeout(() => connectWebSocket(taskId), 1500);
+};
+
+if (islandState) {
+  watch(
+    () => islandState.NeuralNet.isRunning,
+    (active) => {
+      if (!active && isRunning.value && currentTaskId.value) {
+        resetNeuralRuntime();
+      }
+    },
+  );
+}
+
+const connectWebSocket = (taskId) => {
+  if (wsClient) {
+    const previousSocket = wsClient;
+    wsClient = null;
+    previousSocket.close();
+  }
+  
+  const socket = new WebSocket(`${WS_BASE}/monitor/${taskId}`);
+  wsClient = socket;
+
+  socket.onopen = () => {
      console.log(`已成功连接数据隧道: ${taskId}`);
      onlineLogs.value.push(`> [SYSTEM] 成功接管数据管道: ${taskId}`);
   };
 
-  wsClient.onmessage = (event) => {
+  socket.onmessage = (event) => {
     const data = JSON.parse(event.data);
     if (data.type === "info") {
       onlineLogs.value.push(data.message);
       if (onlineLogs.value.length > 5) onlineLogs.value.shift();
       return;
     }
-    if (data.error) {
-      message.error("演化出错: " + data.error);
-      stopOptimization();
+    if (data.type === "error" || data.error) {
+      message.error("演化出错: " + (data.message || data.error));
+      resetNeuralRuntime();
+      return;
+    }
+    if (data.status === "stopped") {
+      message.warning(data.message || "演化任务已安全停止");
+      resetNeuralRuntime();
       return;
     }
     if (data.status === "complete") {
       message.success("🧬 演化完成！");
-      isRunning.value = false;
-      if (islandState) islandState.NeuralNet.isRunning = false;
+      resetNeuralRuntime();
       return;
     }
 
@@ -2496,17 +2517,30 @@ const connectWebSocket = (taskId) => {
     }
   };
 
-  wsClient.onclose = () => {
-    isRunning.value = false;
-    if (islandState) islandState.NeuralNet.isRunning = false;
+  socket.onclose = () => {
+    if (wsClient !== socket || isPageUnmounting) return;
+    wsClient = null;
+    if (isRunning.value) {
+      message.warning("WebSocket 连接已断开，正在尝试恢复监控");
+      scheduleWebSocketReconnect(taskId);
+    }
+  };
+
+  socket.onerror = (event) => {
+    console.error(`神经网络任务 ${taskId} WebSocket 异常`, event);
   };
 };
 // 模拟演化流式数据生成
-const startOptimization = () => {
+const startOptimization = async () => {
   if (!isModelLoaded.value) return message.warning("请先加载模型！");
+  if (!currentParams.value.length) {
+    return message.warning("当前模型没有可演化的输入参数！");
+  }
+  if (config.online.enable && !config.online.cstPath?.trim()) {
+    return message.warning("在线学习模式下必须配置 CST 项目路径！");
+  }
 
   // 1. 初始化界面状态
-  isRunning.value = true;
   isRunning.value = true;
   if (islandState) {
     islandState.NeuralNet.isRunning = true;
@@ -2532,7 +2566,7 @@ const startOptimization = () => {
   if (boxplotChart)
     boxplotChart.setOption({ xAxis: { data: [] }, series: [{ data: [] }] });
 
-  message.success("反向演化引擎已启动...");
+  message.loading("正在启动反向演化引擎...");
 
   // 2. 提取配置与物理边界
   const bounds = currentParams.value.map((p) => [p.min, p.max]);
@@ -2572,28 +2606,25 @@ const startOptimization = () => {
   };
 
   onlineLogs.value.push("> [SYSTEM] 正在下发演化配置到独立后台引擎...");
-  fetch(`${API_BASE}/nn/start_evolve`, {
+  try {
+    const response = await fetch(`${API_BASE}/nn/start_evolve`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(wsConfig)
-  })
-  .then(res => res.json())
-  .then(data => {
-      if (data.status === "success") {
-          currentTaskId.value = data.task_id;
-          // 拿着后端生成的 task_id 去连接纯监听的 WebSocket
-          connectWebSocket(data.task_id);
-      } else {
-          message.error(data.message || "启动失败");
-          isRunning.value = false;
-          if (islandState) islandState.NeuralNet.isRunning = false;
-      }
-  })
-  .catch(err => {
-      message.error("请求失败，检查后端");
-      isRunning.value = false;
-      if (islandState) islandState.NeuralNet.isRunning = false;
-  });
+      body: JSON.stringify(wsConfig),
+    });
+    const data = await response.json();
+    if (!response.ok || data.status !== "success") {
+      throw new Error(data.detail || data.message || "启动失败");
+    }
+
+    currentTaskId.value = data.task_id;
+    if (islandState) islandState.NeuralNet.taskId = data.task_id;
+    connectWebSocket(data.task_id);
+    message.success("反向演化引擎已启动");
+  } catch (error) {
+    message.error(`任务启动失败: ${error.message}`);
+    resetNeuralRuntime();
+  }
 };
 
 // 新代码
@@ -2605,6 +2636,9 @@ const stopOptimization = async () => {
     if (res.ok) {
       message.success("急停指令已下发！等待底层释放...");
       onlineLogs.value.push("> [SYSTEM] 收到强制终止指令，引擎即将退出...");
+    } else {
+      const data = await res.json().catch(() => ({}));
+      message.error(data.message || data.detail || "急停指令未被后台接受");
     }
   } catch (e) {
     message.error("急停指令下发失败，请检查后台状态");
@@ -2651,7 +2685,7 @@ const initAllCharts = () => {
           {
             name: "个体",
             type: "parallel",
-            lineStyle: { width: 1.5, opacity: 0.15 },
+            lineStyle: { width: 2, opacity: 0.2 },
             data: [],
           },
         ],
@@ -2855,8 +2889,8 @@ const initAllCharts = () => {
         }
       ],
       series: [
-        { name: '反向传播 Loss', type: 'line', smooth: true, itemStyle: { color: '#f59e0b' }, areaStyle: { color: 'rgba(245, 158, 11, 0.1)' }, data: [] },
-        { name: '代理预测误差 (vs CST)', type: 'line', smooth: true, yAxisIndex: 1, itemStyle: { color: '#ef4444' }, data: [] }
+        { name: '反向传播 Loss', type: 'line', smooth: true, itemStyle: { color: '#f59e0b' }, lineStyle: { width: 3 }, areaStyle: { color: 'rgba(245, 158, 11, 0.1)' }, data: [] },
+        { name: '代理预测误差 (vs CST)', type: 'line', smooth: true, yAxisIndex: 1, itemStyle: { color: '#ef4444' }, lineStyle: { width: 3 }, data: [] }
       ]
     }, true);
   }
@@ -2894,8 +2928,8 @@ const initOnlineLossChart = () => {
       }
     ],
     series: [
-      { name: '反向传播 Loss', type: 'line', smooth: true, itemStyle: { color: '#f59e0b' }, areaStyle: { color: 'rgba(245, 158, 11, 0.1)' }, data: [] },
-      { name: '代理预测误差 (vs CST)', type: 'line', smooth: true, yAxisIndex: 1, itemStyle: { color: '#ef4444' }, data: [] }
+      { name: '反向传播 Loss', type: 'line', smooth: true, itemStyle: { color: '#f59e0b' }, lineStyle: { width: 3 }, areaStyle: { color: 'rgba(245, 158, 11, 0.1)' }, data: [] },
+      { name: '代理预测误差 (vs CST)', type: 'line', smooth: true, yAxisIndex: 1, itemStyle: { color: '#ef4444' }, lineStyle: { width: 3 }, data: [] }
     ]
   }, true);
 };
@@ -3158,6 +3192,13 @@ const generate3DScan = async () => {
       (o) => o.value === scanZ.value,
     );
 
+    if (!xParam || !yParam) {
+      return message.error("扫描参数配置无效，请重新选择 X/Y 轴");
+    }
+    if (!selectedOutput) {
+      return message.error("当前输出不支持地形图，请重新选择 Z 轴指标");
+    }
+
     //对齐 PyTorch 后端顺序与反归一化标志
     let realIndex =
       selectedOutput.model_index !== undefined ? selectedOutput.model_index : 1;
@@ -3194,6 +3235,10 @@ const generate3DScan = async () => {
       body: JSON.stringify(payload),
     });
     const result = await res.json();
+
+    if (!res.ok) {
+      throw new Error(result.detail || "地形图计算失败");
+    }
 
     if (res.ok) {
       let zScale = selectedOutput.scale_factor || 1;
@@ -3277,11 +3322,9 @@ const generate3DScan = async () => {
       );
 
       message.success("空间矩阵渲染完毕");
-    } else {
-      message.error(result.detail);
     }
   } catch (error) {
-    message.error("计算异常或超时");
+    message.error(error?.message || "计算异常或超时");
   }
 };
 
@@ -3330,6 +3373,12 @@ onMounted(() => {
   document.addEventListener("fullscreenchange", handleFullscreenChange); 
 });
 onUnmounted(() => {
+  isPageUnmounting = true;
+  if (reconnectTimer) window.clearTimeout(reconnectTimer);
+  if (wsClient) {
+    wsClient.close();
+    wsClient = null;
+  }
   window.removeEventListener("resize", handleResize);
   document.removeEventListener("fullscreenchange", handleFullscreenChange);
   [
@@ -3341,6 +3390,7 @@ onUnmounted(() => {
     globalImportanceChart,
     shapWaterfallChart,
     correlationHeatmapChart,
+    onlineLossChart,
   ].forEach((c) => c && c.dispose());
 });
 
@@ -3627,5 +3677,304 @@ watch(isDarkMode, () => {
 }
 .text-neon-blue {
   color: #3b82f6;
+}
+
+/* ===== 神经网络工作台视觉统一 ===== */
+.cst-container {
+  gap: 20px;
+  height: calc(100vh - var(--app-header-height));
+  min-height: 0;
+  padding: 26px 30px 30px;
+  box-sizing: border-box;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: transparent;
+}
+
+.cst-container.light-mode {
+  background: var(--n-body-color);
+}
+
+.cst-container > .sidebar,
+.cst-container > .main-content {
+  position: relative;
+  z-index: 1;
+}
+
+.sidebar {
+  position: relative;
+  top: auto;
+  flex: 0 0 400px;
+  min-width: 400px;
+  height: 100%;
+  padding: 18px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow:
+    0 18px 48px rgba(0, 0, 0, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+}
+
+.light-mode .sidebar {
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow:
+    0 14px 38px rgba(15, 23, 42, 0.09),
+    inset 0 1px 0 rgba(255, 255, 255, 0.86);
+}
+
+.sidebar-header {
+  display: grid;
+  gap: 10px;
+  min-height: 78px;
+  margin-bottom: 14px;
+  padding: 2px 2px 15px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.sidebar-meta-row,
+.sidebar-title-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.sidebar-meta-row {
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sidebar-eyebrow {
+  color: #b38fff;
+  font-size: 10px;
+  font-weight: 850;
+  letter-spacing: 2px;
+  white-space: nowrap;
+}
+
+.sidebar-title-row h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  margin: 0;
+  font-size: 23px;
+  font-weight: 760;
+  line-height: 1.2;
+  letter-spacing: 0.8px;
+}
+
+.sidebar > :deep(.n-scrollbar) {
+  flex: 1;
+  min-height: 0;
+  max-height: none !important;
+  padding-right: 5px !important;
+}
+
+.main-content {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px 0 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  background: transparent;
+}
+
+.modern-card,
+.chart-card {
+  min-width: 0 !important;
+  min-height: 0 !important;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.16) !important;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.025) !important;
+  box-shadow:
+    0 14px 38px rgba(0, 0, 0, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
+  backdrop-filter: blur(14px) saturate(155%);
+  -webkit-backdrop-filter: blur(14px) saturate(155%);
+}
+
+.light-mode .modern-card,
+.light-mode .chart-card {
+  background: rgba(255, 255, 255, 0.9) !important;
+  box-shadow:
+    0 12px 32px rgba(15, 23, 42, 0.075),
+    inset 0 1px 0 rgba(255, 255, 255, 0.88) !important;
+}
+
+.modern-card {
+  margin-bottom: 14px;
+}
+
+.card-title {
+  font-size: 15px;
+  font-weight: 720;
+  letter-spacing: 0.15px;
+}
+
+.cst-container :deep(.n-card-header) {
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.032), transparent 74%) !important;
+}
+
+.cst-container :deep(.n-card__content) {
+  min-width: 0 !important;
+  min-height: 0 !important;
+  padding: 13px 16px 15px;
+}
+
+.chart-card :deep(.n-card__content) {
+  padding: 0;
+}
+
+.inner-panel,
+.strategy-phase-panel,
+.topology-flow-panel,
+.frequency-target-panel,
+.param-bound-box {
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 13px;
+  background: rgba(148, 163, 184, 0.05) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+}
+
+.inner-panel,
+.strategy-phase-panel,
+.frequency-target-panel {
+  padding: 13px;
+}
+
+.strategy-phase-panel {
+  margin-top: 2px;
+}
+
+.topology-flow-panel {
+  background:
+    linear-gradient(90deg, rgba(179, 143, 255, 0.07), rgba(63, 224, 163, 0.045)) !important;
+}
+
+.frequency-target-panel {
+  margin-bottom: 16px;
+  border-color: rgba(63, 224, 163, 0.18);
+  background: rgba(63, 224, 163, 0.055) !important;
+}
+
+.card-header {
+  padding: 13px 16px;
+  border-bottom-color: rgba(148, 163, 184, 0.1);
+  border-radius: 18px 18px 0 0;
+  background: transparent;
+}
+
+.echarts-container {
+  border-radius: 0 0 18px 18px;
+}
+
+.action-area {
+  margin-top: 12px;
+  padding-top: 14px;
+  border-top-color: rgba(148, 163, 184, 0.14);
+}
+
+.start-btn {
+  height: 48px;
+  border-radius: 14px;
+  font-size: 15px;
+  letter-spacing: 1.2px;
+}
+
+.empty-state {
+  margin-top: 0;
+  border: 1px dashed rgba(148, 163, 184, 0.18);
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.014);
+}
+
+.main-content > :deep(.n-tabs) {
+  flex: 0 0 auto !important;
+  min-height: 0;
+  overflow: visible;
+}
+
+.main-content > :deep(.n-tabs .n-tabs-nav) {
+  padding: 0 4px;
+}
+
+.main-content > :deep(.n-tabs .n-tabs-tab) {
+  border-radius: 10px 10px 0 0;
+}
+
+.main-content > :deep(.n-tabs .n-tabs-pane-wrapper) {
+  flex: 0 0 auto !important;
+  min-height: 0;
+  overflow: visible !important;
+}
+
+.cst-container :deep(.n-input),
+.cst-container :deep(.n-input-number),
+.cst-container :deep(.n-base-selection) {
+  border-radius: 10px;
+}
+
+.cst-container :deep(.n-collapse-item__header-main) {
+  font-weight: 700;
+}
+
+.validation-intro-panel,
+.validation-target-card,
+.validation-soft-panel,
+.validation-hard-panel {
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 14px;
+  background: rgba(148, 163, 184, 0.045);
+}
+
+.validation-intro-panel {
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border-color: rgba(63, 224, 163, 0.18);
+  background: rgba(63, 224, 163, 0.045);
+}
+
+.validation-target-card {
+  margin-bottom: 16px;
+  padding: 20px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+}
+
+.validation-soft-panel,
+.validation-hard-panel {
+  padding: 13px;
+}
+
+.validation-soft-panel {
+  margin-bottom: 16px;
+  border-color: rgba(63, 224, 163, 0.16);
+  background: rgba(63, 224, 163, 0.035);
+}
+
+.validation-hard-panel {
+  border-color: rgba(245, 158, 11, 0.17);
+  background: rgba(245, 158, 11, 0.035);
+}
+
+@media (max-width: 1100px) {
+  .cst-container {
+    gap: 14px;
+    padding: 18px;
+  }
+
+  .sidebar {
+    flex-basis: 340px;
+    min-width: 340px;
+  }
 }
 </style>

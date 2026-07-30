@@ -1,25 +1,25 @@
 <template>
-  <div class="data-center-container">
+  <div class="data-center-container" :class="isDarkMode ? 'dark-mode' : 'light-mode'">
 <!-- ================= 模块 1: 左侧任务档案列表与分类过滤 (Sidebar) ================= -->
     <div class="sidebar">
-      <div class="sider-header" style="flex-direction: column; align-items: stretch; gap: 12px;">
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-          <n-h3 style="margin: 0; display: flex; align-items: center; gap: 8px;">
+      <div class="sider-header">
+        <div class="archive-title-row">
+          <n-h3 class="archive-title">
             <n-icon color="#3b82f6"><Database /></n-icon> 任务归档
           </n-h3>
           <n-button quaternary circle size="small" @click="fetchTasks">
             <n-icon><RefreshCw /></n-icon>
           </n-button>
         </div>
-        <n-radio-group v-model:value="taskFilter" size="small" style="width: 100%;">
-          <n-radio-button value="all" style="flex: 1; text-align: center;">全部</n-radio-button>
-          <n-radio-button value="opt" style="flex: 1; text-align: center;">联合优化</n-radio-button>
-          <n-radio-button value="sweep" style="flex: 1; text-align: center;">网格扫参</n-radio-button>
-          <n-radio-button value="nn" style="flex: 1; text-align: center;">在线微调</n-radio-button>
+        <n-radio-group v-model:value="taskFilter" size="small" class="task-filter">
+          <n-radio-button value="all">全部</n-radio-button>
+          <n-radio-button value="opt">联合优化</n-radio-button>
+          <n-radio-button value="sweep">网格扫参</n-radio-button>
+          <n-radio-button value="nn">在线微调</n-radio-button>
         </n-radio-group>
       </div>
 
-      <n-scrollbar style="flex: 1; min-height: 0">
+      <n-scrollbar class="task-scrollbar">
         <n-list hoverable clickable class="task-list">
           <n-list-item
             v-for="task in filteredTasks"
@@ -27,7 +27,7 @@
             :class="{ 'active-task': selectedTaskId === task.id }"
             @click="selectTask(task)"
           >
-            <n-thing :title="task.name" :description="task.id">
+            <n-thing class="task-thing" :title="task.name" :description="task.id">
               <template #suffix>
                 <n-space :size="6">
                   <n-tag
@@ -67,7 +67,7 @@
         <div class="detail-header">
           <div>
             <n-h1 style="margin: 0">{{ selectedTask.name }}</n-h1>
-            <n-text depth="3">项目路径: {{ selectedTask.cst_path }}</n-text>
+            <n-text depth="3" class="detail-path">项目路径: {{ selectedTask.cst_path }}</n-text>
           </div>
           <n-space>
             <n-button
@@ -82,7 +82,11 @@
             </n-button>
             <n-popconfirm @positive-click="deleteTask(selectedTask.id)">
               <template #trigger>
-                <n-button type="error" ghost>
+                <n-button
+                  type="error"
+                  ghost
+                  :disabled="selectedTask.status === 'running'"
+                >
                   <template #icon
                     ><n-icon><Trash2 /></n-icon
                   ></template>
@@ -94,7 +98,7 @@
           </n-space>
         </div>
 
-        <n-grid :x-gap="16" :cols="isSweepTask ? 3 : 4" style="margin: 24px 0">
+        <n-grid :x-gap="16" :y-gap="16" :cols="isSweepTask ? 3 : 4" class="stats-grid">
           <n-gi>
             <n-card size="small" title="总迭代代数" class="stat-card">
               <span class="stat-value">{{ selectedTaskStats.totalGens }}</span>
@@ -105,40 +109,20 @@
             <n-card
               size="small"
               title="历史冠军 (Top Score)"
-              class="stat-card"
-              style="padding-bottom: 4px"
+              class="stat-card champion-card"
             >
-              <div
-                style="
-                  display: flex;
-                  flex-direction: column;
-                  align-items: center;
-                  justify-content: center;
-                  line-height: 1.2;
-                "
-              >
+              <div class="champion-content">
                 <span
                   class="stat-value text-neon-white"
                   style="font-size: 22px"
                 >
                   {{ selectedTaskStats.topScore.toExponential(2) }}
                 </span>
-                <div
-                  style="
-                    display: flex;
-                    gap: 10px;
-                    font-size: 12px;
-                    margin-top: 6px;
-                    font-family: monospace;
-                    font-weight: bold;
-                    flex-wrap: wrap;
-                    justify-content: center;
-                  "
-                >
+                <div class="best-metrics">
                   <span
                     v-for="(val, key) in selectedTaskStats.bestMetrics"
                     :key="key"
-                    class="text-neon-green"
+                    class="text-neon-green metric-chip"
                   >
                     {{ key }}:
                     {{
@@ -171,11 +155,7 @@
           type="card"
           animated
           @update:value="handleMainTabChange"
-          style="
-            background: var(--n-card-color);
-            border: 1px solid var(--n-border-color);
-            border-radius: 8px;
-          "
+          class="data-tabs"
         >
           <n-tab-pane name="data" tab="详细数据列表" display-directive="show">
             <n-data-table
@@ -183,7 +163,6 @@
               :data="individualData"
               :pagination="pagination"
               :bordered="false"
-              striped
               style="padding: 0 16px 16px 16px"
             />
           </n-tab-pane>
@@ -286,7 +265,7 @@
 
 <script setup>
 import { NIcon, useMessage, NButton, NTag } from "naive-ui";
-import { ref, onMounted, reactive, h, nextTick, onUnmounted, computed } from "vue";
+import { ref, onMounted, reactive, h, nextTick, onUnmounted, computed, inject } from "vue";
 import {
   Database,
   RefreshCw,
@@ -299,6 +278,7 @@ import axios from "axios";
 import * as echarts from "echarts";
 
 const message = useMessage();
+const isDarkMode = inject("globalTheme", ref(true));
 const API_BASE = "/api";
 const tooltipFrostedGlass = {
   backgroundColor: "rgba(15, 23, 42, 0.65)",
@@ -356,6 +336,13 @@ let nnLogChart = null;
 const fetchAndRenderNnLogs = async (taskId) => {
   try {
     const res = await axios.get(`${API_BASE}/tasks/${taskId}/nn_logs`);
+    if (!res.data || res.data.length === 0) {
+      if (nnLogChart) {
+        nnLogChart.dispose();
+        nnLogChart = null;
+      }
+      return;
+    }
     if (res.data && res.data.length > 0) {
       nextTick(() => {
         if (!nnLogChartRef.value) return;
@@ -376,8 +363,8 @@ const fetchAndRenderNnLogs = async (taskId) => {
             { type: 'value', name: 'Error', position: 'right', splitLine: { show: false }, axisLabel: { color: '#ef4444' }, nameTextStyle: { color: '#ef4444' } }
           ],
           series: [
-            { name: '反向传播 Loss', type: 'line', smooth: true, itemStyle: { color: '#f59e0b' }, areaStyle: { color: 'rgba(245, 158, 11, 0.1)' }, data: losses },
-            { name: '预测误差 (vs CST)', type: 'line', smooth: true, yAxisIndex: 1, itemStyle: { color: '#ef4444' }, data: errors }
+            { name: '反向传播 Loss', type: 'line', smooth: true, itemStyle: { color: '#f59e0b' }, lineStyle: { width: 3 }, areaStyle: { color: 'rgba(245, 158, 11, 0.1)' }, data: losses },
+            { name: '预测误差 (vs CST)', type: 'line', smooth: true, yAxisIndex: 1, itemStyle: { color: '#ef4444' }, lineStyle: { width: 3 }, data: errors }
           ]
         });
       });
@@ -467,7 +454,7 @@ const renderSelectedWave = (type) => {
           data: valueData,
           smooth: true,
           showSymbol: false,
-          lineStyle: { width: 2, color: "#22a87a" },
+          lineStyle: { width: 3, color: "#22a87a" },
           areaStyle: {
             color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
               { offset: 0, color: "#22a87a60" },
@@ -535,7 +522,7 @@ const selectTask = async (task) => {
           
           return h(
             NTag,
-            { size: "small", type: "default", bordered: false, style: "font-family: monospace; font-weight: bold;" },
+            { size: "small", type: "default", bordered: false, class: "archive-id-tag" },
             { default: () => displayId }
           );
         }
@@ -562,7 +549,7 @@ const selectTask = async (task) => {
             entries.map(([k, v]) =>
               h(
                 NTag,
-                { size: "small", type: "info", bordered: false },
+                { size: "small", type: "info", bordered: false, class: "archive-param-tag" },
                 { default: () => `${k}: ${v}` },
               ),
             ),
@@ -654,6 +641,10 @@ onUnmounted(() => {
     waveformChart.dispose();
     waveformChart = null;
   }
+  if (nnLogChart) {
+    nnLogChart.dispose();
+    nnLogChart = null;
+  }
 });
 
 const deleteTask = async (id) => {
@@ -663,7 +654,11 @@ const deleteTask = async (id) => {
     selectedTask.value = null;
     fetchTasks();
   } catch (e) {
-    message.error("删除失败");
+    const detail =
+      e.response?.data?.detail ||
+      e.response?.data?.message ||
+      e.message;
+    message.error(`删除失败: ${detail}`);
   }
 };
 
@@ -684,7 +679,7 @@ onMounted(() => {
 <style scoped>
 .data-center-container {
   display: flex;
-  height: calc(100vh - 60px);
+  height: calc(100vh - var(--app-header-height));
   background-color: var(--n-body-color);
   color: var(--n-text-color);
 }
@@ -790,15 +785,418 @@ onMounted(() => {
 .text-neon-blue {
   color: #3b82f6;
 }
+
+/* ===== 数据中心视觉统一与布局收敛 ===== */
+.data-center-container {
+  gap: 20px;
+  height: calc(100vh - var(--app-header-height));
+  padding: 26px 30px 30px;
+  box-sizing: border-box;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: transparent;
+}
+
+.data-center-container.light-mode {
+  background: var(--n-body-color);
+}
+
+.sidebar,
+.main-content {
+  position: relative;
+  z-index: 1;
+}
+
+.sidebar {
+  width: auto;
+  flex: 0 0 340px;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow:
+    0 18px 48px rgba(0, 0, 0, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+}
+
+.light-mode .sidebar {
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow:
+    0 14px 38px rgba(15, 23, 42, 0.09),
+    inset 0 1px 0 rgba(255, 255, 255, 0.86);
+}
+
+.sider-header {
+  display: grid;
+  gap: 15px;
+  padding: 18px 18px 16px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.archive-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.archive-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  margin: 0;
+  font-size: 21px;
+  line-height: 1.2;
+}
+
+.archive-title::after {
+  content: "DATA ARCHIVE";
+  margin-left: 3px;
+  color: #5cadff;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 1.4px;
+  opacity: 0.75;
+}
+
+.task-filter {
+  display: flex !important;
+  width: 100%;
+  min-width: 0;
+}
+
+:deep(.task-filter .n-radio-button) {
+  flex: 1 1 0 !important;
+  min-width: 0 !important;
+  text-align: center;
+}
+
+:deep(.task-filter .n-radio-button__label) {
+  display: block;
+  min-width: 0;
+  padding: 0 7px !important;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 680;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-scrollbar {
+  flex: 1;
+  min-height: 0;
+}
+
+.task-list {
+  padding: 10px;
+}
+
+.task-list :deep(.n-list-item) {
+  min-width: 0;
+  margin-bottom: 7px;
+  padding: 13px 14px !important;
+  overflow: hidden;
+  border: 1px solid transparent !important;
+  border-radius: 14px !important;
+  transition:
+    background 0.2s ease,
+    border-color 0.2s ease,
+    transform 0.2s ease;
+}
+
+.task-list :deep(.n-list-item:hover) {
+  border-color: rgba(148, 163, 184, 0.14) !important;
+  background: rgba(148, 163, 184, 0.055) !important;
+  transform: translateX(2px);
+}
+
+.task-list :deep(.n-thing),
+.task-list :deep(.n-thing-main),
+.task-list :deep(.n-thing-main__content) {
+  min-width: 0;
+}
+
+.task-list :deep(.n-thing-header__title),
+.task-list :deep(.n-thing-header__description) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.active-task {
+  border-color: rgba(92, 173, 255, 0.22) !important;
+  border-radius: 14px !important;
+  background:
+    linear-gradient(90deg, rgba(92, 173, 255, 0.11), transparent 82%) !important;
+  box-shadow:
+    inset 3px 0 0 #5cadff,
+    inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
+}
+
+.main-content {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 2px 4px 18px 0;
+  overflow-x: hidden;
+  background: transparent;
+}
+
+.detail-container {
+  min-width: 0;
+}
+
+.detail-header {
+  gap: 24px;
+  margin-bottom: 18px;
+  padding: 2px 2px 0;
+}
+
+.detail-header > div:first-child {
+  min-width: 0;
+}
+
+.detail-header :deep(.n-h1) {
+  overflow: hidden;
+  font-size: clamp(26px, 2.4vw, 36px);
+  font-weight: 820;
+  letter-spacing: -0.7px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detail-path {
+  display: block;
+  max-width: min(62vw, 820px);
+  margin-top: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stats-grid {
+  margin: 18px 0;
+}
+
+.stats-grid :deep(.n-grid-item) {
+  display: flex;
+  min-width: 0;
+}
+
+.stat-card {
+  width: 100%;
+  min-width: 0;
+  min-height: 150px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.16) !important;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.025) !important;
+  box-shadow:
+    0 14px 38px rgba(0, 0, 0, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.light-mode .stat-card {
+  background: rgba(255, 255, 255, 0.9) !important;
+  box-shadow:
+    0 12px 32px rgba(15, 23, 42, 0.075),
+    inset 0 1px 0 rgba(255, 255, 255, 0.88) !important;
+}
+
+.stat-card :deep(.n-card-header) {
+  padding: 15px 16px 8px;
+  border-bottom: 0;
+  background: transparent !important;
+}
+
+.stat-card :deep(.n-card-header__main) {
+  color: var(--n-text-color-2);
+  font-size: 13px;
+  font-weight: 720;
+}
+
+.stat-card :deep(.n-card__content) {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  padding: 8px 15px 15px;
+}
+
+.stat-value {
+  font-size: clamp(24px, 2.2vw, 32px);
+  font-weight: 850;
+}
+
+.champion-content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.best-metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  width: 100%;
+  max-height: 58px;
+  margin-top: 8px;
+  padding-right: 4px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  scrollbar-width: thin;
+}
+
+.metric-chip {
+  overflow: hidden;
+  font-size: 10px;
+  line-height: 1.3;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.data-tabs {
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow:
+    0 14px 38px rgba(0, 0, 0, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.light-mode .data-tabs {
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.data-tabs :deep(.n-tabs-nav) {
+  padding: 10px 12px 0;
+  background: transparent;
+}
+
+.data-tabs :deep(.n-tabs-tab) {
+  border-radius: 10px 10px 0 0 !important;
+  background: transparent !important;
+}
+
+.data-tabs :deep(.n-tabs-tab--active) {
+  background: rgba(92, 173, 255, 0.09) !important;
+}
+
+.data-tabs :deep(.n-data-table),
+.data-tabs :deep(.n-data-table-base-table),
+.data-tabs :deep(.n-data-table-table) {
+  background: transparent !important;
+}
+
+.data-tabs :deep(.n-data-table-th) {
+  border-bottom-color: rgba(148, 163, 184, 0.12) !important;
+  background: rgba(148, 163, 184, 0.075) !important;
+}
+
+.data-tabs :deep(.n-data-table-td) {
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1) !important;
+  background: transparent !important;
+  transition:
+    background-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.data-tabs :deep(.n-data-table-tr:hover .n-data-table-td) {
+  background: rgba(92, 173, 255, 0.035) !important;
+  box-shadow: inset 0 1px 0 rgba(92, 173, 255, 0.035);
+}
+
+.data-tabs :deep(.n-data-table-tr:last-child .n-data-table-td) {
+  border-bottom-color: transparent !important;
+}
+
+.data-tabs :deep(.archive-id-tag) {
+  font-family: var(--font-mono);
+  font-weight: 760;
+  background: rgba(148, 163, 184, 0.1);
+}
+
+.data-tabs :deep(.archive-param-tag) {
+  max-width: 100%;
+  color: #79bfff;
+  background: rgba(92, 173, 255, 0.09);
+}
+
+.data-tabs :deep(.archive-param-tag .n-tag__content) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.json-code {
+  border-radius: 0 0 18px 18px;
+  background: rgba(0, 0, 0, 0.14);
+}
+
+.empty-placeholder {
+  min-height: 320px;
+  border: 1px dashed rgba(148, 163, 184, 0.16);
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+@media (max-width: 1100px) {
+  .data-center-container {
+    gap: 14px;
+    padding: 18px;
+  }
+
+  .sidebar {
+    flex-basis: 300px;
+  }
+
+  .sider-header {
+    padding-inline: 14px;
+  }
+
+  :deep(.task-filter .n-radio-button__label) {
+    padding-inline: 4px !important;
+    font-size: 11px;
+  }
+
+  .detail-header {
+    flex-direction: column;
+    gap: 12px;
+  }
+}
 </style>
 <style>
 /* 1. 抽屉主体 */
 .cyber-drawer.n-drawer {
-  background-color: rgba(10, 12, 16, 0.85) !important;
-  border-left: 1px solid rgba(34, 168, 122, 0.4) !important;
+  background:
+    radial-gradient(circle at 18% 8%, rgba(59, 130, 246, 0.1), transparent 34%),
+    radial-gradient(circle at 92% 72%, rgba(34, 168, 122, 0.07), transparent 38%),
+    rgba(10, 12, 16, 0.9) !important;
+  border-left: 1px solid rgba(148, 163, 184, 0.16) !important;
   box-shadow:
-    -15px 0 40px rgba(0, 0, 0, 0.6),
-    inset 0 0 80px rgba(34, 168, 122, 0.05) !important;
+    -18px 0 54px rgba(0, 0, 0, 0.45),
+    inset 1px 0 0 rgba(255, 255, 255, 0.025) !important;
+  backdrop-filter: blur(24px) saturate(170%);
+  -webkit-backdrop-filter: blur(24px) saturate(170%);
 }
 
 /* 2. 抽屉内容区去色 */
@@ -808,14 +1206,17 @@ onMounted(() => {
 
 /* 3. 头部去色与分割线弱化 */
 .cyber-drawer .n-drawer-header {
-  border-bottom: 1px solid rgba(255, 255, 255, 0.05) !important;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12) !important;
   background: transparent !important;
 }
 
 /* 4. 抽屉内部的卡片组件幽灵化 */
 .cyber-drawer .n-card {
-  background-color: rgba(0, 0, 0, 0.3) !important;
-  border: 1px solid rgba(255, 255, 255, 0.08) !important;
-  box-shadow: inset 0 0 15px rgba(0, 0, 0, 0.5) !important;
+  background: rgba(255, 255, 255, 0.025) !important;
+  border: 1px solid rgba(148, 163, 184, 0.14) !important;
+  border-radius: 16px !important;
+  box-shadow:
+    0 14px 34px rgba(0, 0, 0, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.035) !important;
 }
 </style>

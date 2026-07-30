@@ -1,21 +1,16 @@
 import { createRouter, createWebHistory } from 'vue-router'
-
-// 导入你的页面组件
-import Home from '../views/Home.vue'
-import CstSweep from '../views/CstSweep.vue'
-import CstOpt from '../views/CstOpt.vue'
-import NeuralNet from '../views/NeuralNet.vue'
-import DataCenter from '../views/DataCenter.vue'
-import LiteratureAssistant from '../views/LiteratureAssistant.vue'
+import { STRUCT_OPT_ENABLED } from '../featureFlags'
 
 const routes = [
   { path: '/', redirect: '/home' }, // 默认重定向到主页
-  { path: '/home', component: Home, name: 'Home' },
-  { path: '/cst-sweep', component: CstSweep, name: 'CstSweep' },
-  { path: '/cst-opt', component: CstOpt, name: 'CstOpt' },
-  { path: '/nn', component: NeuralNet, name: 'NeuralNet' },
-  { path: '/literature', component: LiteratureAssistant, name: 'LiteratureAssistant' },
-  { path: '/data-center', component: DataCenter, name: 'DataCenter' }
+  { path: '/home', component: () => import('../views/Home.vue'), name: 'Home' },
+  { path: '/cst-sweep', component: () => import('../views/CstSweep.vue'), name: 'CstSweep' },
+  { path: '/cst-opt', component: () => import('../views/CstOpt.vue'), name: 'CstOpt' },
+  { path: '/nn', component: () => import('../views/NeuralNet.vue'), name: 'NeuralNet' },
+  ...(STRUCT_OPT_ENABLED
+    ? [{ path: '/struct-opt', component: () => import('../views/StructOpt.vue'), name: 'StructOpt' }]
+    : [{ path: '/struct-opt', redirect: '/home' }]),
+  { path: '/data-center', component: () => import('../views/DataCenter.vue'), name: 'DataCenter' }
 ]
 
 const router = createRouter({

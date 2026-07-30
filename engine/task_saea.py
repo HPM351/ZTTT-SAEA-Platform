@@ -25,7 +25,7 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
     waves_dict = {}
 
     for i in range(n):
-        if task_status_flags.get(task_id) == "stopped":
+        if task_status_flags.get(task_id) in {"stopping", "stopped"}:
             print(f"[{task_id}] 🛑 收到急停指令，终止当前代剩余个体的计算")
             raise InterruptedError("User stopped the task manually.")
         try:
@@ -111,6 +111,8 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
             }
             asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(json.dumps(ind_msg), task_id), loop)
 
+        except InterruptedError:
+            raise
         except Exception as e:
             import traceback
             print(f"❌ 个体 {i + 1} 评估崩溃: {e}", flush=True)
@@ -134,13 +136,21 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
     """
     print(f"[{task_id}] 🚀 多擎联合仿真核心已启动...")
 
-    import cst.interface
     cst_env = None
 
     try:
+        import cst.interface
         cst_env = cst.interface.DesignEnvironment()
     except Exception as e:
-        err_msg = json.dumps({"type": "error", "message": f"❌ CST 启动失败: {e}"})
+        error_message = f"❌ CST 启动失败: {e}"
+        db = SessionLocal()
+        try:
+            db.query(Task).filter(Task.id == task_id).update({"status": "error"})
+            db.commit()
+        finally:
+            db.close()
+        task_status_flags[task_id] = "error"
+        err_msg = json.dumps({"type": "error", "message": error_message})
         asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(err_msg, task_id), loop)
         return
 
@@ -181,6 +191,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 print(f"[{task_id}] ⚠️ 基因注入解析失败: {e}")
 
         global_simulation_cache = {}
+        Chrom, FitnV = None, None
         print(f"[{task_id}] 全局仿真记忆字典已挂载")
 
         # === 2.5. Checkpoint 断点恢复 (仅 SAEA-GA) ===
@@ -190,26 +201,32 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
             if ckpt_state and ckpt_state.get("algo_type") == "SAEA-GA":
                 ckpt_gen = ckpt_state["gen"]
                 if ckpt_gen < n_gen:
-                    start_gen = ckpt_gen + 1
                     ckpt_chrom = ckpt_state["Chrom"]
                     ckpt_fitnv = ckpt_state["FitnV"]
-                    if ckpt_chrom is not None and ckpt_chrom.shape[0] > 0:
+                    checkpoint_is_valid = (
+                        ckpt_chrom is not None
+                        and ckpt_fitnv is not None
+                        and ckpt_chrom.shape[0] > 0
+                        and ckpt_fitnv.shape[0] == ckpt_chrom.shape[0]
+                    )
+                    if checkpoint_is_valid:
+                        start_gen = ckpt_gen + 1
                         Chrom = ckpt_chrom
-                    if ckpt_fitnv is not None and ckpt_fitnv.shape[0] > 0:
                         FitnV = ckpt_fitnv
-                    if ckpt_state.get("cache"):
-                        global_simulation_cache = ckpt_state["cache"]
-                    print(
-                        f"[{task_id}] 🔄 断点恢复: 从第 {start_gen} 代继续, "
-                        f"种群={Chrom.shape[0]}×{Chrom.shape[1]}, 缓存命中 {len(global_simulation_cache)} 组")
-                    asyncio.run_coroutine_threadsafe(
-                        ws_manager.send_to_task(
-                            json.dumps({"type": "info", "message": f"🔄 检测到断点，从第 {start_gen} 代恢复运行"}), task_id),
-                        loop)
+                        if ckpt_state.get("cache"):
+                            global_simulation_cache = ckpt_state["cache"]
+                        print(
+                            f"[{task_id}] 🔄 断点恢复: 从第 {start_gen} 代继续, "
+                            f"种群={Chrom.shape[0]}×{Chrom.shape[1]}, 缓存命中 {len(global_simulation_cache)} 组")
+                        asyncio.run_coroutine_threadsafe(
+                            ws_manager.send_to_task(
+                                json.dumps({"type": "info", "message": f"🔄 检测到断点，从第 {start_gen} 代恢复运行"}), task_id),
+                            loop)
+                    else:
+                        print(f"[{task_id}] ⚠️ checkpoint 数据不完整，将从第 1 代重新开始")
 
         # === 3. 初始化各算法的独立大脑 ===
         FieldD = ea.crtfld('RI', np.zeros(len(opt_names)), ranges, np.ones((2, len(opt_names))))
-        Chrom, FitnV = None, None
 
         pso_cfg = algo_cfg.get('pso', {})
         p_w, p_c1, p_c2 = pso_cfg.get('w', 0.8), pso_cfg.get('c1', 1.5), pso_cfg.get('c2', 1.5)
@@ -238,20 +255,16 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                     asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(
                         json.dumps({"type": "info", "message": "🧠 贝叶斯代理模型正在吸收先验经验..."}), task_id), loop)
             except ImportError:
-                err_msg = json.dumps(
-                    {"type": "error", "message": "❌ 缺失 scikit-optimize 库。请在后端运行: pip install scikit-optimize"})
-                asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(err_msg, task_id), loop)
-                return
+                raise RuntimeError(
+                    "缺失 scikit-optimize 库。请在后端运行: pip install scikit-optimize"
+                )
 
         # ========================================================
         # 4. 进化/迭代 主循环 (策略模式)
         # ========================================================
         for gen in range(start_gen, n_gen + 1):
-            if task_status_flags.get(task_id) == "stopped":
-                asyncio.run_coroutine_threadsafe(
-                    ws_manager.send_to_task(json.dumps({"type": "error", "message": "🛑 任务已被强制终止！"}), task_id),
-                    loop)
-                break
+            if task_status_flags.get(task_id) in {"stopping", "stopped"}:
+                raise InterruptedError("User stopped the task manually.")
 
             print(f"\n--- 🧬 开始第 {gen} 代 / 批次 | 引擎: {algo_type} ---")
             project = cst_env.open_project(cst_path)
@@ -318,11 +331,8 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                                                        cst_path, ws_manager, task_id, loop, task_status_flags,
                                                        algo_type, global_simulation_cache)
 
-                if task_status_flags.get(task_id) == "stopped":
-                    asyncio.run_coroutine_threadsafe(
-                        ws_manager.send_to_task(json.dumps({"type": "error", "message": "🛑 任务已成功终止！"}), task_id),
-                        loop)
-                    break
+                if task_status_flags.get(task_id) in {"stopping", "stopped"}:
+                    raise InterruptedError("User stopped the task manually.")
 
                 if algo_type == 'PSO':
                     mask = Fit > pbest_Fit
@@ -447,10 +457,9 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
         db.query(Task).filter(Task.id == task_id).update({"status": "stopped"})
         db.commit()
         db.close()
-        delete_checkpoint(task_id)
         if task_id in task_status_flags: task_status_flags[task_id] = "stopped"
         asyncio.run_coroutine_threadsafe(
-            ws_manager.send_to_task(json.dumps({"type": "error", "message": "🛑 任务已被手动终止"}), task_id),
+            ws_manager.send_to_task(json.dumps({"type": "stopped", "message": "🛑 任务已被手动终止"}), task_id),
             loop)
 
     except Exception as e:

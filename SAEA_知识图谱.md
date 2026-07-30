@@ -64,7 +64,7 @@ background_tasks.add_task(func, ...) 把耗时操作（跑几小时的优化）�
 HTTP 是一问一答，WebSocket 建立永久双向通道。后台每算完一个个体 -> manager.send_to_task() 推数据 -> 前端 ECharts 实时更新。刷新页面只断通道，后台任务不停。
 
 ### #18 Router 模块化
-app.include_router(nn_router) 把不同功能的路由拆到不同文件。nn_service.py 只管神经网络、llm_service.py 只管文献助手。找接口不用在千行 main.py 里搜索。
+app.include_router(nn_router) 把不同功能的路由拆到不同文件。nn_service.py 只管神经网络，数据中心接口由独立路由维护。找接口不用在千行 main.py 里搜索。
 
 ### #19 StreamingResponse / FileResponse
 普通接口返回 JSON，文件接口返回图片/文件。StreamingResponse(buf, media_type="image/png") 把二进制数据流式发给前端。CST 预览图就是用这个接口把 .dib 转成 PNG 返回的。
@@ -106,10 +106,10 @@ Column(类型, 参数) 定义一列。String/Integer/Float/Boolean/DateTime/JSON
 
 > 总结：String/Integer/JSON 等决定了数据库怎么存；primary_key 唯一标识一行；ForeignKey 声明跨表引用关系；index 给这列建索引，查询快但写入稍慢。你项目里大量用 JSON 列来存去物理化的参数和指标，表结构不改也能适配不同优化问题。
 
-### #29 外键与关系
-`task_id = Column(String, ForeignKey("tasks.id"))` 和 `relationship("User", back_populates="sessions")` —— 数据表之间的关联是怎么建立的？
+### #29 外键关系
+`task_id = Column(String, ForeignKey("tasks.id"))` —— 数据表之间的关联是怎么建立的？
 
-> 总结：ForeignKey 是数据库层面的硬约束——`generations.task_id` 的值必须在 `tasks.id` 中存在，否则报错。relationship 是 Python 层面的导航属性——`task.generations` 自动 JOIN 出关联行。配合 cascade="all, delete-orphan"，删父表行时子表行自动清干净，不留孤儿数据。建表时修路（定义外键），插数据时通车（实际引用）。
+> 总结：ForeignKey 是数据库层面的硬约束——`generations.task_id` 的值必须在 `tasks.id` 中存在，否则报错。建表时声明引用关系，插入数据时使用对应的任务主键，从而保证代际、个体和波形记录能够追溯到所属任务。
 
 ### #30 CRUD 查询操作
 ```python

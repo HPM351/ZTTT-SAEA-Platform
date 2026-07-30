@@ -14,6 +14,12 @@ dist/
 
 # 数据库
 *.db
+*.db-shm
+*.db-wal
+
+# 本地安全备份
+backups/
+hpm-frontend/backups/
 
 # CST 仿真垃圾文件
 Result/

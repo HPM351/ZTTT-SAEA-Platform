@@ -13,12 +13,14 @@ import torch.optim as optim
 import numpy as np
 import pandas as pd
 import geatpy as ea
+import uuid
 
 from fastapi import APIRouter, HTTPException, WebSocket
 from pydantic import BaseModel
 from typing import Dict, List
 
 from database import SessionLocal, Task, NnOnlineLog, Individual, Waveform
+from engine.task_runtime import get_running_task_id, task_status_flags
 # ==========================================
 # 1. 全局状态与 Pydantic 数据模型
 # ==========================================
@@ -95,10 +97,14 @@ async def get_models_list():
 class NNConnectionManager:
     def __init__(self):
         self.active_connections: Dict[str, WebSocket] = {}
+        self.pending_messages: Dict[str, List[dict]] = {}
 
     async def connect(self, websocket: WebSocket, task_id: str):
         await websocket.accept()
         self.active_connections[task_id] = websocket
+        pending = self.pending_messages.pop(task_id, [])
+        for message in pending:
+            await websocket.send_json(message)
 
     def disconnect(self, task_id: str, websocket: WebSocket):
         # 断开时必须核对 WebSocket 实例的内存地址！
@@ -110,8 +116,15 @@ class NNConnectionManager:
         if task_id in self.active_connections:
             try:
                 await self.active_connections[task_id].send_json(data)
+                return
             except Exception as e:
                 print(f"WS发送失败 [{task_id}]: {e}")
+                self.disconnect(task_id, self.active_connections[task_id])
+
+        queue = self.pending_messages.setdefault(task_id, [])
+        queue.append(data)
+        if len(queue) > 500:
+            del queue[:-500]
 
 
 nn_ws_manager = NNConnectionManager()
@@ -132,16 +145,41 @@ async def nn_monitor_ws(websocket: WebSocket, task_id: str):
 # ==========================================
 @nn_router.post("/start_evolve")
 async def start_nn_evolve(config: dict, background_tasks: BackgroundTasks):
-    # 1. 生成唯一任务 ID
-    task_id = f"nn_{int(time.time())}"
+    if NN_STATE["model"] is None or NN_STATE["scaler_X"] is None:
+        raise HTTPException(status_code=409, detail="请先加载代理模型")
+    if not config.get("bounds") or not config.get("param_names"):
+        raise HTTPException(status_code=422, detail="参数边界或参数名称不能为空")
+    if len(config["bounds"]) != len(config["param_names"]):
+        raise HTTPException(status_code=422, detail="参数边界与参数名称数量不一致")
+    if any(len(bound) != 2 or bound[0] > bound[1] for bound in config["bounds"]):
+        raise HTTPException(status_code=422, detail="参数边界格式无效")
+    if int(config.get("pop_size", 0)) < 1 or int(config.get("n_gen", 0)) < 1:
+        raise HTTPException(status_code=422, detail="种群数量和迭代代数必须大于 0")
+    online_config = config.get("online") or {}
+    if online_config.get("enable") and not str(online_config.get("cstPath", "")).strip():
+        raise HTTPException(status_code=422, detail="在线学习模式必须配置 CST 项目路径")
 
-    # 注：此时我们还没写后台任务函数，所以先注释掉
+    running_task_id = get_running_task_id()
+    if running_task_id:
+        raise HTTPException(
+            status_code=409,
+            detail=f"任务 {running_task_id} 仍在运行，请先停止并等待其安全退出",
+        )
+
+    task_id = f"nn_{uuid.uuid4().hex[:12]}"
+    task_status_flags[task_id] = "running"
     background_tasks.add_task(run_nn_evolution_background, task_id, config)
 
     return {"status": "success", "task_id": task_id, "message": "后台演化线程已就绪"}
 @nn_router.post("/load")
 async def load_model(req: LoadModelRequest):
     """终极进化版：JSON 确立配置主权，TorchScript 免解耦加载"""
+    running_task_id = get_running_task_id()
+    if running_task_id and running_task_id.startswith("nn_"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"神经网络任务 {running_task_id} 正在运行，暂不能切换代理模型",
+        )
 
     # 按照规范，寻找“三剑客”文件
     model_path = os.path.join("models", f"{req.model_name}_traced.pt")
@@ -367,8 +405,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
         # 3. 如果开启了在线微调，提前拉起 CST 引擎并发送通知
         if is_online:
             if not os.path.exists(cst_path):
-                await nn_ws_manager.send_json(task_id, {"error": "在线验证失败: CST 项目路径不存在！"})
-                return
+                raise ValueError("在线验证失败: CST 项目路径不存在")
 
             # 任务初始化入库
             db = SessionLocal()
@@ -388,7 +425,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 db.commit()
             except Exception as e:
                 db.rollback()
-                print(f"入库失败: {e}")
+                raise RuntimeError(f"在线学习任务入库失败: {e}") from e
             finally:
                 db.close()
 
@@ -452,6 +489,8 @@ async def run_nn_evolution_background(task_id: str, config: dict):
         total_online_collected_X = []
 
         for gen in range(n_gen):
+            if task_status_flags.get(task_id) in {"stopping", "stopped"}:
+                raise InterruptedError("User stopped the neural-network task.")
 
             # 核心引擎：自适应变异策略动态调度
             current_pm = pm
@@ -579,7 +618,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 fitness_score *= 100.0
 
                 dead_mask = logit_val < 0
-                fitness_score[dead_mask] = -1e12
+                fitness_score[dead_mask] = -1e7
 
                 for k in head_cache.keys():
                     head_cache[k][dead_mask] = 0.0
@@ -626,6 +665,9 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                     stable_time = float(online_cfg.get("stableTime", 20.0))
 
                     for idx in top_k_indices:
+                        if task_status_flags.get(task_id) in {"stopping", "stopped"}:
+                            raise InterruptedError("User stopped the neural-network task.")
+
                         p_dict = {param_names[j]: float(pop[idx][j]) for j in range(len(param_names))}
                         env_cfg = {"useStableTime": True, "stableTime": stable_time}
 
@@ -642,7 +684,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                                 targets_list)
                             is_dead_zone = real_score <= -10000.0 or is_freq_failed
 
-                            fitness_score[idx] = -1e12 if is_dead_zone else real_score
+                            fitness_score[idx] = -1e7 if is_dead_zone else real_score
 
                             # 真机数据持久化与波形挂载
                             current_metrics = {k: v for k, v in m.items() if not k.endswith('_curve') and k != 'error'}
@@ -656,9 +698,9 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                                 new_ind = Individual(
                                     task_id=task_id,
                                     gen_index=gen + 1,
-                                    ind_index=idx + 1,
+                                    ind_index=int(idx) + 1,
                                     params_json=p_dict,
-                                    score=float(real_score) if not is_dead_zone else -1e12,
+                                    score=float(real_score) if not is_dead_zone else -1e7,
                                     metrics_json=current_metrics,
                                     is_valid=not is_dead_zone
                                 )
@@ -669,7 +711,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                                     individual_id=new_ind.id,
                                     task_id=task_id,
                                     gen_index=gen + 1,
-                                    ind_index=idx + 1,
+                                    ind_index=int(idx) + 1,
                                     waves_json=current_waves
                                 )
                                 db_ind.add(new_wave)
@@ -713,7 +755,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                             if is_dead_zone: msg_str += "(触发物理红线，归入死区)"
                             await nn_ws_manager.send_json(task_id, {"type": "info", "message": msg_str})
                         else:
-                            fitness_score[idx] = -1e12
+                            fitness_score[idx] = -1e7
                             await nn_ws_manager.send_json(task_id, {"type": "info",
                                                                     "message": f"   -> 校验失败: CST 引擎计算异常"})
 
@@ -851,7 +893,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 if not valid_indices:
                     for i in range(pop_size):
                         if i not in top_k_indices:
-                            fitness_score[i] = -1e12
+                            fitness_score[i] = -1e7
                             for k in head_cache.keys():
                                 head_cache[k][i] = 0.0
                 else:
@@ -973,8 +1015,20 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             db.commit()
             db.close()
 
+        task_status_flags[task_id] = "completed"
         await nn_ws_manager.send_json(task_id, {"status": "complete"})
 
+    except InterruptedError:
+        if 'is_online' in locals() and is_online:
+            db = SessionLocal()
+            db.query(Task).filter(Task.id == task_id).update({"status": "stopped"})
+            db.commit()
+            db.close()
+        task_status_flags[task_id] = "stopped"
+        await nn_ws_manager.send_json(
+            task_id,
+            {"status": "stopped", "message": "神经网络演化任务已安全停止"},
+        )
     except Exception as e:
         traceback.print_exc()
         if 'is_online' in locals() and is_online and 'task_id' in locals():
@@ -983,6 +1037,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             db.commit()
             db.close()
 
+        task_status_flags[task_id] = "error"
         await nn_ws_manager.send_json(task_id, {"type": "error", "message": f"后台演化线程异常: {str(e)}"})
     finally:
         if project is not None:

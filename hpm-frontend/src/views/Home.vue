@@ -6,15 +6,16 @@
         <template #checked-icon>🌙</template>
         <template #unchecked-icon>☀️</template>
       </n-switch>
-    </div>
+      </div>
     <n-space vertical :size="32">
       <div class="welcome-header">
+        <span class="welcome-eyebrow">RESEARCH OPTIMIZATION WORKBENCH</span>
         <h1 class="glow-text">ZTTT SAEA Platform</h1>
         <p class="sub-title">基于代理模型辅助进化算法的微波器件智能优化平台</p>
       </div>
-<!-- ================= 模块 2: 核心功能导航卡片 (扫参/优化/神经网络/数据库) ================= -->
+<!-- ================= 模块 2: 核心功能导航卡片 ================= -->
       <div class="card-grid-wrap">
-      <n-grid :x-gap="24" :y-gap="24" :cols="2" style="position: relative; z-index: 1;">
+      <n-grid class="home-nav-grid" :x-gap="24" :y-gap="24" :cols="2">
         <n-gi>
           <n-card
             class="nav-card sweep-card"
@@ -90,6 +91,27 @@
           </n-card>
         </n-gi>
 
+        <n-gi v-if="STRUCT_OPT_ENABLED">
+          <n-card
+            class="nav-card struct-card"
+            hoverable
+            @click="goToPage('StructOpt')"
+            @mousemove="handleCardMouseMove($event, 'struct')"
+            @mouseleave="handleCardMouseLeave('struct')"
+          >
+            <div class="nav-content">
+              <div class="custom-icon-box">
+                <n-icon :size="42" class="struct-card-icon"><Box /></n-icon>
+              </div>
+              <div class="nav-text">
+                <h3>结构优化规划</h3>
+                <p>交互预览几何参数、目标配置与结构优化过程</p>
+              </div>
+            </div>
+            <div class="nav-action">进入看板 <n-icon :size="16"><ArrowRight /></n-icon></div>
+          </n-card>
+        </n-gi>
+
         <n-gi>
           <n-card
             class="nav-card db-card"
@@ -114,39 +136,13 @@
             <div class="nav-action">管理库  <n-icon :size="16"><ArrowRight /></n-icon></div>
           </n-card>
         </n-gi>
-
-        <!-- 第5个卡片：文献助手，占据第三行左侧形成 2-2-1 -->
-        <n-gi>
-          <n-card
-            class="nav-card lit-card"
-            hoverable
-            @click="goToPage('LiteratureAssistant')"
-            @mousemove="handleCardMouseMove($event, 'lit')"
-            @mouseleave="handleCardMouseLeave('lit')"
-          >
-            <div class="nav-content">
-              <div class="custom-icon-box">
-                <img
-                  src="/deepseek-logo.png"
-                  alt="DeepSeek Logo"
-                  class="custom-logo-img"
-                />
-              </div>
-              <div class="nav-text">
-                <h3>教研室文献助手</h3>
-                <p>基于本地知识库的高功率微波与计算机科学专属学术文献助手</p>
-              </div>
-            </div>
-            <div class="nav-action">开始对话  <n-icon :size="16"><ArrowRight /></n-icon></div>
-          </n-card>
-        </n-gi>
       </n-grid>
       </div>
 
       <n-grid :x-gap="24" :y-gap="24" :cols="3">
 <!-- ================= 模块 3: 系统探针面板 (API/CST/硬件负载) ================= -->
         <n-gi :span="1">
-          <n-card size="small" class="module-card" segmented>
+          <n-card size="small" class="module-card system-probe-card">
             <template #header>
               <div style="display: flex; align-items: center; gap: 8px">
                 <n-icon :size="20"><Monitor /></n-icon>
@@ -158,7 +154,7 @@
                 size="tiny"
                 secondary
                 type="primary"
-                @click="refreshSystemStatus"
+                @click="reconnectSystemProbe"
               >
                 <template #icon>
                   <n-icon><RefreshCw /></n-icon>
@@ -183,15 +179,6 @@
                   processing
                 />
               </div>
-              <div class="status-row">
-                <span>Agents智能体对话服务</span>
-                <n-badge
-                  dot
-                  :type="agentsStatus === 'running' ? 'success' : 'error'"
-                  processing
-                />
-              </div>
-
               <n-divider style="margin: 4px 0" />
 
               <n-grid :cols="2" :x-gap="12">
@@ -233,7 +220,7 @@
         </n-gi>
 <!-- ================= 模块 4: 最近任务面板 ================= -->
         <n-gi :span="2">
-          <n-card size="small" class="module-card" segmented>
+          <n-card size="small" class="module-card recent-tasks-card">
             <template #header>
               <div style="display: flex; align-items: center; gap: 8px">
                 <n-icon :size="20"><ClipboardList /></n-icon>
@@ -266,530 +253,238 @@
               :columns="taskColumns"
               :data="recentTasks"
               :bordered="false"
-              striped
               size="small"
             />
           </n-card>
         </n-gi>
 
-        <n-gi :span="3">
-          <n-card size="small" class="module-card" segmented>
-            <template #header>
-              <div style="display: flex; align-items: center; gap: 8px">
-                <n-icon :size="20"><BookOpen /></n-icon>
-                <span>快速上手指南与常见问题(Quick start/Q&A)</span>
-              </div>
-            </template>
-
-            <div class="quickstart-hint">
-              <span class="hint-icon">💡</span>
-              <span>在开始神经网络优化前，请确保至少已通过 CST 传统算法积累了足量的高保真样本数据。</span>
-            </div>
-
-            <div class="quickstart-steps">
-              <div
-                v-for="(step, idx) in quickstartSteps"
-                :key="idx"
-                class="qs-step"
-                :class="{ 'is-active': currentStep === idx + 1 }"
-                @click="currentStep = idx + 1"
-              >
-                <div class="qs-step-num">{{ idx + 1 }}</div>
-                <div class="qs-step-content">
-                  <div class="qs-step-title">{{ step.title }}</div>
-                  <div class="qs-step-desc">{{ step.desc }}</div>
-                </div>
-                <div v-if="idx < 2" class="qs-step-line"></div>
-              </div>
-            </div>
-
-            <div style="text-align: center; margin-top: 20px; padding-bottom: 8px">
-              <n-button
-                size="large"
-                class="quickstart-btn"
-                @click="showDocs = true"
-              >
-                <template #icon><n-icon><BookOpen /></n-icon></template>
-                查看完整平台手册与打分机制公示
-              </n-button>
-            </div>
-          </n-card>
-        </n-gi>
       </n-grid>
-      <ScoreSandbox />
+      <section class="manual-section">
+        <button class="resource-launch-card manual-launch-card" type="button" @click="showDocs = true">
+          <span class="resource-launch-copy">
+            <small>PLATFORM DOCUMENTATION</small>
+            <b>平台手册与打分机制</b>
+            <span>集中查看操作说明、图表释义与评分公式</span>
+          </span>
+          <span class="resource-launch-action">查看手册与公式 →</span>
+        </button>
+      </section>
+      <section class="sandbox-section">
+        <button class="resource-launch-card sandbox-launch-card" type="button" @click="showScoreSandbox = !showScoreSandbox">
+          <span class="resource-launch-copy">
+            <small>SCORING LABORATORY</small>
+            <b>去物理化评分引擎演示沙盒</b>
+            <span>交互查看目标规则、拦截网关与综合适应度的计算过程</span>
+          </span>
+          <span class="resource-launch-action">{{ showScoreSandbox ? "收起实验室" : "展开实验室" }} →</span>
+        </button>
+        <transition name="sandbox-expand">
+          <ScoreSandbox v-if="showScoreSandbox" />
+        </transition>
+      </section>
     </n-space>
 <!-- ================= 模块 5: 平台使用手册与打分机制 (抽屉视图) ================= -->
     <n-drawer
       v-model:show="showDocs"
-      :width="550"
+      :width="780"
       placement="left"
       :class="isDarkMode ? 'acrylic-drawer-dark' : 'acrylic-drawer-light'"
     >
-      <n-drawer-content title="SAEA 平台使用手册" closable>
-        <n-tabs type="line" animated>
-          <n-tab-pane name="qa" tab="操作与任务 (Q&A)">
-            <n-scrollbar
-              style="height: calc(100vh - 180px)"
-              content-style="padding-right: 16px; padding-bottom: 24px;"
-            >
-              <div class="faq-module">
-                <div class="faq-group-title">
-                  <n-icon><Monitor /></n-icon> 环境与任务运行
-                </div>
-                <n-collapse class="faq-collapse">
-                  <n-collapse-item name="q1">
-                    <template #header
-                      ><span class="faq-q"
-                        >Q: 启动优化前需要做哪些准备？</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-badge">A</div>
-                      <div class="faq-a-text">
-                        请务必关闭待优化器件的 CST
-                        进程，否则会导致优化引擎启动失败（文件被锁）。一般情况下，只打开
-                        CST 软件界面或者打开别的 CST
-                        项目文件，不会影响当前优化任务的进行。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="q2">
-                    <template #header
-                      ><span class="faq-q"
-                        >Q: 网页关了或者刷新了，优化会断吗？</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-badge">A</div>
-                      <div class="faq-a-text">
-                        不会，平台为前后端分离架构，只要后台的 Python
-                        终端不关，任务就会在后台持续运行。重新打开网页进入 CST
-                        优化界面时，系统会弹窗询问您是否接管当前正在运行的后台任务。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="q3">
-                    <template #header
-                      ><span class="faq-q"
-                        >Q: 中途报错、死机或停电，数据白跑了吗？</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-badge">A</div>
-                      <div class="faq-a-text">
-                        平台具备智能数据抢救机制。每次 CST
-                        跑完一个个体，数据和波形均已实时落库（SQLite）。即使意外中断，您也能在主页的“最近任务”中追溯并恢复该任务的所有历史图表与参数，数据库管理页面也可以搜索历史数据。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                </n-collapse>
+      <n-drawer-content closable class="manual-drawer-content">
+        <template #header>
+          <div class="manual-drawer-heading">
+            <span class="manual-drawer-icon"><n-icon :size="22"><BookOpen /></n-icon></span>
+            <span class="manual-drawer-title">
+              <small>PLATFORM REFERENCE</small>
+              <strong>平台手册与打分机制</strong>
+              <span>依据当前工作流与评分引擎整理</span>
+            </span>
+          </div>
+        </template>
 
-                <div class="faq-group-title" style="margin-top: 24px">
-                  <n-icon><BrainCircuit /></n-icon> 高级寻优策略 (加速与微调)
-                </div>
-                <n-collapse class="faq-collapse">
-                  <n-collapse-item name="q6">
-                    <template #header
-                      ><span class="faq-q"
-                        >Q:
-                        遇到结构相似的新管子，必须重新收集数据训练模型吗？</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-badge" style="background: #8b5cf6">
-                        A
-                      </div>
-                      <div class="faq-a-text">
-                        一般情况下不需要，这是平台“在线微调 (Online
-                        Learning)”的优势区间。只需加载旧管子的模型，开启在线微调并跑几十代。系统会将
-                        神经网络预测的高分个体送入 CST
-                        进行物理校验，并把真机结果“反向喂给”模型。仅需极少量的验证样本，模型就能在演化中“领悟”新管子的物理漂移规律，极大节省算力。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="q7">
-                    <template #header
-                      ><span class="faq-q"
-                        >Q: 初始优良基因注入 (Inject) 有什么用？怎么用？</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-badge" style="background: #8b5cf6">
-                        A
-                      </div>
-                      <div class="faq-a-text">
-                        如果之前这个管子已经跑过一些仿真，并且得到了还不错的参数组合，就可以尝试使用该功能。点击“生成当前变量模板”，填入数值后粘贴即可。引擎会强制将这组参数作为进化第
-                        1 代的 0
-                        号个体。这样可以让GA在初始阶段就获得一个优秀父代，基于平台的精英保留策略，之后的优化结果只会比这个初始参数组更好。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="q8">
-                    <template #header
-                      ><span class="faq-q"
-                        >Q: 什么时候该开启“自适应变异 (Auto-Adaptive)”？</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-badge" style="background: #8b5cf6">
-                        A
-                      </div>
-                      <div class="faq-a-text">
-                        一般情况下都建议开启这个功能。启用该功能后GA优化引擎会接管变异算子，按照进度条自动执行平滑过渡：前期大范围撒网探索（均匀变异）
-                        ➔ 中期快速向高峰靠拢（高斯变异） ➔
-                        后期在极小范围内极限压榨性能（布列德变异）。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                </n-collapse>
+        <n-tabs class="manual-tabs" type="segment" animated>
+          <n-tab-pane name="guide" tab="运行指南">
+            <n-scrollbar class="manual-scroll">
+              <div class="manual-pane">
+                <section class="manual-hero guide-hero">
+                  <span class="manual-hero-kicker">WORKFLOW GUIDE</span>
+                  <h2>先确认边界，再启动计算</h2>
+                  <p>这里集中说明任务启动、算法选择、异常恢复和历史数据读取。说明以当前前后端行为为准，不把试验性能力写成默认承诺。</p>
+                  <div class="manual-meta-row">
+                    <span>单任务串行 CST</span>
+                    <span>个体结果实时落库</span>
+                    <span>历史波形按需加载</span>
+                  </div>
+                </section>
 
-                <div class="faq-group-title" style="margin-top: 24px">
-                  <n-icon><ClipboardList /></n-icon> 平台交互与数据管理
-                </div>
-                <n-collapse class="faq-collapse">
-                  <n-collapse-item name="q9">
-                    <template #header
-                      ><span class="faq-q"
-                        >Q:
-                        历史任务列表太拥挤了，点击“清空显示”会删掉底层数据吗？</span
-                      ></template
+                <article
+                  v-for="section in manualGuideSections"
+                  :key="section.id"
+                  class="manual-topic-card"
+                  :style="{ '--manual-accent': section.accent }"
+                >
+                  <header class="manual-topic-header">
+                    <span class="manual-topic-icon"><n-icon :size="19"><component :is="section.icon" /></n-icon></span>
+                    <span>
+                      <small>{{ section.eyebrow }}</small>
+                      <b>{{ section.title }}</b>
+                    </span>
+                  </header>
+
+                  <n-collapse class="manual-collapse" arrow-placement="right">
+                    <n-collapse-item
+                      v-for="item in section.items"
+                      :key="item.id"
+                      :name="item.id"
                     >
-                    <div class="faq-a-box">
-                      <div class="faq-a-badge" style="background: #64748b">
-                        A
+                      <template #header>
+                        <span class="manual-question">{{ item.title }}</span>
+                      </template>
+                      <div class="manual-answer">
+                        <p>{{ item.summary }}</p>
+                        <ul v-if="item.points?.length">
+                          <li v-for="point in item.points" :key="point">{{ point }}</li>
+                        </ul>
                       </div>
-                      <div class="faq-a-text">
-                        绝对不会。点击“清空显示”仅仅是在浏览器的前端视图中将其隐藏，让工作台保持清爽。后台
-                        SQLite
-                        数据库中所有跑出的数据（波形、分数、参数）都完好无损。如果需要找回对比，点击旁边的“恢复历史”即可瞬间全部读取。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="q10">
-                    <template #header
-                      ><span class="faq-q"
-                        >Q: 可以同时打开多个网页标签页跑不同的优化任务吗？</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-badge" style="background: #64748b">
-                        A
-                      </div>
-                      <div class="faq-a-text">
-                        不建议这样做。因为底层 CST Studio 软件调用的是系统级的
-                        COM 接口，并发开启多个 CST
-                        实例极易导致许可证冲突或内存溢出崩溃。建议排队串行运行，确保每一批数据的完整落库。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                </n-collapse>
+                    </n-collapse-item>
+                  </n-collapse>
+                </article>
               </div>
             </n-scrollbar>
           </n-tab-pane>
 
-          <n-tab-pane name="charts" tab="图表分析辞典 (Charts)">
-            <n-scrollbar
-              style="height: calc(100vh - 180px)"
-              content-style="padding-right: 16px; padding-bottom: 24px;"
-            >
-              <div class="faq-module">
-                <div class="faq-module-title cst-title" style="font-size: 16px">
-                  <n-icon><Cpu /></n-icon> CST 联合仿真图表
-                </div>
-                <n-collapse class="faq-collapse">
-                  <n-collapse-item name="c1">
-                    <template #header
-                      ><span class="faq-q"
-                        >1. 帕累托散点云图 (Pareto Scatter)</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-text">
-                        <b>功能：</b>
-                        观察多目标的权衡边界与种群质量分布。<br /><b>读法：</b>
-                        X/Y
-                        轴以及颜色都可以自由切换变量或者目标，通常建议将横纵轴设置为优化目标，颜色设置为分数。暖色（红/橙）代表高分优质解，冷色（深蓝）代表被惩罚的劣质解或死波。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="c2">
-                    <template #header
-                      ><span class="faq-q"
-                        >2. 代际最优收敛趋势 (Trend Line)</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-text">
-                        <b>功能：</b> 监控遗传算法的演化健康度。<br /><b
-                          >读法：</b
-                        >
-                        多 Y
-                        轴可通过用户自定义选取，分析不同的优化目标在GA迭代过程中的变化趋势。如果曲线稳步爬升说明演化正常；如果曲线长期平坦（超过10代毫无波澜），说明算法已收敛至物理极限，或陷入了局部最优死胡同。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="c3">
-                    <template #header
-                      ><span class="faq-q"
-                        >3. 波形审查台 (Waveform Inspector)</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-text">
-                        <b>功能：</b> 验证高分个体的物理真实性。<br /><b
-                          >读法：</b
-                        >
-                        为保证网页流畅，后台对时频域曲线稍微进行了降采样。主要用于快速观察波形是否平顶起振、是否存在严重杂波干扰。严谨的细节分析仍需返回
-                        CST 软件内查看原始数据。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                </n-collapse>
-              </div>
+          <n-tab-pane name="charts" tab="图表解读">
+            <n-scrollbar class="manual-scroll">
+              <div class="manual-pane">
+                <section class="manual-hero chart-hero">
+                  <span class="manual-hero-kicker">VISUAL ANALYSIS</span>
+                  <h2>图表先回答问题，再展示数据</h2>
+                  <p>每张图都对应一个明确的分析问题。优先看趋势和异常，再回到单个个体的参数与波形进行物理判断。</p>
+                </section>
 
-              <div class="faq-module" style="margin-top: 24px">
-                <div class="faq-module-title nn-title" style="font-size: 16px">
-                  <n-icon><Network /></n-icon> 代理辅助进化算法图表 (SAEA)
-                </div>
-                <n-collapse class="faq-collapse">
-                  <n-collapse-item name="a1">
-                    <template #header
-                      ><span class="faq-q"
-                        >1. 全局参数敏感度 (Global SHAP)</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-text">
-                        <b>功能：</b>
-                        宏观评估各个物理尺寸对器件性能的话语权。<br /><b
-                          >读法：</b
-                        >
-                        在加载模型时全空间计算得出。如果某参数的敏感度占比极低（如不足
-                        2%），说明它是个边缘角色。在下一轮 CST
-                        设计中，可将其直接固定（Fix），以此实现维度降维，把算力集中在敏感核心参数上。
-                      </div>
+                <section
+                  v-for="section in manualChartSections"
+                  :key="section.id"
+                  class="manual-chart-section"
+                  :style="{ '--manual-accent': section.accent }"
+                >
+                  <header class="manual-section-heading">
+                    <span><n-icon :size="19"><component :is="section.icon" /></n-icon></span>
+                    <div>
+                      <small>{{ section.eyebrow }}</small>
+                      <b>{{ section.title }}</b>
                     </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="a2">
-                    <template #header
-                      ><span class="faq-q"
-                        >2. 局部参数贡献解构 (正向预测部分)</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-text">
-                        <b>功能：</b> 微观拆解单次预测得分的“因果关系”。<br /><b
-                          >读法：</b
-                        >
-                        在正向预测时生成。红色柱代表正向提升，绿色柱代表反向拉扯（或反之，视具体指标而定）。它能清晰回答：“为什么这次效率能到
-                        80%？是因为电压拉高贡献了 20%，还是半径缩小贡献了 15%？”
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="a3">
-                    <template #header
-                      ><span class="faq-q"
-                        >3. 优胜个体相关性热力图 (Pearson)</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-text">
-                        <b>功能：</b> 挖掘隐藏的底层物理约束。<br /><b
-                          >读法：</b
-                        >
-                        仅提取历代排名前 50%
-                        的“尖子生”进行统计。深红代表正相关，深蓝代表负相关。如果参数A和B呈现深蓝，意味着在优秀器件中，A变大通常情况下B就必须变小。这能在一定程度上指导后续管子的参数调节策略。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="a4">
-                    <template #header
-                      ><span class="faq-q"
-                        >4. 平行坐标系 (Parallel Coordinates)</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-text">
-                        <b>功能：</b> 多维数据的轨迹追踪。<br /><b
-                          >读法：</b
-                        >
-                        在目标轴（如效率）上框选高分区间，系统会高亮这些优秀个体经过所有输入参数轴时的轨迹。借此可以一眼看出高效率通常扎堆在哪些参数组合区间内。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="a5">
-                    <template #header
-                      ><span class="faq-q"
-                        >5. 3D 参数地形扫描 (3D Surface)</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-text">
-                        <b>功能：</b> 输入输出关系可视化。<br /><b>读法：</b>
-                        固定其他参数，扫描选定的 X 和
-                        Y。通过观察3D地形图，可以快速分析锚定的两个输入参数与输出结果之间的三维关系。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="a6">
-                    <template #header
-                      ><span class="faq-q"
-                        >6. 代际收敛箱线图 (Boxplot)</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-text">
-                        <b>功能：</b> 统计每一代种群的指标分布健康度。<br /><b>读法：</b>
-                        箱体展示四分位范围，越窄说明该代个体越集中（收敛）；须线末端为离群点。若箱体随代数逐渐下移且变窄，说明算法正在稳定收敛。查看频率指标时会额外标注一条绿色靶心基准线，便于判断是否达标。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item name="a7">
-                    <template #header
-                      ><span class="faq-q"
-                        >7. 在线学习监控台(Online Monitor)</span
-                      ></template
-                    >
-                    <div class="faq-a-box">
-                      <div class="faq-a-text">
-                        <b>功能：</b> 数据反向微调代理模型过程可视化。<br /><b
-                          >读法：</b
-                        >
-                        记录了每一代结果返回微调代理模型后，模型的损失函数以及预测误差。通常前半部分是二者都会有很大波动，在自适应变异策略离开了均匀变异或者演化进行到后半段时，曲线会逐渐趋于稳定。数据库中保留了一次较为标准的在线学习微调的曲线图，名称为“测试V2”。
-                      </div>
-                    </div>
-                  </n-collapse-item>
-                </n-collapse>
+                  </header>
+
+                  <div class="manual-chart-grid">
+                    <article v-for="(chart, index) in section.items" :key="chart.title" class="manual-chart-card">
+                      <span class="manual-chart-index">{{ String(index + 1).padStart(2, "0") }}</span>
+                      <h3>{{ chart.title }}</h3>
+                      <p>{{ chart.purpose }}</p>
+                      <div class="manual-readout"><b>重点看</b><span>{{ chart.reading }}</span></div>
+                    </article>
+                  </div>
+                </section>
               </div>
             </n-scrollbar>
           </n-tab-pane>
 
-          <n-tab-pane name="math" tab="打分机制">
-            <n-scrollbar
-              style="height: calc(100vh - 180px)"
-              content-style="padding-right: 16px; padding-bottom: 24px;"
-            >
-              <n-alert
-                type="info"
-                :bordered="false"
-                style="margin-bottom: 16px; font-size: 14px; line-height: 1.6;"
-              >
-                平台已升级至
-                <b>V3.0双轨评分</b>。对GA\PSO与BO采取两种评分曲线的拟合，较好的满足了不同算法对于评分梯度的需求。
-                通过模块化的目标设置，以及对目标的物理意义高度解耦，实现了对更多微波器件的指标优化场景的覆盖。
-              </n-alert>
+          <n-tab-pane name="scoring" tab="评分公式">
+            <n-scrollbar class="manual-scroll">
+              <div class="manual-pane">
+                <section class="manual-hero score-hero">
+                  <span class="manual-hero-kicker">FITNESS PIPELINE · V3</span>
+                  <h2>评分由目标定义驱动，与具体物理量解耦</h2>
+                  <p>每个目标独立完成基础得分、波形质量修正和刚性约束判定，最后按算法类型结算。仅展示目标不会进入评分。</p>
+                  <div class="score-flow">
+                    <span><i>01</i>基础得分</span>
+                    <span><i>02</i>软惩罚</span>
+                    <span><i>03</i>刚性约束</span>
+                    <span><i>04</i>算法结算</span>
+                  </div>
+                </section>
 
-              <n-h3>1. 基础适应度 (Base Fitness)</n-h3>
-              <p style="font-size: 14px; color: var(--n-text-color-3)">
-                无论个体死活，引擎首先基于基准尺 (Scale)
-                计算无视死区的基础得分，作为保证边界连续性的锚点：
-              </p>
-              <div
-                style="
-                  background: var(--n-code-color);
-                  padding: 16px;
-                  border-radius: 8px;
-                  font-family: monospace;
-                  margin-bottom: 20px;
-                  line-height: 1.8;
-                  font-size: 14px;
-                "
-              >
-                <span style="color: #22a87a; font-weight: bold"
-                  >Maximize (最大化):</span
-                ><br />
-                Score = (Val / Scale) &times; Weight <br /><br />
+                <section class="score-doc-section">
+                  <header class="score-doc-heading">
+                    <span>01</span>
+                    <div><small>BASE FITNESS</small><b>基础适应度</b></div>
+                  </header>
+                  <p class="score-doc-copy">设指标值为 v、参考尺度为 r、权重为 w，计算时分母加入极小量 ε 以避免除零；有效配置要求 r &gt; 0、w ≥ 0。</p>
+                  <div class="formula-grid">
+                    <article class="formula-card maximize">
+                      <small>MAXIMIZE · 最大化</small>
+                      <div class="formula-expression">s = (v / (r + ε)) × w</div>
+                      <p>指标越大，基础得分越高。</p>
+                    </article>
+                    <article class="formula-card minimize">
+                      <small>MINIMIZE · 最小化</small>
+                      <div class="formula-expression">s = [1 − v / (r + ε)] × w</div>
+                      <p>将越小越优的指标翻转为正向奖励。</p>
+                    </article>
+                    <article class="formula-card target">
+                      <small>TARGET · 逼近定值</small>
+                      <div class="formula-expression">|v − t| ≤ τ：s = w</div>
+                      <div class="formula-expression secondary">否则：s = [1 − (|v − t| − τ)/(r + ε)] × w</div>
+                      <p>t 为目标值，τ 为允许容差。</p>
+                    </article>
+                  </div>
+                </section>
 
-                <span style="color: #3b82f6; font-weight: bold"
-                  >Minimize (最小化):</span
-                >
-                <span style="color: var(--n-text-color-3); font-size: 14px"
-                  >*翻转为正向奖励</span
-                ><br />
-                Score = [1.0 - (Val / Scale)] &times; Weight <br /><br />
+                <section class="score-doc-section">
+                  <header class="score-doc-heading">
+                    <span>02</span>
+                    <div><small>QUALITY PENALTIES</small><b>波形质量与软惩罚</b></div>
+                  </header>
+                  <div class="penalty-grid">
+                    <article>
+                      <b>时域波动</b>
+                      <p>波动进入 A—B 区间后线性削减该目标基础分，最高削减 95%；超过硬阈值 B 则进入死区。</p>
+                    </article>
+                    <article>
+                      <b>频域杂模</b>
+                      <p>杂模比超过阈值 A 后开始判定；当 B 高于 A 时，A—B 区间最高削减 50%，超过 B 则按频域失效处理。</p>
+                    </article>
+                    <article>
+                      <b>极值点要求</b>
+                      <p>指定频点未满足极值条件时，对该目标施加固定 80% 的软惩罚。</p>
+                    </article>
+                  </div>
+                </section>
 
-                <span style="color: #f59e0b; font-weight: bold"
-                  >Target (逼近定值):</span
-                ><br />
-                <span style="color: var(--n-text-color-3)">容差内:</span> Score
-                = 1.0 &times; Weight <br />
-                <span style="color: var(--n-text-color-3)">容差外:</span> Score
-                = [1.0 - (Diff - Tol) / Scale] &times; Weight
-              </div>
+                <section class="score-doc-section">
+                  <header class="score-doc-heading">
+                    <span>03</span>
+                    <div><small>HARD GATE</small><b>刚性约束与失败判定</b></div>
+                  </header>
+                  <div class="hard-gate-card">
+                    <p>以下情况会触发死区：越过目标最小值或最大值、超出 Target 最大偏差、频谱主峰提取失败，以及带宽目标未找到有效频段。</p>
+                    <span>Depth 表示越过刚性边界后的归一化深度；多个违规项会累加深度。</span>
+                  </div>
+                </section>
 
-              <n-h3>2. 时频域软硬双重惩罚 (Soft/Hard Penalties)</n-h3>
-              <p style="font-size: 14px; color: var(--n-text-color-3)">
-                引入物理波形质量约束。在触碰绝对死区前，引擎会施加非线性缓坡惩罚过滤劣质波形：
-              </p>
-              <div
-                style="
-                  background: var(--n-code-color);
-                  padding: 16px;
-                  border-radius: 8px;
-                  font-family: monospace;
-                  margin-bottom: 20px;
-                  line-height: 1.8;
-                  font-size: 14px;
-                "
-              >
-                <span style="color: #f59e0b; font-weight: bold">时域波动率 (Fluctuation)：</span><br />
-                波动 > 阈值A：触发软惩罚，最高削减此项基础分的 95%。<br />
-                波动 > 阈值B (A的3倍)：波形崩溃，强制触发死区越界。<br /><br />
-                
-                <span style="color: #f59e0b; font-weight: bold">频域杂模抑制 (Side Ratio)：</span><br />
-                杂波 > 阈值A：触发缓坡惩罚，最高削减此项基础分的 50%。<br />
-                杂波 > 阈值B (A的3倍)：频域崩溃，强制触发死区越界。
-              </div>
-
-              <n-h3>3. 刚性拦截与惩罚融合 (Dead Zone)</n-h3>
-              <p style="font-size: 14px; color: var(--n-text-color-3)">
-                计算最终越界深度 (Depth)，根据驱动算法分发不同的物理界限惩罚：
-              </p>
-              <div
-                style="
-                  background: var(--n-code-color);
-                  padding: 16px;
-                  border-radius: 8px;
-                  font-family: monospace;
-                  margin-bottom: 20px;
-                  line-height: 1.8;
-                  font-size: 14px;
-                "
-              >
-                <span style="color: #ef4444; font-weight: bold"
-                  >[GA / PSO] 阶跃断崖淘汰：</span
-                ><br />
-                触发任何死区即刻执行一票否决，无视单项得分，总分直接抹杀。<br />
-                <br />
-                <span style="color: #8b5cf6; font-weight: bold"
-                  >[BO] C0 绝对连续平滑衰减：</span
-                ><br />
-                消除断崖，继承边界 Base Score，仅向下叠加线性深度惩罚：<br />
-                Final_Score = Base_Score - (500.0 &times; Depth)
-              </div>
-
-              <n-h3>4. 综合结算与地形激活 (Terrain Activation)</n-h3>
-              <p style="font-size: 14px; color: var(--n-text-color-3)">
-                为激发贝叶斯优化中高斯过程 (GP)
-                核函数的寻优积极性，人为拉开方差，防止微小梯度淹没于浮点噪声：
-              </p>
-              <div
-                style="
-                  background: var(--n-code-color);
-                  padding: 20px;
-                  border-radius: 8px;
-                  font-family: monospace;
-                  text-align: center;
-                  font-size: 16px;
-                  font-weight: bold;
-                "
-              >
-                Total_Fitness = &sum;(Final_Scores) &times; 100.0 <br /><br />
-                <span
-                  style="color: #ef4444; font-size: 14px; font-weight: normal; display: inline-block; margin-top: 8px;"
-                >
-                  * 触发死区的 GA/PSO 个体，总分强制抹杀为 -10,000,000 (-1e7)
-                </span>
+                <section class="score-doc-section">
+                  <header class="score-doc-heading">
+                    <span>04</span>
+                    <div><small>ALGORITHM SETTLEMENT</small><b>算法结算与总分</b></div>
+                  </header>
+                  <div class="settlement-grid">
+                    <article class="settlement-card cliff">
+                      <small>GA / PSO</small>
+                      <b>刚性淘汰</b>
+                      <p>任一计分目标进入死区，总分直接置为 −10,000,000。</p>
+                    </article>
+                    <article class="settlement-card smooth">
+                      <small>BO</small>
+                      <b>连续深度惩罚</b>
+                      <p>单目标结算：s′ = s − 500 × Depth，为高斯过程保留连续梯度。</p>
+                    </article>
+                  </div>
+                  <div class="total-formula">
+                    <small>VALID RESULT</small>
+                    <b>Total Fitness = 100 × Σ s′</b>
+                    <span>CST 失败、指标提取无效或评分配置非法时：BO 返回 −50,000；GA/PSO 返回 −10,000,000。</span>
+                  </div>
+                </section>
               </div>
             </n-scrollbar>
           </n-tab-pane>
@@ -817,13 +512,208 @@ import {
   ClipboardList,
   BookOpen,
   BrainCircuit,
+  Box,
   Cpu,
   Network,
   ArrowRight,
 } from "lucide-vue-next";
 import axios from "axios";
 import ScoreSandbox from "@/components/ScoreSandbox.vue";
+import { STRUCT_OPT_ENABLED } from "@/featureFlags";
 const showDocs = inject("globalDocsVisible", ref(false));
+
+const manualGuideSections = [
+  {
+    id: "runtime",
+    eyebrow: "TASK LIFECYCLE",
+    title: "准备、运行与恢复",
+    icon: Monitor,
+    accent: "#22d3ee",
+    items: [
+      {
+        id: "runtime-ready",
+        title: "启动任务前需要确认什么？",
+        summary: "先排除项目锁定和配置错误，再让 CST 接管计算。",
+        points: [
+          "关闭当前准备优化的 CST 项目；其他不占用该文件的 CST 窗口通常不会影响任务。",
+          "确认系统探针能够访问后端，并检查 CST 项目路径、变量上下界、目标路径和提取方式。",
+          "正式运行前保存配置，尤其要复核参考尺度、权重与刚性约束。",
+        ],
+      },
+      {
+        id: "runtime-browser",
+        title: "关闭或刷新网页会终止任务吗？",
+        summary: "不会直接终止。计算运行在后端进程中，浏览器主要负责配置、展示和控制。",
+        points: [
+          "只要后端 Python 进程和 CST 会话仍在运行，任务会继续计算。",
+          "重新进入联合优化页面后，可重新连接正在运行的任务并恢复进度显示。",
+        ],
+      },
+      {
+        id: "runtime-recovery",
+        title: "异常中断后哪些数据能够找回？",
+        summary: "每个已完成个体的参数、指标和波形会及时写入 SQLite，已完成部分不会因网页关闭而丢失。",
+        points: [
+          "最近任务和数据库页面可以重新读取已落库的趋势、个体与波形。",
+          "当前完整断点续跑能力主要面向 SAEA-GA；PSO 与 BO 应以已落库数据恢复展示为准。",
+        ],
+      },
+    ],
+  },
+  {
+    id: "algorithm",
+    eyebrow: "SEARCH STRATEGY",
+    title: "算法选择与高级参数",
+    icon: BrainCircuit,
+    accent: "#a78bfa",
+    items: [
+      {
+        id: "algorithm-choice",
+        title: "GA、PSO 和 BO 应该怎么选？",
+        summary: "三种算法共用同一套目标与评分入口，但对搜索预算和评分连续性的偏好不同。",
+        points: [
+          "SAEA-GA：适合需要保持种群多样性、问题非线性明显的常规优化任务。",
+          "PSO：适合连续参数空间，希望利用群体速度快速逼近优良区域的任务。",
+          "BO：适合单次 CST 仿真代价高、评估预算较小的任务，评分采用连续深度惩罚。",
+        ],
+      },
+      {
+        id: "algorithm-injection",
+        title: "初始优良基因注入如何使用？",
+        summary: "将一组已验证参数作为第 1 代的首个个体，为 GA 或 PSO 提供可靠起点。",
+        points: [
+          "先生成当前变量模板，再填写所有需要控制的参数值。",
+          "注入参数仍需位于变量边界内；BO 不使用该入口。",
+        ],
+      },
+      {
+        id: "algorithm-mutation",
+        title: "自适应变异具体改变了什么？",
+        summary: "该设置只作用于 SAEA-GA，并按代际进度切换变异策略。",
+        points: [
+          "前期使用均匀变异扩大探索，中期使用高斯变异聚焦优良区域，后期使用 BGA 进行局部压缩。",
+          "阶段边界由算法超参数中的自适应区间决定，并非所有任务都必须开启。",
+        ],
+      },
+      {
+        id: "algorithm-serial",
+        title: "可以并行运行多个 CST 任务吗？",
+        summary: "不建议。平台按单任务串行方式使用 CST COM 接口。",
+        points: [
+          "多个并发 CST 实例可能引发项目锁、许可证冲突或内存压力。",
+          "需要运行多组配置时，请按任务顺序串行执行。",
+        ],
+      },
+    ],
+  },
+  {
+    id: "data",
+    eyebrow: "DATA ACCESS",
+    title: "历史任务与结果读取",
+    icon: ClipboardList,
+    accent: "#f59e0b",
+    items: [
+      {
+        id: "data-hide",
+        title: "“清空显示”会删除数据库吗？",
+        summary: "不会。它只在当前浏览器中隐藏主页任务列表，不修改 SQLite 中的底层记录。",
+        points: ["点击“恢复历史”即可重新显示；真正的数据删除应在数据库管理页面执行。"],
+      },
+      {
+        id: "data-waveform",
+        title: "为什么历史任务先只显示一条波形？",
+        summary: "历史恢复会完整加载趋势、散点和个体索引，但波形数据采用按需加载。",
+        points: [
+          "波形审查台默认请求得分最高的个体。",
+          "切换代数或个体时再读取对应波形，避免一次传输全部曲线导致长时间等待。",
+        ],
+      },
+      {
+        id: "data-export",
+        title: "需要离线分析时从哪里导出？",
+        summary: "数据库管理页面负责历史任务检索、明细查看与 Excel 导出。",
+        points: ["页面图表用于快速审查；需要严谨的原始曲线细节时，仍应回到 CST 工程数据。"],
+      },
+    ],
+  },
+];
+
+const manualChartSections = [
+  {
+    id: "optimization",
+    eyebrow: "CST OPTIMIZATION",
+    title: "联合扫参与优化看板",
+    icon: Cpu,
+    accent: "#3b82f6",
+    items: [
+      {
+        title: "个体散点分布",
+        purpose: "观察目标、参数与综合得分之间的分布关系。",
+        reading: "高分点是否形成稳定区域，以及变量切换后是否出现清晰边界。",
+      },
+      {
+        title: "代际收敛趋势",
+        purpose: "比较每代最优值和关键目标随迭代的变化。",
+        reading: "长期平台期、突然回落和不同目标之间的相互牵制。",
+      },
+      {
+        title: "波形审查台",
+        purpose: "回看指定代数与个体的时域、频域曲线。",
+        reading: "高分是否对应可信波形；历史任务默认先显示最高分个体，其余按需读取。",
+      },
+      {
+        title: "算法遥测",
+        purpose: "显示当前算法独有的搜索状态。",
+        reading: "GA 的多样性与变异阶段、PSO 的群速度与全局极值、BO 的采集函数与不确定度。",
+      },
+    ],
+  },
+  {
+    id: "surrogate",
+    eyebrow: "SURROGATE INSIGHT",
+    title: "代理模型分析图表",
+    icon: Network,
+    accent: "#a78bfa",
+    items: [
+      {
+        title: "全局参数敏感度",
+        purpose: "衡量输入参数对模型输出的总体影响。",
+        reading: "稳定的高敏感参数值得优先分配搜索范围；低敏感不等于可以无条件删除。",
+      },
+      {
+        title: "局部贡献解构",
+        purpose: "解释某一次预测由哪些参数推高或拉低。",
+        reading: "贡献方向、贡献量级，以及是否存在少数参数主导预测。",
+      },
+      {
+        title: "相关性热力图",
+        purpose: "统计优秀个体中参数与指标的线性相关关系。",
+        reading: "强相关只提示联动关系，不能直接当作因果结论。",
+      },
+      {
+        title: "平行坐标",
+        purpose: "同时追踪高维参数组合与结果。",
+        reading: "在目标高值区间框选后，优秀轨迹集中经过哪些参数区间。",
+      },
+      {
+        title: "3D 参数地形",
+        purpose: "固定其他参数后观察两个输入与输出的局部响应面。",
+        reading: "峰谷位置、平坦区、边界效应和可能的参数交互。",
+      },
+      {
+        title: "代际箱线图",
+        purpose: "比较每代种群的中位数、四分位区间与离群点。",
+        reading: "箱体是否整体向优值移动并逐渐收窄，而不是只看单个最优点。",
+      },
+      {
+        title: "在线学习监控",
+        purpose: "跟踪新 CST 样本回灌后的损失与预测误差。",
+        reading: "连续多轮是否趋稳；单次波动不足以判断模型退化。",
+      },
+    ],
+  },
+];
+
 const router = useRouter();
 const isDarkMode = inject("globalTheme");
 const message = useMessage();
@@ -854,9 +744,9 @@ const handleCardMouseLeave = (cardName) => {
 // ==========================================
 const apiStatus = ref("error");
 const cstStatus = ref("error");
-const agentsStatus = ref("error");
 const cpuUsage = ref(0);
 const ramUsage = ref(0);
+const showScoreSandbox = ref(false);
 
 const sysEnv = reactive({
   python: "检测中...",
@@ -882,7 +772,7 @@ const fetchEnvInfo = async () => {
 };
 
 const cpuColor = computed(() =>
-  cpuUsage.value > 80 ? "#ef4444" : cpuUsage.value > 50 ? "#f59e0b" : "#10b981",
+  cpuUsage.value > 80 ? "#ef4444" : cpuUsage.value > 50 ? "#f59e0b" : "#22d3ee",
 );
 const ramColor = computed(() => (ramUsage.value > 85 ? "#ef4444" : "#3b82f6"));
 
@@ -904,18 +794,10 @@ const refreshSystemStatus = async () => {
         ? "running" : "error";
     }
 
-    // 3. Agents 探针：必须依靠后端去真实 Ping 它的端口
-    if (res.data.agents_alive !== undefined) {
-      agentsStatus.value = res.data.agents_alive ? "running" : "error";
-    } else {
-      agentsStatus.value = "error"; 
-    }
-
   } catch (e) {
-    // 接口彻底不通（FastAPI 挂了或断网），一损俱损全亮红灯
+    // 接口彻底不通（FastAPI 挂了或断网），服务探针统一标记为异常
     apiStatus.value = "error";
     cstStatus.value = "error";
-    agentsStatus.value = "error";
   }
 };
 const fetchHardwareStatus = async () => {
@@ -928,6 +810,12 @@ const fetchHardwareStatus = async () => {
   } catch (e) {
     console.error("无法获取硬件状态", e);
   }
+};
+
+const reconnectSystemProbe = () => {
+  refreshSystemStatus();
+  fetchHardwareStatus();
+  fetchEnvInfo();
 };
 
 // ==========================================
@@ -1051,15 +939,17 @@ const clearTaskDisplay = () => {
 // 初始化与定时轮询 (真实对接)
 // ==========================================
 onMounted(() => {
-  refreshSystemStatus();
-  fetchHardwareStatus();
+  reconnectSystemProbe();
   fetchRecentTasks();
-  fetchEnvInfo();
 
   // 每 2.5 秒静默刷新一次系统探针和任务列表
   pollInterval = setInterval(() => {
+    refreshSystemStatus();
     fetchHardwareStatus();
     fetchRecentTasks();
+    if (["检测中...", "获取失败"].includes(sysEnv.python)) {
+      fetchEnvInfo();
+    }
   }, 2500);
 });
 
@@ -1067,13 +957,6 @@ onUnmounted(() => {
   if (pollInterval) clearInterval(pollInterval);
 });
 
-const currentStep = ref(1);
-
-const quickstartSteps = [
-  { title: "定义问题", desc: "在 CST 模式设置设计变量、约束边界与优化目标。" },
-  { title: "联合仿真", desc: "启动联合仿真模式，调用 CST 自动寻优并沉淀数据池。" },
-  { title: "代理模型", desc: "切换至神经网络模式，采用 SAEA 实现代理辅助进化。" },
-];
 </script>
 
 <style scoped>
@@ -1084,34 +967,36 @@ const quickstartSteps = [
   min-height: 100vh;
   background-color: transparent;
   position: relative;
+  isolation: isolate;
 }
-/* 卡片区域背景色斑 */
-.card-grid-wrap {
-  position: relative;
-  overflow: visible;
-}
-.card-grid-wrap::before {
+
+/* 整页缓慢漂移的环境光，底层仍保持纯黑 */
+.home-container::before {
   content: '';
-  position: absolute;
-  top: -300px;
-  left: -400px;
-  right: -400px;
-  bottom: -300px;
+  position: fixed;
+  inset: 0;
   pointer-events: none;
   z-index: 0;
   background:
-    radial-gradient(ellipse 700px 500px at 15% 30%, rgba(59, 130, 246, 0.12) 0%, transparent 70%),
-    radial-gradient(ellipse 600px 400px at 80% 25%, rgba(34, 168, 122, 0.10) 0%, transparent 70%),
-    radial-gradient(ellipse 500px 400px at 45% 75%, rgba(139, 92, 246, 0.09) 0%, transparent 70%),
-    radial-gradient(ellipse 450px 350px at 85% 80%, rgba(245, 158, 11, 0.08) 0%, transparent 70%),
-    radial-gradient(ellipse 400px 300px at 25% 85%, rgba(236, 72, 153, 0.08) 0%, transparent 70%);
-  animation: mesh-drift 16s ease-in-out infinite alternate;
+    radial-gradient(ellipse 720px 520px at 12% 12%, rgba(59, 130, 246, 0.11) 0%, transparent 70%),
+    radial-gradient(ellipse 620px 430px at 86% 18%, rgba(34, 211, 238, 0.075) 0%, transparent 70%),
+    radial-gradient(ellipse 560px 440px at 34% 48%, rgba(139, 92, 246, 0.075) 0%, transparent 70%),
+    radial-gradient(ellipse 500px 380px at 82% 62%, rgba(245, 158, 11, 0.06) 0%, transparent 70%),
+    radial-gradient(ellipse 460px 340px at 18% 88%, rgba(59, 130, 246, 0.055) 0%, transparent 70%);
+  animation: mesh-drift 20s ease-in-out infinite alternate;
+}
+.home-container > * {
+  position: relative;
+  z-index: 1;
+}
+.card-grid-wrap {
+  position: relative;
 }
 @keyframes mesh-drift {
   0% { transform: translate(0, 0) scale(1); }
-  33% { transform: translate(30px, -20px) scale(1.04); }
-  66% { transform: translate(-20px, 15px) scale(0.97); }
-  100% { transform: translate(10px, -8px) scale(1.01); }
+  33% { transform: translate(18px, -12px) scale(1.025); }
+  66% { transform: translate(-14px, 10px) scale(0.985); }
+  100% { transform: translate(8px, -6px) scale(1.01); }
 }
 
 /* 欢迎区样式 */
@@ -1119,12 +1004,21 @@ const quickstartSteps = [
   text-align: center;
   margin-bottom: 12px;
 }
+.welcome-eyebrow {
+  display: block;
+  margin-bottom: 8px;
+  color: #22d3ee;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 2.4px;
+}
 .glow-text {
   font-size: 36px;
   font-weight: 900;
   margin: 0;
   font-family: 'Outfit', 'MiSans', sans-serif;
-  background: linear-gradient(90deg, #3b82f6, #22a87a);
+  background: linear-gradient(90deg, #22d3ee, #3b82f6 52%, #a78bfa);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   letter-spacing: 2px;
@@ -1140,16 +1034,18 @@ const quickstartSteps = [
   --card-color: #9ca3af;
   --card-color-faint: rgba(156, 163, 175, 0.08);
   position: relative;
-  border-radius: 12px;
+  height: 100%;
+  min-height: 172px;
+  border-radius: 18px;
   cursor: pointer;
-  border: 1px solid rgba(255, 255, 255, 0.06) !important;
+  border: 1px solid rgba(148, 163, 184, 0.16) !important;
   border-left: 3px solid var(--card-color) !important;
-  background: rgba(255, 255, 255, 0.02) !important;
+  background: rgba(255, 255, 255, 0.025) !important;
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   box-shadow:
-    0 2px 8px rgba(0, 0, 0, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.1) !important;
+    0 14px 38px rgba(0, 0, 0, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
   overflow: hidden;
   transition: border-left-width 0.3s, all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
 }
@@ -1222,15 +1118,15 @@ const quickstartSteps = [
     0 8px 32px rgba(0, 0, 0, 0.2),
     0 0 0 1px rgba(255, 255, 255, 0.06) inset,
     0 0 32px color-mix(in srgb, var(--card-color) 15%, transparent) !important;
-  transform: translateY(-4px) scale(1.01);
+  transform: translateY(-2px);
 }
 
 /* 各卡片颜色配置 */
 .nav-card.sweep-card { --card-color: #3b82f6; --card-color-faint: rgba(59, 130, 246, 0.1); }
 .nav-card.cst-card { --card-color: #22a87a; --card-color-faint: rgba(34, 168, 122, 0.1); }
 .nav-card.nn-card { --card-color: #8b5cf6; --card-color-faint: rgba(139, 92, 246, 0.1); }
+.nav-card.struct-card { --card-color: #22d3ee; --card-color-faint: rgba(34, 211, 238, 0.1); }
 .nav-card.db-card { --card-color: #f59e0b; --card-color-faint: rgba(245, 158, 11, 0.1); }
-.nav-card.lit-card { --card-color: #ec4899; --card-color-faint: rgba(236, 72, 153, 0.1); }
 .nav-content {
   display: flex;
   align-items: center;
@@ -1285,7 +1181,7 @@ const quickstartSteps = [
 .nav-text h3 {
   margin: 0 0 8px 0;
   font-size: 20px;
-  font-weight: 700;
+  font-weight: 800;
   color: var(--n-text-color);
 }
 .nav-text p {
@@ -1297,35 +1193,36 @@ const quickstartSteps = [
 .nav-action {
   margin-top: 20px;
   text-align: right;
-  font-weight: bold;
+  font-weight: 750;
   color: var(--n-text-color-3);
+}
+
+.struct-card-icon {
+  color: var(--card-color);
 }
 /* ============================
    模块卡片 — 液态玻璃（亮暗自适应）
    ============================ */
 .module-card {
-  border-radius: 14px;
+  --module-accent: #22d3ee;
+  border-radius: 18px;
   height: 100%;
   position: relative;
   overflow: hidden;
-  /* 暗色基底（默认） */
-  background: rgba(255, 255, 255, 0.03) !important;
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  background: rgba(255, 255, 255, 0.025) !important;
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(148, 163, 184, 0.16) !important;
   box-shadow:
-    0 4px 24px rgba(0, 0, 0, 0.15),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.05) !important;
-  transition: border-color 0.3s, box-shadow 0.3s, transform 0.3s;
+    0 14px 38px rgba(0, 0, 0, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
+  transition: border-color 0.3s, box-shadow 0.3s;
 }
 .module-card:hover {
-  border-color: rgba(255, 255, 255, 0.14) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
   box-shadow:
-    0 8px 40px rgba(0, 0, 0, 0.22),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.08) !important;
-  transform: translateY(-2px);
+    0 16px 42px rgba(0, 0, 0, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07) !important;
 }
 /* 顶部折射高光 */
 .module-card::before {
@@ -1377,53 +1274,80 @@ const quickstartSteps = [
   );
 }
 
-/* ---- 分段头部 (segmented header) 玻璃化 ---- */
+/* 标题与内容共用同一层玻璃表面 */
 .module-card :deep(.n-card-header) {
-  padding: 16px 20px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06) !important;
-  background: rgba(255, 255, 255, 0.02);
-}
-.light-mode .module-card :deep(.n-card-header) {
-  border-bottom-color: rgba(0, 0, 0, 0.05) !important;
-  background: rgba(255, 255, 255, 0.3);
-}
-.module-card :deep(.n-card-header__main) {
-  font-size: 16px;
-  font-weight: 700;
-}
-/* 分段卡片的 content 区域保持透明 */
-.module-card :deep(.n-card__content) {
-  background: transparent !important;
-}
-.module-card :deep(.n-card-segmented) {
-  border: none !important;
+  padding: 18px 20px 10px;
+  border-bottom: 0 !important;
   background: transparent !important;
   box-shadow: none !important;
 }
-.status-row {
+.light-mode .module-card :deep(.n-card-header) {
+  border-bottom: 0 !important;
+  background: transparent !important;
+}
+.module-card :deep(.n-card-header__main) {
+  color: var(--module-accent);
+  font-size: 17px;
+  font-weight: 800;
+}
+.module-card :deep(.n-card-content) {
+  padding: 10px 20px 20px;
+  background: transparent !important;
+}
+.system-probe-card { --module-accent: #22d3ee; }
+.recent-tasks-card { --module-accent: #a78bfa; }
+.system-probe-card :deep(.n-card-content) {
+  font-family: "MiSans", "Outfit", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+.system-probe-card .status-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
   font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0;
   color: var(--n-text-color-2);
   line-height: 1.6;
 }
+.system-probe-card .probe-label {
+  margin-top: 6px;
+  color: var(--n-text-color-2);
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0;
+}
 /* 系统探针进度环: 加深轨道让填充弧线更突出 */
-.home-container :deep(.n-progress-graph-line .n-progress-graph-line__rail) {
+.system-probe-card :deep(.n-progress-graph-line .n-progress-graph-line__rail) {
   opacity: 0.12;
 }
-.home-container :deep(.n-progress-graph-line .n-progress-graph-line__fill) {
+.system-probe-card :deep(.n-progress-graph-line .n-progress-graph-line__fill) {
   filter: brightness(1.1);
 }
 
-/* 所有数值展示统一等宽数字, 便于纵向对比 */
-.home-container :deep(.n-progress-text) {
-  font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+/* 探针正文统一使用界面字体，数值仅通过对齐和字重建立层级 */
+.system-probe-card :deep(.n-progress-text) {
+  font-family: "Outfit", "MiSans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 23px;
+  font-weight: 750;
   font-variant-numeric: tabular-nums;
 }
-.home-container :deep(.n-descriptions td) {
-  font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+.system-probe-card :deep(.n-descriptions-table-content) {
+  padding: 7px 0;
+}
+.system-probe-card :deep(.n-descriptions-table-content__label) {
+  color: var(--n-text-color-3);
+  font-family: "MiSans", "Outfit", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+.system-probe-card :deep(.n-descriptions-table-content__content) {
+  color: var(--n-text-color-2);
+  font-family: "Outfit", "MiSans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .nav-action {
@@ -1434,8 +1358,43 @@ const quickstartSteps = [
 .nav-card.sweep-card:hover .nav-action { color: #3b82f6; }
 .nav-card.cst-card:hover .nav-action { color: #22a87a; }
 .nav-card.nn-card:hover .nav-action { color: #8b5cf6; }
+.nav-card.struct-card:hover .nav-action { color: #22d3ee; }
 .nav-card.db-card:hover .nav-action { color: #f59e0b; }
-.nav-card.lit-card:hover .nav-action { color: #ec4899; }
+
+/* 最近任务表格保持透明，只用轻量分隔表达层级 */
+.recent-tasks-card :deep(.n-data-table),
+.recent-tasks-card :deep(.n-data-table-wrapper),
+.recent-tasks-card :deep(.n-data-table-base-table),
+.recent-tasks-card :deep(.n-data-table-table),
+.recent-tasks-card :deep(.n-data-table-tbody),
+.recent-tasks-card :deep(.n-data-table-tr) {
+  background: transparent !important;
+}
+.recent-tasks-card :deep(.n-data-table) {
+  --n-th-color: transparent !important;
+  --n-td-color: transparent !important;
+  --n-td-color-striped: transparent !important;
+}
+.recent-tasks-card :deep(.n-data-table-thead) {
+  background: transparent !important;
+}
+.recent-tasks-card :deep(.n-data-table-th) {
+  color: var(--n-text-color-2);
+  font-size: 13px;
+  font-weight: 750;
+  background: transparent !important;
+  border-bottom: 1px solid rgba(167, 139, 250, 0.16) !important;
+}
+.recent-tasks-card :deep(.n-data-table-td) {
+  background: transparent !important;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.065) !important;
+}
+.recent-tasks-card :deep(.n-data-table-tr:hover .n-data-table-td) {
+  background: rgba(148, 163, 184, 0.055) !important;
+}
+.recent-tasks-card :deep(.n-button) {
+  border-radius: 10px;
+}
 .result-panel.error {
   background-color: rgba(244, 63, 94, 0.1);
   border-color: #f43f5e;
@@ -1452,103 +1411,440 @@ const quickstartSteps = [
   color: #22a87a;
 }
 /* ==========================================
-   FAQ 使用手册样式
+   平台手册：科研文档面板
    ========================================== */
-.faq-module {
-  margin-bottom: 16px;
-}
-.faq-module-title {
-  font-size: 16px;
-  font-weight: 700;
+.manual-drawer-heading {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 20px;
-  padding-bottom: 12px;
-  border-bottom: 2px solid var(--n-border-color);
-}
-.cst-title {
-  color: #3b82f6;
-}
-.nn-title {
-  color: #22a87a;
-}
-
-.faq-group-title {
-  font-size: 16px;
-  font-weight: 700;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
-  color: var(--n-text-color-2);
-}
-
-/* 覆盖 Naive UI 默认的边框和背景 */
-.faq-collapse {
-  background: transparent;
-  border: none !important;
-  border-radius: 0;
-  overflow: visible;
-  box-shadow: none;
-}
-:deep(.faq-collapse .n-collapse-item) {
-  border: none !important;
-  border-bottom: 1px solid var(--border-subtle) !important;
-}
-:deep(.faq-collapse .n-collapse-item:last-child) {
-  border-bottom: none !important;
-}
-:deep(.faq-collapse .n-collapse-item__header) {
-  padding: 14px 0 !important;
-  background: transparent !important;
-  border: none !important;
-  transition: all 0.2s;
-}
-:deep(.faq-collapse .n-collapse-item__header:hover) {
-  background: transparent !important;
-  color: var(--n-text-color);
-}
-:deep(.faq-collapse .n-collapse-item__content-wrapper) {
-  border: none !important;
-}
-:deep(.faq-collapse .n-collapse-item__content-inner) {
-  padding: 0 0 14px 0 !important;
-}
-
-.faq-q {
-  font-weight: 700;
-  font-size: 14px;
-  color: var(--n-text-color);
-  letter-spacing: 0.3px;
-}
-
-.faq-a-box {
-  display: flex;
   gap: 14px;
-  padding: 12px 0;
-  background: transparent;
-  border-top: none;
+  min-width: 0;
 }
-.faq-a-badge {
-  background: #3b82f6;
-  color: #fff;
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
+.manual-drawer-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  color: #f59e0b;
+  border: 1px solid rgba(245, 158, 11, 0.24);
+  border-radius: 14px;
+  background: linear-gradient(145deg, rgba(245, 158, 11, 0.13), rgba(255, 255, 255, 0.025));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 10px 26px rgba(0, 0, 0, 0.16);
+}
+.manual-drawer-title {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.manual-drawer-title small,
+.manual-topic-header small,
+.manual-section-heading small,
+.score-doc-heading small {
+  color: var(--n-text-color-3);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.45px;
+}
+.manual-drawer-title strong {
+  color: var(--n-text-color);
+  font-size: 19px;
+  font-weight: 850;
+  line-height: 1.25;
+}
+.manual-drawer-title > span {
+  color: var(--n-text-color-3);
+  font-size: 12px;
+  font-weight: 550;
+}
+.manual-scroll {
+  height: calc(100vh - 182px);
+}
+.manual-pane {
+  display: grid;
+  gap: 18px;
+  padding: 16px 10px 28px 2px;
+}
+.manual-hero {
+  position: relative;
+  overflow: hidden;
+  padding: 24px 26px;
+  border: 1px solid rgba(148, 163, 184, 0.15);
+  border-radius: 20px;
+  background:
+    radial-gradient(circle at 88% 8%, color-mix(in srgb, var(--hero-accent) 17%, transparent), transparent 44%),
+    rgba(255, 255, 255, 0.03);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 16px 34px rgba(0, 0, 0, 0.13);
+  backdrop-filter: blur(22px) saturate(170%);
+}
+.guide-hero { --hero-accent: #22d3ee; }
+.chart-hero { --hero-accent: #a78bfa; }
+.score-hero { --hero-accent: #f59e0b; }
+.manual-hero-kicker {
+  color: var(--hero-accent);
+  font-size: 10px;
+  font-weight: 850;
+  letter-spacing: 1.8px;
+}
+.manual-hero h2 {
+  margin: 8px 0 9px;
+  color: var(--n-text-color);
+  font-size: 24px;
+  font-weight: 900;
+  letter-spacing: -0.3px;
+}
+.manual-hero p {
+  max-width: 650px;
+  margin: 0;
+  color: var(--n-text-color-2);
+  font-size: 14px;
+  font-weight: 520;
+  line-height: 1.75;
+}
+.manual-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 18px;
+}
+.manual-meta-row span {
+  padding: 6px 10px;
+  color: var(--n-text-color-2);
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid rgba(34, 211, 238, 0.16);
+  border-radius: 999px;
+  background: rgba(34, 211, 238, 0.055);
+}
+.manual-topic-card,
+.manual-chart-section,
+.score-doc-section {
+  --manual-accent: #22d3ee;
+  padding: 18px;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 19px;
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 12px 30px rgba(0, 0, 0, 0.1);
+  backdrop-filter: blur(20px) saturate(165%);
+}
+.manual-topic-header,
+.manual-section-heading {
   display: flex;
   align-items: center;
-  justify-content: center;
-  font-weight: 900;
-  font-size: 14px;
-  flex-shrink: 0;
-  margin-top: 1px;
+  gap: 12px;
+  margin-bottom: 10px;
 }
-.faq-a-text {
+.manual-topic-icon,
+.manual-section-heading > span {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  color: var(--manual-accent);
+  border: 1px solid color-mix(in srgb, var(--manual-accent) 22%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--manual-accent) 9%, transparent);
+}
+.manual-topic-header > span:last-child,
+.manual-section-heading > div {
+  display: grid;
+  gap: 2px;
+}
+.manual-topic-header b,
+.manual-section-heading b {
+  color: var(--n-text-color);
+  font-size: 16px;
+  font-weight: 820;
+}
+.manual-collapse {
+  background: transparent;
+}
+:deep(.manual-collapse .n-collapse-item) {
+  margin-top: 8px;
+  padding: 0 14px;
+  border: 1px solid rgba(148, 163, 184, 0.11) !important;
+  border-radius: 13px;
+  background: rgba(148, 163, 184, 0.028);
+  transition: border-color 0.22s ease, background 0.22s ease;
+}
+:deep(.manual-collapse .n-collapse-item:hover),
+:deep(.manual-collapse .n-collapse-item--active) {
+  border-color: color-mix(in srgb, var(--manual-accent) 26%, transparent) !important;
+  background: color-mix(in srgb, var(--manual-accent) 4.5%, transparent);
+}
+:deep(.manual-collapse .n-collapse-item__header) {
+  min-height: 48px;
+  padding: 0 !important;
+}
+:deep(.manual-collapse .n-collapse-item__content-inner) {
+  padding: 0 0 14px !important;
+}
+.manual-question {
+  color: var(--n-text-color);
   font-size: 14px;
-  line-height: 1.8;
+  font-weight: 730;
+}
+.manual-answer {
+  padding: 13px 14px;
   color: var(--n-text-color-2);
-  margin-top: 2px;
+  border-left: 2px solid var(--manual-accent);
+  border-radius: 0 11px 11px 0;
+  background: rgba(0, 0, 0, 0.1);
+}
+.manual-answer p {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 560;
+  line-height: 1.7;
+}
+.manual-answer ul {
+  display: grid;
+  gap: 7px;
+  margin: 11px 0 0;
+  padding-left: 18px;
+}
+.manual-answer li {
+  padding-left: 2px;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.manual-chart-section {
+  --manual-accent: #a78bfa;
+}
+.manual-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px;
+}
+.manual-chart-card {
+  position: relative;
+  min-height: 156px;
+  padding: 17px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.12);
+  border-radius: 15px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--manual-accent) 5%, transparent), rgba(255, 255, 255, 0.018));
+}
+.manual-chart-index {
+  position: absolute;
+  top: 13px;
+  right: 14px;
+  color: color-mix(in srgb, var(--manual-accent) 58%, transparent);
+  font-size: 11px;
+  font-weight: 850;
+}
+.manual-chart-card h3 {
+  margin: 0 30px 7px 0;
+  color: var(--n-text-color);
+  font-size: 15px;
+  font-weight: 800;
+}
+.manual-chart-card p {
+  margin: 0;
+  color: var(--n-text-color-3);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.manual-readout {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 11px;
+  border-top: 1px solid rgba(148, 163, 184, 0.1);
+}
+.manual-readout b {
+  color: var(--manual-accent);
+  font-size: 11px;
+  font-weight: 800;
+}
+.manual-readout span {
+  color: var(--n-text-color-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.score-flow {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 20px;
+}
+.score-flow span {
+  display: grid;
+  gap: 3px;
+  padding: 10px 11px;
+  color: var(--n-text-color-2);
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid rgba(245, 158, 11, 0.15);
+  border-radius: 11px;
+  background: rgba(245, 158, 11, 0.045);
+}
+.score-flow i {
+  color: #f59e0b;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 900;
+}
+.score-doc-section {
+  padding: 20px;
+}
+.score-doc-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.score-doc-heading > span {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  color: #f59e0b;
+  font-size: 12px;
+  font-weight: 900;
+  border: 1px solid rgba(245, 158, 11, 0.22);
+  border-radius: 12px;
+  background: rgba(245, 158, 11, 0.075);
+}
+.score-doc-heading > div {
+  display: grid;
+  gap: 2px;
+}
+.score-doc-heading b {
+  font-size: 17px;
+  font-weight: 850;
+}
+.score-doc-copy {
+  margin: -2px 0 14px;
+  color: var(--n-text-color-3);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.formula-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px;
+}
+.formula-card,
+.penalty-grid article,
+.settlement-card,
+.hard-gate-card,
+.total-formula {
+  border: 1px solid rgba(148, 163, 184, 0.12);
+  border-radius: 14px;
+  background: rgba(148, 163, 184, 0.03);
+}
+.formula-card {
+  padding: 16px;
+}
+.formula-card.target {
+  grid-column: 1 / -1;
+}
+.formula-card small,
+.settlement-card small,
+.total-formula small {
+  color: var(--formula-accent, #f59e0b);
+  font-size: 10px;
+  font-weight: 850;
+  letter-spacing: 1px;
+}
+.formula-card.maximize { --formula-accent: #3fe0a3; }
+.formula-card.minimize { --formula-accent: #5cadff; }
+.formula-card.target { --formula-accent: #f59e0b; }
+.formula-expression {
+  margin-top: 10px;
+  color: var(--n-text-color);
+  font-family: "Outfit", "MiSans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 16px;
+  font-weight: 760;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.55;
+}
+.formula-expression.secondary {
+  margin-top: 4px;
+  font-size: 14px;
+}
+.formula-card p,
+.settlement-card p {
+  margin: 9px 0 0;
+  color: var(--n-text-color-3);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.penalty-grid,
+.settlement-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.penalty-grid article {
+  padding: 15px;
+}
+.penalty-grid b {
+  color: #f59e0b;
+  font-size: 14px;
+  font-weight: 800;
+}
+.penalty-grid p {
+  margin: 8px 0 0;
+  color: var(--n-text-color-2);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.hard-gate-card {
+  padding: 17px 18px;
+  border-left: 3px solid #ef4444;
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.055), rgba(255, 255, 255, 0.018));
+}
+.hard-gate-card p {
+  margin: 0;
+  color: var(--n-text-color-2);
+  font-size: 13px;
+  font-weight: 590;
+  line-height: 1.7;
+}
+.hard-gate-card span {
+  display: block;
+  margin-top: 9px;
+  color: var(--n-text-color-3);
+  font-size: 12px;
+}
+.settlement-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.settlement-card {
+  padding: 17px;
+}
+.settlement-card.cliff { --formula-accent: #ef4444; }
+.settlement-card.smooth { --formula-accent: #a78bfa; }
+.settlement-card b {
+  display: block;
+  margin-top: 5px;
+  font-size: 16px;
+  font-weight: 820;
+}
+.total-formula {
+  display: grid;
+  gap: 6px;
+  margin-top: 11px;
+  padding: 18px;
+  text-align: center;
+  border-color: rgba(34, 211, 238, 0.18);
+  background: linear-gradient(135deg, rgba(34, 211, 238, 0.065), rgba(59, 130, 246, 0.035));
+}
+.total-formula { --formula-accent: #22d3ee; }
+.total-formula b {
+  color: var(--n-text-color);
+  font-family: "Outfit", "MiSans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 19px;
+  font-weight: 850;
+  font-variant-numeric: tabular-nums;
+}
+.total-formula span {
+  color: var(--n-text-color-3);
+  font-size: 11px;
+  line-height: 1.55;
 }
 
 .home-theme-toggle {
@@ -1558,158 +1854,113 @@ const quickstartSteps = [
   z-index: 100;
 }
 
-/* ===== 快速上手区域 ===== */
-.quickstart-hint {
+/* 手册与评分实验室收成轻量入口，避免占用完整内容模块 */
+.manual-section,
+.sandbox-section {
+  display: grid;
+  gap: 16px;
+}
+.resource-launch-card {
+  --resource-accent: #22d3ee;
+  appearance: none;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 12px 16px;
-  margin-bottom: 24px;
-  border-radius: 8px;
-  font-size: 14px;
-  line-height: 1.6;
-  color: var(--n-text-color-2);
-  background: rgba(59, 130, 246, 0.06);
-  border: 1px solid rgba(59, 130, 246, 0.12);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-}
-.light-mode .quickstart-hint {
-  background: rgba(59, 130, 246, 0.05);
-  border-color: rgba(59, 130, 246, 0.15);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
-}
-.hint-icon {
-  font-size: 16px;
-  flex-shrink: 0;
-}
-
-/* 步骤条 */
-.quickstart-steps {
-  display: flex;
-  align-items: flex-start;
-  gap: 0;
-  margin-bottom: 8px;
-}
-.qs-step {
-  flex: 1;
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 16px 12px;
-  border-radius: 10px;
+  justify-content: space-between;
+  gap: 24px;
+  width: 100%;
+  min-height: 118px;
+  padding: 20px 24px;
+  overflow: hidden;
   cursor: pointer;
-  position: relative;
-  transition: all 0.3s ease;
-}
-.qs-step:hover {
-  background: rgba(255, 255, 255, 0.04);
-}
-.light-mode .qs-step:hover {
-  background: rgba(0, 0, 0, 0.02);
-}
-.qs-step.is-active {
-  background: rgba(34, 168, 122, 0.06);
-}
-.qs-step-num {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 14px;
-  font-weight: 700;
-  flex-shrink: 0;
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--n-text-color-3);
-  border: 1.5px solid rgba(255, 255, 255, 0.1);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 2px 6px rgba(0, 0, 0, 0.08);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
-  transition: all 0.3s ease;
-}
-.light-mode .qs-step-num {
-  background: rgba(255, 255, 255, 0.5);
-  border-color: rgba(0, 0, 0, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 2px 6px rgba(0, 0, 0, 0.04);
-}
-.qs-step.is-active .qs-step-num {
-  background: #22a87a;
-  color: #fff;
-  border-color: #22a87a;
-  box-shadow: 0 0 16px rgba(34, 168, 122, 0.4);
-}
-.qs-step-content {
-  flex: 1;
-  min-width: 0;
-}
-.qs-step-title {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--n-text-color-3);
-  margin-bottom: 4px;
-  transition: color 0.3s;
-}
-.qs-step.is-active .qs-step-title {
+  text-align: left;
   color: var(--n-text-color);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-left: 3px solid var(--resource-accent);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  transition: border-color 0.3s, box-shadow 0.3s, transform 0.3s;
 }
-.qs-step-desc {
+.manual-launch-card {
+  --resource-accent: #f59e0b;
+  min-height: 92px;
+}
+.sandbox-launch-card {
+  --resource-accent: #22d3ee;
+}
+.light-mode .resource-launch-card {
+  background: rgba(255, 255, 255, 0.52);
+}
+.resource-launch-card:hover {
+  border-color: color-mix(in srgb, var(--resource-accent) 36%, transparent);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.18), 0 0 28px color-mix(in srgb, var(--resource-accent) 10%, transparent);
+  transform: translateY(-2px);
+}
+.resource-launch-card:focus {
+  outline: none;
+}
+.resource-launch-card:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--resource-accent) 32%, transparent), 0 16px 42px rgba(0, 0, 0, 0.18);
+}
+.resource-launch-copy {
+  display: grid;
+  gap: 5px;
+}
+.resource-launch-copy small {
+  color: var(--resource-accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.8px;
+}
+.resource-launch-copy b {
+  font-size: 18px;
+  font-weight: 800;
+}
+.resource-launch-copy > span {
+  color: var(--n-text-color-3);
   font-size: 14px;
-  line-height: 1.6;
-  color: var(--n-text-color-4);
 }
-.qs-step.is-active .qs-step-desc {
-  color: var(--n-text-color-2);
+.resource-launch-action {
+  flex-shrink: 0;
+  color: var(--resource-accent);
+  font-size: 14px;
+  font-weight: 750;
 }
-.qs-step-line {
-  position: absolute;
-  top: 30px;
-  right: -8px;
-  width: 16px;
-  height: 1.5px;
-  background: linear-gradient(90deg, rgba(255,255,255,0.12), rgba(255,255,255,0.04));
+.sandbox-expand-enter-active,
+.sandbox-expand-leave-active {
+  transition: opacity 0.25s ease, transform 0.25s ease;
 }
-.light-mode .qs-step-line {
-  background: linear-gradient(90deg, rgba(0,0,0,0.1), rgba(0,0,0,0.03));
-}
-
-/* 底部按钮 */
-.quickstart-btn {
-  background: linear-gradient(135deg, rgba(34, 168, 122, 0.12), rgba(59, 130, 246, 0.12)) !important;
-  border: 1px solid rgba(34, 168, 122, 0.25) !important;
-  color: #22a87a !important;
-  font-weight: 600;
-  border-radius: 10px !important;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  transition: all 0.3s ease !important;
-}
-.light-mode .quickstart-btn {
-  background: linear-gradient(135deg, rgba(34, 168, 122, 0.08), rgba(59, 130, 246, 0.08)) !important;
-  border-color: rgba(34, 168, 122, 0.2) !important;
-}
-.quickstart-btn:hover {
-  background: linear-gradient(135deg, rgba(34, 168, 122, 0.2), rgba(59, 130, 246, 0.2)) !important;
-  border-color: rgba(34, 168, 122, 0.4) !important;
-  box-shadow: 0 4px 20px rgba(34, 168, 122, 0.15) !important;
-  transform: translateY(-1px);
+.sandbox-expand-enter-from,
+.sandbox-expand-leave-to {
+  opacity: 0;
+  transform: translateY(-8px);
 }
 </style>
 
 <style>
 .acrylic-drawer-dark {
-  background-color: rgba(24, 24, 28, 0.6) !important;
-  backdrop-filter: blur(20px) saturate(180%) !important;
-  -webkit-backdrop-filter: blur(20px) saturate(180%) !important;
-  border-right: 1px solid var(--border-default) !important;
+  background:
+    radial-gradient(circle at 12% 10%, rgba(59, 130, 246, 0.11), transparent 34%),
+    radial-gradient(circle at 92% 42%, rgba(139, 92, 246, 0.085), transparent 38%),
+    radial-gradient(circle at 24% 92%, rgba(245, 158, 11, 0.055), transparent 34%),
+    rgba(7, 8, 12, 0.86) !important;
+  backdrop-filter: blur(30px) saturate(180%) !important;
+  -webkit-backdrop-filter: blur(30px) saturate(180%) !important;
+  border-right: 1px solid rgba(148, 163, 184, 0.16) !important;
+  box-shadow: 26px 0 70px rgba(0, 0, 0, 0.38), inset -1px 0 0 rgba(255, 255, 255, 0.025) !important;
 }
 .acrylic-drawer-light {
-  background-color: rgba(255, 255, 255, 0.6) !important;
-  backdrop-filter: blur(20px) saturate(180%) !important;
-  -webkit-backdrop-filter: blur(20px) saturate(180%) !important;
-  border-right: 1px solid rgba(0, 0, 0, 0.05) !important;
+  background:
+    radial-gradient(circle at 12% 10%, rgba(59, 130, 246, 0.09), transparent 34%),
+    radial-gradient(circle at 92% 42%, rgba(139, 92, 246, 0.07), transparent 38%),
+    rgba(248, 249, 252, 0.87) !important;
+  backdrop-filter: blur(30px) saturate(165%) !important;
+  -webkit-backdrop-filter: blur(30px) saturate(165%) !important;
+  border-right: 1px solid rgba(15, 23, 42, 0.08) !important;
+  box-shadow: 24px 0 65px rgba(15, 23, 42, 0.14) !important;
 }
 
 .acrylic-drawer-dark .n-drawer-content,
@@ -1718,19 +1969,73 @@ const quickstartSteps = [
 .acrylic-drawer-light .n-drawer-header,
 .acrylic-drawer-dark .n-drawer-body-content-wrapper,
 .acrylic-drawer-light .n-drawer-body-content-wrapper {
-  background-color: transparent !important;
+  background: transparent !important;
 }
 
-.acrylic-drawer-dark .n-tabs-tab.n-tabs-tab--active,
-.acrylic-drawer-light .n-tabs-tab.n-tabs-tab--active,
-.acrylic-drawer-dark .n-tabs-tab:hover,
-.acrylic-drawer-light .n-tabs-tab:hover {
-  background-color: transparent !important;
-  box-shadow: none !important;
+.manual-drawer-content .n-drawer-header {
+  min-height: 78px;
+  padding: 18px 22px !important;
+  border-bottom: 0 !important;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.035), transparent 72%) !important;
 }
-
-.acrylic-drawer-dark .n-tabs-tab,
-.acrylic-drawer-light .n-tabs-tab {
-  background-color: transparent !important;
+.manual-drawer-content .n-drawer-body-content-wrapper {
+  padding: 8px 20px 20px !important;
+  overflow: hidden !important;
+}
+.manual-drawer-content .n-drawer-header__close {
+  width: 34px;
+  height: 34px;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 11px;
+  background: rgba(148, 163, 184, 0.055);
+  transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s ease;
+}
+.manual-drawer-content .n-drawer-header__close:hover {
+  border-color: rgba(245, 158, 11, 0.28);
+  background: rgba(245, 158, 11, 0.08);
+  transform: rotate(4deg);
+}
+.manual-tabs .n-tabs-nav {
+  margin: 0 2px 2px;
+}
+.manual-tabs .n-tabs-rail {
+  padding: 4px !important;
+  border: 1px solid rgba(148, 163, 184, 0.13);
+  border-radius: 14px !important;
+  background: rgba(148, 163, 184, 0.045) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+}
+.manual-tabs .n-tabs-tab {
+  min-height: 38px;
+  color: rgba(226, 232, 240, 0.58) !important;
+  font-size: 13px;
+  font-weight: 720;
+  border-radius: 10px !important;
+  background: transparent !important;
+  transition: color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+}
+.manual-tabs .n-tabs-tab:hover {
+  color: rgba(255, 255, 255, 0.88) !important;
+}
+.manual-tabs .n-tabs-tab.n-tabs-tab--active {
+  color: #f8fafc !important;
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(139, 92, 246, 0.1)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 20px rgba(0, 0, 0, 0.13) !important;
+}
+.acrylic-drawer-light .manual-tabs .n-tabs-tab {
+  color: rgba(15, 23, 42, 0.56) !important;
+}
+.acrylic-drawer-light .manual-tabs .n-tabs-tab:hover,
+.acrylic-drawer-light .manual-tabs .n-tabs-tab.n-tabs-tab--active {
+  color: rgba(15, 23, 42, 0.9) !important;
+}
+.manual-tabs .n-tabs-pane-wrapper {
+  margin-top: 2px;
+}
+.manual-tabs .manual-scroll {
+  height: calc(100vh - 190px) !important;
+}
+.manual-scroll .n-scrollbar-rail.n-scrollbar-rail--vertical {
+  right: 0;
 }
 </style>

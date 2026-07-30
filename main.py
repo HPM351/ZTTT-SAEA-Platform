@@ -5,6 +5,7 @@ import hashlib
 import json
 import sys
 import re
+import uuid
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 import psutil
@@ -14,21 +15,19 @@ import platform # 引入系统判断库
 from PIL import Image
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, Response
+from fastapi.responses import StreamingResponse, Response, JSONResponse
 from pydantic import BaseModel
 from engine.nn_service import nn_router
-from engine.llm_service import llm_router
 from engine.api_data_center import router as data_center_router
-from engine.api_auth import auth_router
-from engine.api_chat_history import history_router
 import tkinter as tk
 from tkinter import filedialog
 from database import SessionLocal, Task, Generation, Individual, Waveform
 from schemas import OptimizationConfig
 from engine.task_saea import run_optimization_task
 from engine.checkpoint_manager import load_checkpoint, delete_checkpoint
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from engine.task_sweep import run_sweep_task
+from engine.task_runtime import get_running_task_id, task_status_flags
 from fastapi import Query
 app = FastAPI(title="ZTTT SAEA Backend Engine")
 CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs")
@@ -52,13 +51,21 @@ app.add_middleware(
 
 # 注册业务模块
 app.include_router(nn_router)
-app.include_router(llm_router)
 app.include_router(data_center_router)
-app.include_router(auth_router)
-app.include_router(history_router)
 @app.on_event("startup")
 def on_startup():
     init_db()
+    task_status_flags.clear()
+    db = SessionLocal()
+    try:
+        # 进程重启后旧后台线程不可能仍存活，避免数据库遗留永久 running 状态。
+        db.query(Task).filter(Task.status == "running").update(
+            {"status": "stopped"},
+            synchronize_session=False,
+        )
+        db.commit()
+    finally:
+        db.close()
     print("📦 数据库与 SAEA 引擎初始化完成")
 
 
@@ -107,35 +114,7 @@ async def get_system_env_info():
         }
     except Exception as e:
         return {"status": "error", "message": str(e)}
-# ==========================================
-# 2. 生产环境静态文件托管 (方案 2 的核心)
-# ==========================================
-if IS_PRODUCTION_MODE:
-    dist_path = os.path.join(os.path.dirname(__file__), "dist")
-
-    if os.path.exists(dist_path):
-        # 1. 挂载编译后的静态资源 (js, css, images)
-        app.mount("/assets", StaticFiles(directory=os.path.join(dist_path, "assets")), name="assets")
-
-
-        # 2. 智能捕获：所有非 /api 的 GET 请求全部导向 index.html
-        # 这确保了在公网刷新页面时，Vue Router 能正常接管路由
-        @app.get("/{catchall:path}")
-        async def serve_vue_app(catchall: str):
-            # 如果请求的是物理存在的文件，则直接返回
-            full_path = os.path.join(dist_path, catchall)
-            # 防止路径遍历：确保最终路径仍在 dist_path 内
-            if not os.path.realpath(full_path).startswith(os.path.realpath(dist_path)):
-                return FileResponse(os.path.join(dist_path, "index.html"))
-            if os.path.exists(full_path) and os.path.isfile(full_path):
-                return FileResponse(full_path)
-            # 否则返回入口文件
-            return FileResponse(os.path.join(dist_path, "index.html"))
-    else:
-        print("⚠️ 警告: 未找到 dist 文件夹，请先执行 npm run build")
-
-
-def get_config_filename(cst_path: str):
+def get_config_filename(cst_path: str, config_type: Optional[str] = None):
     """根据路径生成唯一且固定的配置文件名，并存入专属文件夹"""
     # 如果 configs 文件夹不存在，系统自动帮你建一个
     if not os.path.exists(CONFIG_DIR):
@@ -145,7 +124,9 @@ def get_config_filename(cst_path: str):
         return os.path.join(CONFIG_DIR, "conf_unknown.json")
 
     norm_path = os.path.normpath(cst_path.strip()).lower()
-    path_hash = hashlib.md5(norm_path.encode('utf-8')).hexdigest()
+    normalized_type = (config_type or "").strip().lower()
+    hash_source = f"{norm_path}|{normalized_type}" if normalized_type else norm_path
+    path_hash = hashlib.md5(hash_source.encode('utf-8')).hexdigest()
     pure_name = os.path.splitext(os.path.basename(cst_path))[0]
 
     # 拼装文件名
@@ -155,23 +136,31 @@ def get_config_filename(cst_path: str):
     return os.path.join(CONFIG_DIR, filename)
 
 @app.post("/api/save_config")
-async def api_save_config(config: OptimizationConfig):
-    """保存前端当前的完整配置到本地 JSON"""
+async def api_save_config(config: Dict[str, Any]):
+    """保存优化或扫参页面的动态配置，不丢弃业务专属字段。"""
     try:
-        config_dict = config.model_dump()
-        filename = get_config_filename(config_dict['cstPath'])
+        cst_path = str(config.get("cstPath", "")).strip()
+        if not cst_path:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": "cstPath 不能为空"},
+            )
+
+        config_dict = dict(config)
+        filename = get_config_filename(cst_path, config_dict.get("configType"))
         with open(filename, 'w', encoding='utf-8') as f:
             json.dump(config_dict, f, indent=4, ensure_ascii=False)
         return {"status": "success", "message": f"配置已保存至 {filename}"}
     except Exception as e:
-        return Response(status_code=500, content=str(e))
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 class LoadConfigRequest(BaseModel):
     cstPath: str
+    configType: Optional[str] = None
 
 
 @app.get("/api/get_task_data/{task_id}")
-async def get_task_data(task_id: str):
+async def get_task_data(task_id: str, include_waveforms: bool = True):
     """供前端刷新页面时，一键恢复所有历史数据（动态 JSON 版）"""
     db = SessionLocal()
     try:
@@ -181,27 +170,49 @@ async def get_task_data(task_id: str):
 
         # 1. 提取所有个体的散点数据 (修复核心：填补缺失的 scatter_data)
         inds = db.query(Individual).filter(Individual.task_id == task_id).all()
+        # 历史任务首屏只需要知道哪些个体有波形，不需要读取数百 MB 的波形 JSON。
+        if include_waveforms:
+            waves = db.query(Waveform).filter(Waveform.task_id == task_id).all()
+            wave_individual_ids = {w.individual_id for w in waves if w.individual_id is not None}
+            wave_positions = {(w.gen_index, w.ind_index) for w in waves}
+        else:
+            waves = []
+            wave_refs = db.query(
+                Waveform.individual_id,
+                Waveform.gen_index,
+                Waveform.ind_index,
+            ).filter(Waveform.task_id == task_id).all()
+            wave_individual_ids = {w.individual_id for w in wave_refs if w.individual_id is not None}
+            wave_positions = {(w.gen_index, w.ind_index) for w in wave_refs}
+
         scatter_data = [{
+            "id": ind.id,
             "gen": ind.gen_index,
             "ind": ind.ind_index,
             "score": ind.score,
             "metrics": ind.metrics_json or {},
-            "params": ind.params_json or {}
+            "params": ind.params_json or {},
+            "has_waveform": ind.id in wave_individual_ids
+            or (ind.gen_index, ind.ind_index) in wave_positions,
         } for ind in inds]
 
-        #  2. 提取波形池数据
-        waves = db.query(Waveform).filter(Waveform.task_id == task_id).all()
+        #  2. 按需提取波形池数据；轻量历史恢复时保持为空。
         all_data_pool = {}
+        params_by_id = {ind.id: ind.params_json or {} for ind in inds}
+        params_by_position = {
+            (ind.gen_index, ind.ind_index): ind.params_json or {} for ind in inds
+        }
         for w in waves:
             g, i = w.gen_index, w.ind_index
             if str(g) not in all_data_pool:
                 all_data_pool[str(g)] = {}
 
             wave_dict = w.waves_json or {}
-            # 从个体列表中找到对应的参数，挂载到波形字典上，供前端波形审查台显示
-            match_ind = next((x for x in inds if x.gen_index == g and x.ind_index == i), None)
-            if match_ind:
-                wave_dict["params"] = match_ind.params_json or {}
+            # 将参数挂载到波形字典上，供旧版全量恢复接口继续使用。
+            wave_dict["params"] = params_by_id.get(
+                w.individual_id,
+                params_by_position.get((g, i), {}),
+            )
 
             all_data_pool[str(g)][str(i)] = wave_dict
 
@@ -246,9 +257,14 @@ async def get_task_data(task_id: str):
 
 @app.post("/api/load_config")
 async def api_load_config(req: LoadConfigRequest):
-    """前端输入路径后，尝试加载本地的历史配置"""   
-    filename = get_config_filename(req.cstPath)
-    if os.path.exists(filename):
+    """优先加载业务类型专属配置，并兼容旧版仅按路径保存的文件。"""
+    filenames = [get_config_filename(req.cstPath, req.configType)]
+    if req.configType:
+        filenames.append(get_config_filename(req.cstPath))
+
+    for filename in filenames:
+        if not os.path.exists(filename):
+            continue
         try:
             with open(filename, 'r', encoding='utf-8') as f:
                 saved_config = json.load(f)
@@ -263,12 +279,16 @@ class ConnectionManager:
     def __init__(self):
         # 字典结构: {"sim_12345": [ws1, ws2], "sim_67890": [ws3]}
         self.active_connections: dict[str, list[WebSocket]] = {}
+        self.pending_terminal_messages: dict[str, str] = {}
 
     async def connect(self, websocket: WebSocket, task_id: str):
         await websocket.accept()
         if task_id not in self.active_connections:
             self.active_connections[task_id] = []
         self.active_connections[task_id].append(websocket)
+        pending_message = self.pending_terminal_messages.pop(task_id, None)
+        if pending_message:
+            await websocket.send_text(pending_message)
 
     def disconnect(self, websocket: WebSocket, task_id: str):
         if task_id in self.active_connections:
@@ -280,17 +300,30 @@ class ConnectionManager:
 
     async def send_to_task(self, message: str, task_id: str):
         """精准推送：只发给订阅了当前 task_id 的浏览器网页"""
+        delivered = False
         if task_id in self.active_connections:
-            for connection in self.active_connections[task_id]:
+            disconnected = []
+            for connection in list(self.active_connections[task_id]):
                 try:
                     await connection.send_text(message)
+                    delivered = True
                 except Exception as e:
+                    disconnected.append(connection)
                     print(f"WS 发送异常 [任务 {task_id}]: {e}")
+            for connection in disconnected:
+                self.disconnect(connection, task_id)
+
+        if not delivered:
+            try:
+                message_type = json.loads(message).get("type")
+            except (TypeError, ValueError, AttributeError):
+                message_type = None
+            if message_type in {"error", "finish", "stopped"}:
+                self.pending_terminal_messages[task_id] = message
 
 
 # 实例化全局管理器
 manager = ConnectionManager()
-task_status_flags = {}
 
 class CstPathRequest(BaseModel):
     cstPath: str
@@ -298,23 +331,29 @@ class CstPathRequest(BaseModel):
 @app.get("/api/get_running_task")
 def get_running_task():
     """新增：供前端刷新重连使用，检查是否有正在运行的后台任务"""
-    for task_id, status in task_status_flags.items():
-        if status == "running":
-            return {"status": "success", "task_id": task_id}
+    task_id = get_running_task_id()
+    if task_id:
+        return {
+            "status": "success",
+            "task_id": task_id,
+            "task_status": task_status_flags.get(task_id),
+        }
     return {"status": "none"}
 
 
 @app.post("/api/stop_optimization/{task_id}")
 async def stop_optimization(task_id: str):
     """前端调用此接口强制停止指定任务"""
-    if task_id in task_status_flags:
-        task_status_flags[task_id] = "stopped"
+    if task_status_flags.get(task_id) == "running":
+        # stopping 仍属于占用态，直到后台线程完成当前 CST 点并确认退出。
+        task_status_flags[task_id] = "stopping"
         return {"status": "success", "message": "已发送终止指令，引擎将在当前个体算完后安全退出"}
-
-    # 修复：防御性编程，就算前端传入的 ID 不对，也强制把内存里所有任务停掉
-    for k in task_status_flags.keys():
-        task_status_flags[k] = "stopped"
-    return {"status": "success", "message": "已广播全局终止指令"}
+    if task_status_flags.get(task_id) == "stopping":
+        return {"status": "success", "message": "终止指令已发送，正在等待底层安全退出"}
+    return JSONResponse(
+        status_code=404,
+        content={"status": "error", "message": "任务不存在或已经结束"},
+    )
 
 @app.post("/api/parse_cst_params")
 async def api_parse_cst_params(req: CstPathRequest):
@@ -372,7 +411,7 @@ def browse_cst_file():
 # ==========================================
 @app.get("/api/health")
 async def health_check():
-    """终极健康检查：环境变量测 CST + 进程快照测 Agents"""
+    """健康检查：检测 FastAPI 可用性与 CST 环境。"""
 
     # 1. CST 探针：检测环境变量或默认路径
     cst_alive = False
@@ -397,32 +436,9 @@ async def health_check():
     except Exception:
         cst_alive = False
 
-    # 2. Agents (OpenClaw) 探针：纯物理进程扫描
-    agents_alive = False
-    try:
-        # 遍历当前计算机所有正在运行的进程
-        for proc in psutil.process_iter(['name', 'cmdline']):
-            try:
-                cmdline = proc.info.get('cmdline') or []
-                name = proc.info.get('name') or ""
-
-                # 将进程名和启动命令拼接起来转小写，寻找 openclaw 的身影
-                # 不管它是以 python -m openclaw 启动，还是以 openclaw.exe 启动，都能抓到
-                full_cmd = " ".join(cmdline).lower() + " " + name.lower()
-
-                if "openclaw" in full_cmd:
-                    agents_alive = True
-                    break  # 只要抓到一个活着的进程，直接亮灯并结束扫描
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                # 忽略权限不足或已退出的幽灵进程
-                continue
-    except Exception:
-        agents_alive = False
-
     return {
         "status": "ok",
-        "cst_alive": cst_alive,
-        "agents_alive": agents_alive
+        "cst_alive": cst_alive
     }
 
 
@@ -509,15 +525,39 @@ async def start_sweep(config: Dict[str, Any], background_tasks: BackgroundTasks)
     接收前端发来的配置，准备启动网格化扫参引擎
     """
     try:
+        if not str(config.get("cstPath", "")).strip():
+            return JSONResponse(
+                status_code=422,
+                content={"status": "error", "message": "CST 项目路径不能为空"},
+            )
+        params_list = config.get("paramsList") or []
+        if not any(param.get("isSweep") for param in params_list):
+            return JSONResponse(
+                status_code=422,
+                content={"status": "error", "message": "请至少选择一个扫描变量"},
+            )
+        if not config.get("targetsList"):
+            return JSONResponse(
+                status_code=422,
+                content={"status": "error", "message": "请至少配置一个结果指标"},
+            )
+
+        running_task_id = get_running_task_id()
+        if running_task_id:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "error",
+                    "message": f"任务 {running_task_id} 仍在运行，请先停止并等待其安全退出",
+                    "task_id": running_task_id,
+                },
+            )
+
         # 获取当前事件循环
         loop = asyncio.get_running_loop()
 
-        # 强制清空并停止当前正在运行的其他任务（互斥锁）
-        for k in task_status_flags.keys():
-            task_status_flags[k] = "stopped"
-
         # 生成唯一的扫参任务 ID
-        task_id = f"sweep_{int(asyncio.get_event_loop().time())}"
+        task_id = f"sweep_{uuid.uuid4().hex[:12]}"
 
         # 提前在数据库中建立 Task 档案
         db = SessionLocal()
@@ -556,16 +596,46 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
     接收前端发来的配置，准备启动 SAEA 算法引擎
     """
     try:
+        if not config.cstPath.strip():
+            return JSONResponse(
+                status_code=422,
+                content={"status": "error", "message": "CST 项目路径不能为空"},
+            )
+        if not any(param.opt for param in config.paramsList):
+            return JSONResponse(
+                status_code=422,
+                content={"status": "error", "message": "请至少选择一个优化变量"},
+            )
+        if not config.targetsList:
+            return JSONResponse(
+                status_code=422,
+                content={"status": "error", "message": "请至少配置一个优化目标"},
+            )
+        if config.algo.nPop < 1 or config.algo.nGen < 1:
+            return JSONResponse(
+                status_code=422,
+                content={"status": "error", "message": "种群数量和迭代代数必须大于 0"},
+            )
+
+        running_task_id = get_running_task_id()
+        if running_task_id:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "error",
+                    "message": f"任务 {running_task_id} 仍在运行，请先停止并等待其安全退出",
+                    "task_id": running_task_id,
+                },
+            )
+
         # 获取当前事件循环
         loop = asyncio.get_running_loop()
 
         # 将 Pydantic 对象转换为字典
         config_dict = config.model_dump()
-        for k in task_status_flags.keys():
-            task_status_flags[k] = "stopped"
 
         # 生成唯一任务 ID
-        task_id = f"sim_{int(asyncio.get_event_loop().time())}"
+        task_id = f"sim_{uuid.uuid4().hex[:12]}"
 
         # 核心修复：必须在此处提前建立 Task 档案！
         db = SessionLocal()
@@ -603,6 +673,17 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
     断点续跑入口：用原始 task_id 重新拉起优化，自动从 checkpoint 恢复
     """
     try:
+        running_task_id = get_running_task_id(exclude_task_id=task_id)
+        if running_task_id:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "error",
+                    "message": f"任务 {running_task_id} 仍在运行，请先停止并等待其安全退出",
+                    "task_id": running_task_id,
+                },
+            )
+
         loop = asyncio.get_running_loop()
 
         # 1. 校验 checkpoint 是否存在
@@ -684,6 +765,39 @@ async def websocket_endpoint(websocket: WebSocket, task_id: str):
     except WebSocketDisconnect:
         manager.disconnect(websocket, task_id)
         print(f"🔴 前端断开频道连接: {task_id}")
+
+
+# ==========================================
+# 5. 生产环境静态文件托管
+# 必须最后注册，避免 SPA fallback 抢先匹配 /api 的 GET 路由。
+# ==========================================
+if IS_PRODUCTION_MODE:
+    dist_path = os.path.join(os.path.dirname(__file__), "dist")
+
+    if os.path.exists(dist_path):
+        app.mount(
+            "/assets",
+            StaticFiles(directory=os.path.join(dist_path, "assets")),
+            name="assets",
+        )
+
+        @app.get("/{catchall:path}", include_in_schema=False)
+        async def serve_vue_app(catchall: str):
+            dist_real_path = os.path.realpath(dist_path)
+            full_path = os.path.realpath(os.path.join(dist_real_path, catchall))
+            try:
+                is_inside_dist = os.path.commonpath(
+                    [dist_real_path, full_path]
+                ) == dist_real_path
+            except ValueError:
+                is_inside_dist = False
+            if not is_inside_dist:
+                return FileResponse(os.path.join(dist_path, "index.html"))
+            if os.path.exists(full_path) and os.path.isfile(full_path):
+                return FileResponse(full_path)
+            return FileResponse(os.path.join(dist_path, "index.html"))
+    else:
+        print("⚠️ 警告: 未找到 dist 文件夹，请先执行 npm run build")
 
 
 

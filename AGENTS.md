@@ -3,7 +3,7 @@
 ## 1. 项目概述
 
 **HPM_OPT_WEB** 是一个面向高效率微波（HPM）器件专业优化的全栈 Web 平台。
-平台将 **CST Studio Suite 参数扫描**、**代理模型辅助演化算法（SAEA）优化**、**神经网络代理建模** 以及 **大语言模型文献助手** 集成到统一的浏览器工作流中。
+平台将 **CST Studio Suite 参数扫描**、**代理模型辅助演化算法（SAEA）优化** 以及 **神经网络代理建模** 集成到统一的浏览器工作流中。
 
 - **简称**: HPM = High-Power Microwave（高效率微波）
 - **应用领域**: 相对论磁控管及其他真空电子器件
@@ -22,7 +22,6 @@ FastAPI 后端 (main.py)
   |-- engine/task_saea.py   --> SAEA 优化引擎  (Geatpy + CST)
   |-- engine/task_sweep.py  --> 网格参数扫描引擎  (CST)
   |-- engine/nn_service.py  --> 神经网络代理模型 (PyTorch)
-  |-- engine/llm_service.py --> LLM 文献助手 (RAG, 多模态)
   |-- engine/cst_wrapper.py --> CST COM/Python 互操作层
   |-- engine/evaluator.py   --> 物理感知打分函数
   |-- database.py            --> SQLite ORM (SQLAlchemy)
@@ -40,10 +39,9 @@ HPM_opt_Web/
 ├── start.py                 # 一键启动器（同时拉起后端 + 前端）
 ├── setup_env.py             # CST Python 库路径配置
 ├── auto_gen_deps.py         # 从源码导入自动生成 requirements.txt
-├── database.py              # SQLAlchemy ORM：8 张表，数据库初始化，会话工厂
+├── database.py              # SQLAlchemy ORM：6 张表，数据库初始化，会话工厂
 ├── schemas.py               # Pydantic v2 请求/响应模型
 ├── requirements.txt          # 后端 Python 依赖
-├── system_prompt.md          # 文献助手的 LLM 系统提示词
 ├── SAEA_知识图谱.md             # SAEA 知识图谱文档
 ├── AGENTS.md                 # 本文件
 │
@@ -54,9 +52,6 @@ HPM_opt_Web/
 │   ├── task_saea.py          # SAEA 优化任务（GA / PSO / BO）
 │   ├── task_sweep.py         # 网格扫描任务执行器
 │   ├── nn_service.py         # PyTorch 代理模型训练与推理路由
-│   ├── llm_service.py        # LLM 对话路由，支持 PDF/DOCX 文件解析
-│   ├── api_auth.py           # 基于 JWT 的用户认证
-│   ├── api_chat_history.py   # 对话会话 CRUD
 │   └── api_data_center.py    # 历史任务/数据管理 API
 │
 ├── models/                   # 已训练的神经网络权重
@@ -64,9 +59,6 @@ HPM_opt_Web/
 │   └── trihead_magnetron_model_*.pth / *.pt
 │
 ├── configs/                  # 用户保存的优化配置（JSON）
-├── prompts/                  # LLM 提示词模板
-│   ├── saea_main.md
-│   └── saea_vision.md
 │
 ├── hpm-frontend/             # Vue 3 + Vite 前端
 │   ├── package.json
@@ -75,16 +67,15 @@ HPM_opt_Web/
 │   └── src/
 │       ├── main.js
 │       ├── App.vue
-│       ├── router/index.js    # 6 条路由（首页、扫描、优化、神经网络、文献、数据中心）
+│       ├── router/index.js    # 6 条路由（首页、扫描、联合优化、结构优化、神经网络、数据中心）
 │       ├── views/
 │       │   ├── Home.vue
 │       │   ├── CstSweep.vue
 │       │   ├── CstOpt.vue
 │       │   ├── NeuralNet.vue
-│       │   ├── LiteratureAssistant.vue
+│       │   ├── StructOpt.vue
 │       │   └── DataCenter.vue
 │       └── components/
-│           ├── FloatingChat.vue
 │           ├── ScoreSandbox.vue
 │           └── HelloWorld.vue
 │
@@ -163,7 +154,7 @@ npm run build                    # 输出至 ../dist
 - 任务数据检索：`GET /api/get_task_data/{task_id}`
 - 任务控制：`POST /api/start_opt`、`POST /api/start_sweep`、`POST /api/stop_task/{task_id}`
 - 生产模式自动切换 Vite 开发代理与静态 `dist/` 文件服务
-- 已注册子路由：`nn_router`、`llm_router`、`data_center_router`、`auth_router`、`history_router`
+- 已注册子路由：`nn_router`、`data_center_router`
 
 ### 6.2 `engine/cst_wrapper.py` — CST 互操作层
 
@@ -200,20 +191,10 @@ npm run build                    # 输出至 ../dist
 - 推理端点：接收特征向量，返回预测值
 - 在线学习日志通过 `NnOnlineLog` 持久化
 
-### 6.7 `engine/llm_service.py` — LLM 文献助手
-
-- 支持流式响应的对话 API（`text/event-stream`）
-- 多模态：支持图片（base64）与文本混合输入
-- 文件解析：PDF 通过 `pypdf`，DOCX 通过 `python-docx`，旧版 `.doc` 通过 `olefile`
-- 可通过 `system_prompt.md` 或 `prompts/` 模板自定义系统提示词
-- 上传限制：最大 20 MB，最多 15 页 PDF，累计提取字符上限 50 000
-
-### 6.8 认证与历史记录
+### 6.7 数据中心
 
 | 模块 | 前缀 | 关键端点 |
 |---|---|---|
-| `api_auth.py` | `/api/auth` | `POST /register`、`POST /login`（JWT） |
-| `api_chat_history.py` | `/api/chat` | `GET /sessions`、`POST /session`、`GET /session/{id}/messages` |
 | `api_data_center.py` | `/api/data` | 历史任务浏览、导出、删除 |
 
 ---
@@ -227,9 +208,7 @@ npm run build                    # 输出至 ../dist
 | `individuals` | 每个被评估的个体 | `task_id`、`gen_index`、`ind_index`、`params_json`、`score`、`metrics_json` |
 | `waveforms` | 个体的时域曲线数据 | `individual_id`、`task_id`、`gen_index`、`ind_index`、`waves_json` |
 | `nn_online_logs` | 神经网络训练遥测 | `task_id`、`gen_index`、`loss`、`error`、`details_json` |
-| `users` | 已认证用户 | `username`、`password_hash`（bcrypt 加密） |
-| `chat_sessions` | LLM 对话会话 | `id`、`title`、`owner_id` |
-| `chat_messages` | 单条对话消息 | `session_id`、`role`、`content` |
+| `checkpoints` | 优化断点续跑状态 | `task_id`、`algo_type`、`gen`、`state_json`、`updated_at` |
 
 **设计原则**：指标和波形数据均以 JSON 列（`metrics_json`、`waves_json`）存储，不绑定固定字段结构——前端可按任意 key 动态渲染。
 
@@ -243,11 +222,11 @@ npm run build                    # 输出至 ../dist
 | `/home` | `Home.vue` | 仪表盘，系统状态概览与快捷入口 |
 | `/cst-sweep` | `CstSweep.vue` | 参数扫描：定义网格、运行、可视化 |
 | `/cst-opt` | `CstOpt.vue` | SAEA 优化：GA/PSO/BO，收敛曲线展示 |
+| `/struct-opt` | `StructOpt.vue` | 结构优化规划页面 |
 | `/nn` | `NeuralNet.vue` | 代理模型训练与预测 |
-| `/literature` | `LiteratureAssistant.vue` | LLM 对话，支持文件上传 |
 | `/data-center` | `DataCenter.vue` | 历史任务浏览，波形查看器 |
 
-**技术栈**：Vue 3（组合式 API）、Vue Router 4、Naive UI、ECharts 5 + echarts-gl、Axios、Lucide 图标、Markdown-it、Highlight.js
+**技术栈**：Vue 3（组合式 API）、Vue Router 4、Naive UI、ECharts 5 + echarts-gl、Axios、Lucide 图标
 
 ---
 
@@ -273,7 +252,6 @@ npm run build                    # 输出至 ../dist
 - **前端**：Vue 3 组合式 API（`<script setup>`）。统一使用 Naive UI 组件，不引入其他竞争性 UI 库。
 - **配置持久化**：保存至 `configs/conf_{项目名}_{hash8}.json`，以标准化 CST 路径为键。
 - **模型文件**：Traced PyTorch 模型存放于 `models/`。元数据（`_meta.pth`）存储归一化参数和输出配置。
-- **提示词**：LLM 系统提示词和少样本模板以 Markdown 文件形式存放于 `prompts/`。
 - **分支命名**：功能分支使用 `codex/` 前缀（如 `codex/add-sweep-2d`）。
 - **编码**：所有源码文件采用 UTF-8 编码。CST `.cst` 项目文件可能以系统默认编码读取。
 

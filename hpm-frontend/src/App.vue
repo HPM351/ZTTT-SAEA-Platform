@@ -1,29 +1,12 @@
-<template>
-  <!-- SVG Gooey 滤镜：让胶囊边缘产生液体拉丝/融合效果 -->
-  <svg style="position: absolute; width: 0; height: 0;">
-    <defs>
-      <filter id="gooey">
-        <feGaussianBlur in="SourceGraphic" stdDeviation="3" result="blur" />
-        <feColorMatrix
-          in="blur"
-          mode="matrix"
-          values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 19 -8"
-          result="gooey"
-        />
-        <feComposite in="SourceGraphic" in2="gooey" operator="atop" />
-      </filter>
-    </defs>
-  </svg>
+﻿<template>
   <n-config-provider :theme="theme" :theme-overrides="themeOverrides">
     <n-global-style />
-    <n-message-provider :container-style="{ paddingTop: isHome ? '0' : '68px' }">
-      ><n-dialog-provider>
+    <n-message-provider :container-style="{ paddingTop: isHome ? '0' : '80px' }">
+      <n-dialog-provider>
         <n-layout
           position="absolute"
           class="root-layout"
           style="user-select: none"
-          @mousedown="handleMouseDown"
-          @contextmenu.prevent="handleContextMenu"
         >
           <transition name="nav-fade">
 <!-- ================= 模块 1: 全局顶部导航栏 (Logo/发光Pill导航/主题切换) ================= -->
@@ -33,31 +16,30 @@
               class="global-header"
               :class="isDarkMode ? 'dark-header' : 'light-header'"
             >
-              <div class="logo">ZTTT SAEA Platform</div>
+              <div class="logo-lockup">
+                <div class="logo">ZTTT SAEA Platform</div>
+                <div class="logo-subtitle">RESEARCH WORKBENCH</div>
+              </div>
               <div class="nav-underline-wrap" ref="navWrapRef">
                 <div
                   v-for="pill in navPills"
                   :key="pill.key"
                   class="underline-tab"
                   :class="{ 'is-active': activeKey === pill.key }"
-                  :style="activeKey === pill.key ? { '--tab-color': pill.color } : {}"
+                  :style="{ '--tab-accent': pill.color }"
+                  :data-key="pill.key"
+                  :title="pill.label"
+                  :aria-label="pill.label"
                   @click="navigateTo(pill.key)"
-                  @mousemove="handleNavMouseMove($event)"
-                  @mouseleave="handleNavMouseLeave($event)"
-                  :ref="el => { if (el) tabRefs[pill.key] = el }"
                 >
-                  <n-icon :size="15"><component :is="pill.icon" /></n-icon>
+                  <n-icon :size="17"><component :is="pill.icon" /></n-icon>
                   <span class="underline-label">{{ pill.label }}</span>
                   <span v-if="pill.hasPulse && islandState[pill.key]?.isRunning" class="underline-pulse"></span>
                 </div>
-                <!-- 水滴滑动指示器 -->
-                <div
-                  class="droplet"
-                  :class="{ 'is-moving': isMoving }"
-                  :style="dropletStyle"
-                ></div>
+                <div class="track-line" :style="trackStyle"></div>
               </div>
-              <div class="header-island">
+              <div class="header-control-cluster">
+                <div class="header-island">
                 <transition name="island-fade">
                   <div
                     v-if="isGlobalRunning"
@@ -96,12 +78,16 @@
                     </div>
                   </div>
                 </transition>
-              </div>
-              <div class="header-actions">
-                <n-switch v-model:value="isDarkMode" size="large">
-                  <template #checked-icon>🌙</template>
-                  <template #unchecked-icon>☀️</template>
-                </n-switch>
+                </div>
+                <div class="header-actions">
+                  <div class="theme-control" :title="isDarkMode ? '切换至浅色模式' : '切换至深色模式'">
+                    <span class="theme-label">{{ isDarkMode ? "DARK" : "LIGHT" }}</span>
+                    <n-switch v-model:value="isDarkMode" size="medium">
+                      <template #checked-icon>🌙</template>
+                      <template #unchecked-icon>☀️</template>
+                    </n-switch>
+                  </div>
+                </div>
               </div>
             </n-layout-header>
           </transition>
@@ -115,78 +101,7 @@
                 <component :is="Component" />
               </transition>
             </router-view>
-<!-- ================= 模块 3: 鼠标右键径向菜单 (Radial Menu) ================= -->
-            <Teleport to="body">
-              <transition name="radial-fade">
-                <div
-                  v-show="radialMenu.show"
-                  class="radial-overlay"
-                  :style="{
-                    left: radialMenu.x + 'px',
-                    top: radialMenu.y + 'px',
-                  }"
-                >
-                  <div class="radial-circle">
-                    <div
-                      class="radial-slice slice-top"
-                      :class="{ 'is-active': radialMenu.activeAction === 'ai' }"
-                    >
-                      <div class="slice-content">
-                        <span class="radial-label">Agents智能体对话</span>
-                      </div>
-                    </div>
-
-                    <div
-                      class="radial-slice slice-right"
-                      :class="{
-                        'is-active': radialMenu.activeAction === 'docs',
-                      }"
-                    >
-                      <div class="slice-content">
-                        <span class="radial-label">查阅使用手册</span>
-                      </div>
-                    </div>
-
-                    <div
-                      class="radial-slice slice-bottom"
-                      :class="{
-                        'is-active': radialMenu.activeAction === 'theme',
-                      }"
-                    >
-                      <div class="slice-content">
-                        <span class="radial-label">主题切换</span>
-                      </div>
-                    </div>
-
-                    <div
-                      class="radial-slice slice-left"
-                      :class="{
-                        'is-active': radialMenu.activeAction === 'home',
-                      }"
-                    >
-                      <div class="slice-content">
-                        <span class="radial-label">返回主页</span>
-                      </div>
-                    </div>
-
-                    <div class="radial-center-hole">
-                      <div
-                        class="center-dot"
-                        :style="{
-                          transform: radialMenu.activeAction
-                            ? 'scale(1.5)'
-                            : 'scale(1)',
-                          transition: '0.2s',
-                        }"
-                      ></div>
-                    </div>
-                  </div>
-                </div>
-              </transition>
-            </Teleport>
           </n-layout-content>
-
-          <FloatingChat />
         </n-layout> </n-dialog-provider
     ></n-message-provider>
   </n-config-provider>
@@ -203,16 +118,16 @@ import {
   onUnmounted,
 } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { darkTheme, createDiscreteApi } from "naive-ui";
+import { darkTheme } from "naive-ui";
+import { STRUCT_OPT_ENABLED } from "./featureFlags";
 import {
   Grid3X3,
   Cpu,
   BrainCircuit,
-  BookOpen,
+  Box,
   Database,
   Home,
 } from "lucide-vue-next";
-import FloatingChat from "./components/FloatingChat.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -237,31 +152,32 @@ watch(
 
 // 导航配置: 扩展路由只需在此数组追加一项
 const navPills = [
-  { key: "Home", label: "主页", icon: Home, color: "#9ca3af", hasPulse: false },
-  { key: "CstSweep", label: "联合扫参", icon: Grid3X3, color: "#3b82f6", hasPulse: true },
-  { key: "CstOpt", label: "联合优化", icon: Cpu, color: "#22a87a", hasPulse: true },
-  { key: "NeuralNet", label: "神经网络", icon: BrainCircuit, color: "#8b5cf6", hasPulse: true },
-  { key: "LiteratureAssistant", label: "文献助手", icon: BookOpen, color: "#ec4899", hasPulse: false },
-  { key: "DataCenter", label: "数据库", icon: Database, color: "#f59e0b", hasPulse: false },
+  { key: "Home", label: "主页", icon: Home, color: "#c4c4c4", hasPulse: false },
+  { key: "CstSweep", label: "联合扫参", icon: Grid3X3, color: "#5cadff", hasPulse: true },
+  { key: "CstOpt", label: "联合优化", icon: Cpu, color: "#3fe0a3", hasPulse: true },
+  ...(STRUCT_OPT_ENABLED
+    ? [{ key: "StructOpt", label: "结构优化", icon: Box, color: "#22d3ee", hasPulse: false }]
+    : []),
+  { key: "NeuralNet", label: "神经网络", icon: BrainCircuit, color: "#b38fff", hasPulse: true },
+  { key: "DataCenter", label: "数据库", icon: Database, color: "#ffbd30", hasPulse: false },
 ];
 
-// 滑动胶囊位置追踪
+// 滑动底线追踪
 const navWrapRef = ref(null);
-const tabRefs = ref({});
 
-const dropletStyle = computed(() => {
-  const activePill = navPills.find(p => p.key === activeKey.value);
-  const tabEl = tabRefs.value[activeKey.value];
+const trackStyle = computed(() => {
   const wrapEl = navWrapRef.value;
-  if (!tabEl || !wrapEl || !activePill) return { opacity: 0, width: 0 };
-
-  const tabRect = tabEl.getBoundingClientRect();
+  if (!wrapEl) return { opacity: 0, width: 0 };
+  const activeTab = wrapEl.querySelector(`[data-key="${activeKey.value}"]`);
+  if (!activeTab) return { opacity: 0, width: 0 };
   const wrapRect = wrapEl.getBoundingClientRect();
+  const tabRect = activeTab.getBoundingClientRect();
+  const activePill = navPills.find(p => p.key === activeKey.value);
   return {
-    left: `${tabRect.left - wrapRect.left}px`,
-    width: `${tabRect.width}px`,
-    '--pill-color': activePill.color,
+    left: `${tabRect.left - wrapRect.left + tabRect.width * 0.1}px`,
+    width: `${tabRect.width * 0.8}px`,
     opacity: 1,
+    '--track-color': activePill?.color || '#fff',
   };
 });
 
@@ -296,25 +212,13 @@ const themeOverrides = computed(() => {
 });
 
 
-const configProviderPropsRef = computed(() => ({
-  theme: theme.value,
-  themeOverrides: themeOverrides.value,
-}));
-
-
-const { message } = createDiscreteApi(["message"], {
-  configProviderProps: configProviderPropsRef,
-});
-
-
-const isChatVisible = ref(false);
 const isDocsVisible = ref(false);
-provide("isChatVisible", isChatVisible);
 provide("globalDocsVisible", isDocsVisible);
 // ================= 模块 2: 全局状态注入与灵动岛数据核心 =================
 const islandState = reactive({
   CstSweep: {
     isRunning: false,
+    taskId: null,
     taskName: "",
     filePath: "",
     progress: 0,
@@ -322,6 +226,7 @@ const islandState = reactive({
   },
   CstOpt: {
     isRunning: false,
+    taskId: null,
     taskName: "",
     filePath: "",
     progress: 0,
@@ -329,6 +234,7 @@ const islandState = reactive({
   },
   NeuralNet: {
     isRunning: false,
+    taskId: null,
     modelName: "",
     progress: 0,
     isOnlineLearning: false,
@@ -344,118 +250,64 @@ const isGlobalRunning = computed(() => {
 });
 provide("isGlobalRunning", isGlobalRunning);
 const isIslandExpanded = ref(false); // 控制岛屿是否展开
-// ================= 模块 3: 鼠标右键轮盘交互算法与事件拦截 =================
-const radialMenu = reactive({
-  show: false,
-  x: 0,
-  y: 0,
-  activeAction: null, // 记录当前鼠标角度命中的功能
-});
 
-// 1. 鼠标右键按下：记录圆心坐标，展开轮盘，开始监听拖拽
-const handleMouseDown = (e) => {
-  if (e.button === 2) {
-    // 2 代表鼠标右键
-    e.preventDefault();
-    radialMenu.x = e.clientX;
-    radialMenu.y = e.clientY;
-    radialMenu.show = true;
-    radialMenu.activeAction = null;
+const getRouteKeyForTask = (taskId) => {
+  if (taskId?.startsWith("sweep_")) return "CstSweep";
+  if (taskId?.startsWith("sim_")) return "CstOpt";
+  if (taskId?.startsWith("nn_")) return "NeuralNet";
+  return null;
+};
 
-    // 开启全局鼠标监听
-    window.addEventListener("mousemove", handleRadialMouseMove);
-    window.addEventListener("mouseup", handleMouseUp);
+const stopTaskById = async (taskId) => {
+  if (!taskId) return;
+  try {
+    await fetch(`/api/stop_optimization/${taskId}`, { method: "POST" });
+  } catch {
+    // 页面级控制台会显示更具体的错误；全局轮询保持静默。
   }
 };
 
-// 2. 屏蔽原生的右键菜单弹出
-const handleContextMenu = (e) => {
-  e.preventDefault();
-};
-// 3. 鼠标拖拽中：利用三角函数计算滑动角度与距离
-const handleRadialMouseMove = (e) => {
-  if (!radialMenu.show) return;
+const syncGlobalTaskState = async () => {
+  try {
+    const response = await fetch("/api/get_running_task");
+    if (!response.ok) return;
+    const data = await response.json();
+    const activeTaskId = data.status === "success" ? data.task_id : null;
 
-  const dx = e.clientX - radialMenu.x;
-  const dy = e.clientY - radialMenu.y;
-  const distance = Math.sqrt(dx * dx + dy * dy);
-
-  // 死区设定：如果拖拽距离小于 40px，认为是中心挖空区，不触发任何功能
-  if (distance < 40) {
-    radialMenu.activeAction = null;
-    return;
-  }
-
-  // 计算角度：将 atan2 的弧度转换为 0-360 度的角度
-  let angle = Math.atan2(dy, dx) * (180 / Math.PI);
-  if (angle < 0) angle += 360;
-
-  // 划定 4 个扇形的触发角度范围 (每个扇形 90 度)
-  if (angle >= 315 || angle < 45) {
-    radialMenu.activeAction = "docs"; // 右
-  } else if (angle >= 45 && angle < 135) {
-    radialMenu.activeAction = "theme"; // 下
-  } else if (angle >= 135 && angle < 225) {
-    radialMenu.activeAction = "home"; // 左
-  } else if (angle >= 225 && angle < 315) {
-    radialMenu.activeAction = "ai"; // 上
-  }
-};
-
-// 4. 鼠标右键松开：执行高亮的功能并关闭轮盘
-const handleMouseUp = (e) => {
-  if (e.button === 2 && radialMenu.show) {
-    if (radialMenu.activeAction) {
-      triggerRadialAction(radialMenu.activeAction);
-    }
-    closeRadialMenu();
-  }
-};
-
-const closeRadialMenu = () => {
-  radialMenu.show = false;
-  radialMenu.activeAction = null;
-  // 销毁监听，节约性能（补上缺失的 e）
-  window.removeEventListener("mousemove", handleRadialMouseMove);
-  window.removeEventListener("mouseup", handleMouseUp);
-};
-
-onMounted(() => {
-  window.addEventListener("click", closeRadialMenu);
-  // 在全局 Window 级别拦截原生的右键菜单
-  window.addEventListener("contextmenu", handleContextMenu);
-});
-
-onUnmounted(() => {
-  window.removeEventListener("click", closeRadialMenu);
-  // 组件卸载时移除拦截
-  window.removeEventListener("contextmenu", handleContextMenu);
-});
-// 轮盘按钮具体的点击动作
-const triggerRadialAction = (action) => {
-  switch (action) {
-    case "ai":
-      isChatVisible.value = !isChatVisible.value;
-      message.success(
-        isChatVisible.value ? "已唤醒 Agents 智能体" : "Agents 智能体已休眠",
-      );
-      break;
-    case "docs":
-      isDocsVisible.value = true;
-      if (!isHome.value) {
-        router.push({ name: "Home" });
+    Object.values(islandState).forEach((state) => {
+      if (state.taskId && state.taskId !== activeTaskId) {
+        state.isRunning = false;
+        state.taskId = null;
+        state.progress = 0;
+        state.abortFn = null;
       }
-      message.success("正在查阅平台使用手册...");
-      break;
-    case "theme":
-      isDarkMode.value = !isDarkMode.value;
-      message.success(`已切换至${isDarkMode.value ? "深色" : "浅色"}模式`);
-      break;
-    case "home":
-      router.push({ name: "Home" });
-      break;
+    });
+
+    const routeKey = getRouteKeyForTask(activeTaskId);
+    if (!routeKey) return;
+
+    const state = islandState[routeKey];
+    state.isRunning = true;
+    state.taskId = activeTaskId;
+    if (!state.abortFn) state.abortFn = () => stopTaskById(activeTaskId);
+    if (routeKey === "NeuralNet") {
+      state.modelName ||= activeTaskId;
+    } else {
+      state.taskName ||= activeTaskId;
+    }
+  } catch {
+    // 后端暂时不可达时保留当前显示，避免短暂网络波动误清任务状态。
   }
 };
+
+let taskStatusPoll = null;
+onMounted(() => {
+  syncGlobalTaskState();
+  taskStatusPoll = window.setInterval(syncGlobalTaskState, 2500);
+});
+onUnmounted(() => {
+  if (taskStatusPoll) window.clearInterval(taskStatusPoll);
+});
 
 // 导航跳转
 const isHome = computed(() => {
@@ -468,22 +320,11 @@ const isHome = computed(() => {
 });
 
 const activeKey = ref("Home");
-const isMoving = ref(false);
-let moveTimer = null;
+
 const navigateTo = (name) => {
   activeKey.value = name;
   router.push({ name });
 };
-
-// 监听 activeKey 变化，触发动画
-watch(activeKey, () => {
-  isMoving.value = false;
-  requestAnimationFrame(() => {
-    isMoving.value = true;
-    clearTimeout(moveTimer);
-    moveTimer = setTimeout(() => { isMoving.value = false; }, 600);
-  });
-});
 
 // 路由变化时同步激活态
 watch(
@@ -493,82 +334,57 @@ watch(
   },
   { immediate: true },
 );
-
-// 液态胶囊：鼠标追踪折射光晕
-const handleNavMouseMove = (e) => {
-  const rect = e.currentTarget.getBoundingClientRect();
-  const x = ((e.clientX - rect.left) / rect.width) * 100;
-  const y = ((e.clientY - rect.top) / rect.height) * 100;
-  e.currentTarget.style.setProperty('--mouse-x', `${x}%`);
-  e.currentTarget.style.setProperty('--mouse-y', `${y}%`);
-};
-const handleNavMouseLeave = (e) => {
-  e.currentTarget.style.removeProperty('--mouse-x');
-  e.currentTarget.style.removeProperty('--mouse-y');
-};
 </script>
 
 <style scoped>
-/* ===== 导航栏框架 — 液态玻璃 ===== */
+/* ===== 导航栏框架 — 磨砂玻璃 ===== */
 .global-header {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(190px, 1fr) auto minmax(190px, 1fr);
   align-items: center;
-  justify-content: space-between;
-  padding: 0 40px;
-  height: 60px;
+  gap: 18px;
+  padding: 0 32px;
+  height: var(--app-header-height);
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
+  top: 0; left: 0; right: 0;
   z-index: 1000;
-  /* 液态玻璃：半透明白/黑底 + 强磨砂 */
-  background: rgba(14, 14, 18, 0.55) !important;
-  backdrop-filter: blur(18px) saturate(180%);
-  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  background: rgba(14, 14, 18, 0.66) !important;
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
   box-shadow:
-    0 4px 24px rgba(0, 0, 0, 0.08),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.04) !important;
-  transition: background 0.4s, border-color 0.4s;
+    0 10px 34px rgba(0, 0, 0, 0.14),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.025);
 }
-/* 顶部折射高光 */
 .global-header::before {
   content: '';
   position: absolute;
   top: 0; left: 0; right: 0;
   height: 1px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.12) 20%,
-    rgba(255, 255, 255, 0.2) 50%,
-    rgba(255, 255, 255, 0.12) 80%,
-    transparent 100%
-  );
-  pointer-events: none;
-  z-index: 1;
+  background: linear-gradient(90deg,
+    transparent 0%, rgba(255,255,255,0.1) 20%,
+    rgba(255,255,255,0.18) 50%, rgba(255,255,255,0.1) 80%,
+    transparent 100%);
+  pointer-events: none; z-index: 1;
 }
-/* 亮色模式 */
 .light-header.global-header {
-  background: rgba(245, 245, 247, 0.65) !important;
+  background: rgba(245, 245, 247, 0.76) !important;
   border-bottom-color: rgba(0, 0, 0, 0.06) !important;
   box-shadow:
-    0 4px 24px rgba(0, 0, 0, 0.04),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.03) !important;
+    0 10px 30px rgba(15, 23, 42, 0.07),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.7);
 }
-.light-header.global-header::before {
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.6) 20%,
-    rgba(255, 255, 255, 0.8) 50%,
-    rgba(255, 255, 255, 0.6) 80%,
-    transparent 100%
-  );
+
+.logo-lockup {
+  display: grid;
+  justify-self: start;
+  gap: 2px;
+  min-width: 176px;
+  max-width: 240px;
 }
 
 .logo {
-  font-size: 20px;
+  font-size: 21px;
   font-weight: 900;
   letter-spacing: 1px;
   white-space: nowrap;
@@ -586,154 +402,153 @@ const handleNavMouseLeave = (e) => {
   -webkit-text-fill-color: transparent;
 }
 
+.logo-subtitle {
+  padding-left: 1px;
+  color: rgba(255, 255, 255, 0.38);
+  font-family: "Outfit", sans-serif;
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: 2.25px;
+  line-height: 1;
+}
+
+.light-header .logo-subtitle {
+  color: rgba(15, 23, 42, 0.38);
+}
+
 /* ===== 液态水滴胶囊导航 ===== */
 .nav-underline-wrap {
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 6px;
+  gap: 4px;
   position: relative;
   white-space: nowrap;
   min-width: 0;
-  flex-shrink: 1;
-  /* 胶囊条的磨砂底座 */
-  background: rgba(255, 255, 255, 0.04);
-  border-radius: 9999px;
-  padding: 4px 6px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-}
-.light-header .nav-underline-wrap {
-  background: rgba(255, 255, 255, 0.45);
-  border-color: rgba(0, 0, 0, 0.06);
+  flex: 0 1 auto;
+  justify-self: center;
+  padding: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.13);
+  border-radius: 17px;
+  background: rgba(255, 255, 255, 0.032);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.13),
+    inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
 }
 
-/* 单个胶囊 */
+.light-header .nav-underline-wrap {
+  border-color: rgba(15, 23, 42, 0.09);
+  background: rgba(255, 255, 255, 0.48);
+  box-shadow:
+    0 8px 24px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+
+/* 单个标签 */
 .underline-tab {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 8px 16px;
-  border-radius: 9999px;
+  min-height: 40px;
+  padding: 0 16px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: 12px;
   cursor: pointer;
   position: relative;
   z-index: 2;
   user-select: none;
-  color: rgba(255, 255, 255, 0.55);
+  color: rgba(255, 255, 255, 0.45);
   flex: 0 0 auto;
-  transition: color 0.3s ease;
+  transition:
+    color 0.24s ease,
+    background 0.24s ease,
+    border-color 0.24s ease,
+    box-shadow 0.24s ease,
+    transform 0.24s ease;
   background: transparent;
-  border: 1px solid transparent;
 }
-/* 亮色胶囊 */
-.light-header .underline-tab {
-  color: rgba(0, 0, 0, 0.55);
+.underline-tab:hover {
+  color: rgba(255, 255, 255, 0.9);
+  border-color: color-mix(in srgb, var(--tab-accent) 18%, transparent);
+  background: color-mix(in srgb, var(--tab-accent) 6%, rgba(255, 255, 255, 0.025));
+  transform: translateY(-1px);
+}
+.underline-tab.is-active {
+  color: #fff;
+  font-weight: 700;
+  border-color: color-mix(in srgb, var(--tab-accent) 25%, transparent);
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--tab-accent) 13%, transparent), transparent 78%),
+    rgba(255, 255, 255, 0.035);
+  box-shadow:
+    0 8px 20px color-mix(in srgb, var(--tab-accent) 9%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.055);
 }
 
-/* Hover 胶囊 */
-.underline-tab:hover {
-  color: rgba(255, 255, 255, 0.85);
+.underline-tab :deep(.n-icon) {
+  color: color-mix(in srgb, var(--tab-accent) 78%, rgba(255, 255, 255, 0.52));
+  transition: color 0.24s ease, filter 0.24s ease, transform 0.24s ease;
+}
+
+.underline-tab:hover :deep(.n-icon),
+.underline-tab.is-active :deep(.n-icon) {
+  color: var(--tab-accent);
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--tab-accent) 48%, transparent));
+  transform: scale(1.06);
+}
+
+.light-header .underline-tab {
+  color: rgba(0, 0, 0, 0.45);
 }
 .light-header .underline-tab:hover {
   color: rgba(0, 0, 0, 0.75);
 }
-
-/* Active 胶囊：文字变白 */
-.underline-tab.is-active {
-  color: #fff;
-  font-weight: 600;
-}
 .light-header .underline-tab.is-active {
-  color: #fff;
+  color: rgba(0, 0, 0, 0.9);
 }
 
-/* ===== 水滴滑动指示器 ===== */
-.droplet {
+/* ==== 底线追踪 (霓虹) ==== */
+.track-line {
   position: absolute;
-  top: 4px;
   bottom: 4px;
-  border-radius: 9999px;
+  height: 2px;
+  border-radius: 999px;
   z-index: 1;
   pointer-events: none;
-  /* 水滴主体：渐变 + 3D 弧面 */
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--pill-color, #22a87a) 95%, white 5%) 0%,
-    var(--pill-color, #22a87a) 100%
-  );
+  background: var(--track-color, #fff);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.3),
-    inset 0 -2px 3px rgba(0, 0, 0, 0.15),
-    0 2px 12px color-mix(in srgb, var(--pill-color, #22a87a) 40%, transparent),
-    0 0 24px color-mix(in srgb, var(--pill-color, #22a87a) 18%, transparent);
-  /* 默认状态：正常胶囊 */
-  transform: scaleX(1) scaleY(1);
+    0 0 6px color-mix(in srgb, var(--track-color, #fff) 60%, transparent),
+    0 0 12px color-mix(in srgb, var(--track-color, #fff) 25%, transparent);
   transition:
-    left 0.55s cubic-bezier(0.34, 1.56, 0.64, 1),
-    width 0.55s cubic-bezier(0.34, 1.56, 0.64, 1);
+    left 0.35s cubic-bezier(0.25, 0.8, 0.25, 1.2),
+    width 0.35s cubic-bezier(0.25, 0.8, 0.25, 1.2),
+    opacity 0.2s ease;
 }
-/* 拖尾：水滴身后拉出的液态尾巴 */
-.droplet::after {
-  content: '';
+
+/* 运行脉冲点 */
+.underline-pulse {
   position: absolute;
-  top: 15%;
-  bottom: 15%;
-  width: 40px;
-  right: 100%;
-  border-radius: 9999px 0 0 9999px;
-  background: linear-gradient(
-    270deg,
-    color-mix(in srgb, var(--pill-color, #22a87a) 50%, transparent) 0%,
-    transparent 100%
-  );
-  opacity: 0;
-  filter: blur(4px);
-  transition: opacity 0.3s;
-}
-/* 亮色模式 */
-.light-header .droplet {
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.4),
-    inset 0 -2px 3px rgba(0, 0, 0, 0.08),
-    0 2px 12px color-mix(in srgb, var(--pill-color, #22a87a) 30%, transparent),
-    0 0 24px color-mix(in srgb, var(--pill-color, #22a87a) 12%, transparent);
+  top: 3px;
+  right: 6px;
+  width: 5px;
+  height: 5px;
+  background: #3fe0a3;
+  border-radius: 50%;
+  box-shadow: 0 0 6px #3fe0a3;
+  animation: pill-pulse 1.2s infinite ease-in-out;
+  z-index: 2;
 }
 
-/* ===== 水滴移动动画 ===== */
-/* 移动中：水平拉长 + 垂直压缩 + 尾巴出现 */
-.droplet.is-moving {
-  animation: droplet-stretch 0.55s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+@keyframes pill-pulse {
+  0%, 100% { transform: scale(0.7); opacity: 0.5; }
+  50% { transform: scale(1.3); opacity: 1; box-shadow: 0 0 10px #3fe0a3; }
 }
-.droplet.is-moving::after {
-  opacity: 0.7;
-  animation: droplet-tail 0.55s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
-}
-@keyframes droplet-stretch {
-  0%   { transform: scaleX(1) scaleY(1); }
-  25%  { transform: scaleX(1.25) scaleY(0.82); }
-  50%  { transform: scaleX(1.08) scaleY(0.94); }
-  75%  { transform: scaleX(0.97) scaleY(1.03); }
-  100% { transform: scaleX(1) scaleY(1); }
-}
-@keyframes droplet-tail {
-  0%   { opacity: 0.8; width: 50px; }
-  50%  { opacity: 0.5; width: 30px; }
-  100% { opacity: 0; width: 10px; }
-}
-
-/* ===== 静止水滴微呼吸 ===== */
-.droplet:not(.is-moving) {
-  animation: droplet-breathe 3.5s ease-in-out infinite;
-}
-@keyframes droplet-breathe {
-  0%, 100% { transform: scaleX(1) scaleY(1); }
-  50%      { transform: scaleX(1.012) scaleY(0.988); }
-}
-
 .underline-label {
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 620;
   letter-spacing: 0.5px;
   white-space: nowrap;
 }
@@ -790,15 +605,145 @@ const handleNavMouseLeave = (e) => {
 
 /* ===== 页面内容区域适配 ===== */
 .global-content {
-  padding-top: 60px;
+  padding-top: var(--app-header-height);
   min-height: 100vh;
   box-sizing: border-box;
   transition: padding-top 0.4s ease;
   background-color: var(--bg-base);
   position: relative;
 }
+
+.header-control-cluster {
+  display: flex;
+  align-items: center;
+  justify-self: end;
+  gap: 10px;
+  min-width: 0;
+}
+
+.global-header .header-actions {
+  gap: 8px;
+}
+
+.theme-control {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 42px;
+  padding: 0 11px;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.032);
+  box-shadow:
+    0 9px 24px rgba(0, 0, 0, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+}
+
+.light-header .theme-control {
+  border-color: rgba(15, 23, 42, 0.09);
+  background: rgba(255, 255, 255, 0.5);
+  box-shadow:
+    0 8px 22px rgba(15, 23, 42, 0.055),
+    inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+
+.theme-label {
+  color: rgba(255, 255, 255, 0.42);
+  font-family: "Outfit", sans-serif;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 1.3px;
+}
+
+.light-header .theme-label {
+  color: rgba(15, 23, 42, 0.43);
+}
+
+@media (max-width: 1180px) {
+  .global-header {
+    gap: 12px;
+    padding-inline: 20px;
+  }
+
+  .logo-lockup {
+    min-width: 158px;
+  }
+
+  .logo {
+    font-size: 18px;
+  }
+
+  .logo-subtitle,
+  .theme-label {
+    display: none;
+  }
+
+  .underline-tab {
+    gap: 5px;
+    padding-inline: 12px;
+  }
+
+  .underline-label {
+    font-size: 13px;
+  }
+
+  .theme-control {
+    padding-inline: 9px;
+  }
+
+  .dynamic-island {
+    min-width: 44px !important;
+  }
+
+  .dynamic-island .compact-text {
+    display: none;
+  }
+
+  .island-content-compact {
+    padding-inline: 13px;
+  }
+}
+
+@media (max-width: 900px) {
+  .global-header {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    padding-inline: 12px;
+  }
+
+  .logo-lockup {
+    display: none;
+  }
+
+  .nav-underline-wrap {
+    justify-self: start;
+    max-width: calc(100vw - 98px);
+    overflow: hidden;
+  }
+}
+
+@media (max-width: 620px) {
+  .nav-underline-wrap {
+    gap: 2px;
+  }
+
+  .underline-tab {
+    width: 42px;
+    padding-inline: 0;
+    justify-content: center;
+  }
+
+  .underline-label {
+    display: none;
+  }
+}
+
 .global-content.is-home {
   padding-top: 0;
+  isolation: isolate;
+  overflow-x: clip;
 }
 /* 动态 mesh gradient 背景 — 跟随页面滚动 */
 
@@ -839,6 +784,8 @@ const handleNavMouseLeave = (e) => {
 
 /* ===== Design Tokens ===== */
 :root {
+  --app-header-height: 72px;
+
   /* 颜色 */
   --color-primary: #22a87a;
   --color-blue: #3b82f6;
@@ -909,6 +856,130 @@ html, body {
 .light-mode .root-layout, .light-mode .root-layout .n-layout-content {
   background-color: var(--bg-base) !important;
 }
+
+/* ===== Shared route ambience and liquid-glass surfaces ===== */
+.global-content:not(.is-home) {
+  isolation: isolate;
+  overflow-x: clip;
+}
+
+.global-content:not(.is-home)::before {
+  content: "";
+  position: absolute;
+  top: -300px;
+  right: -400px;
+  bottom: -300px;
+  left: -400px;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 700px 500px at 15% 30%, rgba(59, 130, 246, 0.12) 0%, transparent 70%),
+    radial-gradient(ellipse 600px 400px at 80% 25%, rgba(34, 168, 122, 0.10) 0%, transparent 70%),
+    radial-gradient(ellipse 500px 400px at 45% 75%, rgba(139, 92, 246, 0.09) 0%, transparent 70%),
+    radial-gradient(ellipse 450px 350px at 85% 80%, rgba(245, 158, 11, 0.08) 0%, transparent 70%),
+    radial-gradient(ellipse 400px 300px at 25% 85%, rgba(236, 72, 153, 0.08) 0%, transparent 70%);
+  animation: global-mesh-drift 16s ease-in-out infinite alternate;
+}
+
+.light-mode .global-content:not(.is-home)::before {
+  opacity: 0.30;
+}
+
+.dark-mode .global-content:not(.is-home) :is(
+  .cst-container,
+  .struct-page,
+  .data-center-container,
+  .main-content
+) {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+.dark-mode .global-content:not(.is-home) :is(
+  .n-card,
+  .sidebar,
+  .hero-bar,
+  .kpi-card,
+  .config-launch-card,
+  .target-summary-card,
+  .inner-panel,
+  .param-bound-box
+) {
+  border-color: rgba(255, 255, 255, 0.07) !important;
+  background: rgba(255, 255, 255, 0.025) !important;
+  background-color: rgba(255, 255, 255, 0.025) !important;
+  box-shadow:
+    0 2px 10px rgba(0, 0, 0, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+
+.dark-mode .global-content:not(.is-home) .n-card-header {
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.035), transparent 68%);
+}
+
+body.dark-mode .config-workspace-drawer.workspace-drawer-dark {
+  isolation: isolate;
+  overflow: hidden;
+  background: #0e0e12 !important;
+}
+
+body.dark-mode .config-workspace-drawer.workspace-drawer-dark::before {
+  content: "";
+  position: absolute;
+  top: -300px;
+  right: -400px;
+  bottom: -300px;
+  left: -400px;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 700px 500px at 15% 30%, rgba(59, 130, 246, 0.12) 0%, transparent 70%),
+    radial-gradient(ellipse 600px 400px at 80% 25%, rgba(34, 168, 122, 0.10) 0%, transparent 70%),
+    radial-gradient(ellipse 500px 400px at 45% 75%, rgba(139, 92, 246, 0.09) 0%, transparent 70%),
+    radial-gradient(ellipse 450px 350px at 85% 80%, rgba(245, 158, 11, 0.08) 0%, transparent 70%),
+    radial-gradient(ellipse 400px 300px at 25% 85%, rgba(236, 72, 153, 0.08) 0%, transparent 70%);
+  animation: global-mesh-drift 16s ease-in-out infinite alternate;
+}
+
+body.dark-mode .config-workspace-drawer.workspace-drawer-dark .n-drawer-content {
+  position: relative !important;
+  z-index: 1 !important;
+  background: transparent !important;
+}
+
+body.dark-mode .config-workspace-drawer.workspace-drawer-dark :is(
+  .n-card,
+  .workspace-intro,
+  .var-item,
+  .inner-panel,
+  .targets-workspace-pane,
+  .algorithm-workspace-pane
+) {
+  border-color: rgba(255, 255, 255, 0.07) !important;
+  background: rgba(255, 255, 255, 0.025) !important;
+  box-shadow:
+    0 2px 10px rgba(0, 0, 0, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+
+@keyframes global-mesh-drift {
+  0% { transform: translate(0, 0) scale(1); }
+  33% { transform: translate(30px, -20px) scale(1.04); }
+  66% { transform: translate(-20px, 15px) scale(0.97); }
+  100% { transform: translate(10px, -8px) scale(1.01); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .global-content:not(.is-home)::before,
+  body.dark-mode .config-workspace-drawer.workspace-drawer-dark::before {
+    animation: none;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -1084,148 +1155,5 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 200px;
-}
-
-
-.radial-overlay {
-  position: fixed;
-  z-index: 99999;
-  width: 0;
-  height: 0;
-}
-
-/* 圆盘总容器 */
-.radial-circle {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 240px;
-  height: 240px;
-  margin-left: -120px;
-  margin-top: -120px;
-  border-radius: 50%;
-  overflow: hidden;
-  transform: rotate(45deg);
-
-  background: v-bind(
-    'isDarkMode ? "rgba(30, 30, 34, 0.5)" : "rgba(255, 255, 255, 0.6)"'
-  );
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
-  border: 1px solid var(--border-default);
-}
-
-/* 4 个扇形区块 */
-.radial-slice {
-  position: absolute;
-  width: 50%;
-  height: 50%;
-  background: transparent;
-  transition: background 0.2s;
-  cursor: pointer;
-  box-sizing: border-box;
-}
-
-/* 扇形定位与极细的内部十字分割线 */
-.slice-top {
-  top: 0;
-  left: 0;
-  border-right: 1px solid var(--border-subtle);
-  border-bottom: 1px solid var(--border-subtle);
-}
-.slice-right {
-  top: 0;
-  right: 0;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.slice-bottom {
-  bottom: 0;
-  right: 0;
-  border-left: 1px solid var(--border-subtle);
-}
-.slice-left {
-  bottom: 0;
-  left: 0;
-  border-top: 1px solid var(--border-subtle);
-  border-right: 1px solid var(--border-subtle);
-}
-
-/* 悬停高亮为主题色 */
-.radial-slice.is-active {
-  background: rgba(34, 168, 122, 0.75);
-}
-
-/* 扇形内部内容：必须反向旋转 -45 度，否则字是歪的 */
-.slice-content {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: center;
-  transform: rotate(-45deg);
-  color: var(--n-text-color);
-}
-
-/* 内容交互动效 */
-.radial-icon {
-  font-size: 24px;
-  margin-bottom: 4px;
-  transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
-}
-.radial-slice.is-active .radial-icon {
-  transform: scale(1.3);
-}
-.radial-label {
-  font-size: 12px;
-  font-weight: bold;
-  opacity: 0.9;
-}
-
-.radial-center-hole {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 64px;
-  height: 64px;
-  margin-left: -32px;
-  margin-top: -32px;
-  border-radius: 50%;
-  /* 动态获取网页底色 */
-  background: var(--n-color);
-  box-shadow:
-    inset 0 4px 12px rgba(0, 0, 0, 0.3),
-    0 0 0 1px rgba(255, 255, 255, 0.1);
-  pointer-events: none; /* 穿透点击，防止死区拦截事件 */
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  /* 反向旋转，保持内部元素水平 */
-  transform: rotate(-45deg);
-}
-.center-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #10b981;
-  box-shadow: 0 0 12px #10b981;
-}
-
-
-.radial-fade-enter-active,
-.radial-fade-leave-active {
-  transition: opacity 0.2s ease;
-}
-.radial-fade-enter-active .radial-circle,
-.radial-fade-leave-active .radial-circle {
-  transition:
-    transform 0.4s cubic-bezier(0.34, 1.56, 0.64, 1),
-    opacity 0.2s;
-}
-.radial-fade-enter-from .radial-circle,
-.radial-fade-leave-to .radial-circle {
-  transform: rotate(45deg) scale(0.4);
-  opacity: 0;
 }
 </style>

@@ -71,10 +71,14 @@ def delete_task(task_id: str, db: Session = Depends(get_db)):
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    if task.status == "running":
+        raise HTTPException(status_code=409, detail="运行中的任务不能删除，请先停止任务")
 
     db.query(Waveform).filter(Waveform.task_id == task_id).delete(synchronize_session=False)
     db.query(Individual).filter(Individual.task_id == task_id).delete(synchronize_session=False)
     db.query(Generation).filter(Generation.task_id == task_id).delete(synchronize_session=False)
+    db.query(NnOnlineLog).filter(NnOnlineLog.task_id == task_id).delete(synchronize_session=False)
+    db.query(Checkpoint).filter(Checkpoint.task_id == task_id).delete(synchronize_session=False)
     db.delete(task)
     db.commit()
     db.execute(text("VACUUM"))

@@ -1,4 +1,4 @@
-<template>
+﻿<template>
   <div class="cst-container" :class="isDarkMode ? 'dark-mode' : 'light-mode'">
     <div class="sidebar">
       <div class="sidebar-header">
@@ -22,7 +22,7 @@
       <n-scrollbar style="max-height: calc(100vh - 180px); padding-right: 16px">
         <n-form label-placement="top" :show-feedback="false">
 <!-- ================= 模块 1: 项目与任务配置 (历史记录/路径解析) ================= -->
-          <n-card class="modern-card" size="small">
+          <n-card class="modern-card project-task-card" size="small">
             <template #header
               ><span class="card-title">📂 项目与任务</span></template
             >
@@ -77,7 +77,84 @@
             </n-form-item>
           </n-card>
 <!-- ================= 模块 2: 变量空间管理 (参数提取/极值设定/固定调节) ================= -->
-          <n-card class="modern-card" size="small">
+          <div class="config-launch-stack">
+            <button
+              type="button"
+              class="config-launch-card"
+              @click="openConfigWorkspace('variables')"
+            >
+              <span class="config-launch-index">01</span>
+              <span class="config-launch-copy">
+                <small>PARAMETER SPACE</small>
+                <b>变量管理</b>
+                <span>
+                  {{ config.paramsList.length }} 个变量 ·
+                  {{ config.paramsList.filter((item) => item.opt).length }} 个参与优化
+                </span>
+              </span>
+              <span class="config-launch-action">打开设置 →</span>
+            </button>
+
+            <button
+              type="button"
+              class="config-launch-card target-launch-card"
+              @click="openConfigWorkspace('targets')"
+            >
+              <span class="config-launch-index">02</span>
+              <span class="config-launch-copy">
+                <small>OPTIMIZATION TARGETS</small>
+                <b>演化寻优目标</b>
+                <span>{{ config.targetsList.length }} 个目标 · 评分、约束与提取规则</span>
+              </span>
+              <span class="config-launch-action">打开设置 →</span>
+            </button>
+
+            <button
+              type="button"
+              class="config-launch-card algorithm-launch-card"
+              @click="openConfigWorkspace('algorithm')"
+            >
+              <span class="config-launch-index">03</span>
+              <span class="config-launch-copy">
+                <small>OPTIMIZER ENGINE</small>
+                <b>算法与超参数</b>
+                <span>{{ config.algo.type }} · {{ config.algo.nPop }} × {{ config.algo.nGen }}</span>
+              </span>
+              <span class="config-launch-action">打开设置 →</span>
+            </button>
+          </div>
+
+          <n-drawer
+            v-model:show="configWorkspaceVisible"
+            :width="1040"
+            placement="right"
+            class="config-workspace-drawer"
+            :class="isDarkMode ? 'workspace-drawer-dark' : 'workspace-drawer-light'"
+          >
+            <n-drawer-content
+              title="联合优化配置工作台"
+              closable
+              body-content-style="padding: 18px 24px 30px;"
+            >
+              <div
+                class="config-workspace-surface"
+                :class="isDarkMode ? 'workspace-dark' : 'workspace-light'"
+              >
+                <div class="workspace-intro">
+                  <div>
+                    <small>OPTIMIZATION CONFIGURATION</small>
+                    <b>在宽工作区内完成变量、目标与算法配置</b>
+                  </div>
+                  <n-tag round :bordered="false" type="info">{{ config.taskName }}</n-tag>
+                </div>
+
+                <n-tabs v-model:value="configWorkspaceTab" type="line" animated>
+                  <n-tab-pane
+                    name="variables"
+                    tab="变量管理"
+                    class="variables-workspace-pane"
+                  >
+          <n-card class="modern-card editor-section-card variable-editor-card" size="small">
             <template #header>
               <div
                 style="
@@ -201,8 +278,14 @@
               </div>
             </transition-group>
           </n-card>
+                  </n-tab-pane>
+                  <n-tab-pane
+                    name="targets"
+                    tab="目标与环境"
+                    class="targets-workspace-pane"
+                  >
 <!-- ================= 模块 3: 全局环境配置与多目标函数设定 ================= -->
-          <n-collapse :default-expanded-names="['env', 'targets', 'algo']">
+          <n-collapse :default-expanded-names="['env', 'targets']">
             <n-collapse-item title="全局变量设置" name="env">
               <div class="inner-panel">
                 <n-grid :x-gap="24" :cols="2">
@@ -680,6 +763,14 @@
                 </div>
               </transition-group>
             </n-collapse-item>
+          </n-collapse>
+                  </n-tab-pane>
+                  <n-tab-pane
+                    name="algorithm"
+                    tab="算法与超参数"
+                    class="algorithm-workspace-pane"
+                  >
+          <n-collapse :default-expanded-names="['algo']">
 <!-- ================= 模块 4: 算法引擎超参数与控制中枢 (GA/PSO/BO) ================= -->
             <n-collapse-item title="核心优化引擎设置" name="algo">
               <div class="inner-panel">
@@ -744,7 +835,7 @@
                       <n-input-number
                         v-model:value="config.algo.nGen"
                         :min="1"
-                        :max="200"
+                        :max="100"
                         style="width: 100%"
                       />
                     </n-form-item>
@@ -1077,6 +1168,11 @@
               </div>
             </n-collapse-item>
           </n-collapse>
+                  </n-tab-pane>
+                </n-tabs>
+              </div>
+            </n-drawer-content>
+          </n-drawer>
         </n-form>
         <div style="height: 40px"></div>
       </n-scrollbar>
@@ -1113,7 +1209,7 @@
         style="margin-bottom: 16px"
       >
         <n-gi>
-          <n-card class="metric-card" size="small">
+          <n-card class="metric-card metric-accent-cyan" size="small">
             <n-statistic label="优化进度 (Gen)">
               <div style="display: flex; align-items: center; min-height: 45px">
                 <n-progress
@@ -1128,10 +1224,10 @@
                   style="width: 100%"
                 >
                   <span
+                    class="metric-progress-value"
                     style="
                       font-weight: 800;
                       font-size: 24px;
-                      color: var(--n-text-color);
                       white-space: nowrap;
                       margin-left: 14px;
                     "
@@ -1150,7 +1246,18 @@
         </n-gi>
 
         <n-gi v-for="(target, index) in config.targetsList" :key="target.id">
-          <n-card class="metric-card" size="small">
+          <n-card
+            class="metric-card"
+            :class="
+              [
+                'metric-accent-green',
+                'metric-accent-orange',
+                'metric-accent-blue',
+                'metric-accent-white',
+              ][index % 4]
+            "
+            size="small"
+          >
             <n-statistic :label="`最优个体 ${target.name}`">
               <span
                 :class="
@@ -1603,7 +1710,7 @@ const getGridColor = () =>
 
 const getTooltipStyle = () => ({
   backgroundColor: isDarkMode.value
-    ? "rgba(15, 23, 42, 0.45)"
+    ? "rgba(18, 19, 23, 0.72)"
     : "rgba(255, 255, 255, 0.60)",
   borderColor: isDarkMode.value
     ? "rgba(255, 255, 255, 0.2)"
@@ -1616,7 +1723,8 @@ const getTooltipStyle = () => ({
 });
 
 const API_BASE = "/api"; // HTTP 走 Vite 代理
-const WS_BASE = `ws://${window.location.host}/ws`;
+const WS_PROTOCOL = window.location.protocol === "https:" ? "wss" : "ws";
+const WS_BASE = `${WS_PROTOCOL}://${window.location.host}/ws`;
 const message = useMessage();
 const dialog = useDialog();
 const currentTaskId = ref(null);
@@ -1645,9 +1753,16 @@ const stopOptimization = async () => {
 };
 const isDarkMode = inject("globalTheme", ref(true));
 const islandState = inject("islandState");
+const configWorkspaceVisible = ref(false);
+const configWorkspaceTab = ref("variables");
+const openConfigWorkspace = (tab) => {
+  configWorkspaceTab.value = tab;
+  configWorkspaceVisible.value = true;
+};
 const historyPathOptions = [];
 const historyTaskOptions = ref([]);
 const config = reactive({
+  configType: "optimization",
   selectedHistoryPath: null,
   cstPath: "",
   selectedHistoryTask: null,
@@ -1838,7 +1953,10 @@ const generateInjectTemplate = () => {
 const tryLoadConfig = async (path) => {
   if (!path) return;
   try {
-    const res = await axios.post(`${API_BASE}/load_config`, { cstPath: path });
+    const res = await axios.post(`${API_BASE}/load_config`, {
+      cstPath: path,
+      configType: "optimization",
+    });
     if (res.data.status === "success") {
       const saved = res.data.config;
 
@@ -2005,6 +2123,8 @@ let scatterDataArrayRaw = reactive([]);
 const autoTrackLatest = ref(true);
 const inspectGen = ref(1);
 const inspectInd = ref(1);
+const waveformRequests = new Map();
+let inspectorRequestToken = 0;
 
 const genOptions = computed(() =>
   Object.keys(allDataPool).map((g) => ({
@@ -2087,32 +2207,19 @@ const initCharts = () => {
         backgroundColor: "transparent",
         toolbox: {
           feature: {
-            dataZoom: {
-              yAxisIndex: "none",
-              title: { zoom: "区域缩放", back: "取消缩放" }, // ✨ 改个更明确的名字
+            restore: {
+              title: "恢复默认视图",
+            },
+            saveAsImage: {
+              title: "导出图片",
+              pixelRatio: 2,
+              backgroundColor: "transparent",
             },
           },
           right: 15,
           top: 10,
           iconStyle: { borderColor: textColor },
         },
-        dataZoom: [
-          { type: "inside", xAxisIndex: 0, yAxisIndex: 0 },
-          {
-            type: "slider",
-            xAxisIndex: 0,
-            height: 15,
-            bottom: 5,
-            textStyle: { color: textColor },
-          },
-          {
-            type: "slider",
-            yAxisIndex: 0,
-            width: 15,
-            right: 5,
-            textStyle: { color: textColor },
-          },
-        ],
         tooltip: {
           trigger: "item",
           ...getTooltipStyle(),
@@ -2149,7 +2256,7 @@ const initCharts = () => {
                   </div>`;
           },
         },
-        grid: { top: 30, right: 80, bottom: 55, left: 50 },
+        grid: { top: 30, right: 80, bottom: 40, left: 50 },
         xAxis: {
           type: "value",
           name: xName,
@@ -2253,6 +2360,7 @@ const initCharts = () => {
         data: [],
         smooth: true,
         itemStyle: { color: c },
+        lineStyle: { color: c, width: 3 },
       });
     });
 
@@ -2370,10 +2478,53 @@ const updateTrendVisibility = (valArray) => {
 };
 
 
-const updateInspectorChart = () => {
+const updateInspectorChart = async () => {
   if (!inspectorChart) return;
   const g = inspectGen.value;
   const i = inspectInd.value;
+  const data = allDataPool[g]?.[i];
+  const requestToken = ++inspectorRequestToken;
+  inspectorChart.hideLoading();
+
+  if (
+    data?.db_id &&
+    data.has_waveform !== false &&
+    !data.waveform_loaded
+  ) {
+    inspectorChart.showLoading("default", {
+      text: "正在加载波形...",
+      color: "#d6a76c",
+      textColor: getThemeColor(),
+      maskColor: "rgba(0, 0, 0, 0.28)",
+    });
+
+    try {
+      let request = waveformRequests.get(data.db_id);
+      if (!request) {
+        request = axios
+          .get(`${API_BASE}/individuals/${data.db_id}/waveform`)
+          .then((res) => res.data.waveforms || {});
+        waveformRequests.set(data.db_id, request);
+      }
+
+      const waveforms = await request;
+      Object.assign(data, waveforms);
+      data.waveform_loaded = true;
+    } catch (error) {
+      console.warn(
+        `[Opt] 按需加载波形失败 (Individual: ${data.db_id})`,
+        error,
+      );
+      if (requestToken === inspectorRequestToken) {
+        message.warning("该个体的波形数据加载失败");
+      }
+    } finally {
+      waveformRequests.delete(data.db_id);
+    }
+
+    if (requestToken !== inspectorRequestToken) return;
+    inspectorChart.hideLoading();
+  }
 
   const textColor = getThemeColor();
   const gridLineColor = getGridColor();
@@ -2403,8 +2554,7 @@ const updateInspectorChart = () => {
     series: [],
   };
 
-  if (allDataPool[g] && allDataPool[g][i]) {
-    const data = allDataPool[g][i];
+  if (data) {
     const currentTab = activeWaveTab.value;
 
     // ==========================================
@@ -2444,6 +2594,7 @@ const updateInspectorChart = () => {
           smooth: !isFreqDomain,
           showSymbol: false,
           itemStyle: { color: themeColor },
+          lineStyle: { color: themeColor, width: 3 },
           ...(isFft
             ? {
                 areaStyle: {
@@ -2541,6 +2692,7 @@ onMounted(async () => {
             // 接管任务时，同步通知外层 App.vue 唤醒灵动岛
             if (islandState) {
               islandState.CstOpt.isRunning = true;
+              islandState.CstOpt.taskId = activeTaskId;
               islandState.CstOpt.taskName = activeTaskId; // 临时显示 ID，等下面拿到详细数据后可覆盖
               islandState.CstOpt.filePath = config.cstPath || "恢复中...";
               islandState.CstOpt.progress = 0;
@@ -2683,6 +2835,8 @@ onMounted(async () => {
   }
 });
 onUnmounted(() => {
+  isPageUnmounting = true;
+  if (reconnectTimer) window.clearTimeout(reconnectTimer);
   // 关闭 WebSocket 连接，防止组件销毁后 onmessage 继续执行
   if (ws) {
     ws.close();
@@ -2771,7 +2925,9 @@ const fetchHistoryTasks = async () => {
 const loadHistoricalTask = async (taskId) => {
   message.loading(`正在还原任务 [${taskId}] 的完整视图...`);
   try {
-    const resData = await axios.get(`${API_BASE}/get_task_data/${taskId}`);
+    const resData = await axios.get(`${API_BASE}/get_task_data/${taskId}`, {
+      params: { include_waveforms: false },
+    });
     if (resData.data.status === "success") {
       const d = resData.data;
 
@@ -2805,6 +2961,12 @@ const loadHistoricalTask = async (taskId) => {
               max_diff: null,
             },
           }));
+          const targetExists = config.targetsList.some(
+            (target) => target.name === activeWaveTab.value,
+          );
+          if (!targetExists && config.targetsList.length > 0) {
+            activeWaveTab.value = config.targetsList[0].name;
+          }
         }
       } else {
         config.algo.nGen = d.total_gen || 50;
@@ -2812,8 +2974,21 @@ const loadHistoricalTask = async (taskId) => {
 
       initCharts();
 
-      // 2. 注入波形池与散点数据
-      Object.assign(allDataPool, d.all_data_pool);
+      // 2. 只建立个体索引；波形在审查台选中时按需加载。
+      Object.keys(allDataPool).forEach((key) => delete allDataPool[key]);
+      (d.scatter_data || []).forEach((item) => {
+        const genKey = String(item.gen);
+        const indKey = String(item.ind);
+        if (!allDataPool[genKey]) allDataPool[genKey] = {};
+        allDataPool[genKey][indKey] = {
+          db_id: item.id,
+          params: item.params || {},
+          metrics: item.metrics || {},
+          score: item.score,
+          has_waveform: item.has_waveform,
+          waveform_loaded: false,
+        };
+      });
       scatterDataArrayRaw.splice(
         0,
         scatterDataArrayRaw.length,
@@ -2855,10 +3030,30 @@ const loadHistoricalTask = async (taskId) => {
         });
       }
 
-      // 5. 默认显示该任务的最后一个波形
-      inspectGen.value = currentGen.value;
-      inspectInd.value = 1;
-      updateInspectorChart();
+      // 5. 历史审查默认定位全局最高分个体，并只加载这一份波形。
+      const candidates = (d.scatter_data || []).filter(
+        (item) =>
+          item.has_waveform !== false &&
+          item.score !== null &&
+          item.score !== undefined &&
+          Number.isFinite(Number(item.score)),
+      );
+      const bestIndividual = candidates.reduce(
+        (best, item) =>
+          !best || Number(item.score) > Number(best.score) ? item : best,
+        null,
+      );
+      const fallbackIndividual = (d.scatter_data || []).find(
+        (item) => item.has_waveform !== false,
+      );
+      const defaultIndividual = bestIndividual || fallbackIndividual;
+
+      autoTrackLatest.value = false;
+      if (defaultIndividual) {
+        inspectGen.value = Number(defaultIndividual.gen);
+        inspectInd.value = Number(defaultIndividual.ind);
+      }
+      await updateInspectorChart();
 
       message.success("✅ 历史仿真界面已完整复原");
     }
@@ -2953,17 +3148,65 @@ const handleFullscreenChange = () => {
 // 新增：WebSocket 专属房间通信逻辑
 // ========================================================
 let ws = null; // 全局保存 WebSocket 实例
+let reconnectTimer = null;
+let isPageUnmounting = false;
+
+const resetOptimizationRuntime = () => {
+  if (reconnectTimer) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (ws) {
+    const activeSocket = ws;
+    ws = null;
+    activeSocket.close();
+  }
+  isRunning.value = false;
+  currentTaskId.value = null;
+  if (islandState) {
+    islandState.CstOpt.isRunning = false;
+    islandState.CstOpt.taskId = null;
+    islandState.CstOpt.progress = 0;
+    islandState.CstOpt.abortFn = null;
+  }
+};
+
+const scheduleWebSocketReconnect = (taskId) => {
+  if (
+    isPageUnmounting ||
+    !isRunning.value ||
+    currentTaskId.value !== taskId
+  ) {
+    return;
+  }
+  if (reconnectTimer) window.clearTimeout(reconnectTimer);
+  reconnectTimer = window.setTimeout(() => connectWebSocket(taskId), 1500);
+};
+
+if (islandState) {
+  watch(
+    () => islandState.CstOpt.isRunning,
+    (active) => {
+      if (!active && isRunning.value && currentTaskId.value) {
+        resetOptimizationRuntime();
+      }
+    },
+  );
+}
 
 const connectWebSocket = (taskId) => {
   // 1. 如果之前有连接，先切断（防止重复点击产生多个监听）
   if (ws) {
-    ws.close();
+    const previousSocket = ws;
+    ws = null;
+    previousSocket.close();
   }
 
   // 2. 拿着后端刚刚分配的 taskId，连入专属数据通道
-  ws = new WebSocket(`${WS_BASE}/progress/${taskId}`);
+  const socket = new WebSocket(`${WS_BASE}/progress/${taskId}`);
+  ws = socket;
   // 3. 监听后端发来的消息
-  ws.onmessage = (event) => {
+  socket.onmessage = (event) => {
     const data = JSON.parse(event.data);
     if (data.type === "individual_progress") {
       // 1. 打印终端日志 (动态读取第一个目标)
@@ -3054,15 +3297,19 @@ const connectWebSocket = (taskId) => {
       updateScatterBounds();
       refreshScatterFilter();
     } else if (data.type === "finish") {
-      isRunning.value = false;
-      if (islandState) islandState.CstOpt.isRunning = false;
+      resetOptimizationRuntime();
       logs.value.push(
         `<span style='color:#3b82f6;'>[SYSTEM]</span> ${data.message}`,
       );
       scrollToBottom();
+    } else if (data.type === "stopped") {
+      resetOptimizationRuntime();
+      logs.value.push(
+        `<span style='color:#f59e0b;'>[STOPPED]</span> ${data.message || "任务已安全停止，可从断点继续"}`,
+      );
+      scrollToBottom();
     } else if (data.type === "error") {
-      isRunning.value = false;
-      if (islandState) islandState.CstOpt.isRunning = false;
+      resetOptimizationRuntime();
       logs.value.push(
         `<span style='color:#ef4444;'>[ERROR]</span> 引擎中断: ${data.message}`,
       );
@@ -3070,21 +3317,25 @@ const connectWebSocket = (taskId) => {
     }
   };
 
-  ws.onopen = () => {
+  socket.onopen = () => {
     logs.value.push(
       `<span style='color:#3b82f6;'>[SYSTEM]</span> 数据遥测通道已建立 (Room: ${taskId})`,
     );
     scrollToBottom();
   };
 
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (ws !== socket || isPageUnmounting) return;
+    ws = null;
     console.log(`通道 ${taskId} 已关闭`);
-    // 网络断开/服务端重启时重置状态，防止 UI 卡死在"运行中"
     if (isRunning.value) {
-      isRunning.value = false;
-      if (islandState) islandState.CstOpt.isRunning = false;
-      message.warning("WebSocket 连接已断开，任务状态已重置");
+      message.warning("WebSocket 连接已断开，正在尝试恢复监控");
+      scheduleWebSocketReconnect(taskId);
     }
+  };
+
+  socket.onerror = (event) => {
+    console.error(`通道 ${taskId} WebSocket 异常`, event);
   };
 };
 
@@ -3099,6 +3350,10 @@ const startOptimization = async () => {
   const optVars = config.paramsList.filter((p) => p.opt);
   if (optVars.length === 0) {
     message.warning("请至少勾选一个优化变量 (Opt)！");
+    return;
+  }
+  if (!config.targetsList.length) {
+    message.warning("请至少配置一个优化目标！");
     return;
   }
 
@@ -3138,6 +3393,7 @@ const startOptimization = async () => {
       message.success("引擎指令下发成功！");
       const newTaskId = response.data.task_id;
       currentTaskId.value = newTaskId;
+      if (islandState) islandState.CstOpt.taskId = newTaskId;
       logs.value.push(
         `<span style='color:#3b82f6;'>[SYSTEM]</span> 任务 ID: ${newTaskId}`,
       );
@@ -3152,12 +3408,15 @@ const startOptimization = async () => {
   } catch (error) {
     // 如果连 POST 请求都发不过去（比如后端没开）
     console.error("请求失败:", error);
-    message.error("连接后台引擎失败，请检查后端是否运行！");
+    const detail =
+      error.response?.data?.message ||
+      error.response?.data?.detail ||
+      error.message;
+    message.error(`任务启动失败: ${detail}`);
     logs.value.push(
       `<span style='color:#ef4444;'>[ERROR]</span> 连接失败: ${error.message}`,
     );
-    isRunning.value = false;
-    if (islandState) islandState.CstOpt.isRunning = false; // 报错了就把按钮恢复，允许重试
+    resetOptimizationRuntime();
     scrollToBottom();
   }
 };
@@ -3182,7 +3441,6 @@ watch(isDarkMode, () => {
       yAxis: { axisLabel: { color: tc }, splitLine: dashStyle },
       visualMap: { textStyle: { color: tc } },
       toolbox: { iconStyle: { borderColor: tc } },
-      dataZoom: [{ textStyle: { color: tc } }, { textStyle: { color: tc } }],
     });
   }
   if (trendChart) {
@@ -3608,5 +3866,725 @@ watch(isDarkMode, () => {
 .list-anim-leave-active {
   position: absolute;
   width: 100%;
+}
+
+/* ===== Desktop visual refresh: Structure Board language ===== */
+.cst-container {
+  gap: 20px;
+  height: calc(100vh - var(--app-header-height));
+  padding: 26px 30px 30px;
+  box-sizing: border-box;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: transparent;
+}
+
+.cst-container.light-mode {
+  background: var(--n-body-color);
+}
+
+.cst-container > .sidebar,
+.cst-container > .main-content {
+  position: relative;
+  z-index: 1;
+}
+
+.sidebar {
+  flex: 0 0 400px;
+  min-width: 400px;
+  max-width: none;
+  height: 100%;
+  padding: 18px;
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  backdrop-filter: blur(16px);
+}
+
+.light-mode .sidebar {
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow: 0 14px 38px rgba(15, 23, 42, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.86);
+}
+
+.sidebar-header {
+  min-height: 58px;
+  margin-bottom: 14px;
+  padding: 2px 2px 13px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.sidebar-header h2 {
+  font-size: 22px;
+  line-height: 1.15;
+}
+
+.sidebar-header h2::before {
+  content: "SAEA OPTIMIZATION";
+  display: block;
+  margin-bottom: 6px;
+  color: #22d3ee;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 1.8px;
+}
+
+.sidebar > :deep(.n-scrollbar) {
+  flex: 1;
+  min-height: 0;
+  max-height: none !important;
+  padding-right: 5px !important;
+}
+
+.main-content {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px 0 0;
+  background: transparent;
+}
+
+.modern-card,
+.metric-card,
+.chart-card {
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.16) !important;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.025) !important;
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
+  backdrop-filter: blur(14px);
+}
+
+.light-mode .modern-card,
+.light-mode .metric-card,
+.light-mode .chart-card {
+  background: rgba(255, 255, 255, 0.90) !important;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.075), inset 0 1px 0 rgba(255, 255, 255, 0.88) !important;
+}
+
+.modern-card {
+  margin-bottom: 14px;
+}
+
+.project-task-card :deep(.n-card-header),
+.project-task-card :deep(.n-card-content) {
+  border-bottom: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.metric-card {
+  --metric-accent: #22d3ee;
+  position: relative;
+  min-height: 150px;
+}
+
+.metric-accent-cyan { --metric-accent: #22d3ee; }
+.metric-accent-green { --metric-accent: #22a87a; }
+.metric-accent-orange { --metric-accent: #f59e0b; }
+.metric-accent-blue { --metric-accent: #3b82f6; }
+.metric-accent-white { --metric-accent: var(--n-text-color); }
+
+.metric-card :deep(.n-card-content) {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.metric-card :deep(.n-statistic__label) {
+  color: var(--metric-accent);
+  font-size: 17px;
+  font-weight: 850;
+  line-height: 1.35;
+  letter-spacing: 0.15px;
+}
+
+.metric-card :deep(.n-statistic-value__content),
+.metric-progress-value {
+  font-weight: 850;
+}
+
+.metric-progress-value {
+  font-size: 28px !important;
+  letter-spacing: -0.4px;
+}
+
+.metric-progress-value .text-sub {
+  font-size: 22px !important;
+  font-weight: 750 !important;
+}
+
+.metric-card .text-neon-white,
+.metric-card .text-neon-green,
+.metric-card .text-neon-orange,
+.metric-card .text-neon-blue {
+  font-size: 32px;
+  font-weight: 850;
+}
+
+.metric-progress-value,
+.metric-progress-value .text-sub {
+  color: var(--metric-accent);
+}
+
+.metric-card::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--metric-accent);
+  box-shadow: 0 0 18px color-mix(in srgb, var(--metric-accent) 70%, transparent);
+  z-index: 2;
+}
+
+.card-header {
+  padding: 13px 16px;
+  border-bottom: 0;
+  border-radius: 18px 18px 0 0;
+  background: transparent;
+}
+
+.card-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+
+.var-item,
+.inner-panel {
+  border-color: rgba(148, 163, 184, 0.15);
+  border-radius: 13px;
+  background: rgba(148, 163, 184, 0.055);
+}
+
+.var-item {
+  padding: 13px;
+  margin-bottom: 9px;
+}
+
+.inner-panel {
+  padding: 13px;
+}
+
+.action-area {
+  margin-top: 12px;
+  padding-top: 14px;
+  border-top-color: rgba(148, 163, 184, 0.14);
+}
+
+.start-btn {
+  height: 48px;
+  border-radius: 14px;
+  font-size: 15px;
+  letter-spacing: 1.4px;
+  box-shadow: 0 10px 24px rgba(34, 168, 122, 0.18);
+}
+
+.middle-row,
+.bottom-row {
+  gap: 16px;
+}
+
+.model-preview-container,
+.log-window {
+  border-radius: 0 0 18px 18px;
+}
+
+.model-preview-container {
+  background: transparent;
+}
+
+.light-mode .model-preview-container {
+  background: transparent;
+}
+
+.log-window {
+  background: transparent;
+}
+
+.light-mode .log-window {
+  background: transparent;
+}
+
+.log-prefix {
+  color: #22d3ee;
+}
+
+.cst-container :deep(.n-input),
+.cst-container :deep(.n-input-number),
+.cst-container :deep(.n-base-selection) {
+  border-radius: 10px;
+}
+
+.cst-container :deep(.n-collapse-item__header-main) {
+  font-weight: 700;
+}
+
+.cst-container :deep(.n-card-header) {
+  padding: 14px 16px 10px;
+}
+
+.cst-container :deep(.n-card__content) {
+  padding: 13px 16px 15px;
+}
+
+.chart-card :deep(.n-card__content) {
+  padding: 0;
+}
+
+.config-launch-stack {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.config-launch-card {
+  --launch-accent: #22d3ee;
+  appearance: none;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 92px;
+  padding: 14px;
+  color: var(--n-text-color);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 16px;
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--launch-accent) 9%, transparent), transparent 62%),
+    rgba(148, 163, 184, 0.045);
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.config-launch-card:hover,
+.config-launch-card:focus-visible {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--launch-accent) 46%, transparent);
+  box-shadow: 0 12px 24px color-mix(in srgb, var(--launch-accent) 10%, transparent);
+}
+
+.config-launch-card:focus-visible {
+  outline: 2px solid var(--launch-accent);
+  outline-offset: 2px;
+}
+
+.target-launch-card {
+  --launch-accent: #a78bfa;
+}
+
+.algorithm-launch-card {
+  --launch-accent: #3fe0a3;
+}
+
+.config-launch-index {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  color: var(--launch-accent);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  font-weight: 800;
+  border: 1px solid color-mix(in srgb, var(--launch-accent) 35%, transparent);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--launch-accent) 9%, transparent);
+}
+
+.config-launch-copy,
+.config-launch-copy small,
+.config-launch-copy b,
+.config-launch-copy > span {
+  display: block;
+  min-width: 0;
+}
+
+.config-launch-copy small {
+  color: var(--launch-accent);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 1.25px;
+}
+
+.config-launch-copy b {
+  margin-top: 3px;
+  font-size: 14px;
+}
+
+.config-launch-copy > span {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--n-text-color-3);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.config-launch-action {
+  color: var(--launch-accent);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.workspace-intro {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 14px;
+  padding: 14px 16px;
+  border: 1px solid rgba(34, 211, 238, 0.16);
+  border-radius: 15px;
+  background: rgba(34, 211, 238, 0.055);
+}
+
+.workspace-intro small,
+.workspace-intro b {
+  display: block;
+}
+
+.workspace-intro small {
+  margin-bottom: 3px;
+  color: #22d3ee;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 1.5px;
+}
+
+.workspace-intro b {
+  font-size: 14px;
+}
+
+.config-workspace-surface .modern-card {
+  margin-top: 14px;
+  background: rgba(255, 255, 255, 0.025) !important;
+}
+
+.config-workspace-surface.workspace-light .modern-card {
+  background: rgba(255, 255, 255, 0.94) !important;
+}
+
+.config-workspace-surface :deep(.n-tab-pane) {
+  padding-top: 2px;
+}
+
+.config-workspace-surface :deep(.n-collapse-item__header-main) {
+  font-size: 15px;
+  font-weight: 750;
+}
+
+.config-workspace-surface .variable-editor-card .params-list-container {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.config-workspace-surface .variable-editor-card .var-item {
+  margin-bottom: 0;
+  padding: 16px;
+}
+
+.config-workspace-surface .inner-panel {
+  padding: 16px;
+}
+
+.config-workspace-surface > :deep(.n-tabs) {
+  min-width: 0;
+}
+
+/* ===== Wide configuration workspace ===== */
+.config-workspace-surface {
+  --editor-panel: rgba(255, 255, 255, 0.025);
+  --editor-panel-strong: rgba(255, 255, 255, 0.040);
+  --editor-subpanel: rgba(255, 255, 255, 0.035);
+  --editor-border: rgba(255, 255, 255, 0.10);
+  --editor-shadow: 0 16px 38px rgba(0, 0, 0, 0.14);
+  min-height: calc(100vh - 126px);
+  padding-bottom: 18px;
+}
+
+.config-workspace-surface.workspace-light {
+  --editor-panel: rgba(255, 255, 255, 0.92);
+  --editor-panel-strong: rgba(248, 250, 252, 0.98);
+  --editor-subpanel: rgba(241, 245, 249, 0.78);
+  --editor-border: rgba(100, 116, 139, 0.16);
+  --editor-shadow: 0 14px 34px rgba(15, 23, 42, 0.07);
+}
+
+:global(.config-workspace-drawer) {
+  border-left: 1px solid rgba(148, 163, 184, 0.16);
+  box-shadow: -28px 0 80px rgba(0, 0, 0, 0.28);
+}
+
+:global(.config-workspace-drawer.workspace-drawer-dark) {
+  background: #0e0e12;
+}
+
+:global(.config-workspace-drawer.workspace-drawer-light) {
+  background:
+    radial-gradient(circle at 8% 0%, rgba(34, 211, 238, 0.10), transparent 30%),
+    #f8fafc;
+}
+
+:global(.config-workspace-drawer .n-drawer-header) {
+  min-height: 66px;
+  padding: 0 24px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  background: rgba(255, 255, 255, 0.025);
+  backdrop-filter: blur(18px);
+}
+
+:global(.config-workspace-drawer.workspace-drawer-light .n-drawer-header) {
+  background: rgba(255, 255, 255, 0.64);
+}
+
+.workspace-intro {
+  position: relative;
+  overflow: hidden;
+  min-height: 70px;
+  padding: 16px 18px 16px 72px;
+  border-color: rgba(34, 211, 238, 0.22);
+  background:
+    linear-gradient(110deg, rgba(34, 211, 238, 0.10), transparent 58%),
+    var(--editor-panel);
+  box-shadow: var(--editor-shadow);
+}
+
+.workspace-intro::before {
+  content: "OP";
+  position: absolute;
+  left: 18px;
+  top: 50%;
+  display: grid;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  color: #67e8f9;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  font-weight: 800;
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  border-radius: 12px;
+  background: rgba(34, 211, 238, 0.10);
+  transform: translateY(-50%);
+}
+
+.config-workspace-surface :deep(.n-tabs-nav-scroll-content) {
+  gap: 6px;
+  padding: 5px;
+  border: 1px solid var(--editor-border);
+  border-radius: 14px;
+  background: var(--editor-subpanel);
+}
+
+.config-workspace-surface :deep(.n-tabs-tab) {
+  padding: 9px 18px !important;
+  border-radius: 10px;
+  transition: color 0.2s ease, background 0.2s ease;
+}
+
+.config-workspace-surface :deep(.n-tabs-tab--active) {
+  background: rgba(34, 211, 238, 0.10);
+}
+
+.config-workspace-surface :deep(.n-tabs-bar) {
+  display: none;
+}
+
+.config-workspace-surface .editor-section-card {
+  margin-top: 16px;
+  overflow: hidden;
+  border: 1px solid var(--editor-border) !important;
+  border-radius: 18px;
+  background: var(--editor-panel) !important;
+  box-shadow: var(--editor-shadow) !important;
+}
+
+.editor-section-card :deep(.n-card-header) {
+  padding: 17px 18px 14px !important;
+  border-bottom: 1px solid var(--editor-border);
+  background: linear-gradient(90deg, rgba(34, 211, 238, 0.07), transparent 58%);
+}
+
+.editor-section-card :deep(.n-card__content) {
+  padding: 18px !important;
+}
+
+.editor-section-card .card-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 15px;
+  font-weight: 750;
+}
+
+.editor-section-card .card-title::before {
+  content: "01";
+  color: #22d3ee;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1px;
+}
+
+.variable-editor-card .params-list-container {
+  counter-reset: variable-card;
+}
+
+.variable-editor-card .var-item {
+  counter-increment: variable-card;
+  position: relative;
+  min-height: 82px;
+  padding: 18px 18px 18px 72px !important;
+  overflow: hidden;
+  border: 1px solid var(--editor-border);
+  border-radius: 15px;
+  background:
+    linear-gradient(135deg, rgba(34, 211, 238, 0.055), transparent 52%),
+    var(--editor-subpanel) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.variable-editor-card .var-item::before {
+  content: "0" counter(variable-card);
+  position: absolute;
+  left: 18px;
+  top: 18px;
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  color: #22d3ee;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  font-weight: 800;
+  border: 1px solid rgba(34, 211, 238, 0.25);
+  border-radius: 11px;
+  background: rgba(34, 211, 238, 0.08);
+}
+
+.variable-editor-card .var-item::after,
+.targets-workspace-pane .params-list-container > .var-item::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  background: linear-gradient(90deg, #22d3ee, transparent 58%);
+  opacity: 0.8;
+}
+
+.config-workspace-surface :deep(.n-input),
+.config-workspace-surface :deep(.n-input-number),
+.config-workspace-surface :deep(.n-base-selection) {
+  border-radius: 10px;
+}
+
+.targets-workspace-pane :deep(.n-collapse-item),
+.algorithm-workspace-pane :deep(.n-collapse-item) {
+  margin-bottom: 12px;
+  padding: 0 16px 16px;
+  border: 1px solid var(--editor-border);
+  border-radius: 18px;
+  background: var(--editor-panel);
+  box-shadow: var(--editor-shadow);
+}
+
+.targets-workspace-pane :deep(.n-collapse-item__header),
+.algorithm-workspace-pane :deep(.n-collapse-item__header) {
+  min-height: 58px;
+}
+
+.targets-workspace-pane :deep(.n-collapse-item__header-main),
+.algorithm-workspace-pane :deep(.n-collapse-item__header-main) {
+  color: var(--n-text-color);
+  font-size: 15px;
+  font-weight: 750;
+}
+
+.targets-workspace-pane :deep(.n-collapse-item__content-inner),
+.algorithm-workspace-pane :deep(.n-collapse-item__content-inner) {
+  padding-top: 2px;
+}
+
+.targets-workspace-pane .inner-panel,
+.algorithm-workspace-pane .inner-panel {
+  margin-top: 4px;
+  padding: 18px !important;
+  border: 1px solid var(--editor-border);
+  border-radius: 15px;
+  background: var(--editor-subpanel) !important;
+}
+
+.targets-workspace-pane .params-list-container {
+  counter-reset: target-card;
+}
+
+.targets-workspace-pane .params-list-container > .var-item {
+  counter-increment: target-card;
+  position: relative;
+  margin-top: 12px;
+  padding: 50px 18px 18px !important;
+  overflow: hidden;
+  border: 1px solid var(--editor-border);
+  border-radius: 17px;
+  background:
+    linear-gradient(135deg, rgba(167, 139, 250, 0.07), transparent 50%),
+    var(--editor-subpanel) !important;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.08);
+}
+
+.targets-workspace-pane .params-list-container > .var-item::before {
+  content: "OBJECTIVE 0" counter(target-card);
+  position: absolute;
+  left: 18px;
+  top: 16px;
+  color: #a78bfa;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 1.4px;
+}
+
+.targets-workspace-pane .params-list-container > .var-item::after {
+  background: linear-gradient(90deg, #a78bfa, transparent 58%);
+}
+
+.targets-workspace-pane .var-item > div[style*="background"] {
+  padding: 15px !important;
+  border-radius: 14px !important;
+  border-style: solid !important;
+}
+
+.algorithm-workspace-pane .inner-panel {
+  padding: 20px !important;
+  background:
+    linear-gradient(135deg, rgba(63, 224, 163, 0.055), transparent 52%),
+    var(--editor-subpanel) !important;
+}
+
+.algorithm-workspace-pane .inner-panel > :deep(.n-collapse) {
+  margin-top: 18px !important;
+}
+
+.algorithm-workspace-pane .inner-panel > :deep(.n-collapse) .n-collapse-item {
+  margin-bottom: 10px;
+  padding: 0 14px 12px;
+  border: 1px solid var(--editor-border);
+  border-radius: 14px;
+  background: rgba(148, 163, 184, 0.035);
+  box-shadow: none;
+}
+
+.algorithm-workspace-pane :deep(.n-form-item-label),
+.targets-workspace-pane :deep(.n-form-item-label) {
+  font-size: 12px;
+  font-weight: 650;
 }
 </style>

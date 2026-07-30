@@ -1,6 +1,7 @@
 import asyncio
 import json
 import itertools
+import math
 import numpy as np
 from database import SessionLocal, Task, Individual, Waveform
 from .cst_wrapper import run_single_simulation
@@ -9,12 +10,20 @@ from .cst_wrapper import run_single_simulation
 def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.AbstractEventLoop, task_status_flags: dict):
     print(f"[{task_id}] 🚀 网格扫参引擎已启动...")
 
-    import cst.interface
     cst_env = None
     try:
+        import cst.interface
         cst_env = cst.interface.DesignEnvironment()
     except Exception as e:
-        err_msg = json.dumps({"type": "error", "message": f"❌ CST 启动失败: {e}"})
+        error_message = f"❌ CST 启动失败: {e}"
+        db = SessionLocal()
+        try:
+            db.query(Task).filter(Task.id == task_id).update({"status": "error"})
+            db.commit()
+        finally:
+            db.close()
+        task_status_flags[task_id] = "error"
+        err_msg = json.dumps({"type": "error", "message": error_message})
         asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(err_msg, task_id), loop)
         return
 
@@ -44,8 +53,8 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
                 space = [v['min']]
             var_spaces.append(space)
 
-        all_combinations = list(itertools.product(*var_spaces))
-        total_steps = len(all_combinations)
+        all_combinations = itertools.product(*var_spaces)
+        total_steps = math.prod(len(space) for space in var_spaces)
 
         print(f"[{task_id}] 📊 计划进行 {total_steps} 次网格扫描...")
 
@@ -55,9 +64,7 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
             for idx, combo in enumerate(all_combinations):
                 current_step = idx + 1
 
-                if task_status_flags.get(task_id) == "stopped":
-                    asyncio.run_coroutine_threadsafe(
-                        ws_manager.send_to_task(json.dumps({"type": "error", "message": "🛑 扫参任务已被强制终止！"}), task_id), loop)
+                if task_status_flags.get(task_id) in {"stopping", "stopped"}:
                     break
 
                 print(f"  -> 正在求解 ID: {current_step}/{total_steps} ...")
@@ -122,7 +129,11 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
 
         # 5. 收尾逻辑保持不变 ...
         db = SessionLocal()
-        final_status = "stopped" if task_status_flags.get(task_id) == "stopped" else "completed"
+        final_status = (
+            "stopped"
+            if task_status_flags.get(task_id) in {"stopping", "stopped"}
+            else "completed"
+        )
         db.query(Task).filter(Task.id == task_id).update({"status": final_status})
         db.commit()
         db.close()
@@ -133,7 +144,7 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
                 ws_manager.send_to_task(json.dumps({"type": "finish", "message": "✅ 网格扫参圆满完成！"}), task_id), loop)
         else:
             asyncio.run_coroutine_threadsafe(
-                ws_manager.send_to_task(json.dumps({"type": "error", "message": "🛑 扫参任务已中断"}), task_id), loop)
+                ws_manager.send_to_task(json.dumps({"type": "stopped", "message": "🛑 扫参任务已中断"}), task_id), loop)
 
     except Exception as e:
         db = SessionLocal()
