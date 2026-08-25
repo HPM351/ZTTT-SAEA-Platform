@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import numpy as np
 import geatpy as ea
 from database import SessionLocal, Task, Generation, Individual, Waveform
@@ -8,6 +9,7 @@ from datetime import datetime
 from .cst_wrapper import run_single_simulation
 from .evaluator import calc_score
 from .checkpoint_manager import save_checkpoint, load_checkpoint, delete_checkpoint
+from .error_packager import ErrorPackager
 
 
 def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg, cst_path, ws_manager, task_id, loop,
@@ -119,6 +121,15 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
             print(f"   完整堆栈:\n{traceback.format_exc()}", flush=True)
             Fit[i, 0] = -50000.0 if algo_type == "BO" else -1e7
             fallback_params = {**dict(zip(opt_names, Phen[i, :])), **fixed_dict}
+            # 报错自动打包: 参数快照 + CST 日志 + 项目文件清单
+            try:
+                ErrorPackager(
+                    name=f"{task_id}_gen{gen_idx}_ind{i + 1}",
+                    cfg={'params': fallback_params, 'env_cfg': env_cfg},
+                    project=os.path.splitext(cst_path)[0],
+                ).capture()
+            except Exception:
+                pass
             current_batch_logs.append({
                 "No": i + 1, "Score": Fit[i, 0], "metrics": {}, "params": fallback_params
             })
@@ -439,7 +450,11 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                     )
 
             finally:
-                project.close()
+                # 项目可能已被 CST 关闭/失效, close 失败绝不能掩盖真实异常
+                try:
+                    project.close()
+                except Exception as close_e:
+                    print(f"[{task_id}] ⚠️ project.close() 失败(忽略, 防掩盖真实错误): {close_e}", flush=True)
 
         db = SessionLocal()
         db.query(Task).filter(Task.id == task_id).update({"status": "completed"})
@@ -469,8 +484,20 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
         db.close()
         # error 状态保留 checkpoint，方便用户手动恢复
         if task_id in task_status_flags: task_status_flags[task_id] = "error"
+        # 任务级致命异常自动打包
+        try:
+            ErrorPackager(
+                name=task_id,
+                cfg={'config': config_dict},
+                project=os.path.splitext(config_dict.get('cstPath', ''))[0] or None,
+            ).capture()
+        except Exception:
+            pass
         asyncio.run_coroutine_threadsafe(
             ws_manager.send_to_task(json.dumps({"type": "error", "message": f"引擎异常中断: {str(e)}"}), task_id), loop)
     finally:
         if cst_env:
-            cst_env.close()
+            try:
+                cst_env.close()
+            except Exception as ce:
+                print(f"[{task_id}] ⚠️ cst_env.close() 失败(忽略): {ce}", flush=True)

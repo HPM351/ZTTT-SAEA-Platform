@@ -14,6 +14,7 @@ if cst_lib_path not in sys.path:
 
 # 从同级目录导入 evaluator
 from .evaluator import get_time_domain_metric, analyze_spectrum, extract_freq_extremum, extract_bandwidth, extract_freq_point
+from .error_packager import ErrorPackager
 
 def parse_cst_parameters(cst_path):
     """
@@ -80,6 +81,7 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
     cst_env: 可选,用于失败时重新打开 project 做重试。
     """
     metrics = {}
+    failed_param = None  # 记录 CST 参数写入失败的参数, 随报错包携带
 
     use_stable_time = env_cfg.get('useStableTime', True)
     stable_time = env_cfg.get('stableTime', 20.0) if use_stable_time else 0.0
@@ -87,23 +89,83 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
     try:
         # 1. 写入参数
         modeler = project.model3d
+        # 第一层预防: 写前确认 + 沉降等待
+        # 上一轮求解器的后处理(Solver_PP/matrixcalc)可能仍在收尾, 且 is_solver_running 不可靠:
+        # 主求解器退出即返回 False, 但 CST 内部后处理仍在占用。先等空闲+沉降, 再放行写入。
+        _idle_wait = 0.0
+        idle_ok = False
+        while _idle_wait < 120.0:
+            try:
+                if not modeler.is_solver_running():
+                    idle_ok = True
+                    break
+            except Exception:
+                pass
+            time.sleep(1.0)
+            _idle_wait += 1.0
+        if not idle_ok:
+            raise RuntimeError("CST 求解器仍在运行且 120s 内未退出, 拒绝写入参数(防竞态)")
+        param_settle = float(env_cfg.get('paramSettle', 5.0))
+        if param_settle > 0:
+            time.sleep(param_settle)
+
         param_str = ', '.join(f'{k}={v}' for k, v in list(param_dict.items())[:3])
         print(f"  [CST] 写入参数: {param_str}...", flush=True)
+        # 失败重试为可选保险而非主力(模态弹窗环境默认关闭): env paramRetry 设置次数, 每 5s 一次
+        param_retries = int(env_cfg.get('paramRetry', 0))
         for k, v in param_dict.items():
-            modeler.add_to_history('StoreParameter', f'StoreParameter("{k}", "{v}")')
+            for attempt in range(param_retries + 1):
+                try:
+                    modeler.add_to_history('StoreParameter', f'StoreParameter("{k}", "{v}")')
+                    break
+                except Exception as pe:
+                    if attempt == param_retries:
+                        # CST 参数写入报错(参数名不存在/表达式非法/值域超界/持续冲突等)
+                        failed_param = f'{k}={v}'
+                        print(f"  [CST] ❌ 参数 {k}={v} 写入失败: {pe}", flush=True)
+                        raise
+                    print(f"  [CST] ⚠️ 参数 {k}={v} 写入冲突, 5s 后重试 {attempt + 1}/{param_retries}: {pe}", flush=True)
+                    time.sleep(5.0)
 
         # 2. 非阻塞启动求解器 + 轮询 + 中间态结果刷新
         poll_interval = float(env_cfg.get('pollInterval', 15.0))
-        print(f"  [CST] 启动求解器(非阻塞)... 轮询间隔 {poll_interval}s", flush=True)
+        # 看门狗: 求解器最大墙钟时间。CST 参数报错常导致求解器挂死, is_solver_running 永远为 True, 没有上限会无限等下去
+        solver_timeout = float(env_cfg.get('solverTimeout', 1800.0))
+        print(f"  [CST] 启动求解器(非阻塞)... 轮询间隔 {poll_interval}s, 看门狗上限 {solver_timeout:.0f}s", flush=True)
         modeler.start_solver()
 
+        # 非阻塞启动后求解器进程可能尚未注册运行态: 先等到它确认真在运行,
+        # 避免立即读成 False 而直接进入参数写入, 撞上"运行中写参数"的竞态
+        _start_wait = 0.0
+        while _start_wait < 60.0:
+            try:
+                if modeler.is_solver_running():
+                    break
+            except Exception:
+                pass
+            time.sleep(1.0)
+            _start_wait += 1.0
+
         elapsed = 0.0
+        timed_out = False
         while modeler.is_solver_running():
             time.sleep(poll_interval)
             elapsed += poll_interval
             # 刷新结果树，强制 CST 将当前仿真数据写入磁盘
             modeler.add_to_history('ResultTree', 'ResultTree.UpdateTree()')
             # 预留中间态数据提取接口（轮询时读 S 参数/功率曲线用于前端实时渲染）
+            if elapsed > solver_timeout:
+                # 疑似卡死: 中止求解器, 转成可捕获异常(自动触发报错打包+判死区)
+                timed_out = True
+                print(f"  [CST] ⚠️ 求解器运行 {elapsed:.0f}s 仍未结束, 判定疑似卡死, 中止求解器", flush=True)
+                try:
+                    modeler.abort_solver()
+                except Exception as abort_e:
+                    print(f"  [CST] abort_solver() 失败(仅记录): {abort_e}", flush=True)
+                break
+
+        if timed_out:
+            raise RuntimeError(f"CST 求解器疑似卡死(超过 {solver_timeout:.0f}s 未结束), 已中止")
 
         print(f"  [CST] 求解器完成 (耗时 {elapsed:.0f}s)，保存项目...", flush=True)
         project.save()
@@ -242,6 +304,17 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
         metrics['error'] = str(e)
         print(f"❌ CST 致命仿真失败: {e}", flush=True)
         print(f"   完整堆栈:\n{traceback.format_exc()}", flush=True)
+        # 报错自动打包: 参数快照 + CST 日志 + 项目文件清单, 供带回本地分析
+        try:
+            ErrorPackager(
+                name=env_cfg.get('jobName', 'cst_run'),
+                out=os.getenv('ERRPACK_OUT_DIR', 'error_packages'),
+                cfg={'params': param_dict, 'env_cfg': env_cfg},
+                project=os.path.splitext(cst_path)[0],
+                extra={'cst_path': cst_path, 'failed_param': failed_param},
+            ).capture()
+        except Exception as pack_e:
+            print(f"⚠️ 报错打包失败(不影响主流程): {pack_e}", flush=True)
     finally:
         try:
             del res

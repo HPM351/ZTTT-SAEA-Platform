@@ -2,9 +2,11 @@ import asyncio
 import json
 import itertools
 import math
+import os
 import numpy as np
 from database import SessionLocal, Task, Individual, Waveform
 from .cst_wrapper import run_single_simulation
+from .error_packager import ErrorPackager
 
 
 def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.AbstractEventLoop, task_status_flags: dict):
@@ -77,6 +79,15 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
                 except Exception as e:
                     print(f"⚠️ 组合 {current_step} 仿真失败: {e}，跳过该组合")
                     m = {"error": str(e)}
+                    # 报错自动打包: 参数快照 + CST 日志 + 项目文件清单
+                    try:
+                        ErrorPackager(
+                            name=f"{task_id}_step{current_step}",
+                            cfg={'params': current_params, 'env_cfg': env_cfg},
+                            project=os.path.splitext(cst_path)[0],
+                        ).capture()
+                    except Exception:
+                        pass
 
                 # 3. 全自动数据分流：标量入 metrics，波形入 waves
                 metrics_json = {}

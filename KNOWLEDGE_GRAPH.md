@@ -1,4 +1,4 @@
-﻿# AGENTS.md — HPM_OPT_WEB
+# KNOWLEDGE_GRAPH.md — HPM_OPT_WEB
 
 ## 1. 项目概述
 
@@ -43,7 +43,7 @@ HPM_opt_Web/
 ├── schemas.py               # Pydantic v2 请求/响应模型
 ├── requirements.txt          # 后端 Python 依赖
 ├── SAEA_知识图谱.md             # SAEA 知识图谱文档
-├── AGENTS.md                 # 本文件
+├── KNOWLEDGE_GRAPH.md        # 本文件（跨 AI 迁移认知用知识图谱）
 │
 ├── engine/                   # 核心算法引擎
 │   ├── __init__.py

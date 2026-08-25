@@ -31,5 +31,8 @@ Model/3D/
 # Claude Code 本地配置
 .claude/
 
+# 本地报告/产出（不参与版本管理）
+reports/
+
 # 依赖生成脚本（仅本地使用）
 auto_gen_deps.py
