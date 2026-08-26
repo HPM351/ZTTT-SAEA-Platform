@@ -52,6 +52,7 @@ nbformat==5.10.4
 networkx==3.4.2
 numba==0.65.0
 numpy==1.26.4
+openpyxl==3.1.5
 optype==0.9.3
 packaging==26.0
 pandas==2.3.3
