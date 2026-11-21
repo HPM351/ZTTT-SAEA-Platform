@@ -1,0 +1,281 @@
+"""LLM 介入点的事前体检（LLM-0）与空间审计（LLM-1）。
+
+两者都是纯报告产出：不改配置、不阻断启动、失败降级为 None。
+输入全部来自 ColdBO 策略对象与实算 records，保证建议锚定真实数据。
+"""
+
+AUDIT_SYSTEM = (
+    "你是高功率微波器件（相对论磁控管）的PIC仿真优化顾问。"
+    "你会看到一次贝叶斯优化的配置或敏感度分析结果。"
+    "判断必须锚定给出的数据与磁控管物理（谐振频率与腔体几何、Buneman-Hartree 条件、模式竞争），"
+    "不确定时明确说不确定。只输出 JSON。"
+)
+
+
+def _bounds_table(policy):
+    names = policy.names
+    anchor = policy.physical(policy.anchor)
+    return "\n".join(
+        f"  - {n}: [{round(policy.low[i], 4)}, {round(policy.high[i], 4)}]，基准 {round(anchor[n], 4)}"
+        for i, n in enumerate(names))
+
+
+def precheck_prompt(policy):
+    """LLM-0：启动前对配置本身的物理合理性做快速审查。"""
+    lines = ["## 待审查的优化配置", "",
+             f"主目标: {'最大化' if policy.sign > 0 else '最小化'} {policy.objective}",
+             "约束:"]
+    for b in policy.limits:
+        low = None if b.low == float("-inf") else round(b.low, 4)
+        high = None if b.high == float("inf") else round(b.high, 4)
+        lines.append(f"  - {b.metric}: [{low}, {high}]")
+    lines += ["优化变量（物理单位）:", _bounds_table(policy), "",
+              "## 审查要点",
+              "1. 变量范围是否能覆盖目标约束的可行域（如目标频率带是否在几何调谐能力内）",
+              "2. 基准值离上下限是否有足够扰动空间",
+              "3. 约束之间是否物理上互相矛盾",
+              "4. 量纲/数量级是否有明显错误", "",
+              "输出 JSON: {\"risk_level\": \"low|medium|high\", \"findings\": "
+              "[{\"issue\": \"...\", \"severity\": \"info|warn|block\", \"advice\": \"...\"}]}"]
+    return "\n".join(lines)
+
+
+def _hit_stats(policy, records):
+    """约束命中统计：每个约束的达标/超差/缺失计数与当前最好水平。"""
+    lines = []
+    for b in policy.limits:
+        values = [r["constraints"].get(b.metric) for r in records]
+        known = [v for v in values if v is not None]
+        hits = sum(1 for v in known if b.violation(v) == 0)
+        span = f"观测范围 [{min(known):.4g}, {max(known):.4g}]" if known else "无观测"
+        low = "-∞" if b.low == float("-inf") else f"{b.low:.6g}"
+        high = "+∞" if b.high == float("inf") else f"{b.high:.6g}"
+        lines.append(f"  - {b.metric} 目标[{low}, {high}]: "
+                     f"{hits}/{len(known)} 达标，{span}，缺失 {len(values) - len(known)}")
+    return "\n".join(lines)
+
+
+def space_audit_prompt(policy, records):
+    """LLM-1：敏感度阶段结束后判断可行域是否被参数框住。"""
+    lines = ["## 敏感度阶段结果（全部为真机PIC仿真）", "",
+             f"主目标: {'最大化' if policy.sign > 0 else '最小化'} {policy.objective}",
+             f"可行点数量: {sum(1 for r in records if r['feasible'])}/{len(records)}", "",
+             "约束命中统计:", _hit_stats(policy, records), "",
+             "灵敏度（带符号梯度，按归一化量程）:"]
+    for target, grads in policy.sensitivity_report(records).items():
+        if grads:
+            lines.append(f"  - {target}: " + ", ".join(f"{k}={v:+.3g}" for k, v in grads.items()))
+    lines += ["", "优化变量（物理单位）:", _bounds_table(policy), "",
+              "逐点记录:"]
+    for r in records:
+        obj = None if r["objective"] is None else round(r["objective"], 4)
+        cons = {k: round(v, 4) for k, v in r["constraints"].items() if v is not None}
+        phys = {k: round(v, 3) for k, v in policy.physical(r["x"]).items() if k in policy.names}
+        lines.append(f"  - #{r['index']} [{r['status']}] 目标={obj} 约束={cons} 参数={phys}")
+    lines += ["", "## 审计问题",
+              "1. 可行域是否落在当前参数范围内？（若全部不可行，是空间框错了还是约束太紧？）",
+              "2. 若空间框错了：哪个变量、往哪个方向、改到多少，物理依据是什么？",
+              "3. 约束是否互相矛盾或与物理常识冲突？", "",
+              "输出 JSON: {\"verdict\": \"in_bounds|out_of_bounds|contradictory|insufficient_data\",",
+              " \"proposals\": [{\"variable\": \"...\", \"new_bound\": [下限, 上限], \"reason\": \"...\"}],",
+              " \"rationale\": \"...\", \"confidence\": \"low|medium|high\"}"]
+    return "\n".join(lines)
+
+
+def run_precheck(policy, advisor):
+    """LLM-0 入口。返回报告 dict 或 None（降级）。报告纯展示，不阻断任务。"""
+    if advisor is None:
+        return None
+    return advisor.ask(AUDIT_SYSTEM, precheck_prompt(policy), thinking="disabled",
+                       tag="precheck", want_json=True)
+
+
+def run_space_audit(policy, state, advisor):
+    """LLM-1 入口，挂在敏感度断点。返回报告 dict 或 None（降级）。
+
+    报告同时写入 state["space_audit"]，随 checkpoint 持久化，恢复/前端可查。
+    """
+    if advisor is None:
+        return None
+    result = advisor.ask(AUDIT_SYSTEM, space_audit_prompt(policy, state["records"]),
+                         thinking="disabled", tag="space_audit", want_json=True)
+    if result is not None:
+        state["space_audit"] = result["json"]
+    return result
+
+
+def policy_advice_prompt(policy, state):
+    """LLM-3：元策略建议（扩/缩信赖域、重启、换方向），只建议不执行。"""
+    records = state["records"]
+    searches = [r for r in records if r["phase"] == "search"]
+    lines = ["## 优化进程现状", "",
+             f"搜索点数: {len(searches)}，信赖域半径: {state['radius']:.3f}",
+             f"连续成功: {state['successes']}，连续失败: {state['failures']}",
+             f"当前策略: {'全域重启覆盖' if state['restart'] else '信赖域搜索'}", "",
+             "最近 6 个搜索点（radius=该点提案时信赖域半径）:"]
+    for r in searches[-6:]:
+        obj = None if r["objective"] is None else round(r["objective"], 4)
+        lines.append(f"  - #{r['index']} [{r['status']}] 目标={obj} 半径={r.get('radius'):.3f} "
+                     f"来源={r.get('label')}")
+    best = policy.best(records)
+    if best:
+        lines.append(f"当前最优可行: #{best['index']} 目标={round(best['objective'], 4)}")
+    lines += ["", "输出 JSON: {\"suggestion\": \"expand|shrink|restart|stay|shift_direction\",",
+              " \"magnitude\": 0.1-3.0 的调整倍数建议, \"reason\": \"一句话物理/数值依据\"}"]
+    return "\n".join(lines)
+
+
+def run_policy_advice(policy, state, advisor):
+    """LLM-3 入口。纯建议：结果只推送与落日志，不改任何 state。"""
+    if advisor is None:
+        return None
+    return advisor.ask(AUDIT_SYSTEM, policy_advice_prompt(policy, state),
+                       thinking="disabled", tag="policy_advice", want_json=True)
+
+
+def review_prompt(policy, state, kb_hits):
+    """LLM-5：全流程复盘与物理机制报告（论文素材初稿）。"""
+    records = state["records"]
+    best = policy.best(records)
+    baseline = records[0] if records else None
+    lines = ["## 优化复盘请求", "",
+             f"目标: {'最大化' if policy.sign > 0 else '最小化'} {policy.objective}；"
+             f"共 {len(records)} 次真机PIC仿真"]
+    if best and baseline:
+        lines.append(f"基准点: 目标={baseline['objective']}，"
+                     f"最优可行点 #{best['index']}: 目标={round(best['objective'], 4)}")
+        delta_phys = {n: round(policy.physical(best["x"])[n] - policy.physical(baseline["x"])[n], 4)
+                      for n in policy.names}
+        lines.append(f"最优相对基准的参数变化: {delta_phys}")
+    lines += ["", "灵敏度（归一化量程带符号梯度）:"]
+    for target, grads in policy.sensitivity_report(records).items():
+        if grads:
+            lines.append(f"  - {target}: " + ", ".join(f"{k}={v:+.3g}" for k, v in grads.items()))
+    if best and baseline:
+        lines += ["", "两个点的约束值对比:",
+                  f"  基准: { {k: (round(v,4) if v is not None else None) for k, v in baseline['constraints'].items()} }",
+                  f"  最优: { {k: (round(v,4) if v is not None else None) for k, v in best['constraints'].items()} }"]
+    if kb_hits:
+        lines += ["", "## 磁控管设计手册检索片段（解释机制时必须锚定这些出处）"]
+        for h in kb_hits:
+            lines.append(f"  - [{h['source']} {h['chapter']}] {h['content'][:500]}")
+    lines += ["", "## 报告要求",
+              "1. 总结优化是否成功、成功在哪些参数方向上",
+              "2. 从物理机制解释：为什么这些参数变化带来了指标提升（谐振/场分布/电子群聚/模式竞争角度）",
+              "3. 指出本次优化的失败模式与下一轮建议",
+              "4. 引用手册片段时注明出处；手册没有覆盖的推断要标注“推断”", "",
+              "输出 JSON: {\"summary\": \"...\", \"mechanism\": \"...\", \"failure_modes\": [...],",
+              " \"next_run_advice\": [...], \"citations\": [\"被引用的手册片段序号或出处\"]}"]
+    return "\n".join(lines)
+
+
+CANDIDATE_SYSTEM = (
+    "你是高功率微波器件（相对论磁控管）的PIC仿真调优专家，正在为贝叶斯优化的下一步仿真选点提建议。"
+    "你会拿到历史评估记录、灵敏度分析和约束定义。"
+    "请基于磁控管物理（腔体谐振频率与几何尺寸的关系、Buneman-Hartree 条件、模式竞争、阴极-阳极动力学）"
+    "给出候选搜索方向。深度思考务必从简收敛，优先保证在预算内输出完整 JSON。只输出 JSON。"
+)
+
+
+def candidate_prompt(policy, records, radius, restart):
+    """重放实验验证过的选点 prompt（P1 思考组：中位排名 3/544、38% 时刻第一名）。"""
+    import numpy as np
+
+    names = policy.names
+    lines = ["## 优化问题"]
+    lines.append(f"主目标: 最大化 {policy.objective}" if policy.sign > 0 else f"主目标: 最小化 {policy.objective}")
+    lines.append("约束:")
+    for b in policy.limits:
+        low = None if b.low == float("-inf") else round(b.low, 4)
+        high = None if b.high == float("inf") else round(b.high, 4)
+        lines.append(f"  - {b.metric}: [{low}, {high}]")
+    lines.append("\n## 优化变量（物理单位，归一化坐标 0=下限 1=上限）")
+    anchor_phys = policy.physical(policy.anchor)
+    for i, name in enumerate(names):
+        lines.append(f"  - {name}: 范围 [{round(policy.low[i], 4)}, {round(policy.high[i], 4)}]，"
+                     f"基准值 {round(anchor_phys[name], 4)}")
+    lines.append("\n## 灵敏度分析（每指标对各变量的带符号梯度，按归一化量程）")
+    for target, grads in policy.sensitivity_report(records).items():
+        if grads:
+            lines.append(f"  - {target}: " + ", ".join(f"{k}={v:+.3g}" for k, v in grads.items()))
+    lines.append("\n## 已评估的点（物理参数与结果）")
+    for r in records:
+        phys = {k: round(v, 3) for k, v in policy.physical(r["x"]).items() if k in policy.names}
+        obj = None if r["objective"] is None else round(r["objective"], 4)
+        cons = {k: (None if v is None else round(v, 4))
+                for k, v in r["constraints"].items() if v is not None}
+        lines.append(f"  - #{r['index']} [{r['status']}] 目标={obj} 约束={cons} 参数={phys}")
+    best = policy.best(records)
+    if best:
+        phys = {k: round(v, 3) for k, v in policy.physical(best["x"]).items() if k in policy.names}
+        lines.append(f"\n当前最优可行点: #{best['index']} 目标={round(best['objective'], 4)} 参数={phys}")
+    else:
+        lines.append("\n当前还没有满足全部约束的可行点。")
+    lines.append(f"\n信赖域: 半径 {radius:.3f}（归一化）{'，已重启全域搜索' if restart else ''}")
+    lines.append("\n## 你的任务\n从当前信赖域中心出发，提出 5 个下一步最值得真机仿真验证的搜索方向。\n\n"
+                 "输出严格 JSON（不要多余文字）:\n"
+                 '{\n  "diagnosis": "对当前优化状态的一句物理判断",\n'
+                 '  "candidates": [\n    {"directions": {"变量名": -1到1之间的相对位移分量, ...}, '
+                 '"magnitude": 0到1, "reason": "物理理由(一句话)"}\n  ]\n}\n'
+                 "要求:\n"
+                 "- directions 各分量在 [-1, 1] 内，表示各变量的相对移动方向和比例（会归一化后乘 magnitude*信赖域半径）\n"
+                 "- magnitude 在 (0, 1] 内，1 表示移动到信赖域边界\n"
+                 "- 至少一个候选偏保守(magnitude<0.4)，至少一个偏激进(magnitude>0.7)\n"
+                 "- 结合灵敏度梯度和磁控管物理推理，避免与已评估点重复")
+    return "\n".join(lines)
+
+
+def land_candidates(policy, state, payload, center):
+    """LLM 方向+幅度建议 -> 归一化坐标（clip -> 网格量化），与重放实验同一落点机制。"""
+    import numpy as np
+
+    landed = []
+    for c in payload.get("candidates", []):
+        d = np.array([float(c.get("directions", {}).get(name, 0.0)) for name in policy.names])
+        m = float(np.clip(float(c.get("magnitude", 0.5)), 0.01, 1.0))
+        if np.max(np.abs(d)) <= 0:
+            continue
+        d = d / np.max(np.abs(d))
+        x = np.clip(center + m * state["radius"] * d, 0.0, 1.0)
+        landed.append(policy._snap(x))
+    return landed
+
+
+def should_inject(policy, state, llm_cfg):
+    """LLM-2 扳机：搜索阶段 且（在线网络未接管 或 正在找带内点）。"""
+    if not llm_cfg.get("candidates") or state is None:
+        return False
+    records = state["records"]
+    if len(records) < len(policy.initial):
+        return False
+    if len(records) >= len(policy.initial) + policy.search_calls:
+        return False
+    network = state.get("network") or {}
+    return bool(not network.get("accepted")) or policy.seeking_band(records)
+
+
+def run_candidates(policy, state, advisor):
+    """LLM-2 入口。返回 (落点列表, 诊断文本)；失败降级为 ([], None)，绝不阻塞选点。"""
+    if advisor is None:
+        return [], None
+    result = advisor.ask(CANDIDATE_SYSTEM, candidate_prompt(
+        policy, state["records"], state["radius"], state["restart"]),
+        thinking="enabled", max_tokens=32768, timeout=180, retries=1,
+        tag="candidates", want_json=True)
+    if result is None:
+        return [], None
+    center = policy._center(state["records"])
+    landed = land_candidates(policy, state, result["json"], center)
+    return landed, result["json"].get("diagnosis")
+
+
+def run_review(policy, state, advisor):
+    """LLM-5 入口：RAG 检索 + 深思考复盘。返回 dict 或 None（降级）。"""
+    if advisor is None or policy.best(state["records"]) is None:
+        return None
+    from . import rag_local
+    query = (f"磁控管 {', '.join(policy.names)} {policy.objective} "
+             f"{'提升' if policy.sign > 0 else '降低'} 物理机制")
+    kb_hits = rag_local.search(query, top_k=4)
+    return advisor.ask(AUDIT_SYSTEM, review_prompt(policy, state, kb_hits),
+                       thinking="enabled", tag="review", want_json=True)
