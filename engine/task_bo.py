@@ -238,7 +238,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
     def is_stopping():
         return task_status_flags.get(task_id) in {"stopping", "stopped"}
 
-    status, message = "error", "CST 冷启动 BO 未完成"
+    status, message = "error", "CST 贝叶斯优化 BO 未完成"
     env = project = policy = state = None
     advisor, llm_cfg = None, {}
     folder = ARCHIVE_ROOT / task_id

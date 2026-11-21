@@ -789,8 +789,8 @@
                         label: '贝叶斯优化 (BO) · 原批次引擎',
                         value: 'BO',
                       },
-                      { label: '冷启动 BO · 敏感度、信赖域与约束 EI', value: 'BO-COLD' },
-                      { label: '在线学习 BO · 冷启动并边仿真边训练', value: 'BO-ONLINE' },
+                      { label: '直接 BO · GP 代理 · 敏感度、信赖域与约束 EI', value: 'BO-COLD' },
+                      { label: '混合代理 BO · GP+神经网络 · 边仿真边学习', value: 'BO-ONLINE' },
                     ]"
                   />
                 </n-form-item>
@@ -900,14 +900,6 @@
                       <span class="text-sub">保存基准和敏感度样本，稍后在数据中心恢复任务并进入 BO 选点。</span>
                     </n-space>
                   </n-form-item>
-                  <n-form-item label="保持耦合缝轴向中心（联动 slot_z1 和 slot_z2）">
-                    <n-switch v-model:value="config.algo.bo.centeredSlot" />
-                  </n-form-item>
-                  <n-space>
-                    <n-button secondary size="small" @click="selectTwelveCavityVariables">勾选十二腔七变量</n-button>
-                    <n-button secondary size="small" @click="loadTwelveCavityOutputs">填入十二腔输出路径</n-button>
-                  </n-space>
-                  <p class="text-sub">请确认变量上下限、目标频带和稳态窗口后启动。填入路径会替换当前输出配置。</p>
                 </template>
 
                 <n-collapse v-else style="margin-top: 8px">
@@ -1985,9 +1977,6 @@ const formatParameter = (value) => {
   if (!Number.isFinite(value) || Number.isInteger(value)) return value;
   return boParameterDecimals.value == null ? value.toFixed(3) : Number(value.toFixed(boParameterDecimals.value));
 };
-const twelveCavityNames = [
-  "anode_cavity_r", "anode_cavity_angle", "cathode_r", "slot_angle", "slot_z2", "plug_angle", "Va",
-];
 const runtimeTotal = ref(0);
 const coldBoInitialBudget = computed(() => {
   const names = config.paramsList.filter((p) => p.opt).map((p) => p.name);
@@ -2014,42 +2003,6 @@ const chooseOptimizer = (type) => {
   }
   if (config.algo.type !== type) runtimeTotal.value = 0;
   config.algo.type = type;
-};
-
-const selectTwelveCavityVariables = () => {
-  const needed = [...twelveCavityNames, "slot_z1", "Bz"];
-  if (needed.some((name) => !config.paramsList.some((p) => p.name === name))) {
-    message.warning("请先从十二腔 CST 项目读取参数");
-    return;
-  }
-  config.paramsList.forEach((p) => { p.opt = twelveCavityNames.includes(p.name); });
-  config.algo.bo.centeredSlot = true;
-  sortVariables();
-  message.info("已勾选七个变量。请按结构约束复核各变量上下限与基准值");
-  configWorkspaceTab.value = "variables";
-};
-
-const loadTwelveCavityOutputs = () => {
-  if (!config.cstPath.toLowerCase().endsWith("5.8-12cavity_with cold.cst")) {
-    message.warning("此路径预设适用于 5.8-12cavity_with cold.cst");
-    return;
-  }
-  const setup = [
-    { name: "效率 (%)", path: "Tables\\1D Results\\Effeciency", multiplier: 100, mode: "maximize", extractMethod: "time_mean" },
-    { name: "频率 (GHz)", path: "1D Results\\Port signals\\o2(3),pic", multiplier: 1, mode: "target",
-      extractMethod: "time_fft", target_val: 5.8, tolerance: null },
-    { name: "功率 (GW)", path: "Tables\\1D Results\\Power", multiplier: 1e-9, mode: "maximize", extractMethod: "time_mean" },
-  ];
-  config.targetsList = setup.map((target) => ({
-    id: generateId(), weight: 1, reference_scale: 1, target_val: 0, tolerance: 0,
-    constraints: { enable: false, min: null, max: null, max_diff: null, max_fluc: null, max_side_ratio: null },
-    ...target,
-  }));
-  config.algo.bo.objective = setup[0].name;
-  config.algo.bo.modeMetric = null;
-  activeWaveTab.value = setup[0].name;
-  configWorkspaceTab.value = "targets";
-  message.info("已填入端口信号、效率和功率路径。请填写目标频率容差并确认稳态窗口");
 };
 
 const addTarget = () => {
