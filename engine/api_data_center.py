@@ -102,8 +102,13 @@ def export_to_excel(task_id: str, db: Session = Depends(get_db)):
         if ind.params_json:
             for k, v in ind.params_json.items():
                 row[f"参数_{k}"] = v
-        if ind.metrics_json:
-            for k, v in ind.metrics_json.items():
+        for k, v in (ind.metrics_json or {}).items():
+            if k == "_bo":
+                row["是否满足约束"] = row.pop("是否有效(起振)")
+                row.update({"阶段": v["phase"], "试算标签": v["label"], "结果状态": v["status"],
+                            "求解错误": v["error"], "仿真耗时(s)": v["seconds"], "选点模型": v["model"],
+                            "预测可行概率": v["feasibility"], "目标预测": v["prediction"]})
+            else:
                 row[f"指标_{k}"] = v
 
         data_list.append(row)

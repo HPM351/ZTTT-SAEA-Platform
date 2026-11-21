@@ -1,5 +1,7 @@
 import time
 import gc
+from math import isclose
+from pathlib import Path
 import sys
 import os
 import json
@@ -13,8 +15,10 @@ if cst_lib_path not in sys.path:
     sys.path.append(cst_lib_path)
 
 # 从同级目录导入 evaluator
-from .evaluator import get_time_domain_metric, analyze_spectrum, extract_freq_extremum, extract_bandwidth, extract_freq_point
+from .evaluator import (analyze_spectrum, analyze_time_spectrum, extract_bandwidth,
+                        extract_freq_extremum, extract_freq_point, get_time_domain_metric)
 from .error_packager import ErrorPackager
+from .task_runtime import task_status_flags
 
 def parse_cst_parameters(cst_path):
     """
@@ -74,6 +78,69 @@ def parse_cst_parameters(cst_path):
     return params
 
 
+def _log(message):
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(message.encode(encoding, errors="backslashreplace").decode(encoding), flush=True)
+
+
+def _wait_for_bo_postprocessing(modeler, result_wait):
+    # The primary solver can go idle while secondary quantities are still being evaluated.
+    time.sleep(max(5.0, result_wait))
+    deadline = time.monotonic() + 30.0
+    info = modeler.get_solver_run_info()
+    while info.get("state") == "RUNNING" and time.monotonic() < deadline:
+        time.sleep(1.0)
+        info = modeler.get_solver_run_info()
+    if info.get("state") == "RUNNING":
+        raise RuntimeError("等待 CST 后处理结束超时")
+    return info
+
+
+def _file_timestamp(path):
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _verified_pic_run_id(project, result_dir, previous_writes):
+    """Corroborate the generic PIC API error with this run's native artifacts."""
+    try:
+        for name, before in previous_writes.items():
+            after = _file_timestamp(result_dir / name)
+            if after is None or (before is not None and after <= before):
+                return None
+
+        log = (result_dir / "Model.log").read_text(encoding="utf-8", errors="replace").lower()
+        if "solver finished successfully" not in log or "*** error ***" in log:
+            return None
+        if "Postprocessing.log" in previous_writes:
+            log = (result_dir / "Postprocessing.log").read_text(encoding="utf-8", errors="replace")
+            if "Template based post-processing finished at:" not in log:
+                return None
+
+        # CST appends a separate JSON document for each saved parametric run.
+        decoder = json.JSONDecoder()
+        remaining = (result_dir / "simulation_overview.json").read_text(encoding="utf-8-sig").lstrip()
+        overview = {}
+        while remaining:
+            overview, end = decoder.raw_decode(remaining)
+            remaining = remaining[end:].lstrip()
+        run = overview["solver_runs_and_tasks"]["solver_run"]
+        run_id = run["opt_par_run_id"]
+        if run["return_code"] != 1 or type(run_id) is not int or run_id <= 0:
+            return None
+        messages = project.get_messages()
+        if any(message["type"] == "ERROR" for message in messages):
+            return None
+        if not any(message["text"] == "Successfully finished Secondary Quantity Evaluation."
+                   for message in messages):
+            return None
+        return run_id
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+
+
 def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, cst_env=None):
     """
     执行单次 CST 仿真,提取特征并返回扁平化的物理量字典。
@@ -82,6 +149,7 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
     """
     metrics = {}
     failed_param = None  # 记录 CST 参数写入失败的参数, 随报错包携带
+    fresh = env_cfg.get("requireFreshResults", False)
 
     use_stable_time = env_cfg.get('useStableTime', True)
     stable_time = env_cfg.get('stableTime', 20.0) if use_stable_time else 0.0
@@ -110,10 +178,38 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             time.sleep(param_settle)
 
         param_str = ', '.join(f'{k}={v}' for k, v in list(param_dict.items())[:3])
-        print(f"  [CST] 写入参数: {param_str}...", flush=True)
+        _log(f"  [CST] 写入参数: {param_str}...")
         # 失败重试为可选保险而非主力(模态弹窗环境默认关闭): env paramRetry 设置次数, 每 5s 一次
         param_retries = int(env_cfg.get('paramRetry', 0))
-        for k, v in param_dict.items():
+        if fresh:
+            # Keep historical CST Run IDs in the private project.
+            indices = {modeler.GetParameterName(i): i for i in range(modeler.GetNumberOfParameters())}
+            precisions = env_cfg.get("parameterPrecision", {})
+            changes = {}
+            for name, value in param_dict.items():
+                failed_param = f"{name}={value}"
+                if name not in indices:
+                    raise ValueError(f"CST 项目中不存在参数 {name}")
+                index = indices[name]
+                if name in precisions:
+                    # Keep the editable CST expression in decimal form as well.
+                    literal = f"{value:.{precisions[name]}f}"
+                    if "." in literal:
+                        literal = literal.rstrip("0").rstrip(".")
+                    if modeler.GetParameterSValue(index) != literal:
+                        changes[name] = literal
+                elif not isclose(modeler.GetParameterNValue(index), value, rel_tol=1e-12, abs_tol=1e-12):
+                    changes[name] = value
+            for name, value in changes.items():
+                failed_param = f"{name}={value}"
+                if isinstance(value, str):
+                    modeler.StoreParameter(name, value)
+                else:
+                    modeler.StoreDoubleParameter(name, float(value))
+            if changes and modeler.RebuildOnParametricChange(False, False) is False:
+                raise RuntimeError("CST 参数化重建失败")
+            failed_param = None
+        for k, v in (() if fresh else param_dict.items()):
             for attempt in range(param_retries + 1):
                 try:
                     modeler.add_to_history('StoreParameter', f'StoreParameter("{k}", "{v}")')
@@ -122,73 +218,104 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                     if attempt == param_retries:
                         # CST 参数写入报错(参数名不存在/表达式非法/值域超界/持续冲突等)
                         failed_param = f'{k}={v}'
-                        print(f"  [CST] ❌ 参数 {k}={v} 写入失败: {pe}", flush=True)
+                        _log(f"  [CST] ❌ 参数 {k}={v} 写入失败: {pe}")
                         raise
-                    print(f"  [CST] ⚠️ 参数 {k}={v} 写入冲突, 5s 后重试 {attempt + 1}/{param_retries}: {pe}", flush=True)
+                    _log(f"  [CST] ⚠️ 参数 {k}={v} 写入冲突, 5s 后重试 {attempt + 1}/{param_retries}: {pe}")
                     time.sleep(5.0)
 
         # 2. 非阻塞启动求解器 + 轮询 + 中间态结果刷新
         poll_interval = float(env_cfg.get('pollInterval', 15.0))
         # 看门狗: 求解器最大墙钟时间。CST 参数报错常导致求解器挂死, is_solver_running 永远为 True, 没有上限会无限等下去
         solver_timeout = float(env_cfg.get('solverTimeout', 1800.0))
-        print(f"  [CST] 启动求解器(非阻塞)... 轮询间隔 {poll_interval}s, 看门狗上限 {solver_timeout:.0f}s", flush=True)
+        _log(f"  [CST] 启动求解器(非阻塞)... 轮询间隔 {poll_interval}s, 看门狗上限 {solver_timeout:.0f}s")
+        native_dir = None
+        previous_writes = {}
+        target_paths = [target["path"] for target in targets_list if target.get("path")]
+        if fresh and target_paths and modeler.get_active_solver_name() == "PT PIC":
+            native_dir = Path(cst_path).with_suffix("") / "Result"
+            names = ["Model.log", "simulation_overview.json"]
+            if any(path.startswith("Tables\\") for path in target_paths):
+                names.append("Postprocessing.log")
+            previous_writes = {name: _file_timestamp(native_dir / name) for name in names}
         modeler.start_solver()
 
         # 非阻塞启动后求解器进程可能尚未注册运行态: 先等到它确认真在运行,
         # 避免立即读成 False 而直接进入参数写入, 撞上"运行中写参数"的竞态
         _start_wait = 0.0
+        confirmed_running = False
         while _start_wait < 60.0:
             try:
                 if modeler.is_solver_running():
+                    confirmed_running = True
                     break
             except Exception:
                 pass
             time.sleep(1.0)
             _start_wait += 1.0
 
+        if fresh and not confirmed_running:
+            raise RuntimeError("CST 未进入求解状态，已拒绝读取该点的结果")
+
         elapsed = 0.0
         timed_out = False
+        _stop_task_id = env_cfg.get('task_id')
         while modeler.is_solver_running():
-            time.sleep(poll_interval)
-            elapsed += poll_interval
-            # 刷新结果树，强制 CST 将当前仿真数据写入磁盘
-            modeler.add_to_history('ResultTree', 'ResultTree.UpdateTree()')
-            # 预留中间态数据提取接口（轮询时读 S 参数/功率曲线用于前端实时渲染）
-            if elapsed > solver_timeout:
-                # 疑似卡死: 中止求解器, 转成可捕获异常(自动触发报错打包+判死区)
-                timed_out = True
-                print(f"  [CST] ⚠️ 求解器运行 {elapsed:.0f}s 仍未结束, 判定疑似卡死, 中止求解器", flush=True)
+            # 停止检查：前端急停指令到达后，无需等待看门狗超时，直接中止求解器
+            if _stop_task_id and task_status_flags.get(_stop_task_id) in {"stopping", "stopped"}:
+                _log(f"  [CST] 收到停止指令({_stop_task_id})，中止求解器")
                 try:
                     modeler.abort_solver()
                 except Exception as abort_e:
-                    print(f"  [CST] abort_solver() 失败(仅记录): {abort_e}", flush=True)
+                    _log(f"  [CST] abort_solver() 失败(仅记录): {abort_e}")
+                raise InterruptedError("User stopped the task manually.")
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+            # Keep legacy live updates. Cold BO reads results after post-processing.
+            if not fresh:
+                modeler.add_to_history('ResultTree', 'ResultTree.UpdateTree()')
+            if elapsed > solver_timeout:
+                # 疑似卡死: 中止求解器, 转成可捕获异常(自动触发报错打包+判死区)
+                timed_out = True
+                _log(f"  [CST] ⚠️ 求解器运行 {elapsed:.0f}s 仍未结束, 判定疑似卡死, 中止求解器")
+                try:
+                    modeler.abort_solver()
+                except Exception as abort_e:
+                    _log(f"  [CST] abort_solver() 失败(仅记录): {abort_e}")
                 break
 
         if timed_out:
             raise RuntimeError(f"CST 求解器疑似卡死(超过 {solver_timeout:.0f}s 未结束), 已中止")
 
-        print(f"  [CST] 求解器完成 (耗时 {elapsed:.0f}s)，保存项目...", flush=True)
+        result_wait = float(env_cfg.get('resultWaitTime', 3.0))
+        run_info = _wait_for_bo_postprocessing(modeler, result_wait) if fresh else {}
+        _log(f"  [CST] 求解器结束 (耗时 {elapsed:.0f}s)，保存项目...")
         project.save()
+        solver_state = run_info.get("state")
+        solver_message = run_info.get("message") or f"CST 求解状态为 {solver_state}"
+        verify_pic = (native_dir is not None and solver_state == "ERROR"
+                      and solver_message.strip() == "Terminated on unknown error")
+        if solver_state in {"ERROR", "FAILED", "ABORTED", "CANCELLED"} and not verify_pic:
+            raise RuntimeError(solver_message)
 
         # 3. 等待 CST 将结果写入磁盘
-        # PIC 仿真结束后，CST 需要时间把内存数据 flush 到 .results 文件
-        # 默认等 3 秒，可在 env_cfg 中配置 resultWaitTime 覆盖
-        result_wait = float(env_cfg.get('resultWaitTime', 3.0))
-        print(f"  [CST] 等待 {result_wait}s 让结果写入磁盘...", flush=True)
+        _log(f"  [CST] 等待 {result_wait}s 让结果写入磁盘...")
         time.sleep(result_wait)
+
+        verified_run_id = _verified_pic_run_id(project, native_dir, previous_writes) if verify_pic else None
+        if verify_pic and verified_run_id is None:
+            raise RuntimeError(solver_message)
 
         # 4. 校验结果文件
         import cst.results
-        import os
         cst_dir = os.path.splitext(cst_path)[0]
         # CST 结果通常在 .results 目录下
         results_dir = cst_dir + '.results'
         if os.path.exists(results_dir):
             result_files = os.listdir(results_dir)
             total_size = sum(os.path.getsize(os.path.join(results_dir, f)) for f in result_files if os.path.isfile(os.path.join(results_dir, f)))
-            print(f"  [CST] 结果目录: {len(result_files)} 个文件, 总大小 {total_size / 1024:.1f} KB", flush=True)
-        else:
-            print(f"  [CST] ⚠️ 结果目录不存在: {results_dir}", flush=True)
+            _log(f"  [CST] 结果目录: {len(result_files)} 个文件, 总大小 {total_size / 1024:.1f} KB")
+        elif not fresh:
+            _log(f"  [CST] ⚠️ 结果目录不存在: {results_dir}")
 
         # 5. 打开结果文件（带重试）
         res = None
@@ -197,13 +324,29 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 res = cst.results.ProjectFile(cst_path, allow_interactive=True)
                 break
             except Exception as open_e:
-                print(f"  [CST] ⚠️ 打开结果文件失败 (尝试 {attempt+1}/3): {open_e}", flush=True)
+                _log(f"  [CST] ⚠️ 打开结果文件失败 (尝试 {attempt+1}/3): {open_e}")
                 if attempt < 2:
                     time.sleep(2.0)
 
         if res is None:
             raise RuntimeError(f"无法打开 CST 结果文件 (已重试 3 次): {cst_path}")
-
+        if fresh:
+            tree = res.get_3d()
+            checked_runs = [0] if param_dict else []
+            if verified_run_id is not None and param_dict:
+                checked_runs.append(verified_run_id)
+            for run_id in checked_runs:
+                current = tree.get_parameter_combination(run_id)
+                mismatched = [name for name, value in param_dict.items()
+                              if name not in current or not isclose(current[name], value, rel_tol=1e-10, abs_tol=1e-9)]
+                if mismatched:
+                    label = "当前 Run" if run_id == 0 else f"Run ID {run_id}"
+                    raise RuntimeError(f"CST {label} 的参数与本次提交不一致：{', '.join(mismatched)}")
+            if verified_run_id is not None:
+                for path in target_paths:
+                    if not {0, verified_run_id}.issubset(tree.get_run_ids(path)):
+                        raise RuntimeError(f"CST Run ID {verified_run_id} 缺少本轮结果路径 {path}")
+                _log(f"  [CST] 接口报告通用错误，已核对本轮 PIC 完成记录、Run ID {verified_run_id} 和输出路径")
 
         # 6.核心:遍历前端传来的动态目标列表进行数据抓取
         for t_cfg in targets_list:
@@ -218,11 +361,16 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
 
             try:
                 # 规则 A:频域找主峰
-                if extract_method == 'freq_peak':
+                if extract_method in {'freq_peak', 'time_fft'}:
                     target_val = t_cfg.get('target_val') if t_mode == 'target' else None
-                    blind_gap = t_cfg.get('constraints', {}).get('max_diff', None)
-
-                    f_val, side_ratio, fft_curve = analyze_spectrum(res, t_path, target_val, blind_gap)
+                    blind_gap = (t_cfg.get('constraints') or {}).get('max_diff')
+                    if fresh or extract_method == 'time_fft':
+                        target_val = float(target_val) / multiplier if target_val is not None else None
+                        blind_gap = float(blind_gap) / multiplier if blind_gap is not None else None
+                    if extract_method == 'time_fft':
+                        f_val, side_ratio, fft_curve = analyze_time_spectrum(res, t_path, stable_time, target_val, blind_gap)
+                    else:
+                        f_val, side_ratio, fft_curve = analyze_spectrum(res, t_path, target_val, blind_gap)
 
                     metrics[t_name] = f_val * multiplier if f_val != -1 else f_val
                     metrics[f'{t_name}_curve'] = fft_curve
@@ -233,7 +381,11 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 # 规则 B:直接读取单值标量 (例如驻波比、损耗等 0D 结果)
                 elif extract_method == '0d_scalar':
                     item = res.get_3d().get_result_item(t_path)
-                    val = float(item.get_ydata()[0])
+                    values = item.get_ydata()
+                    try:
+                        val = float(values)
+                    except (TypeError, ValueError):
+                        val = float(values[0])
                     metrics[t_name] = val * multiplier
 
                 # 规则 C:带宽提取
@@ -242,8 +394,8 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                     compare = t_cfg.get('bw_compare', 'less')
                     freq_range = t_cfg.get('bw_freq_range', None)
                     data = extract_bandwidth(res, t_path, threshold, compare, freq_range)
-                    val = data.get('value', 0.0)
-                    metrics[t_name] = val * multiplier
+                    val = data.get('value', 0.0) if not fresh or data['valid'] else None
+                    metrics[t_name] = val * multiplier if val is not None else None
                     metrics[f'{t_name}_start_freq'] = data.get('start_freq', 0.0)
                     metrics[f'{t_name}_end_freq'] = data.get('end_freq', 0.0)
                     metrics[f'{t_name}_center_freq'] = data.get('center_freq', 0.0)
@@ -284,12 +436,12 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                     metrics[f'{t_name}_curve'] = data.get('curve')
                     # 提取双轨波动率,且绝对波动必须同频乘以用户的量纲!
                     metrics[f'{t_name}_fluc_rel'] = data.get('fluc_rel', 0.0)
-                    metrics[f'{t_name}_fluc_abs'] = data.get('fluc_abs', 0.0) * multiplier
+                    metrics[f'{t_name}_fluc_abs'] = data.get('fluc_abs', 0.0) * (abs(multiplier) if fresh else multiplier)
 
             except Exception as inner_e:
                 # 容错拦截：如果这个特定的指标没提出来（比如路径错了，或者 CST 没出这个图）
                 # 记录警告，并给予默认的死区数值，但绝不中断整个个体的打分！
-                print(f"⚠️ 指标 [{t_name}] 提取失败，已设为兜底值 0.0。原因: {inner_e}", flush=True)
+                _log(f"⚠️ 指标 [{t_name}] 提取失败，记录为缺失。原因: {inner_e}")
 
                 # 给一个兜底的数值,防止后续计分器因为找不到 Key 报错
                 metrics[t_name] = None
@@ -298,12 +450,15 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 if extract_method in ['freq_peak', 'time_mean', 'bandwidth', 'freq_point', '0d_scalar']:
                     metrics[f'{t_name}_curve'] = {'x': [], 'y': []}
 
+    except InterruptedError:
+        # 急停指令：直接穿透，交由任务层做 stopped 收尾，不判死区、不打包报错
+        raise
     except Exception as e:
         # 外层的 try-except 现在只负责捕捉"致命错误"
         # 例如:CST 软件卡死、求解器彻底报错没跑完、文件读写权限被拒等
         metrics['error'] = str(e)
-        print(f"❌ CST 致命仿真失败: {e}", flush=True)
-        print(f"   完整堆栈:\n{traceback.format_exc()}", flush=True)
+        _log(f"❌ CST 致命仿真失败: {e}")
+        _log(f"   完整堆栈:\n{traceback.format_exc()}")
         # 报错自动打包: 参数快照 + CST 日志 + 项目文件清单, 供带回本地分析
         try:
             ErrorPackager(
@@ -314,7 +469,7 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 extra={'cst_path': cst_path, 'failed_param': failed_param},
             ).capture()
         except Exception as pack_e:
-            print(f"⚠️ 报错打包失败(不影响主流程): {pack_e}", flush=True)
+            _log(f"⚠️ 报错打包失败(不影响主流程): {pack_e}")
     finally:
         try:
             del res

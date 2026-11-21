@@ -1362,11 +1362,26 @@ const startSweep = async () => {
 };
 
 const stopOptimization = async () => {
-  if (!currentTaskId.value) return;
+  let targetTaskId = currentTaskId.value;
+  // currentTaskId 丢失（页面刷新/后端重启/跨页面）时兜底拉取活跃任务，消灭静默失败
+  if (!targetTaskId) {
+    try {
+      const resTask = await axios.get(`${API_BASE}/get_running_task`);
+      if (resTask.data.status === "success" && resTask.data.task_id) {
+        targetTaskId = resTask.data.task_id;
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  }
+  if (!targetTaskId) {
+    message.warning("当前没有运行中的任务可停止");
+    return;
+  }
   message.loading("正在向后台发送急停指令...");
   try {
     const res = await axios.post(
-      `${API_BASE}/stop_optimization/${currentTaskId.value}`,
+      `${API_BASE}/stop_optimization/${targetTaskId}`,
     );
     if (res.data.status === "success") {
       message.success("急停指令已下发！等待底层 CST 释放...");

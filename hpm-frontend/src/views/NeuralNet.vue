@@ -23,6 +23,9 @@
 
       <n-scrollbar style="flex: 1; min-height: 0; padding-right: 16px">
         <n-form label-placement="top" :show-feedback="false">
+          <router-link :to="{ name: 'CstOpt', query: { bo: 'online' } }">
+            <n-button block secondary type="primary" style="margin-bottom: 12px">新建冷启动在线 BO</n-button>
+          </router-link>
 <!-- ================= 模块 1: 左侧面板 - 在线微调验证配置 (Online Learning) ================= -->
           <n-card class="modern-card" size="small">
             <template #header>

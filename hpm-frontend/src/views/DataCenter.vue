@@ -28,32 +28,26 @@
             @click="selectTask(task)"
           >
             <n-thing class="task-thing" :title="task.name" :description="task.id">
-              <template #suffix>
-                <n-space :size="6">
-                  <n-tag
-                    :type="getStatusType(task.status)"
-                    size="tiny"
-                    bordered="false"
-                  >
-                    {{ task.status }}
-                  </n-tag>
-                  <n-button
-                    v-if="task.has_checkpoint && task.status !== 'running'"
-                    size="tiny"
-                    type="warning"
-                    secondary
-                    :bordered="false"
-                    @click.stop="resumeTask(task)"
-                    title="从断点恢复运行"
-                  >
-                    <template #icon><n-icon :size="14"><RotateCcw /></n-icon></template>
-                  </n-button>
-                </n-space>
-              </template>
               <div class="task-meta">
                 <n-text depth="3" style="font-size: 12px">{{
                   formatDate(task.created_at)
                 }}</n-text>
+              </div>
+              <div class="task-actions">
+                <n-tag :type="getStatusType(task.status)" size="tiny" :bordered="false">
+                  {{ task.status }}
+                </n-tag>
+                <n-button
+                  v-if="task.has_checkpoint && task.status !== 'running'"
+                  size="tiny"
+                  type="warning"
+                  secondary
+                  :bordered="false"
+                  @click.stop="resumeTask(task)"
+                >
+                  <template #icon><n-icon :size="14"><RotateCcw /></n-icon></template>
+                  断点续跑
+                </n-button>
               </div>
             </n-thing>
           </n-list-item>
@@ -116,7 +110,7 @@
                   class="stat-value text-neon-white"
                   style="font-size: 22px"
                 >
-                  {{ selectedTaskStats.topScore.toExponential(2) }}
+                  {{ selectedTaskStats.topScore == null ? "—" : selectedTaskStats.topScore.toExponential(2) }}
                 </span>
                 <div class="best-metrics">
                   <span
@@ -560,24 +554,28 @@ const selectTask = async (task) => {
         title: "综合得分",
         key: "score",
         width: 110,
-        render: (row) => (row.score || 0).toExponential(2),
-        sorter: (row1, row2) => (row1.score || 0) - (row2.score || 0),
+        render: (row) => row.score == null ? "--" : Number(row.score).toExponential(2),
+        sorter: (row1, row2) => (row1.score ?? -1e12) - (row2.score ?? -1e12),
       },
     ];
 
     let dynamicCols = [];
     if (inds.length > 0) {
-      // 找出当前任务里 Metrics 最全的个体作为模板（防空）
-      const sampleInd =
-        inds.find(
-          (i) => i.metrics_json && Object.keys(i.metrics_json).length > 0,
-        ) || inds[0];
-      const metrics = sampleInd.metrics_json || {};
-
-      // 默认隐藏波动率指标（含_fluc）和频域副指标（_side_ratio），仅展示均值/主频点
-      const displayKeys = Object.keys(metrics).filter(
-        (k) => !k.includes('_fluc') && !k.includes('_side_ratio')
+      const metricKeys = new Set(inds.flatMap((i) => Object.keys(i.metrics_json || {})));
+      const displayKeys = [...metricKeys].filter(
+        (k) => k !== "_bo" && !k.includes('_fluc') && !k.includes('_side_ratio')
       );
+      if (metricKeys.has("_bo")) {
+        const statusLabels = { feasible: "达标", infeasible: "未达标", unavailable: "指标缺失",
+          solve_error: "求解失败", interrupted: "中断" };
+        baseCols.push({
+          title: "仿真状态", key: "bo_status", width: 145,
+          render: (row) => {
+            const bo = row.metrics_json?._bo;
+            return bo ? `${bo.label} · ${statusLabels[bo.status]}` : "--";
+          },
+        });
+      }
       dynamicCols = displayKeys.map((k) => ({
         title: k,
         key: `metrics_json.${k}`,
@@ -595,11 +593,12 @@ const selectTask = async (task) => {
       }));
 
       // 提取最佳分数和最佳指标
-      const bestInd = inds.reduce((prev, current) =>
-        (prev.score || -1e12) > (current.score || -1e12) ? prev : current,
+      const bestInd = inds.filter((i) => i.score != null).reduce((prev, current) =>
+        !prev || current.score > prev.score ? current : prev, null,
       );
-      selectedTaskStats.topScore = bestInd.score || 0;
-      selectedTaskStats.bestMetrics = bestInd.metrics_json || {};
+      selectedTaskStats.topScore = bestInd?.score ?? (metricKeys.has("_bo") ? null : 0);
+      selectedTaskStats.bestMetrics = Object.fromEntries(Object.entries(bestInd?.metrics_json || {})
+        .filter(([key]) => key !== "_bo"));
     } else {
       selectedTaskStats.topScore = 0;
       selectedTaskStats.bestMetrics = {};
@@ -918,6 +917,8 @@ onMounted(() => {
   transform: translateX(2px);
 }
 
+.task-list :deep(.n-list-item__main),
+.task-list :deep(.n-thing-header-wrapper),
 .task-list :deep(.n-thing),
 .task-list :deep(.n-thing-main),
 .task-list :deep(.n-thing-main__content) {
@@ -925,10 +926,18 @@ onMounted(() => {
 }
 
 .task-list :deep(.n-thing-header__title),
-.task-list :deep(.n-thing-header__description) {
+.task-list :deep(.n-thing-main__description) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.task-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
 }
 
 .active-task {

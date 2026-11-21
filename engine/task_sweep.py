@@ -33,7 +33,8 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
         cst_path = config_dict['cstPath']
         # 1. 动态获取目标列表 (TargetsList)
         targets_list = config_dict.get('targetsList', [])
-        env_cfg = config_dict.get('env', {'useStableTime': True, 'stableTime': 20.0})
+        env_cfg = dict(config_dict.get('env', {'useStableTime': True, 'stableTime': 20.0}))
+        env_cfg['task_id'] = task_id
         params_list = config_dict['paramsList']
 
         sweep_vars = []
@@ -157,6 +158,17 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
             asyncio.run_coroutine_threadsafe(
                 ws_manager.send_to_task(json.dumps({"type": "stopped", "message": "🛑 扫参任务已中断"}), task_id), loop)
 
+    except InterruptedError:
+        # 急停指令：扫参任务走 stopped 收尾（与 task_saea/nn_service 对齐）
+        db = SessionLocal()
+        try:
+            db.query(Task).filter(Task.id == task_id).update({"status": "stopped"})
+            db.commit()
+        finally:
+            db.close()
+        if task_id in task_status_flags: task_status_flags[task_id] = "stopped"
+        asyncio.run_coroutine_threadsafe(
+            ws_manager.send_to_task(json.dumps({"type": "stopped", "message": "扫参任务已被手动终止"}), task_id), loop)
     except Exception as e:
         db = SessionLocal()
         db.query(Task).filter(Task.id == task_id).update({"status": "error"})

@@ -669,7 +669,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                             raise InterruptedError("User stopped the neural-network task.")
 
                         p_dict = {param_names[j]: float(pop[idx][j]) for j in range(len(param_names))}
-                        env_cfg = {"useStableTime": True, "stableTime": stable_time}
+                        env_cfg = {"useStableTime": True, "stableTime": stable_time, "task_id": task_id}
 
                         m = await loop.run_in_executor(
                             CST_EXECUTOR,

@@ -118,7 +118,7 @@
               <span class="config-launch-copy">
                 <small>OPTIMIZER ENGINE</small>
                 <b>算法与超参数</b>
-                <span>{{ config.algo.type }} · {{ config.algo.nPop }} × {{ config.algo.nGen }}</span>
+                <span>{{ config.algo.type }} · {{ isColdBo ? `${config.algo.nGen} 次逐点选点` : `${config.algo.nPop} × ${config.algo.nGen}` }}</span>
               </span>
               <span class="config-launch-action">打开设置 →</span>
             </button>
@@ -426,6 +426,7 @@
                           :options="[
                             { label: '稳态后求均值', value: 'time_mean' },
                             { label: '寻找最大主峰', value: 'freq_peak' },
+                            { label: '稳态端口 FFT (时间 ns / 频率 GHz)', value: 'time_fft' },
                             { label: '读取单值标量', value: '0d_scalar' },
                             { label: '带宽计算', value: 'bandwidth' },
                             { label: '指定频率读取', value: 'freq_point' },
@@ -745,14 +746,14 @@
                             </template>
                           </n-input-number>
                         </n-gi>
-                        <n-gi v-if="target.extractMethod === 'freq_peak'">
+                        <n-gi v-if="['freq_peak', 'time_fft'].includes(target.extractMethod)">
                           <n-input-number
                             v-model:value="target.constraints.max_side_ratio"
                             placeholder="无(默认10%)"
                           >
                             <template #prefix
                               ><span class="text-sub" style="font-size: 14px"
-                                >最大杂模占比 (%)</span
+                                >带外峰值幅度比 (%)</span
                               ></template
                             >
                           </n-input-number>
@@ -776,7 +777,8 @@
               <div class="inner-panel">
                 <n-form-item label="驱动算法 (Optimizer)">
                   <n-select
-                    v-model:value="config.algo.type"
+                    :value="config.algo.type"
+                    @update:value="chooseOptimizer"
                     :options="[
                       {
                         label: '遗传算法 (SAEA-GA) - 全局推演',
@@ -784,15 +786,17 @@
                       },
                       { label: '粒子群优化 (PSO) - 极速微调', value: 'PSO' },
                       {
-                        label: '贝叶斯优化 (BO) - 高效少样本探索',
+                        label: '贝叶斯优化 (BO) · 原批次引擎',
                         value: 'BO',
                       },
+                      { label: '冷启动 BO · 敏感度、信赖域与约束 EI', value: 'BO-COLD' },
+                      { label: '在线学习 BO · 冷启动并边仿真边训练', value: 'BO-ONLINE' },
                     ]"
                   />
                 </n-form-item>
 
                 <n-grid :x-gap="24" :cols="2">
-                  <n-gi>
+                  <n-gi v-if="!isColdBo">
                     <n-form-item>
                       <template #label>
                         {{
@@ -820,16 +824,15 @@
                     <n-form-item>
                       <template #label>
                         {{
-                          config.algo.type === "BO"
-                            ? "优化总轮次 (Rounds)"
-                            : "迭代代数 (Gen)"
+                          isColdBo ? "约束 EI 选点次数" :
+                            config.algo.type === "BO" ? "优化总轮次 (Rounds)" : "迭代代数 (Gen)"
                         }}
                         <n-tooltip trigger="hover"
                           ><template #trigger
                             ><span style="cursor: help; margin-left: 4px"
                               >❔</span
                             ></template
-                          >总共进行的代数/轮次</n-tooltip
+                          >{{ isColdBo ? "基准和敏感度之后逐点提交的仿真次数" : "总共进行的代数/轮次" }}</n-tooltip
                         >
                       </template>
                       <n-input-number
@@ -852,11 +855,62 @@
                     font-weight: bold;
                   "
                 >
-                  预计总共将调用 CST 仿真
-                  {{ config.algo.nPop * config.algo.nGen }} 次
+                  <template v-if="isColdBo && config.algo.bo.pauseAfterSensitivity">
+                    本阶段最多 {{ coldBoInitialBudget }} 次 · 全程最多 {{ coldBoBudget }} 次
+                  </template>
+                  <template v-else>
+                    {{ isColdBo ? '真实 CST 仿真上限' : '预计总共将调用 CST 仿真' }}
+                    {{ isColdBo ? coldBoBudget : config.algo.nPop * config.algo.nGen }} 次
+                  </template>
                 </div>
 
-                <n-collapse style="margin-top: 8px">
+                <template v-if="isColdBo">
+                  <n-alert type="info" :bordered="false" style="margin-bottom: 12px">
+                    基准和敏感度实算后，按信赖域和约束 EI 每轮选一个点。
+                    {{ config.algo.type === 'BO-ONLINE' ? '新代理只用当前任务的有效实算样本，验证通过后参与选点。' : '' }}
+                    <div v-if="boParameterDecimals != null">优化参数按 {{ boParameterDecimals }} 位小数取值。</div>
+                  </n-alert>
+                  <n-grid :x-gap="24" :cols="2">
+                    <n-gi>
+                      <n-form-item label="BO 主目标">
+                        <n-select v-model:value="config.algo.bo.objective" :options="boObjectiveOptions"
+                          clearable placeholder="自动优先选择效率" />
+                      </n-form-item>
+                    </n-gi>
+                    <n-gi>
+                      <n-form-item label="目标模式判据（可选，数值 ≥ 1 达标）">
+                        <n-select v-model:value="config.algo.bo.modeMetric" :options="boMetricOptions"
+                          clearable placeholder="选择已配置的数值判据" />
+                      </n-form-item>
+                    </n-gi>
+                    <n-gi>
+                      <n-form-item label="初始扰动占参数范围的比例">
+                        <n-input-number v-model:value="config.algo.bo.perturbation" :min="0.01" :max="0.5" :step="0.01" />
+                      </n-form-item>
+                    </n-gi>
+                    <n-gi>
+                      <n-form-item label="候选复核次数">
+                        <n-input-number v-model:value="config.algo.bo.confirmationCount" :min="0" :max="3" :step="1" />
+                      </n-form-item>
+                    </n-gi>
+                  </n-grid>
+                  <n-form-item label="敏感度完成后暂停">
+                    <n-space align="center">
+                      <n-switch v-model:value="config.algo.bo.pauseAfterSensitivity" />
+                      <span class="text-sub">保存基准和敏感度样本，稍后在数据中心恢复任务并进入 BO 选点。</span>
+                    </n-space>
+                  </n-form-item>
+                  <n-form-item label="保持耦合缝轴向中心（联动 slot_z1 和 slot_z2）">
+                    <n-switch v-model:value="config.algo.bo.centeredSlot" />
+                  </n-form-item>
+                  <n-space>
+                    <n-button secondary size="small" @click="selectTwelveCavityVariables">勾选十二腔七变量</n-button>
+                    <n-button secondary size="small" @click="loadTwelveCavityOutputs">填入十二腔输出路径</n-button>
+                  </n-space>
+                  <p class="text-sub">请确认变量上下限、目标频带和稳态窗口后启动。填入路径会替换当前输出配置。</p>
+                </template>
+
+                <n-collapse v-else style="margin-top: 8px">
                   <n-collapse-item title="算法超参数微调" name="algo-advanced">
                     <div v-if="config.algo.type === 'SAEA-GA'">
                       <n-grid :x-gap="24" :cols="2">
@@ -1210,14 +1264,12 @@
       >
         <n-gi>
           <n-card class="metric-card metric-accent-cyan" size="small">
-            <n-statistic label="优化进度 (Gen)">
+            <n-statistic :label="isColdBo ? 'CST 仿真进度' : '优化进度 (Gen)'">
               <div style="display: flex; align-items: center; min-height: 45px">
                 <n-progress
                   type="line"
                   :percentage="
-                    config.algo.nGen
-                      ? Math.round((currentGen / config.algo.nGen) * 100)
-                      : 0
+                    totalGen ? Math.min(100, Math.round((currentGen / totalGen) * 100)) : 0
                   "
                   :height="12"
                   status="info"
@@ -1236,7 +1288,7 @@
                     <span
                       class="text-sub"
                       style="font-size: 24px; font-weight: 600"
-                      >/ {{ config.algo.nGen }}</span
+                      >/ {{ totalGen }}</span
                     >
                   </span>
                 </n-progress>
@@ -1258,7 +1310,7 @@
             "
             size="small"
           >
-            <n-statistic :label="`最优个体 ${target.name}`">
+            <n-statistic :label="`${isColdBo ? '最优达标点' : '最优个体'} ${target.name}`">
               <span
                 :class="
                   [
@@ -1270,7 +1322,7 @@
                 "
               >
                 {{
-                  bestMetrics[target.name] !== undefined
+                  bestMetrics[target.name] != null
                     ? Number(bestMetrics[target.name]).toFixed(2)
                     : "--"
                 }}
@@ -1420,6 +1472,9 @@
                 class="text-sub"
                 >组合参数:</span
               >
+              <n-tag v-if="inspectedBO" size="small" :type="['feasible', 'sampled'].includes(boDisplayStatus(inspectedBO)) ? 'success' : 'warning'">
+                {{ inspectedBO.label }} · {{ boStatusLabels[boDisplayStatus(inspectedBO)] }}
+              </n-tag>
               <div
                 v-if="inspectedParams"
                 class="param-tags-wrapper"
@@ -1438,7 +1493,7 @@
                   "
                 >
                   {{ k }}:
-                  {{ typeof v === "number" && v % 1 !== 0 ? v.toFixed(3) : v }}
+                  {{ formatParameter(v) }}
                 </n-tag>
               </div>
               <span v-else style="font-size: 14px" class="text-sub"
@@ -1473,7 +1528,7 @@
             <span class="card-title">Engine Log</span>
             <transition name="fade">
               <n-space
-                v-if="isRunning && Object.keys(telemetryData).length > 0"
+                v-if="(isRunning || isColdBo) && Object.keys(telemetryData).length > 0"
                 size="small"
                 align="center"
               >
@@ -1700,6 +1755,7 @@ import {
   inject,
 } from "vue";
 import { Maximize } from "lucide-vue-next";
+import { useRoute } from "vue-router";
 import * as echarts from "echarts";
 import axios from "axios";
 
@@ -1727,10 +1783,26 @@ const WS_PROTOCOL = window.location.protocol === "https:" ? "wss" : "ws";
 const WS_BASE = `${WS_PROTOCOL}://${window.location.host}/ws`;
 const message = useMessage();
 const dialog = useDialog();
+const route = useRoute();
 const currentTaskId = ref(null);
 const generateId = () => Math.random().toString(36).substr(2, 9);
 const stopOptimization = async () => {
-  if (!currentTaskId.value) return;
+  let targetTaskId = currentTaskId.value;
+  // currentTaskId 丢失（页面刷新/后端重启/跨页面）时兜底拉取活跃任务，消灭静默失败
+  if (!targetTaskId) {
+    try {
+      const resTask = await axios.get(`${API_BASE}/get_running_task`);
+      if (resTask.data.status === "success" && resTask.data.task_id) {
+        targetTaskId = resTask.data.task_id;
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  }
+  if (!targetTaskId) {
+    message.warning("当前没有运行中的任务可停止");
+    return;
+  }
   try {
     logs.value.push(
       "<span style='color:#ef4444;'>[INFO]</span> 正在发送强制终止指令...",
@@ -1738,7 +1810,7 @@ const stopOptimization = async () => {
     scrollToBottom();
 
     const res = await axios.post(
-      `${API_BASE}/stop_optimization/${currentTaskId.value}`,
+      `${API_BASE}/stop_optimization/${targetTaskId}`,
     );
 
     if (res.data.status === "success") {
@@ -1894,12 +1966,92 @@ const config = reactive({
       useAutoAcq: true, 
       kappa: 2.5, // 探索系数 (LCB)
       xi: 0.01, // 期望提升阈值 (EI)
+      objective: null,
+      modeMetric: null,
+      perturbation: 0.10,
+      confirmationCount: 3,
+      pauseAfterSensitivity: false,
+      centeredSlot: false,
     },
   },
 });
 const activeWaveTab = ref(
   config.targetsList.length > 0 ? config.targetsList[0].name : "mainMode",
 );
+const coldBoTypes = ["BO-COLD", "BO-ONLINE"];
+const isColdBo = computed(() => coldBoTypes.includes(config.algo.type));
+const boParameterDecimals = computed(() => isColdBo.value ? config.algo.bo?.parameterDecimals : null);
+const formatParameter = (value) => {
+  if (!Number.isFinite(value) || Number.isInteger(value)) return value;
+  return boParameterDecimals.value == null ? value.toFixed(3) : Number(value.toFixed(boParameterDecimals.value));
+};
+const twelveCavityNames = [
+  "anode_cavity_r", "anode_cavity_angle", "cathode_r", "slot_angle", "slot_z2", "plug_angle", "Va",
+];
+const runtimeTotal = ref(0);
+const coldBoInitialBudget = computed(() => {
+  const names = config.paramsList.filter((p) => p.opt).map((p) => p.name);
+  const pairs = [["anode_cavity_r", "slot_angle"], ["cathode_r", "Va"]]
+    .filter((pair) => pair.every((name) => names.includes(name))).length;
+  return 1 + 2 * names.length + 2 * (pairs || Number(names.length > 1));
+});
+const coldBoBudget = computed(() => coldBoInitialBudget.value +
+  (config.algo.nGen || 0) + (config.algo.bo?.confirmationCount ?? 3));
+const totalGen = computed(() => isColdBo.value ? (runtimeTotal.value || coldBoBudget.value) : config.algo.nGen);
+const boMetricOptions = computed(() => config.targetsList.filter((t) => t.path?.trim())
+  .map((t) => ({ label: t.name, value: t.name })));
+const boObjectiveOptions = computed(() => boMetricOptions.value.filter((option) => config.targetsList.some(
+  (t) => t.name === option.value && ["maximize", "minimize"].includes(t.mode),
+)));
+const chooseOptimizer = (type) => {
+  if (coldBoTypes.includes(type) && !isColdBo.value) {
+    config.algo.nGen = 24;
+    config.algo.bo = {
+      acqFunc: "EI", useAutoAcq: true, kappa: 2.5, xi: 0.01, objective: null,
+      modeMetric: null, perturbation: 0.10, confirmationCount: 3, centeredSlot: false,
+      pauseAfterSensitivity: false, ...config.algo.bo,
+    };
+  }
+  if (config.algo.type !== type) runtimeTotal.value = 0;
+  config.algo.type = type;
+};
+
+const selectTwelveCavityVariables = () => {
+  const needed = [...twelveCavityNames, "slot_z1", "Bz"];
+  if (needed.some((name) => !config.paramsList.some((p) => p.name === name))) {
+    message.warning("请先从十二腔 CST 项目读取参数");
+    return;
+  }
+  config.paramsList.forEach((p) => { p.opt = twelveCavityNames.includes(p.name); });
+  config.algo.bo.centeredSlot = true;
+  sortVariables();
+  message.info("已勾选七个变量。请按结构约束复核各变量上下限与基准值");
+  configWorkspaceTab.value = "variables";
+};
+
+const loadTwelveCavityOutputs = () => {
+  if (!config.cstPath.toLowerCase().endsWith("5.8-12cavity_with cold.cst")) {
+    message.warning("此路径预设适用于 5.8-12cavity_with cold.cst");
+    return;
+  }
+  const setup = [
+    { name: "效率 (%)", path: "Tables\\1D Results\\Effeciency", multiplier: 100, mode: "maximize", extractMethod: "time_mean" },
+    { name: "频率 (GHz)", path: "1D Results\\Port signals\\o2(3),pic", multiplier: 1, mode: "target",
+      extractMethod: "time_fft", target_val: 5.8, tolerance: null },
+    { name: "功率 (GW)", path: "Tables\\1D Results\\Power", multiplier: 1e-9, mode: "maximize", extractMethod: "time_mean" },
+  ];
+  config.targetsList = setup.map((target) => ({
+    id: generateId(), weight: 1, reference_scale: 1, target_val: 0, tolerance: 0,
+    constraints: { enable: false, min: null, max: null, max_diff: null, max_fluc: null, max_side_ratio: null },
+    ...target,
+  }));
+  config.algo.bo.objective = setup[0].name;
+  config.algo.bo.modeMetric = null;
+  activeWaveTab.value = setup[0].name;
+  configWorkspaceTab.value = "targets";
+  message.info("已填入端口信号、效率和功率路径。请填写目标频率容差并确认稳态窗口");
+};
+
 const addTarget = () => {
   config.targetsList.push({
     id: generateId(),
@@ -1993,7 +2145,16 @@ const tryLoadConfig = async (path) => {
       }
 
       if (saved.algo) {
-        config.algo = { ...config.algo, ...saved.algo };
+        const requestedType = route.query.bo === "online" && !isRunning.value ? config.algo.type : null;
+        config.algo = {
+          ...config.algo, ...saved.algo,
+          bo: {
+            ...config.algo.bo, ...saved.algo.bo,
+            parameterDecimals: saved.algo.bo?.parameterDecimals ?? null,
+            pauseAfterSensitivity: saved.algo.bo?.pauseAfterSensitivity ?? false,
+          },
+        };
+        if (requestedType === "BO-ONLINE") chooseOptimizer(requestedType);
       }
 
       message.success(`📂 已自动加载专属配置`);
@@ -2116,6 +2277,14 @@ const bestMetrics = reactive({});
 const logs = ref(["[SYSTEM] WAITING FOR SAEA TASKS."]);
 const logWindowRef = ref(null);
 const telemetryData = reactive({});
+const boStatusLabels = { sampled: "已采样", feasible: "达标", infeasible: "未达标", unavailable: "指标缺失",
+  solve_error: "求解失败", interrupted: "中断" };
+const boDisplayStatus = ({ phase, status }) => {
+  if (["baseline", "sensitivity"].includes(phase) && ["feasible", "infeasible"].includes(status)) {
+    return "sampled";
+  }
+  return status;
+};
 const modelImageUrl = ref("");
 const isFetchingImage = ref(false);
 const allDataPool = reactive({});
@@ -2141,6 +2310,28 @@ const indOptions = computed(() => {
 });
 
 // 提取当前正在查看的参数组
+const indexColdBoPoints = (points) => {
+  if (!isColdBo.value) return;
+  for (const { gen, ind, params } of points) {
+    allDataPool[gen] ??= {};
+    allDataPool[gen][ind] ??= { params, has_waveform: false };
+  }
+};
+const latestByAttempt = (points) => points.reduce((last, point) => (
+  !last || point.gen > last.gen ? point : last
+), null);
+const selectLatestColdBoPoint = () => {
+  if (!isColdBo.value) return;
+  const latest = latestByAttempt(scatterDataArrayRaw);
+  if (latest) {
+    inspectGen.value = latest.gen;
+    inspectInd.value = latest.ind;
+  }
+};
+
+const inspectedBO = computed(() => scatterDataArrayRaw.find(
+  (item) => Number(item.gen) === Number(inspectGen.value) && Number(item.ind) === Number(inspectInd.value),
+)?.metrics?._bo);
 const inspectedParams = computed(() => {
   if (
     allDataPool[inspectGen.value] &&
@@ -2228,6 +2419,7 @@ const initCharts = () => {
 
             let metricsHtml = "";
             for (let k in d[5]) {
+              if (k === "_bo") continue;
               metricsHtml += `${k}: <span style="color:#22a87a; font-weight:bold">${Number(d[5][k]).toFixed(3)}</span><br/>`;
             }
 
@@ -2238,8 +2430,7 @@ const initCharts = () => {
                 const pConfig = config.paramsList.find((p) => p.name === k);
                 const isOptInUI = pConfig && pConfig.opt;
                 if (isOptInUI) {
-                  const displayVal =
-                    val % 1 === 0 ? val : Number(val).toFixed(3);
+                  const displayVal = formatParameter(val);
                   paramHtml += `${k}: <span style="color:#3b82f6">${displayVal}</span><br/>`;
                 }
               }
@@ -2247,7 +2438,8 @@ const initCharts = () => {
 
             return `<div style="font-family: var(--font-mono);">
                     <b>Gen ${d[3]} - No.${d[4]}</b><br/>
-                    Score: <span style="color:#ef4444">${Number(d[7]).toFixed(2)}</span><br/>
+                    ${d[5]._bo ? `CST · ${boStatusLabels[boDisplayStatus(d[5]._bo)] || "—"}<br/>` : ""}
+                    Score: <span style="color:#ef4444">${d[7] == null ? "—" : Number(d[7]).toFixed(2)}</span><br/>
                     <hr style="margin:4px 0; border:0; border-top:1px dashed rgba(255,255,255,0.2)" />
                     ${metricsHtml}
                     <hr style="margin:4px 0; border:0; border-top:1px dashed rgba(255,255,255,0.2)" />
@@ -2399,15 +2591,16 @@ const refreshScatterFilter = () => {
 
   // 1. 刚性底线过滤：无论怎么切换维度，Score 底线过滤绝不妥协
   const filteredData = scatterDataArrayRaw.filter(
-    (d) => d.score >= scatterFilterScore.value,
+    (d) => (isColdBo.value && d.score == null) || d.score >= scatterFilterScore.value,
   );
 
   // 2. 核心适配逻辑：从个体对象中根据 Key 提取数值 (兼容参数/指标/得分)
   const getVal = (d, key) => {
     if (key === "score") return d.score;
+    if (key === BO_ATTEMPT_AXIS) return d.gen;
     if (d.metrics && d.metrics[key] !== undefined) return d.metrics[key];
     if (d.params && d.params[key] !== undefined) return d.params[key];
-    return 0;
+    return isColdBo.value ? null : 0;
   };
 
   // 辅助函数：根据选项值获取中文 Label
@@ -2418,7 +2611,9 @@ const refreshScatterFilter = () => {
     colorMax = -Infinity;
 
   // 3. 映射为 ECharts 坐标数据并实时扫描颜色极值
-  const plotData = filteredData.map((d) => {
+  const plotData = filteredData.filter((d) => !isColdBo.value || (
+    getVal(d, scatterConfig.xAxis) != null && getVal(d, scatterConfig.yAxis) != null
+  )).map((d) => {
     const cVal = Number(getVal(d, scatterConfig.color)) || 0;
     if (cVal < colorMin) colorMin = cVal;
     if (cVal > colorMax) colorMax = cVal;
@@ -2555,6 +2750,9 @@ const updateInspectorChart = async () => {
   };
 
   if (data) {
+    if (!config.targetsList.some((target) => target.name === activeWaveTab.value)) {
+      activeWaveTab.value = config.targetsList[0]?.name || "mainMode";
+    }
     const currentTab = activeWaveTab.value;
 
     // ==========================================
@@ -2567,8 +2765,8 @@ const updateInspectorChart = async () => {
     const curveData = data[curveKey];
 
     if (curveData && curveData.x && curveData.y) {
-      const isFft = targetCfg && targetCfg.extractMethod === "freq_peak";
-      const isFreqDomain = targetCfg && ["freq_peak", "bandwidth", "freq_point"].includes(targetCfg.extractMethod);
+      const isFft = targetCfg && ["freq_peak", "time_fft"].includes(targetCfg.extractMethod);
+      const isFreqDomain = targetCfg && ["freq_peak", "time_fft", "bandwidth", "freq_point"].includes(targetCfg.extractMethod);
       const multiplier = targetCfg ? Number(targetCfg.multiplier) : 1.0;
 
       let plotData = curveData.x.map((xVal, idx) => [
@@ -2623,7 +2821,10 @@ const manualSelectWave = () => {
   updateInspectorChart();
 };
 const handleAutoTrackChange = (val) => {
-  if (val) updateInspectorChart();
+  if (val) {
+    selectLatestColdBoPoint();
+    updateInspectorChart();
+  }
 };
 
 const handleResize = () => {
@@ -2664,6 +2865,7 @@ const fetchModelPreview = async () => {
 };
 
 onMounted(async () => {
+  if (route.query.bo === "online") chooseOptimizer("BO-ONLINE");
   fetchHistoryTasks();
   sortVariables();
   initCharts();
@@ -2705,6 +2907,7 @@ onMounted(async () => {
             );
             if (resData.data.status === "success") {
               const d = resData.data;
+              runtimeTotal.value = d.total_gen || 0;
 
               // 优先全量恢复配置面板，如果没有老配置，再退化回只改总代数
               if (d.config_json) {
@@ -2755,6 +2958,9 @@ onMounted(async () => {
                 scatterDataArrayRaw.length,
                 ...d.scatter_data,
               );
+              indexColdBoPoints(d.scatter_data);
+              if (autoTrackLatest.value) selectLatestColdBoPoint();
+              setDefaultScatterAxes();
               updateScatterBounds();
               refreshScatterFilter();
               trendAxisData.splice(
@@ -2804,7 +3010,7 @@ onMounted(async () => {
                 // 接管任务时，同步唤醒灵动岛的进度，避免因全局状态落后而卡在 0%
                 if (islandState && islandState.CstOpt.isRunning) {
                   islandState.CstOpt.progress = Math.round(
-                    (currentGen.value / (config.algo.nGen || 1)) * 100,
+                    (currentGen.value / (totalGen.value || 1)) * 100,
                   );
                 }
               }
@@ -2862,16 +3068,27 @@ const scatterFilterScore = ref(-500);
 const scatterSliderMin = ref(-50000);
 const scatterSliderMax = ref(500);
 
-// 散点图的动态轴向配置 (默认全部看 Score，符合寻优直觉)
+const BO_ATTEMPT_AXIS = "__bo_attempt__";
 const scatterConfig = reactive({
   xAxis: "score",
   yAxis: "score",
   color: "score",
 });
+const setDefaultScatterAxes = () => {
+  const defaultAxes = scatterConfig.xAxis === "score" && scatterConfig.yAxis === "score";
+  if (!defaultAxes && scatterConfig.xAxis !== BO_ATTEMPT_AXIS) return;
+  const objective = isColdBo.value && (
+    config.targetsList.find((target) => target.name === config.algo.bo?.objective) ||
+    config.targetsList.find((target) => ["maximize", "minimize"].includes(target.mode))
+  );
+  scatterConfig.xAxis = objective ? BO_ATTEMPT_AXIS : "score";
+  scatterConfig.yAxis = scatterConfig.color = objective ? objective.name : "score";
+};
 
 // 动态汇聚“参数、指标、得分”作为可选项
 const axisOptions = computed(() => {
   const options = [{ label: "综合得分 (Score)", value: "score" }];
+  if (isColdBo.value) options.push({ label: "仿真点序号", value: BO_ATTEMPT_AXIS });
   // 仅提取勾选了 opt 的优化变量，过滤掉无关紧要的固定参数
   config.paramsList.forEach((p) => {
     if (p.opt) options.push({ label: `[参数] ${p.name}`, value: p.name });
@@ -2887,6 +3104,7 @@ const axisOptions = computed(() => {
 const updateScatterBounds = () => {
   if (scatterDataArrayRaw.length === 0) return;
   const scores = scatterDataArrayRaw
+    .filter((d) => !isColdBo.value || d.score != null)
     .map((d) => Number(d.score))
     .filter((v) => !isNaN(v));
   if (scores.length > 0) {
@@ -2930,6 +3148,7 @@ const loadHistoricalTask = async (taskId) => {
     });
     if (resData.data.status === "success") {
       const d = resData.data;
+      runtimeTotal.value = d.total_gen || 0;
 
       // 与上面保持完全一致的配置恢复逻辑
       if (d.config_json) {
@@ -2994,6 +3213,7 @@ const loadHistoricalTask = async (taskId) => {
         scatterDataArrayRaw.length,
         ...d.scatter_data,
       );
+      setDefaultScatterAxes();
       updateScatterBounds();
       refreshScatterFilter();
 
@@ -3043,9 +3263,8 @@ const loadHistoricalTask = async (taskId) => {
           !best || Number(item.score) > Number(best.score) ? item : best,
         null,
       );
-      const fallbackIndividual = (d.scatter_data || []).find(
-        (item) => item.has_waveform !== false,
-      );
+      const withWaveform = (d.scatter_data || []).filter((item) => item.has_waveform !== false);
+      const fallbackIndividual = isColdBo.value ? latestByAttempt(withWaveform) : withWaveform[0];
       const defaultIndividual = bestIndividual || fallbackIndividual;
 
       autoTrackLatest.value = false;
@@ -3239,11 +3458,12 @@ const connectWebSocket = (taskId) => {
     } else if (data.type === "progress") {
       //1. 更新顶部发光卡片
       currentGen.value = data.gen;
+      if (data.total_gen) runtimeTotal.value = data.total_gen;
       Object.assign(bestMetrics, data.best_metrics); // 字典无缝覆盖
 
       if (islandState && islandState.CstOpt.isRunning) {
         islandState.CstOpt.progress = Math.round(
-          (currentGen.value / config.algo.nGen) * 100,
+          (currentGen.value / (totalGen.value || 1)) * 100,
         );
       }
 
@@ -3266,7 +3486,7 @@ const connectWebSocket = (taskId) => {
       trendAxisData.push(data.gen);
       config.targetsList.forEach((t) => {
         if (!trendSeriesData[t.name]) trendSeriesData[t.name] = [];
-        trendSeriesData[t.name].push(data.best_metrics[t.name] || 0);
+        trendSeriesData[t.name].push(data.best_metrics[t.name] ?? (isColdBo.value ? null : 0));
       });
 
       if (trendChart) {
@@ -3285,18 +3505,23 @@ const connectWebSocket = (taskId) => {
         (item) => item.gen !== data.gen,
       );
       scatterDataArrayRaw.splice(0, scatterDataArrayRaw.length, ...filtered);
-      data.batch_logs.forEach((ind) => {
-        scatterDataArrayRaw.push({
-          gen: data.gen,
-          ind: ind.No,
-          score: ind.Score,
-          metrics: ind.metrics,
-          params: ind.params,
-        });
-      });
+      const points = data.batch_logs.map((ind) => ({
+        gen: data.gen,
+        ind: ind.No,
+        score: ind.Score,
+        metrics: ind.metrics,
+        params: ind.params,
+      }));
+      scatterDataArrayRaw.push(...points);
+      indexColdBoPoints(points);
+      if (isColdBo.value && autoTrackLatest.value) {
+        selectLatestColdBoPoint();
+        updateInspectorChart();
+      }
       updateScatterBounds();
       refreshScatterFilter();
     } else if (data.type === "finish") {
+      if (data.total_gen) runtimeTotal.value = data.total_gen;
       resetOptimizationRuntime();
       logs.value.push(
         `<span style='color:#3b82f6;'>[SYSTEM]</span> ${data.message}`,
@@ -3358,6 +3583,7 @@ const startOptimization = async () => {
   }
 
   currentGen.value = 0;
+  runtimeTotal.value = 0;
   Object.keys(bestMetrics).forEach((k) => delete bestMetrics[k]);
   trendAxisData.length = 0;
   Object.keys(trendSeriesData).forEach((k) => (trendSeriesData[k] = []));
@@ -3366,6 +3592,11 @@ const startOptimization = async () => {
   for (const key in telemetryData) delete telemetryData[key]; //清空旧遥测数据
   logs.value = []; // 清空日志
 
+  if (isColdBo.value) {
+    autoTrackLatest.value = true;
+    inspectGen.value = inspectInd.value = 1;
+  }
+  setDefaultScatterAxes();
   // 强制重置 Echarts 画面
   initCharts();
   if (inspectorChart) inspectorChart.setOption({ series: [] });
@@ -3393,6 +3624,7 @@ const startOptimization = async () => {
       message.success("引擎指令下发成功！");
       const newTaskId = response.data.task_id;
       currentTaskId.value = newTaskId;
+      runtimeTotal.value = response.data.total_gen || 0;
       if (islandState) islandState.CstOpt.taskId = newTaskId;
       logs.value.push(
         `<span style='color:#3b82f6;'>[SYSTEM]</span> 任务 ID: ${newTaskId}`,

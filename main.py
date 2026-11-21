@@ -24,6 +24,8 @@ from tkinter import filedialog
 from database import SessionLocal, Task, Generation, Individual, Waveform
 from schemas import OptimizationConfig
 from engine.task_saea import run_optimization_task
+from engine.bo_cold import COLD_BO_TYPES, ColdBO
+from engine.task_bo import run_cold_bo_task
 from engine.checkpoint_manager import load_checkpoint, delete_checkpoint
 from typing import Dict, Any, Optional
 from engine.task_sweep import run_sweep_task
@@ -216,6 +218,9 @@ async def get_task_data(task_id: str, include_waveforms: bool = True):
 
             all_data_pool[str(g)][str(i)] = wave_dict
 
+        algo = (task.config_json or {}).get("algo", {})
+        cold_bo = algo.get("type") in COLD_BO_TYPES
+
         # 3. 提取收敛趋势数据 (动态多目标自适应)
         gens = db.query(Generation).filter(Generation.task_id == task_id).order_by(Generation.gen_index).all()
         trend_data = {"axis": [g.gen_index for g in gens]}
@@ -233,12 +238,14 @@ async def get_task_data(task_id: str, include_waveforms: bool = True):
             metrics = g.best_metrics_json or {}
             for t_name in targets:
                 # 容错处理：如果旧数据没这个指标，就给 0
-                trend_data[t_name].append(metrics.get(t_name, 0.0))
+                trend_data[t_name].append(metrics.get(t_name, None if cold_bo else 0.0))
 
         # 提取总代数兜底
         total_gen = 50
-        if task.config_json and "algo" in task.config_json:
-            total_gen = task.config_json["algo"].get("nGen", 50)
+        if algo:
+            total_gen = algo.get("nGen", 50)
+        if cold_bo:
+            total_gen = len(gens) if task.status == "completed" else task.config_json.get("bo_total_calls", total_gen)
 
         return {
             "status": "success",
@@ -350,10 +357,9 @@ async def stop_optimization(task_id: str):
         return {"status": "success", "message": "已发送终止指令，引擎将在当前个体算完后安全退出"}
     if task_status_flags.get(task_id) == "stopping":
         return {"status": "success", "message": "终止指令已发送，正在等待底层安全退出"}
-    return JSONResponse(
-        status_code=404,
-        content={"status": "error", "message": "任务不存在或已经结束"},
-    )
+    # 任务不在运行队列（可能已完成/已停止/后端重启清理）：不返回 404，
+    # 与旧版行为对齐，避免前端把"任务已结束"误报成"后端连接异常"
+    return {"status": "success", "message": "任务不在运行队列，可能已结束或已被清理"}
 
 @app.post("/api/parse_cst_params")
 async def api_parse_cst_params(req: CstPathRequest):
@@ -502,6 +508,8 @@ def get_recent_tasks(task_type: str = Query("all", description="任务类型: al
                         total_progress *= int(v.get('points', 1))
                 elif 'algo' in t.config_json:
                     total_progress = t.config_json['algo'].get('nGen', 50)
+                    if t.config_json['algo'].get('type') in COLD_BO_TYPES:
+                        total_progress = current_progress if t.status == "completed" else t.config_json.get("bo_total_calls", total_progress)
 
             result.append({
                 "id": t.id,
@@ -633,6 +641,15 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
 
         # 将 Pydantic 对象转换为字典
         config_dict = config.model_dump()
+        cold_bo = config.algo.type in COLD_BO_TYPES
+        if cold_bo:
+            try:
+                if not os.path.isfile(config.cstPath) or not config.cstPath.lower().endswith(".cst"):
+                    raise ValueError("请选择存在的 .cst 项目文件")
+                config_dict["bo_total_calls"] = ColdBO(config_dict).max_calls
+            except (TypeError, ValueError) as exc:
+                return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
+        runner = run_cold_bo_task if cold_bo else run_optimization_task
 
         # 生成唯一任务 ID
         task_id = f"sim_{uuid.uuid4().hex[:12]}"
@@ -660,9 +677,10 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
         print(f"收到优化任务: {config.taskName} | 分配 ID: {task_id}")
 
         # 将核心计算任务扔给后台执行
-        background_tasks.add_task(run_optimization_task, task_id, config_dict, manager, loop, task_status_flags)
+        background_tasks.add_task(runner, task_id, config_dict, manager, loop, task_status_flags)
 
-        return {"status": "success", "task_id": task_id, "message": "引擎指令已下发..."}
+        return {"status": "success", "task_id": task_id, "message": "引擎指令已下发...",
+                "total_gen": config_dict.get("bo_total_calls", config.algo.nGen)}
     except Exception as e:
         return Response(status_code=500, content=f"Failed to start task: {str(e)}")
 
@@ -713,9 +731,8 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
         task_status_flags[task_id] = "running"
         print(f"恢复优化任务: {task_name} | ID: {task_id} | 从 gen={ckpt['gen']+1} 继续")
 
-        background_tasks.add_task(
-            run_optimization_task, task_id, config_dict, manager, loop, task_status_flags
-        )
+        runner = run_cold_bo_task if ckpt["algo_type"] in COLD_BO_TYPES else run_optimization_task
+        background_tasks.add_task(runner, task_id, config_dict, manager, loop, task_status_flags)
 
         return {
             "status": "success",

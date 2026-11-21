@@ -171,7 +171,8 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
         algo_cfg = config_dict['algo']
 
         targets_cfg = config_dict.get('targetsList', [])
-        env_cfg = config_dict.get('env', {})
+        env_cfg = dict(config_dict.get('env', {}))
+        env_cfg['task_id'] = task_id
 
         algo_type = algo_cfg.get('type', 'SAEA-GA')
         n_pop = algo_cfg['nPop']
