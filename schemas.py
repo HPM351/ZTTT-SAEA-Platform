@@ -1,5 +1,5 @@
-from pydantic import BaseModel
-from typing import List, Optional, Dict, Any
+from pydantic import BaseModel, Field
+from typing import List, Optional, Dict, Any, Literal
 
 # --- 1. 变量参数模型 ---
 class ParamItem(BaseModel):
@@ -13,6 +13,7 @@ class ParamItem(BaseModel):
 # --- 2. 环境配置模型 ---
 class EnvConfig(BaseModel):
     stableTime: float
+    useStableTime: bool = True
 
 # --- 3. 目标门控配置模型 ---
 class FreqTarget(BaseModel):
@@ -69,11 +70,32 @@ class PsoConfig(BaseModel):
     c1: float
     c2: float
 
+class LlmAssistConfig(BaseModel):
+    """LLM 辅助开关（key/通道在后端本地配置，不由前端下发）。"""
+    enabled: bool = False
+    model: Optional[str] = None            # 覆盖全局默认模型
+    thinking: Literal["disabled", "enabled"] = "disabled"
+    precheck: bool = True                  # LLM-0 启动前配置体检（纯报告）
+    spaceAudit: bool = True                # LLM-1 敏感度断点空间审计
+    candidates: bool = False               # LLM-2 候选注入（默认关，等重放数据结论）
+    policyInterval: Optional[int] = Field(default=None, ge=2, le=24)  # LLM-3 每 N 点元策略建议
+    report: bool = True                    # LLM-5 结束复盘与机制报告
+
+
 class BoConfig(BaseModel):
-    acqFunc: str
+    acqFunc: str = "EI"
     useAutoAcq: Optional[bool] = True
-    kappa: float
-    xi: float
+    kappa: float = 2.5
+    xi: float = 0.01
+    objective: Optional[str] = None
+    modeMetric: Optional[str] = None
+    perturbation: float = Field(default=0.10, gt=0, le=0.50)
+    confirmationCount: int = Field(default=3, ge=0, le=3)
+    pauseAfterSensitivity: bool = False
+    centeredSlot: bool = False
+    parameterDecimals: Optional[Literal[2]] = None
+    seed: int = Field(default=7, ge=0, lt=2**32)
+    llmAssist: Optional[LlmAssistConfig] = None
 
 class AlgoConfig(BaseModel):
     type: str = "SAEA-GA"  # ✨ 核心修复 1：注册算法类型，确保 BO 和 PSO 能被识别
