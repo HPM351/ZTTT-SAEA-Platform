@@ -94,7 +94,7 @@ class LandingTests(unittest.TestCase):
         kwargs = advisor.calls[0][2]
         self.assertEqual(kwargs["tag"], "candidates")
         self.assertEqual(kwargs["thinking"], "enabled")
-        self.assertEqual(kwargs["timeout"], 180)
+        self.assertEqual(kwargs["timeout"], 240)
 
 
 class SearchInjectionTests(unittest.TestCase):

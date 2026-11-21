@@ -40,9 +40,10 @@ class AdvisorTests(unittest.TestCase):
         return LLMAdvisor(task_id="sim_t", run_root=folder / "runs", config_path=cfg)
 
     def test_missing_config_degrades_to_none(self):
-        advisor = LLMAdvisor(task_id="t", run_root=Path("nowhere"), config_path=Path("missing.json"))
-        self.assertFalse(advisor.available)
-        self.assertIsNone(advisor.ask("s", "u"))
+        with TemporaryDirectory() as folder:
+            advisor = LLMAdvisor(task_id="t", run_root=Path(folder), config_path=Path(folder, "missing.json"))
+            self.assertFalse(advisor.available)
+            self.assertIsNone(advisor.ask("s", "u"))
 
     def test_ask_parses_json_and_logs(self):
         with TemporaryDirectory() as folder:

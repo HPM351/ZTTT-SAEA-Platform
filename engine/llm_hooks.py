@@ -260,7 +260,7 @@ def run_candidates(policy, state, advisor):
         return [], None
     result = advisor.ask(CANDIDATE_SYSTEM, candidate_prompt(
         policy, state["records"], state["radius"], state["restart"]),
-        thinking="enabled", max_tokens=32768, timeout=180, retries=1,
+        thinking="enabled", max_tokens=32768, timeout=240, retries=1,
         tag="candidates", want_json=True)
     if result is None:
         return [], None
