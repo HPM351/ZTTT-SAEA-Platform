@@ -15,48 +15,9 @@ class EnvConfig(BaseModel):
     stableTime: float
     useStableTime: bool = True
 
-# --- 3. 目标门控配置模型 ---
-class FreqTarget(BaseModel):
-    enable: bool
-    path: str
-    target: float
-    blindGap: float
-    clutterPenalty: float
-    decayK: float
-    penaltyBase: float
-
-class PowerTarget(BaseModel):
-    enable: bool
-    mode: str
-    path: str
-    target: float
-    deadThresh: float
-    weight: float
-    fluc: float
-
-class EffTarget(BaseModel):
-    enable: bool
-    mode: str
-    path: str
-    checkPhys: Optional[bool] = True
-    target: float
-    deadThresh: float
-    weight: float
-    fluc: float
-
-class MainModeTarget(BaseModel):
-    enable: bool
-    path: str
-
-class TargetsConfig(BaseModel):
-    freq: FreqTarget
-    power: PowerTarget
-    eff: EffTarget
-    mainMode: Optional[MainModeTarget] = None
-
-# ==========================================
-# 4. 各算法独立配置子模型 (完美适配前端嵌套结构)
-# ==========================================
+# --- 3. 各算法独立配置子模型 (完美适配前端嵌套结构) ---
+# （旧版固定目标门控模型 FreqTarget/PowerTarget/EffTarget/MainModeTarget/TargetsConfig
+#   已随 targetsList 动态化退役删除，2026-11-22 死代码清理）
 class GaConfig(BaseModel):
     recCode: str
     pc: float

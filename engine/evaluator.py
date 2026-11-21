@@ -24,18 +24,6 @@ def _apply_relative_penalty(score, penalty_ratio):
 # ==========================================
 # 基础提取工具 (保留原样，作为纯粹的工具函数)
 # ==========================================
-def get_auto_scaled_power(y_vals):
-    max_val = np.max(np.abs(y_vals))
-    if max_val >= 1e9:
-        return y_vals / 1e9, "GW"
-    elif max_val >= 1e6:
-        return y_vals / 1e6, "MW"
-    elif max_val >= 1e3:
-        return y_vals / 1e3, "kW"
-    else:
-        return y_vals, "W"
-
-
 def get_time_domain_metric(results_obj, result_path, stable_start):
     """时域曲线稳态提取"""
     res = {'mean': 0.0, 'fluc': 0.0, 'valid': False, 'curve': None}
@@ -100,6 +88,40 @@ def analyze_spectrum(results_obj, fft_path, target_freq=None, gap_blind=None):
         return main_freq, max_side / max_val, res_data['curve']
     except:
         return -1, None, None
+
+
+def analyze_time_spectrum(results_obj, signal_path, stable_start, target_freq=None, gap_blind=None):
+    """Get the dominant frequency from a sampled CST port signal (time in ns)."""
+    item = results_obj.get_3d().get_result_item(signal_path)
+    t = np.asarray(item.get_xdata(), dtype=float)
+    signal = np.asarray(item.get_ydata())
+    stable = t > stable_start
+    t, signal = t[stable], signal[stable]
+    if len(t) < 32 or np.iscomplexobj(signal) or not np.isfinite(signal).all():
+        return -1, None, None
+    intervals = np.diff(t)
+    step = np.median(intervals)
+    if step <= 0 or not np.allclose(intervals, step, rtol=0.02, atol=0):
+        return -1, None, None
+    window = np.hanning(len(t))
+    amplitude = 2 * np.abs(np.fft.rfft((signal - np.mean(signal)) * window)) / window.sum()
+    frequencies = np.fft.rfftfreq(len(t), step)
+    peaks, _ = find_peaks(amplitude)
+    if not len(peaks) or amplitude[peaks].max() <= np.finfo(float).eps:
+        return -1, None, None
+    main = peaks[np.argmax(amplitude[peaks])]
+    # Interpolate between the three bins around the main peak.
+    left, middle, right = amplitude[main - 1:main + 2]
+    curvature = left - 2 * middle + right
+    offset = 0.5 * (left - right) / curvature if curvature < 0 else 0.0
+    frequency = frequencies[main] + offset * (frequencies[1] - frequencies[0])
+    side_ratio = None
+    if target_freq is not None and gap_blind is not None:
+        peak_frequencies = np.where(peaks == main, frequency, frequencies[peaks])
+        outside = peaks[np.abs(peak_frequencies - target_freq) > gap_blind]
+        side_ratio = float(amplitude[outside].max() / middle) if len(outside) else 0.0
+    indices = np.linspace(0, len(frequencies) - 1, min(len(frequencies), 4000), dtype=int)
+    return float(frequency), side_ratio, {"x": frequencies[indices].tolist(), "y": amplitude[indices].tolist()}
 
 
 def extract_freq_extremum(results_obj, result_path, extremum_type='min'):

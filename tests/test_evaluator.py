@@ -33,7 +33,6 @@ from engine.evaluator import (
     extract_bandwidth,
     extract_freq_extremum,
     extract_freq_point,
-    get_auto_scaled_power,
     get_time_domain_metric,
 )
 
@@ -394,18 +393,7 @@ class CalcScoreTests(unittest.TestCase):
 
 
 class ExtractionTests(unittest.TestCase):
-    def test_power_auto_scaling_selects_expected_unit(self):
-        cases = [
-            (np.asarray([1.0, -2.0]), "W", 1.0),
-            (np.asarray([1000.0, -2000.0]), "kW", 1e3),
-            (np.asarray([1e6, -2e6]), "MW", 1e6),
-            (np.asarray([1e9, -2e9]), "GW", 1e9),
-        ]
-        for values, unit, divisor in cases:
-            with self.subTest(unit=unit):
-                scaled, actual_unit = get_auto_scaled_power(values)
-                self.assertEqual(actual_unit, unit)
-                np.testing.assert_allclose(scaled, values / divisor)
+    pass
 
     def test_time_domain_metric_uses_only_stable_window(self):
         x = np.arange(0.0, 20.0)
