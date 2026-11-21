@@ -1,0 +1,343 @@
+{
+  "configType": "optimization",
+  "selectedHistoryPath": null,
+  "cstPath": "F:\\cst files\\CBand CTX\\5.8-12cavity_with cold_random_start.cst",
+  "selectedHistoryTask": null,
+  "selectedSyncTask": null,
+  "taskName": "5.8 GHz 十二腔在线 BO（扰动起点）",
+  "paramsList": [
+    {
+      "id": "anode_cavity_r",
+      "name": "anode_cavity_r",
+      "min": 27.5,
+      "max": 29.5,
+      "val": 28.16,
+      "opt": true
+    },
+    {
+      "id": "anode_cavity_angle",
+      "name": "anode_cavity_angle",
+      "min": 14,
+      "max": 18,
+      "val": 17.0,
+      "opt": true
+    },
+    {
+      "id": "cathode_r",
+      "name": "cathode_r",
+      "min": 10,
+      "max": 12,
+      "val": 11.35,
+      "opt": true
+    },
+    {
+      "id": "slot_angle",
+      "name": "slot_angle",
+      "min": 8.5,
+      "max": 10.8,
+      "val": 9.04,
+      "opt": true
+    },
+    {
+      "id": "slot_z2",
+      "name": "slot_z2",
+      "min": 31,
+      "max": 35,
+      "val": 34.18,
+      "opt": true
+    },
+    {
+      "id": "plug_angle",
+      "name": "plug_angle",
+      "min": 16.5,
+      "max": 18.5,
+      "val": 17.7,
+      "opt": true
+    },
+    {
+      "id": "Va",
+      "name": "Va",
+      "min": 460000,
+      "max": 540000,
+      "val": 517000.0,
+      "opt": true
+    },
+    {
+      "id": "anode_inner_r",
+      "name": "anode_inner_r",
+      "min": 21,
+      "max": 21,
+      "val": 21,
+      "opt": false
+    },
+    {
+      "id": "anode_h",
+      "name": "anode_h",
+      "min": 50,
+      "max": 50,
+      "val": 50,
+      "opt": false
+    },
+    {
+      "id": "slot_z1",
+      "name": "slot_z1",
+      "min": 15.82,
+      "max": 15.82,
+      "val": 15.82,
+      "opt": false
+    },
+    {
+      "id": "anode_trik",
+      "name": "anode_trik",
+      "min": 3,
+      "max": 3,
+      "val": 3,
+      "opt": false
+    },
+    {
+      "id": "cold_channle1_r",
+      "name": "cold_channle1_r",
+      "min": 45,
+      "max": 45,
+      "val": 45,
+      "opt": false
+    },
+    {
+      "id": "cold_channle1_width",
+      "name": "cold_channle1_width",
+      "min": 8,
+      "max": 8,
+      "val": 8,
+      "opt": false
+    },
+    {
+      "id": "cold_channle2_r",
+      "name": "cold_channle2_r",
+      "min": 38,
+      "max": 38,
+      "val": 38,
+      "opt": false
+    },
+    {
+      "id": "plug_angle_start",
+      "name": "plug_angle_start",
+      "min": 15,
+      "max": 15,
+      "val": 15,
+      "opt": false
+    },
+    {
+      "id": "sector_r",
+      "name": "sector_r",
+      "min": 43,
+      "max": 43,
+      "val": 43,
+      "opt": false
+    },
+    {
+      "id": "trik",
+      "name": "trik",
+      "min": 5,
+      "max": 5,
+      "val": 5,
+      "opt": false
+    },
+    {
+      "id": "circuler_h",
+      "name": "circuler_h",
+      "min": 260,
+      "max": 260,
+      "val": 260,
+      "opt": false
+    },
+    {
+      "id": "mode_converter_in_r",
+      "name": "mode_converter_in_r",
+      "min": 15,
+      "max": 15,
+      "val": 15,
+      "opt": false
+    },
+    {
+      "id": "mode_converter_h",
+      "name": "mode_converter_h",
+      "min": 60,
+      "max": 60,
+      "val": 60,
+      "opt": false
+    },
+    {
+      "id": "endface_h",
+      "name": "endface_h",
+      "min": -60,
+      "max": -60,
+      "val": -60,
+      "opt": false
+    },
+    {
+      "id": "endcap_r",
+      "name": "endcap_r",
+      "min": 18,
+      "max": 18,
+      "val": 18,
+      "opt": false
+    },
+    {
+      "id": "Bz",
+      "name": "Bz",
+      "min": 0.54,
+      "max": 0.54,
+      "val": 0.54,
+      "opt": false
+    },
+    {
+      "id": "coaxial_in_r",
+      "name": "coaxial_in_r",
+      "min": 33,
+      "max": 33,
+      "val": 33,
+      "opt": false
+    },
+    {
+      "id": "cold_channle1_loc1",
+      "name": "cold_channle1_loc1",
+      "min": 0,
+      "max": 0,
+      "val": 0,
+      "opt": false
+    },
+    {
+      "id": "cold_channle2_width",
+      "name": "cold_channle2_width",
+      "min": 8,
+      "max": 8,
+      "val": 8,
+      "opt": false
+    }
+  ],
+  "targetsList": [
+    {
+      "id": "efficiency",
+      "name": "效率 (%)",
+      "path": "Tables\\1D Results\\Effeciency",
+      "mode": "maximize",
+      "extractMethod": "time_mean",
+      "multiplier": 100,
+      "weight": 1,
+      "reference_scale": 100,
+      "target_val": 0,
+      "tolerance": 0,
+      "constraints": {
+        "enable": true,
+        "min": null,
+        "max": null,
+        "max_diff": null,
+        "fluc_type": "relative",
+        "max_fluc": 20,
+        "max_side_ratio": null
+      },
+      "bw_threshold": -10,
+      "bw_compare": "less",
+      "bw_freq_range": null,
+      "target_freq": 2.45,
+      "freq_interp": true,
+      "require_extremum": false,
+      "extremum_type": "min"
+    },
+    {
+      "id": "frequency",
+      "name": "频率 (GHz)",
+      "path": "Tables\\1D Results\\FFT",
+      "mode": "target",
+      "extractMethod": "freq_peak",
+      "multiplier": 1,
+      "weight": 1,
+      "reference_scale": 5.8,
+      "target_val": 5.8,
+      "tolerance": 0.08,
+      "constraints": {
+        "enable": true,
+        "min": null,
+        "max": null,
+        "max_diff": 0.15,
+        "fluc_type": "relative",
+        "max_fluc": null,
+        "max_side_ratio": 80
+      },
+      "bw_threshold": -10,
+      "bw_compare": "less",
+      "bw_freq_range": null,
+      "target_freq": 2.45,
+      "freq_interp": true,
+      "require_extremum": false,
+      "extremum_type": "min"
+    },
+    {
+      "id": "power",
+      "name": "功率 (GW)",
+      "path": "Tables\\1D Results\\Power",
+      "mode": "maximize",
+      "extractMethod": "time_mean",
+      "multiplier": 1e-09,
+      "weight": 1,
+      "reference_scale": 1,
+      "target_val": 0,
+      "tolerance": 0,
+      "constraints": {
+        "enable": true,
+        "min": 0.2,
+        "max": null,
+        "max_diff": null,
+        "fluc_type": "relative",
+        "max_fluc": 25,
+        "max_side_ratio": null
+      },
+      "bw_threshold": -10,
+      "bw_compare": "less",
+      "bw_freq_range": null,
+      "target_freq": 2.45,
+      "freq_interp": true,
+      "require_extremum": false,
+      "extremum_type": "min"
+    }
+  ],
+  "env": {
+    "useStableTime": true,
+    "stableTime": 30
+  },
+  "algo": {
+    "type": "BO-ONLINE",
+    "nPop": 1,
+    "nGen": 24,
+    "injectJson": "",
+    "ga": {
+      "recCode": "xovdp",
+      "pc": 0.7,
+      "mutCode": "mutuni",
+      "pm": 0.25,
+      "useAutoMut": false,
+      "autoMutRange": [
+        30,
+        70
+      ]
+    },
+    "pso": {
+      "w": 0.8,
+      "c1": 1.5,
+      "c2": 1.5
+    },
+    "bo": {
+      "acqFunc": "EI",
+      "useAutoAcq": true,
+      "kappa": 2.5,
+      "xi": 0.01,
+      "objective": "功率 (GW)",
+      "modeMetric": null,
+      "perturbation": 0.1,
+      "confirmationCount": 3,
+      "centeredSlot": true,
+      "seed": 7,
+      "parameterDecimals": 2
+    }
+  }
+}

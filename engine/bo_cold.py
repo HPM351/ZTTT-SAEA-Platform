@@ -1,0 +1,686 @@
+"""Sequential constrained BO with a task-local, optional online efficiency model."""
+
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+from math import isfinite
+import warnings
+
+import numpy as np
+from scipy.special import log_ndtr, ndtr
+from scipy.stats import qmc
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import Matern
+from sklearn.neural_network import MLPRegressor
+
+
+COLD_BO_TYPES = frozenset({"BO-COLD", "BO-ONLINE"})
+FREQUENCY_METHODS = frozenset({"freq_peak", "time_fft"})
+MIN_RADIUS = 0.035
+
+
+def number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return value if isfinite(value) else None
+
+
+def required_number(value, label):
+    value = number(value)
+    if value is None:
+        raise ValueError(f"{label}必须是有限数值")
+    return value
+
+
+@dataclass
+class Limit:
+    metric: str
+    parent: str
+    low: float = -np.inf
+    high: float = np.inf
+    required_for_objective: bool = False
+
+    def violation(self, value):
+        return max(self.low - value, value - self.high, 0.0)
+
+    def scale(self, values):
+        if isfinite(self.low) and isfinite(self.high) and self.high > self.low:
+            return self.high - self.low
+        finite_limits = [abs(v) for v in (self.low, self.high) if isfinite(v)]
+        return max(float(np.ptp(values)) if len(values) else 0.0, *finite_limits, 1e-9)
+
+
+def gp(x, y):
+    return GaussianProcessRegressor(
+        kernel=Matern(length_scale=0.3, nu=2.5),
+        normalize_y=True, alpha=1e-6, optimizer=None,
+    ).fit(np.asarray(x), np.asarray(y))
+
+
+def log_interval_probability(mu, sd, low, high):
+    a, b = (low - mu) / sd, (high - mu) / sd
+    # Reflect the positive tail to avoid subtracting two CDF values rounded to one.
+    upper = log_ndtr(np.where(a > 0, -a, b))
+    lower = log_ndtr(np.where(a > 0, -b, a))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return upper + np.log(-np.expm1(lower - upper))
+
+
+def network_predict(snapshot, x):
+    hidden = np.tanh(np.asarray(x) @ snapshot["weights"][0] + snapshot["biases"][0])
+    scaled = (hidden @ snapshot["weights"][1] + snapshot["biases"][1]).ravel()
+    return snapshot["mean"] + snapshot["scale"] * scaled
+
+
+class ColdBO:
+    def __init__(self, config):
+        self.config = config
+        self.online = config["algo"]["type"] == "BO-ONLINE"
+        options = config["algo"].get("bo") or {}
+        self.seed = int(options.get("seed", 7))
+        self.search_calls = int(config["algo"]["nGen"])
+        self.confirm_calls = int(options.get("confirmationCount", 3))
+        self.pause_after_sensitivity = options.get("pauseAfterSensitivity", False)
+        self.step = required_number(options.get("perturbation", 0.10), "扰动比例")
+        self.centered_slot = bool(options.get("centeredSlot", False))
+        self.parameter_decimals = options.get("parameterDecimals")
+        self.grid_steps = None
+        env = config.get("env", {})
+        if env.get("useStableTime", True) and required_number(env.get("stableTime", 20), "稳态窗口起点") < 0:
+            raise ValueError("稳态窗口起点不能为负")
+        if not 0 <= self.seed < 2**32 or self.search_calls < 1 or not 0 <= self.confirm_calls <= 3:
+            raise ValueError("BO 种子、选点次数或复核次数无效")
+        if not 0 < self.step <= 0.5:
+            raise ValueError("扰动比例必须在 (0, 0.5] 内")
+
+        parameters = config["paramsList"]
+        parameter_names = [p["name"] for p in parameters]
+        if len(set(parameter_names)) != len(parameter_names) or any(not n.strip() for n in parameter_names):
+            raise ValueError("CST 参数名称必须非空且唯一")
+        active = [p for p in parameters if p["opt"]]
+        if not active:
+            raise ValueError("请至少选择一个优化变量")
+        self.names = [p["name"] for p in active]
+        self.low = np.array([required_number(p["min"], p["name"] + "下限") for p in active])
+        self.high = np.array([required_number(p["max"], p["name"] + "上限") for p in active])
+        baseline = np.array([required_number(p["val"], p["name"] + "基准值") for p in active])
+        if np.any(self.high <= self.low) or np.any(baseline < self.low) or np.any(baseline > self.high):
+            raise ValueError("优化变量须满足下限 < 上限，且基准值在上下限内")
+        if self.parameter_decimals is not None:
+            baseline = self._parameter_grid(baseline)
+        self.width = self.high - self.low
+        if not np.all(np.isfinite(self.width)):
+            raise ValueError("优化变量范围过大")
+        self.anchor = self._snap((baseline - self.low) / self.width)
+        self.fixed = {p["name"]: required_number(p["val"], p["name"]) for p in parameters if not p["opt"]}
+        if self.centered_slot:
+            self._setup_slot(baseline)
+
+        targets = config.get("targetsList") or []
+        names = [t.get("name", "") for t in targets]
+        if any(not isinstance(n, str) or not n.strip() or n == "_bo" for n in names) or len(set(names)) != len(names):
+            raise ValueError("目标名称必须非空且唯一")
+        self.targets = {}
+        for t in targets:
+            path = t.get("path") or ""
+            if not isinstance(path, str):
+                raise ValueError("CST 结果路径必须为文本")
+            if path.strip():
+                multiplier = required_number(t.get("multiplier", 1), t["name"] + "量纲系数")
+                if not multiplier or (t.get("extractMethod") in FREQUENCY_METHODS and multiplier < 0):
+                    raise ValueError(f"{t['name']} 量纲系数无效")
+                self.targets[t["name"]] = {**t, "path": path.strip(), "multiplier": multiplier}
+        candidates = [t for t in self.targets.values() if t.get("mode") in {"maximize", "minimize"}]
+        primary = options.get("objective") or next(
+            (t["name"] for t in candidates if "效率" in t["name"] or "efficien" in t["name"].lower()),
+            candidates[0]["name"] if candidates else None,
+        )
+        if primary not in {t["name"] for t in candidates}:
+            raise ValueError("请指定一个带结果路径、模式为最大化或最小化的 BO 主目标")
+        self.objective = primary
+        self.sign = 1 if self.targets[primary]["mode"] == "maximize" else -1
+        self.mode_metric = options.get("modeMetric") or None
+        if self.mode_metric and self.mode_metric not in self.targets:
+            raise ValueError("目标模式判据必须对应一个配置了结果路径的输出")
+        self.limits = self._limits()
+        self.frequency = next((t["name"] for t in self.targets.values()
+                               if t.get("mode") == "target" and t.get("extractMethod") in FREQUENCY_METHODS), None)
+        self.initial = self._initial_points()
+        self.max_calls = len(self.initial) + self.search_calls + self.confirm_calls
+
+    def _parameter_grid(self, baseline):
+        self.grid_scale = 10 ** self.parameter_decimals
+
+        def ticks(values, rounding):
+            return np.array([float((Decimal(str(value)) * self.grid_scale).to_integral_value(rounding=rounding))
+                             for value in values])
+
+        lower = ticks(self.low, ROUND_CEILING)
+        upper = ticks(self.high, ROUND_FLOOR)
+        if np.any(np.maximum(np.abs(lower), np.abs(upper)) >= 2**52):
+            raise ValueError("参数范围过大，无法应用指定小数精度")
+        if np.any(upper <= lower):
+            raise ValueError("按指定小数精度取整后，优化变量范围须包含至少两个可用值")
+        self.grid_offset = lower
+        self.grid_steps = upper - lower
+        self.low, self.high = lower / self.grid_scale, upper / self.grid_scale
+        return np.clip(ticks(baseline, ROUND_HALF_UP), lower, upper) / self.grid_scale
+
+    def _snap(self, x):
+        if self.grid_steps is None:
+            return x
+        return np.rint(self.grid_steps * x) / self.grid_steps
+
+    def _point_key(self, x):
+        if self.grid_steps is None:
+            return tuple(np.round(x, 10))
+        return tuple(np.rint(self.grid_steps * x))
+
+    def _setup_slot(self, baseline):
+        if "slot_z2" not in self.names or "slot_z1" not in self.fixed:
+            raise ValueError("保持耦合缝中心时须优化 slot_z2，并将 slot_z1 设为固定参数")
+        index = self.names.index("slot_z2")
+        self.slot_sum = self.fixed["slot_z1"] + baseline[index]
+        if self.parameter_decimals is not None:
+            self.slot_sum = round(float(self.slot_sum), self.parameter_decimals)
+        lower, upper = self.low[index], self.high[index]
+        height = self.fixed.get("anode_h")
+        if "anode_h" in self.names:
+            height = self.low[self.names.index("anode_h")]
+        if lower <= self.slot_sum / 2 or upper > self.slot_sum or (
+            height is not None and upper > height
+        ):
+            raise ValueError("slot_z2 范围须保证缝长为正、slot_z1 ≥ 0 且 slot_z2 不超过阳极高度")
+
+    def physical(self, x):
+        values = self.low + self.width * x
+        if self.grid_steps is not None:
+            values = (self.grid_offset + np.rint(self.grid_steps * x)) / self.grid_scale
+        parameters = {**self.fixed, **dict(zip(self.names, values.tolist()))}
+        if self.centered_slot:
+            slot_start = self.slot_sum - parameters["slot_z2"]
+            if self.parameter_decimals is not None:
+                slot_start = round(float(slot_start), self.parameter_decimals)
+            parameters["slot_z1"] = slot_start
+        return parameters
+
+    def _limits(self):
+        limits = {}
+
+        def add(key, parent, low=None, high=None, required=False):
+            bound = limits.setdefault(key, Limit(key, parent))
+            if low is not None:
+                bound.low = max(bound.low, required_number(low, key + "下限"))
+            if high is not None:
+                bound.high = min(bound.high, required_number(high, key + "上限"))
+            bound.required_for_objective |= required
+            if bound.low >= bound.high:
+                raise ValueError(f"{key}约束范围须有正宽度")
+
+        for t in self.config.get("targetsList") or []:
+            name = t["name"]
+            bounds = t.get("constraints") or {}
+            if name not in self.targets:
+                if t.get("mode") == "target" or bounds.get("enable"):
+                    raise ValueError(f"约束指标 {name} 缺少 CST 结果路径")
+                continue
+            if t.get("mode") == "target":
+                center = required_number(t.get("target_val"), name + "目标值")
+                tol = required_number(t.get("tolerance"), name + "容差")
+                if tol <= 0:
+                    raise ValueError(f"{name} 的 BO 目标容差须大于零")
+                hard_tolerance = bounds.get("max_diff") if bounds.get("enable") else None
+                if hard_tolerance is not None:
+                    hard_tolerance = required_number(hard_tolerance, name + "最大偏离容差")
+                    if hard_tolerance <= 0:
+                        raise ValueError(f"{name} 的最大偏离容差须大于零")
+                    tol = min(tol, hard_tolerance)
+                add(name, name, low=center - tol, high=center + tol)
+            if bounds.get("enable"):
+                if bounds.get("min") is not None or bounds.get("max") is not None:
+                    add(name, name, bounds.get("min"), bounds.get("max"))
+                if bounds.get("max_fluc") is not None:
+                    if t.get("extractMethod", "time_mean") != "time_mean":
+                        raise ValueError(f"{name} 的波动约束需要稳态均值提取规则")
+                    absolute = bounds.get("fluc_type") == "absolute"
+                    key = name + ("_fluc_abs" if absolute else "_fluc_rel")
+                    maximum = required_number(bounds["max_fluc"], name + "波动上限")
+                    if maximum < 0:
+                        raise ValueError(f"{name} 的波动上限不能为负")
+                    add(key, name, high=maximum if absolute else maximum / 100, required=True)
+                if bounds.get("max_side_ratio") is not None:
+                    if t.get("extractMethod") not in FREQUENCY_METHODS or t.get("mode") != "target":
+                        raise ValueError(f"{name} 的杂模比约束需要频谱和目标频率")
+                    maximum = required_number(bounds["max_side_ratio"], name + "杂模比上限")
+                    if maximum < 0:
+                        raise ValueError(f"{name} 的杂模比上限不能为负")
+                    add(name + "_side_ratio", name, high=maximum / 100)
+                    self.targets[name]["constraints"] = {**bounds, "max_diff": bounds.get("max_diff") or tol}
+            if t.get("extractMethod") == "freq_point" and t.get("require_extremum"):
+                add(name + "_is_extremum", name, low=1.0)
+        if self.mode_metric:
+            add(self.mode_metric, self.mode_metric, low=1.0, required=True)
+        return list(limits.values())
+
+    def metric(self, raw, key, parent=None):
+        parent = parent or key
+        base = number(raw.get(parent))
+        if base is None or (self.targets[parent].get("extractMethod") in FREQUENCY_METHODS and base <= 0):
+            return None
+        return number(raw.get(key))
+
+    def assess(self, raw, status=None):
+        measured = {b.metric: None if "error" in raw else self.metric(raw, b.metric, b.parent) for b in self.limits}
+        known = [b for b in self.limits if measured[b.metric] is not None]
+        objective = None if "error" in raw else self.metric(raw, self.objective)
+        carrier_detected = self.frequency is None or self.metric(raw, self.frequency) is not None
+        usable = objective is not None and carrier_detected and all(
+            measured[b.metric] is not None and b.violation(measured[b.metric]) == 0
+            for b in self.limits if b.required_for_objective
+        )
+        feasible = usable and len(known) == len(self.limits) and all(
+            b.violation(measured[b.metric]) == 0 for b in known
+        )
+        if status is None:
+            if "error" in raw:
+                status = "solve_error"
+            elif feasible:
+                status = "feasible"
+            elif any(b.violation(measured[b.metric]) > 0 for b in known):
+                status = "infeasible"
+            else:
+                status = "unavailable"
+        return {"status": status, "objective": objective if usable else None,
+                "feasible": feasible, "constraints": measured}
+
+    @staticmethod
+    def _point(x, phase, label, **metadata):
+        return {"x": np.asarray(x).tolist(), "phase": phase, "label": label, **metadata}
+
+    def _initial_points(self):
+        points = [self._point(self.anchor, "baseline", "基准")]
+        axis = {}
+        for i, name in enumerate(self.names):
+            for direction in (-1, 1):
+                x = self.anchor.copy()
+                x[i] = np.clip(x[i] + direction * self.step, 0.0, 1.0)
+                x = self._snap(x)
+                if np.isclose(x[i], self.anchor[i], atol=1e-9, rtol=0):
+                    continue
+                axis[(i, direction)] = x[i]
+                points.append(self._point(x, "sensitivity", f"{name} {'+' if direction > 0 else '−'}", axis=i))
+        pairs = [(self.names.index(a), self.names.index(b))
+                 for a, b in (("anode_cavity_r", "slot_angle"), ("cathode_r", "Va"))
+                 if a in self.names and b in self.names]
+        if not pairs and len(self.names) > 1:
+            pairs = [(0, 1)]
+        for i, j in pairs:
+            for d in (-1, 1):
+                if (i, d) in axis and (j, d) in axis:
+                    x = self.anchor.copy()
+                    x[i], x[j] = axis[i, d], axis[j, d]
+                    points.append(self._point(x, "sensitivity", f"联合扰动 {self.names[i]} / {self.names[j]}", pair=[i, j]))
+        return points
+
+    @staticmethod
+    def new_state():
+        return {"records": [], "pending": None, "radius": 0.35, "successes": 0,
+                "failures": 0, "restart": False, "training_seen": 0, "network": None,
+                "predictor_errors": []}
+
+    def best(self, records):
+        return max((r for r in records if r["feasible"]),
+                   key=lambda r: self.sign * r["objective"], default=None)
+
+    def _center(self, records):
+        best = self.best(records)
+        if best:
+            return np.array(best["x"])
+        nearest = self._nearest_constraints(records)
+        return np.array(nearest["x"]) if nearest else self.anchor
+
+    def _nearest_constraints(self, records):
+        if not self.limits:
+            return None
+        complete = [r for r in records if all(r["constraints"][b.metric] is not None for b in self.limits)]
+        scales = [b.scale([r["constraints"][b.metric] for r in complete]) for b in self.limits]
+        return min(complete, default=None, key=lambda r: sum(
+            b.violation(r["constraints"][b.metric]) / s for b, s in zip(self.limits, scales)
+        ))
+
+    def _sensitivities(self, records, metric):
+        def response(record):
+            return self.metric(record["metrics"], metric)
+
+        base = response(records[0]) if records else None
+        grads = np.zeros(len(self.names))
+        known = []
+        for i, name in enumerate(self.names):
+            pts = [(r["x"][i], response(r)) for r in records if r.get("axis") == i]
+            if base is not None:
+                pts.append((self.anchor[i], base))
+            pts = sorted((x, y) for x, y in pts if y is not None)
+            if len(pts) >= 2 and pts[-1][0] > pts[0][0]:
+                grads[i] = (pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0])
+                known.append(name)
+        return grads, known
+
+    def sensitivity_report(self, records):
+        output = {}
+        for name in self.targets:
+            grad, known = self._sensitivities(records, name)
+            output[name] = {name_: float(grad[i]) for i, name_ in enumerate(self.names) if name_ in known}
+        return output
+
+    def _directions(self, records):
+        grad, _ = self._sensitivities(records, self.objective)
+        grad *= self.sign
+        dirs = []
+        if np.linalg.norm(grad) > 0:
+            dirs.append(grad)
+        if self.frequency:
+            fg, _ = self._sensitivities(records, self.frequency)
+            if np.linalg.norm(fg) > 0:
+                dirs.append(fg)
+                tangent = grad - fg * np.dot(fg, grad) / np.dot(fg, fg)
+                if np.linalg.norm(tangent) > 1e-10 * max(1, np.linalg.norm(grad)):
+                    dirs.append(tangent)
+        base = self.metric(records[0]["metrics"], self.objective) if records else None
+        for r in records:
+            if not r.get("pair"):
+                continue
+            value = self.metric(r["metrics"], self.objective)
+            if value is not None and (base is None or self.sign * (value - base) > 0):
+                dirs.append(np.array(r["x"]) - self.anchor)
+        return [d / np.max(np.abs(d)) for d in dirs if np.max(np.abs(d)) > 0]
+
+    def seeking_band(self, records):
+        """全部已观测载频都在带外时为真——此时评分退化为可行概率，是 LLM 建议的扳机之一。"""
+        frequency_limit = next((b for b in self.limits if b.metric == self.frequency), None)
+        return frequency_limit is not None and not any(
+            frequency_limit.violation(value) == 0 for r in records
+            if (value := r["constraints"].get(self.frequency)) is not None
+        )
+
+    def _search(self, state, extra_candidates=()):
+        records = state["records"]
+        center = self._center(records)
+        radius = state["radius"]
+        lo, hi = (np.zeros(len(self.names)), np.ones(len(self.names))) if state["restart"] else (
+            np.maximum(0, center - radius), np.minimum(1, center + radius)
+        )
+        coverage = qmc.Sobol(len(self.names), scramble=True, seed=(self.seed + len(records)) % 2**32).random_base2(9)
+        candidates = [*(lo + coverage * (hi - lo))]
+        sources = ["覆盖"] * len(candidates)
+        if not state["restart"]:
+            for direction in self._directions(records):
+                for scale in (-0.85, -0.50, -0.25, 0.25, 0.50, 0.85):
+                    candidates.append(np.clip(center + scale * radius * direction, lo, hi))
+                    sources.append("敏感方向")
+        if self.grid_steps is not None:
+            lower_ticks = np.ceil(np.nextafter(lo * self.grid_steps, -np.inf))
+            upper_ticks = np.floor(np.nextafter(hi * self.grid_steps, np.inf))
+            ticks = np.rint(np.asarray(candidates) * self.grid_steps)
+            candidates = np.clip(ticks, lower_ticks, upper_ticks) / self.grid_steps
+        seen = {self._point_key(r["x"]) for r in records}
+        pool, labels = [], []
+        for x, label in zip(candidates, sources):
+            key = self._point_key(x)
+            if key not in seen:
+                pool.append(x)
+                labels.append(label)
+                seen.add(key)
+        # LLM 建议候选：落点已在 land 阶段完成 clip/量化，这里只做与池的撞车去重
+        llm_added = 0
+        for x in extra_candidates:
+            key = self._point_key(x)
+            if key not in seen:
+                pool.append(np.asarray(x))
+                labels.append("LLM建议")
+                seen.add(key)
+                llm_added += 1
+        if not pool:
+            if self.grid_steps is not None and not state["restart"]:
+                state["restart"] = True
+                return self._search(state, extra_candidates)
+            raise RuntimeError("当前搜索域内没有可用的新候选点")
+        pool = np.asarray(pool)
+        seeking_band = self.seeking_band(records)
+        log_probabilities = np.zeros(len(pool))
+        frequency_prediction = None
+        scoring_constraints = []
+        for b in self.limits:
+            # With every observed carrier off band, the side ratio includes that carrier.
+            # Rank these candidates by frequency and the other constraints until in-band evidence exists.
+            if seeking_band and b.metric == f"{self.frequency}_side_ratio":
+                continue
+            scoring_constraints.append(b.metric)
+            rows = [r for r in records if r["constraints"][b.metric] is not None]
+            if not rows:
+                log_probabilities += np.log(0.5)
+                continue
+            mu, sd = gp([r["x"] for r in rows], [r["constraints"][b.metric] for r in rows]).predict(pool, return_std=True)
+            if b.metric == self.frequency:
+                frequency_prediction = mu
+            log_probabilities += log_interval_probability(mu, np.maximum(sd, 1e-12), b.low, b.high)
+        best = self.best(records)
+        rows = [r for r in records if r["objective"] is not None]
+        model = "GP"
+        mu = sd = None
+        ensemble_weight = None
+        if rows:
+            x = np.array([r["x"] for r in rows])
+            y = np.array([r["objective"] for r in rows])
+            mu, sd = gp(x, y).predict(pool, return_std=True)
+            net = state.get("network")
+            if net and net["accepted"]:
+                w = self._ensemble_weight(state)
+                ensemble_weight = round(float(w), 3)
+                residual_mu, residual_sd = gp(x, y - network_predict(net, x)).predict(pool, return_std=True)
+                near = np.min(np.max(np.abs(pool[:, None, :] - x[None, :, :]), axis=2), axis=1) <= radius
+                hybrid_mu = network_predict(net, pool) + residual_mu
+                hybrid_sd = np.maximum(residual_sd, 1e-12)
+                # 两成分混合均值，方差含 w(1-w)(mu_h-mu_g)^2 分歧项——两模型打架时自动放大探索
+                blend_mu = w * hybrid_mu + (1 - w) * mu
+                var = w * hybrid_sd ** 2 + (1 - w) * np.maximum(sd, 1e-12) ** 2 \
+                    + w * (1 - w) * (hybrid_mu - mu) ** 2
+                mu = np.where(near, blend_mu, mu)
+                sd = np.where(near, np.sqrt(var), sd)
+                model = "ANN+GP"
+        distances = np.min(np.max(np.abs(pool[:, None, :] - np.array([r["x"] for r in records])[None, :, :]), axis=2), axis=1)
+        if best and mu is not None:
+            sd = np.maximum(sd, 1e-12)
+            delta = self.sign * (mu - best["objective"])
+            z = delta / sd
+            ei = np.maximum(delta * ndtr(z) + sd * np.exp(-0.5 * z * z) / np.sqrt(2 * np.pi), 0.0)
+            scores = np.log(np.maximum(ei, np.finfo(float).tiny)) + log_probabilities
+            strategy = "cEI"
+        else:
+            scores = log_probabilities
+            strategy = "寻找可行点"
+        ranking = np.lexsort((distances, log_probabilities, scores))
+        index = int(ranking[-1])
+        coverage_index = next((int(i) for i in ranking[::-1] if labels[i] == "覆盖"), None)
+
+        def describe_choice(i):
+            physical = self.physical(pool[i])
+            return {
+                "parameters": {name: physical[name] for name in self.names},
+                "log_score": number(scores[i]),
+                "predicted_frequency": number(frequency_prediction[i]) if frequency_prediction is not None else None,
+                "predicted_objective": number(mu[i]) if mu is not None else None,
+            }
+
+        coverage_count = labels.count("覆盖")
+        audit = {
+            "coverage_count": coverage_count, "sensitivity_count": len(pool) - coverage_count - llm_added,
+            "llm_candidates": llm_added,
+            "selected_source": labels[index], "scoring_constraints": scoring_constraints,
+            "coverage_choice": describe_choice(coverage_index) if coverage_index is not None else None,
+            "selected_choice": describe_choice(index),
+        }
+        if coverage_index is not None:
+            audit["changed_choice"] = coverage_index != index
+            audit["max_normalized_parameter_difference"] = float(np.max(np.abs(pool[index] - pool[coverage_index])))
+        if model == "ANN+GP" and not near[index]:
+            model = "GP"
+        return self._point(pool[index], "search", labels[index], strategy=strategy, model=model,
+                           radius=radius, restart=state["restart"], acquisition=float(np.exp(scores[index])),
+                           feasibility=float(np.exp(log_probabilities[index])), prediction=None if mu is None else float(mu[index]),
+                           uncertainty=None if sd is None else float(sd[index]), selection_audit=audit,
+                           ensemble_weight=ensemble_weight)
+
+    ERROR_WINDOW = 5
+
+    def _ensemble_weight(self, state):
+        """近 ERROR_WINDOW 个实测点的两预测器误差 -> 混合权重。
+
+        w = err_GP / (err_GP + err_hybrid)：GP 近期误差越大，混合模型话语权越高；
+        误差交叉时权重平滑过渡，不再全押一边。无历史时各 0.5。
+        """
+        errors = state.get("predictor_errors") or []
+        if not errors:
+            return 0.5
+        gp_err = float(np.mean([e["gp"] for e in errors]))
+        hybrid_err = float(np.mean([e["hybrid"] for e in errors]))
+        if gp_err + hybrid_err <= 0:
+            return 0.5
+        return float(np.clip(gp_err / (gp_err + hybrid_err), 0.0, 1.0))
+
+    def score_predictors(self, state):
+        """在最新实测点上记录 GP 与 ANN+GP（同配方重训）的留出误差，供权重在线更新。
+
+        用"不含最新点的全部历史行"重训两个预测器再预测该点——真实的样本外误差。
+        复核点与目标缺失的点不参与统计。
+        """
+        records = state["records"]
+        if len(records) < 2:
+            return
+        target = records[-1]
+        rows = [r for r in records[:-1]
+                if r["objective"] is not None and r["phase"] != "confirmation"]
+        if target["objective"] is None or target["phase"] == "confirmation" or len(rows) < 4:
+            return
+        x = np.array([r["x"] for r in rows])
+        y = np.array([r["objective"] for r in rows])
+        x_new = np.asarray(target["x"])[None, :]
+        gp_err = float(abs(gp(x, y).predict(x_new)[0] - target["objective"]))
+        mean, scale = float(y.mean()), float(y.std())
+        if scale < 1e-9:
+            return
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            net = MLPRegressor(hidden_layer_sizes=(12,), activation="tanh", solver="lbfgs",
+                               alpha=0.05, max_iter=180, random_state=self.seed)
+            net.fit(x, (y - mean) / scale)
+        snapshot = {"mean": mean, "scale": scale, "weights": [a.tolist() for a in net.coefs_],
+                    "biases": [a.tolist() for a in net.intercepts_], "samples": len(rows)}
+        residual = y - network_predict(snapshot, x)
+        hybrid = network_predict(snapshot, x_new) + gp(x, residual).predict(x_new)
+        state.setdefault("predictor_errors", []).append(
+            {"index": target["index"], "gp": gp_err,
+             "hybrid": float(abs(hybrid[0] - target["objective"]))})
+        del state["predictor_errors"][:-self.ERROR_WINDOW]
+
+    def propose(self, state, extra_candidates=()):
+        records = state["records"]
+        count = len(records)
+        if count < len(self.initial):
+            return self.initial[count]
+        confirmation = count - len(self.initial) - self.search_calls
+        if confirmation < 0:
+            return self._search(state, extra_candidates)
+        best = self.best(records[:len(self.initial) + self.search_calls])
+        if best is None or confirmation >= self.confirm_calls:
+            return None
+        point = np.array(best["x"])
+        label = "最佳候选复算"
+        if self.confirm_calls == 3 and "Va" in self.names:
+            index = self.names.index("Va")
+            if not np.isclose(point[index], self.anchor[index]) and confirmation < 2:
+                if confirmation == 0:
+                    proposed = self.anchor.copy()
+                    proposed[index] = point[index]
+                    point, label = proposed, "基准结构 / 候选电压"
+                else:
+                    point[index], label = self.anchor[index], "候选结构 / 基准电压"
+        return self._point(point, "confirmation", label, candidate_index=best["index"])
+
+    def observe(self, state, proposal, raw, seconds, status=None):
+        records = state["records"]
+        before = self.best(records)
+        metrics = {} if "error" in raw else {name: value for name, v in raw.items()
+                                            if (value := number(v)) is not None}
+        for name in self.targets:
+            if self.metric(raw, name) is None:
+                for key in list(metrics):
+                    if key == name or (key.startswith(name + "_") and key not in self.targets):
+                        del metrics[key]
+        observation = {
+            **proposal, **self.assess(raw, status), "index": len(records) + 1, "seconds": seconds,
+            "metrics": metrics,
+            "error": str(raw["error"]) if "error" in raw else None,
+        }
+        records.append(observation)
+        state["pending"] = None
+        if proposal["phase"] == "search":
+            state["restart"] = False
+            improved = observation["feasible"] and (before is None or
+                self.sign * (observation["objective"] - before["objective"]) > 1e-8 * max(1, abs(before["objective"])))
+            if before is None and not observation["feasible"]:
+                improved = self._nearest_constraints(records) is observation
+            if improved:
+                state["successes"] += 1
+                state["failures"] = 0
+                if state["successes"] >= 2:
+                    state["radius"] = min(0.85, state["radius"] * 1.5)
+                    state["successes"] = 0
+            else:
+                state["successes"] = 0
+                state["failures"] += 1
+                if state["failures"] >= 4:
+                    state["radius"] *= 0.5
+                    state["failures"] = 0
+                    if state["radius"] < MIN_RADIUS:
+                        state["radius"] = 0.35
+                        state["restart"] = True
+        return observation
+
+    def train_online(self, state):
+        if not self.online:
+            return None
+        rows = [r for r in state["records"] if r["objective"] is not None and r["phase"] != "confirmation"]
+        n = len(rows)
+        if n < max(16, 2 * len(self.names) + 4) or n - state["training_seen"] < 4:
+            return None
+        state["training_seen"] = n
+        x = np.array([r["x"] for r in rows])
+        y = np.array([r["objective"] for r in rows])
+        split = n - max(4, n // 5)
+        if np.any(np.ptp(x[:split], axis=0) < 1e-8) or np.std(y[:split]) < 1e-9:
+            return {"samples": n, "status": "样本覆盖不足，继续使用 GP"}
+        train_x, valid_x = x[:split], x[split:]
+        train_y, valid_y = y[:split], y[split:]
+        mean, scale = float(train_y.mean()), float(train_y.std())
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            net = MLPRegressor(hidden_layer_sizes=(12,), activation="tanh", solver="lbfgs",
+                               alpha=0.05, max_iter=180, random_state=self.seed)
+            net.fit(train_x, (train_y - mean) / scale)
+        snapshot = {"mean": mean, "scale": scale, "weights": [a.tolist() for a in net.coefs_],
+                    "biases": [a.tolist() for a in net.intercepts_], "samples": n}
+        gp_error = float(np.mean(np.abs(gp(train_x, train_y).predict(valid_x) - valid_y)))
+        residual = train_y - network_predict(snapshot, train_x)
+        hybrid = network_predict(snapshot, valid_x) + gp(train_x, residual).predict(valid_x)
+        hybrid_error = float(np.mean(np.abs(hybrid - valid_y)))
+        if not isfinite(hybrid_error) or not isfinite(gp_error):
+            raise ValueError("在线代理验证误差无效")
+        accepted = hybrid_error < 0.95 * gp_error
+        snapshot.update({"accepted": accepted, "gp_mae": gp_error, "hybrid_mae": hybrid_error})
+        state["network"] = snapshot
+        return {"samples": n, "accepted": accepted, "gp_mae": gp_error, "hybrid_mae": hybrid_error,
+                "status": "ANN+GP 已启用" if accepted else "已训练，验证后继续使用 GP"}

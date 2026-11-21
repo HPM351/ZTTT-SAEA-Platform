@@ -1,0 +1,364 @@
+"""Run a cold BO task against a private CST project and commit each real attempt."""
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+import shutil
+from time import monotonic
+
+import numpy as np
+
+from database import Checkpoint, Generation, Individual, SessionLocal, Task, Waveform
+from . import llm_hooks
+from .bo_cold import ColdBO, number
+from .cst_wrapper import run_single_simulation
+from .llm_advisor import LLMAdvisor
+
+
+logger = logging.getLogger(__name__)
+ARCHIVE_ROOT = Path(__file__).resolve().parents[1] / "backups" / "bo_runs"
+PHASES = {"baseline": "基准", "sensitivity": "敏感度分析", "search": "BO 选点", "confirmation": "复核"}
+STATUSES = {"feasible": "达标", "infeasible": "未达标", "unavailable": "指标缺失",
+            "solve_error": "求解失败", "interrupted": "中断"}
+
+
+def _write_checkpoint(db, task_id, policy, state):
+    step = len(state["records"])
+    kind = policy.config["algo"]["type"]
+    row = db.get(Checkpoint, task_id)
+    if row is None:
+        row = Checkpoint(task_id=task_id, algo_type=kind)
+        db.add(row)
+    row.gen = step
+    # The shared resume route reads the same envelope for the other optimizers.
+    row.state_json = {"algo_type": kind, "gen": step, "Chrom": [], "FitnV": [], "cache": [], "bo_state": state}
+
+
+def _load_state(task_id, policy):
+    with SessionLocal() as db:
+        row = db.get(Checkpoint, task_id)
+        if row is not None:
+            return row.state_json["bo_state"]
+        state = policy.new_state()
+        _write_checkpoint(db, task_id, policy, state)
+        db.commit()
+        return state
+
+
+def _persist_proposal(task_id, policy, state):
+    with SessionLocal.begin() as db:
+        _write_checkpoint(db, task_id, policy, state)
+
+
+def _curve_data(raw):
+    return {name: {axis: [number(value) for value in curve[axis]] for axis in ("x", "y")}
+            for name, curve in raw.items() if name.endswith("_curve") and isinstance(curve, dict)
+            and curve.get("x") and curve.get("y")}
+
+
+def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None):
+    observed = policy.observe(state, proposal, raw, seconds, status)
+    if proposal["phase"] != "confirmation":
+        try:
+            policy.score_predictors(state)
+        except (ValueError, ArithmeticError, RuntimeError):
+            logger.exception("[%s] Predictor scoring failed, resetting error window", task_id)
+            state["predictor_errors"] = []
+    training = None
+    if proposal["phase"] != "confirmation":
+        try:
+            training = policy.train_online(state)
+        except (ValueError, ArithmeticError, RuntimeError) as exc:
+            logger.exception("[%s] Online training failed, falling back to GP", task_id)
+            state["network"] = None
+            training = {"status": f"训练失败，继续使用 GP（{type(exc).__name__}）"}
+    if training:
+        state["last_training"] = training
+        observed["training"] = training
+
+    index = observed["index"]
+    best = policy.best(state["records"])
+    best_metrics = best["metrics"] if best else {}
+    parameters = policy.physical(proposal["x"])
+    score = policy.sign * observed["objective"] if observed["feasible"] else None
+    curves = _curve_data(raw)
+    metrics = {**observed["metrics"], "_bo": {
+        "phase": observed["phase"], "label": observed["label"], "status": observed["status"],
+        "error": observed["error"], "seconds": observed["seconds"], "constraints": observed["constraints"],
+        "strategy": observed.get("strategy"), "model": observed.get("model"),
+        "feasibility": observed.get("feasibility"), "prediction": observed.get("prediction"),
+    }}
+    if "selection_audit" in observed:
+        metrics["_bo"]["selection_audit"] = observed["selection_audit"]
+    with SessionLocal.begin() as db:
+        individual = Individual(task_id=task_id, gen_index=index, ind_index=1, params_json=parameters,
+                                score=score, metrics_json=metrics, is_valid=observed["feasible"])
+        db.add(individual)
+        if curves:
+            db.flush()
+            db.add(Waveform(individual_id=individual.id, task_id=task_id, gen_index=index,
+                            ind_index=1, waves_json=curves))
+        db.add(Generation(task_id=task_id, gen_index=index, best_metrics_json=best_metrics,
+                          best_score=policy.sign * best["objective"] if best else None))
+        _write_checkpoint(db, task_id, policy, state)
+
+    result_label = STATUSES[observed["status"]]
+    if proposal["phase"] in {"baseline", "sensitivity"} and observed["status"] in {"feasible", "infeasible"}:
+        result_label = "已采样"
+    telemetry = {"阶段": PHASES[proposal["phase"]], "结果": result_label,
+                 "仿真耗时 (s)": round(seconds, 1), "信赖域半径": state["radius"]}
+    if proposal["phase"] == "search":
+        telemetry.update({"选点策略": proposal["strategy"], "选点模型": proposal["model"],
+                          "候选来源": proposal["label"], "估计可行概率": round(proposal["feasibility"], 4),
+                          "约束 EI": round(proposal["acquisition"], 6) if proposal["strategy"] == "cEI" else "—"})
+        if proposal.get("ensemble_weight") is not None:
+            errors = state.get("predictor_errors") or []
+            telemetry["混合权重(ANN+GP)"] = proposal["ensemble_weight"]
+            if errors:
+                telemetry["近5点误差 GP/混合"] = (round(float(np.mean([e["gp"] for e in errors])), 4),
+                                              round(float(np.mean([e["hybrid"] for e in errors])), 4))
+    if policy.online:
+        online = state.get("last_training") or {"status": "等待积累有效实算样本"}
+        telemetry["在线学习"] = online["status"]
+        if "gp_mae" in online:
+            telemetry.update({"验证 GP MAE": round(online["gp_mae"], 6),
+                              "验证 ANN+GP MAE": round(online["hybrid_mae"], 6), "训练触发样本数": online["samples"]})
+    return {
+        "type": "progress", "gen": index, "total_gen": policy.max_calls,
+        "best_metrics": best_metrics, "telemetry": telemetry,
+        "message": f"第 {index} 点 · {PHASES[proposal['phase']]} · {result_label}",
+        "batch_logs": [{"No": 1, "Score": score, "metrics": metrics, "params": parameters}],
+        "waves_dict": {"1": {**curves, "params": parameters}} if curves else {},
+    }
+
+
+def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor=None, llm_cfg=None):
+    """Stop between attempts or at the CST interrupt, preserving a single row per attempt."""
+    initial_calls = len(policy.initial)
+    pause_after_initial = policy.pause_after_sensitivity and len(state["records"]) < initial_calls
+    llm_cfg = llm_cfg or {}
+    policy_interval = llm_cfg.get("policyInterval")
+    pending = state["pending"]
+    if pending is not None:
+        emit(_record_attempt(task_id, policy, state, pending, {"error": "上次运行在仿真提交后退出"},
+                             0, "interrupted"))
+    consecutive_errors = 0
+    while not is_stopping():
+        if pause_after_initial and len(state["records"]) == initial_calls:
+            return "sensitivity_paused"
+        # LLM-2 候选注入：同步阻塞式——选点步骤内完成（或超时降级）才提交仿真，杜绝时序错位
+        extra_candidates = []
+        if (advisor is not None and advisor.available
+                and llm_hooks.should_inject(policy, state, llm_cfg)):
+            try:
+                extra_candidates, llm_diagnosis = llm_hooks.run_candidates(policy, state, advisor)
+            except Exception:  # noqa: BLE001 红线：LLM 失败绝不阻塞选点
+                logger.exception("[%s] LLM candidate injection failed, degrading", task_id)
+                extra_candidates = []
+            if extra_candidates:
+                logger.info("[%s] LLM 注入 %d 个候选（%s）", task_id, len(extra_candidates),
+                            str(llm_diagnosis)[:80])
+        proposal = policy.propose(state, extra_candidates)
+        if proposal is None:
+            return "completed"
+        if is_stopping():
+            break
+        state["pending"] = proposal
+        _persist_proposal(task_id, policy, state)
+        start = monotonic()
+        try:
+            raw = evaluate(policy.physical(proposal["x"]))
+        except InterruptedError as exc:
+            emit(_record_attempt(task_id, policy, state, proposal, {"error": str(exc)},
+                                 monotonic() - start, "interrupted"))
+            return "stopped"
+        emit(_record_attempt(task_id, policy, state, proposal, raw, monotonic() - start))
+        consecutive_errors = consecutive_errors + 1 if "error" in raw else 0
+        if consecutive_errors >= 2:
+            raise RuntimeError(f"CST 连续两次求解失败，已保存断点。最近一次错误为 {raw['error']}")
+        # LLM-3 元策略建议：纯建议制，只推送不改 state
+        if (advisor is not None and advisor.available and policy_interval
+                and proposal["phase"] == "search" and "error" not in raw):
+            done_search = len(state["records"]) - initial_calls
+            if done_search > 0 and done_search % policy_interval == 0:
+                try:
+                    advice = llm_hooks.run_policy_advice(policy, state, advisor)
+                except Exception:  # noqa: BLE001
+                    logger.exception("[%s] LLM policy advice failed", task_id)
+                    advice = None
+                if advice:
+                    suggestion = advice["json"]
+                    emit({"type": "progress", "gen": len(state["records"]),
+                          "total_gen": policy.max_calls, "best_metrics": {},
+                          "telemetry": {"阶段": "LLM 元策略建议",
+                                        "建议": suggestion.get("suggestion"),
+                                        "幅度": suggestion.get("magnitude")},
+                          "message": (f"LLM 元策略建议：{suggestion.get('suggestion')}——"
+                                      f"{str(suggestion.get('reason'))[:80]}（仅建议，不自动执行）"),
+                          "batch_logs": [], "waves_dict": {}})
+    return "stopped"
+
+
+def _write_json(path, payload):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _write_summary(folder, policy, state, status):
+    records = state["records"]
+    best = policy.best(records)
+    search_end = len(policy.initial) + policy.search_calls
+    candidate = policy.best(records[:search_end])
+    repeats = [r for r in records[search_end:] if r["label"] == "最佳候选复算"]
+    parameters = {str(r["index"]): policy.physical(r["x"]) for r in records}
+    _write_json(folder / "summary.json", {
+        "status": status, "source": policy.config["cstPath"], "kind": policy.config["algo"]["type"],
+        "completed": len(records), "budget": policy.max_calls, "objective": policy.objective,
+        "constraints": [{"metric": b.metric, "min": b.low if b.low != -float("inf") else None,
+                         "max": b.high if b.high != float("inf") else None} for b in policy.limits],
+        "best_feasible": best, "pre_confirmation_candidate": candidate,
+        "candidate_confirmed": all(r["feasible"] for r in repeats) if repeats and status == "completed" else None,
+        "sensitivity_per_normalized_range": policy.sensitivity_report(records),
+        "variable_names": policy.names, "parameters_by_point": parameters, "records": records,
+        "online_training": state.get("last_training"),
+    })
+    if state["network"]:
+        _write_json(folder / "online_model.json", {
+            "variable_names": policy.names, "lower_bounds": policy.low.tolist(), "upper_bounds": policy.high.tolist(),
+            "objective": policy.objective, "snapshot": state["network"],
+        })
+
+
+def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
+    def emit(payload):
+        asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(json.dumps(payload, ensure_ascii=False), task_id), loop)
+
+    def is_stopping():
+        return task_status_flags.get(task_id) in {"stopping", "stopped"}
+
+    status, message = "error", "CST 冷启动 BO 未完成"
+    env = project = policy = state = None
+    advisor, llm_cfg = None, {}
+    folder = ARCHIVE_ROOT / task_id
+    try:
+        policy = ColdBO(config_dict)
+        state = _load_state(task_id, policy)
+        if is_stopping():
+            status, message = "stopped", "BO 已停止，断点已保存"
+        else:
+            llm_cfg = (config_dict.get("algo", {}).get("bo") or {}).get("llmAssist") or {}
+            advisor = LLMAdvisor(task_id=task_id, run_root=ARCHIVE_ROOT) if llm_cfg.get("enabled") else None
+            if advisor is not None and advisor.available and llm_cfg.get("precheck", True):
+                try:
+                    precheck = llm_hooks.run_precheck(policy, advisor)
+                except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
+                    logger.exception("[%s] LLM precheck failed", task_id)
+                    precheck = None
+                if precheck:
+                    findings = precheck["json"].get("findings") or []
+                    emit({"type": "progress", "gen": 0, "total_gen": policy.max_calls,
+                          "best_metrics": {}, "telemetry": {"阶段": "LLM 配置体检",
+                          "风险等级": precheck["json"].get("risk_level")},
+                          "message": f"LLM 配置体检：风险 {precheck['json'].get('risk_level')}，"
+                                     f"{len(findings)} 项发现（详见任务归档 llm/）",
+                          "batch_logs": [], "waves_dict": {}})
+
+            from cst.interface import DesignEnvironment
+
+            source = Path(config_dict["cstPath"])
+            folder.mkdir(parents=True, exist_ok=True)
+            work = folder / source.name
+            if not work.exists():
+                partial = work.with_suffix(".copying")
+                shutil.copy2(source, partial)
+                partial.replace(work)
+
+            env = DesignEnvironment.new()
+            env.set_quiet_mode(True)
+            project = env.open_project(str(work))
+            cfg = {**config_dict["env"], "task_id": task_id, "jobName": task_id, "requireFreshResults": True}
+            if policy.parameter_decimals is not None:
+                names = [*policy.names, "slot_z1"] if policy.centered_slot else policy.names
+                cfg["parameterPrecision"] = dict.fromkeys(names, policy.parameter_decimals)
+
+            def evaluate(parameters):
+                return run_single_simulation(project, parameters, list(policy.targets.values()), cfg, str(work), env)
+
+            status = execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping,
+                                     advisor=advisor, llm_cfg=llm_cfg)
+            best = policy.best(state["records"])
+            if status == "sensitivity_paused":
+                audit_note = ""
+                if advisor is not None and advisor.available and llm_cfg.get("spaceAudit", True):
+                    try:
+                        audit = llm_hooks.run_space_audit(policy, state, advisor)
+                    except Exception:  # noqa: BLE001 红线：审计失败不阻塞断点保存
+                        logger.exception("[%s] LLM space audit failed", task_id)
+                        audit = None
+                    if audit:
+                        verdict = audit["json"].get("verdict")
+                        proposals = audit["json"].get("proposals") or []
+                        _persist_proposal(task_id, policy, state)
+                        audit_note = (f" LLM 空间审计：{verdict}"
+                                      + (f"，{len(proposals)} 条边界修正提案（详见归档 llm/）" if proposals else "")
+                                      + "。")
+                        emit({"type": "progress", "gen": len(state["records"]),
+                              "total_gen": policy.max_calls, "best_metrics": {},
+                              "telemetry": {"阶段": "LLM 空间审计", "判定": verdict},
+                              "message": f"LLM 空间审计判定：{verdict}",
+                              "batch_logs": [], "waves_dict": {}})
+                status = "stopped"
+                message = ("基准和敏感度阶段已结束，断点已保存。可在数据中心恢复任务，进入 BO 选点。"
+                           + audit_note)
+            elif status == "stopped":
+                message = "BO 已停止，断点已保存"
+            elif best:
+                message = f"已完成 {len(state['records'])} 次尝试。当前已实算最优达标点为第 {best['index']} 点"
+            else:
+                message = f"已完成 {len(state['records'])} 次尝试，本轮未找到满足全部约束的点"
+    except Exception as exc:
+        logger.exception("[%s] Cold BO failed", task_id)
+        status, message = "error", str(exc)
+    finally:
+        for resource in (project, env):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception:
+                    logger.exception("[%s] CST close failed", task_id)
+        if state is not None and folder.is_dir():
+            try:
+                # In case a database write failed, export only the durable checkpoint.
+                _write_summary(folder, policy, _load_state(task_id, policy), status)
+            except Exception:
+                logger.exception("[%s] BO summary could not be written", task_id)
+                message += "。summary.json 写入失败，实算记录仍在任务库中"
+        with SessionLocal.begin() as db:
+            db.query(Task).filter(Task.id == task_id).update({"status": status})
+            if status == "completed":
+                db.query(Checkpoint).filter(Checkpoint.task_id == task_id).delete()
+        task_status_flags[task_id] = status
+        payload = {"type": "finish" if status == "completed" else status, "message": message}
+        if status == "completed":
+            payload["total_gen"] = len(state["records"])
+        emit(payload)
+        # LLM-5 复盘与机制报告：任务终态后运行，产物落归档目录，不阻塞任务状态
+        if (advisor is not None and advisor.available and state is not None and policy is not None
+                and llm_cfg.get("report", True) and status in {"completed", "stopped"}
+                and policy.best(state["records"]) is not None
+                and len(state["records"]) > len(policy.initial)):
+            try:
+                review = llm_hooks.run_review(policy, state, advisor)
+            except Exception:  # noqa: BLE001
+                logger.exception("[%s] LLM review failed", task_id)
+                review = None
+            if review:
+                summary = str(review["json"].get("summary") or "")[:120]
+                (folder / "llm" / "review.json").write_text(
+                    json.dumps(review["json"], ensure_ascii=False, indent=2), encoding="utf-8")
+                emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
+                      "best_metrics": {}, "telemetry": {"阶段": "LLM 复盘报告"},
+                      "message": f"LLM 复盘与机制报告已生成：{summary}（详见任务归档 llm/review.json）",
+                      "batch_logs": [], "waves_dict": {}})
