@@ -1266,7 +1266,7 @@
         style="margin-bottom: 16px"
       >
         <n-gi>
-          <n-card class="metric-card metric-accent-cyan" size="small">
+          <n-card class="metric-card metric-accent-cyan hp-accent-card" size="small">
             <n-statistic :label="isColdBo ? '仿真进度' : '优化进度 (Gen)'">
               <div style="display: flex; align-items: center; min-height: 45px">
                 <n-progress
@@ -1274,9 +1274,10 @@
                   :percentage="
                     totalGen ? Math.min(100, Math.round((currentGen / totalGen) * 100)) : 0
                   "
-                  :height="12"
+                  :height="8"
                   status="info"
                   style="width: 100%"
+                  class="hp-progress"
                 >
                   <span
                     class="metric-progress-value"
@@ -1285,20 +1286,30 @@
                       font-size: 24px;
                       white-space: nowrap;
                       margin-left: 14px;
+                      font-family: 'SF Mono', 'Cascadia Code', Consolas, monospace;
                     "
                   >
                     {{ currentGen }}
                     <span
                       class="text-sub"
-                      style="font-size: 24px; font-weight: 600"
+                      style="font-size: 20px; font-weight: 400; color: var(--hp-text-3, #484f58);"
                       >/ {{ totalGen }}</span
                     >
                   </span>
                 </n-progress>
               </div>
-              <div v-if="isColdBo && boPhaseLabel" style="margin-top: 6px; font-size: 12px; color: #58a6ff;">
-                <n-tag size="tiny" :bordered="false" type="info" style="margin-right: 4px">{{ boPhaseLabel }}</n-tag>
-                <span class="text-sub" style="font-size: 11px">{{ boPhaseDetail }}</span>
+              <div v-if="isColdBo && boPhaseLabel" style="margin-top: 6px; font-size: 12px;">
+                <n-tag size="tiny" :bordered="false" type="info" style="margin-right: 4px; background: var(--hp-accent-dim, rgba(88,166,255,.1)); color: var(--hp-accent, #58a6ff);">{{ boPhaseLabel }}</n-tag>
+                <span class="text-sub" style="font-size: 11px; color: var(--hp-text-2, #8b949e);">{{ boPhaseDetail }}</span>
+              </div>
+              <div v-if="isColdBo" class="hp-phase-steps">
+                <span class="hp-phase" :class="{done: currentGen >= 1}">基准</span>
+                <span class="hp-phase-arrow">→</span>
+                <span class="hp-phase" :class="{done: currentGen >= coldBoInitialBudget, active: currentGen > 1 && currentGen <= coldBoInitialBudget}">敏感度</span>
+                <span class="hp-phase-arrow">→</span>
+                <span class="hp-phase" :class="{active: currentGen > coldBoInitialBudget && currentGen <= coldBoBudget - (config.algo.bo?.confirmationCount ?? 3), done: currentGen > coldBoBudget - (config.algo.bo?.confirmationCount ?? 3)}">选点</span>
+                <span class="hp-phase-arrow">→</span>
+                <span class="hp-phase" :class="{active: currentGen > coldBoBudget - (config.algo.bo?.confirmationCount ?? 3)}">复核</span>
               </div>
             </n-statistic>
           </n-card>
@@ -1307,14 +1318,7 @@
         <n-gi v-for="(target, index) in config.targetsList" :key="target.id">
           <n-card
             class="metric-card"
-            :class="
-              [
-                'metric-accent-green',
-                'metric-accent-orange',
-                'metric-accent-blue',
-                'metric-accent-white',
-              ][index % 4]
-            "
+            :class="'hp-metric-card'"
             size="small"
           >
             <n-statistic :label="`${isColdBo ? '最优达标点' : '最优个体'} ${target.name}`">
@@ -3691,11 +3695,39 @@ watch(isDarkMode, () => {
 </script>
 
 <style scoped>
+/* ===== 设计 Token（Linear 式统一色彩体系） ===== */
+.cst-container {
+  /* 单一强调色三档 */
+  --hp-accent: #58a6ff;
+  --hp-accent-dim: rgba(88, 166, 255, 0.10);
+  --hp-accent-glow: rgba(88, 166, 255, 0.25);
+
+  /* 色盲安全状态色（蓝=好/橙=警示） */
+  --hp-ok: #58a6ff;
+  --hp-warn: #e3b341;
+
+  /* 近黑背景体系 */
+  --hp-bg-root: #08090a;
+  --hp-bg-card: rgba(255, 255, 255, 0.03);
+  --hp-bg-card-hover: rgba(255, 255, 255, 0.05);
+  --hp-border: rgba(255, 255, 255, 0.06);
+  --hp-border-hover: rgba(255, 255, 255, 0.12);
+  --hp-text-1: #e6edf3;
+  --hp-text-2: #8b949e;
+  --hp-text-3: #484f58;
+}
+
 .cst-container {
   display: flex;
   height: 100vh;
   background-color: var(--n-body-color);
   color: var(--n-text-color);
+}
+
+/* 暗色模式下应用设计 Token */
+.cst-container.dark-mode {
+  background-color: var(--hp-bg-root);
+  color: var(--hp-text-1);
 }
 
 /* 左侧样式 */
@@ -4210,16 +4242,58 @@ watch(isDarkMode, () => {
 }
 
 .metric-card {
-  --metric-accent: #22d3ee;
+  --metric-accent: var(--hp-accent, #58a6ff);
   position: relative;
   min-height: 150px;
 }
 
-.metric-accent-cyan { --metric-accent: #22d3ee; }
-.metric-accent-green { --metric-accent: #22a87a; }
-.metric-accent-orange { --metric-accent: #f59e0b; }
-.metric-accent-blue { --metric-accent: #3b82f6; }
+/* 统一强调色卡片 */
+.metric-accent-cyan { --metric-accent: var(--hp-accent, #58a6ff); }
+.metric-accent-green { --metric-accent: var(--hp-ok, #58a6ff); }
+.metric-accent-orange { --metric-accent: var(--hp-warn, #e3b341); }
+.metric-accent-blue { --metric-accent: var(--hp-accent, #58a6ff); }
 .metric-accent-white { --metric-accent: var(--n-text-color); }
+
+/* 首卡带左侧蓝色竖条（Linear 式强调） */
+.hp-accent-card {
+  border-left: 3px solid var(--hp-accent, #58a6ff);
+}
+
+/* 进度条发光效果 */
+.hp-progress :deep(.n-progress-graph-line-fill) {
+  background: var(--hp-accent, #58a6ff);
+  box-shadow: 0 0 8px var(--hp-accent-glow, rgba(88,166,255,.25));
+  border-radius: 4px;
+}
+
+/* 阶段步骤条 */
+.hp-phase-steps {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+}
+.hp-phase {
+  padding: 2px 10px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--hp-text-3, #484f58);
+  background: transparent;
+  transition: all 0.2s;
+}
+.hp-phase.done {
+  background: var(--hp-accent-dim, rgba(88,166,255,.1));
+  color: var(--hp-accent, #58a6ff);
+}
+.hp-phase.active {
+  background: var(--hp-accent, #58a6ff);
+  color: #fff;
+}
+.hp-phase-arrow {
+  color: var(--hp-text-3, #484f58);
+  font-size: 10px;
+}
 
 .metric-card :deep(.n-card-content) {
   display: flex;
