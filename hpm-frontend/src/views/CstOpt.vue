@@ -1244,6 +1244,17 @@
         >
           强制终止运转 (Kill)
         </n-button>
+        <n-button
+          quaternary
+          size="large"
+          style="flex-shrink: 0; margin-left: 8px"
+          @click="aiPanelVisible = !aiPanelVisible"
+          :title="aiPanelVisible ? '收起 AI 助手' : '打开 AI 助手'"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/>
+          </svg>
+        </n-button>
       </div>
     </div>
 
@@ -1256,7 +1267,7 @@
       >
         <n-gi>
           <n-card class="metric-card metric-accent-cyan" size="small">
-            <n-statistic :label="isColdBo ? 'CST 仿真进度' : '优化进度 (Gen)'">
+            <n-statistic :label="isColdBo ? '仿真进度' : '优化进度 (Gen)'">
               <div style="display: flex; align-items: center; min-height: 45px">
                 <n-progress
                   type="line"
@@ -1284,6 +1295,10 @@
                     >
                   </span>
                 </n-progress>
+              </div>
+              <div v-if="isColdBo && boPhaseLabel" style="margin-top: 6px; font-size: 12px; color: #58a6ff;">
+                <n-tag size="tiny" :bordered="false" type="info" style="margin-right: 4px">{{ boPhaseLabel }}</n-tag>
+                <span class="text-sub" style="font-size: 11px">{{ boPhaseDetail }}</span>
               </div>
             </n-statistic>
           </n-card>
@@ -1388,7 +1403,7 @@
                   <span
                     style="font-weight: normal; font-size: 14px"
                     class="text-sub"
-                    >| Gen: {{ inspectGen }} - No.{{ inspectInd }}</span
+                    >| {{ isColdBo ? '第' + inspectGen + ' 点' : 'Gen: ' + inspectGen + ' - No.' + inspectInd }}</span
                   ></span
                 >
 
@@ -1419,7 +1434,7 @@
 
                 <n-input-group style="width: auto">
                   <n-input-group-label size="small" style="padding: 0 8px"
-                    >Gen</n-input-group-label
+                    >{{ isColdBo ? '点' : 'Gen' }}</n-input-group-label
                   >
                   <n-select
                     v-model:value="inspectGen"
@@ -1431,7 +1446,7 @@
                   />
                 </n-input-group>
 
-                <n-input-group style="width: auto">
+                <n-input-group v-if="!isColdBo" style="width: auto">
                   <n-input-group-label size="small" style="padding: 0 8px"
                     >No.</n-input-group-label
                   >
@@ -1727,6 +1742,15 @@
         </n-card>
       </div>
     </div>
+
+    <!-- AI 助手侧栏 -->
+    <AIPanel
+      :visible="aiPanelVisible"
+      :task-id="currentTaskId || ''"
+      :context-label="aiContextLabel"
+      @open="aiPanelVisible = true"
+      @close="aiPanelVisible = false"
+    />
   </div>
 </template>
 
@@ -1750,6 +1774,10 @@ import { Maximize } from "lucide-vue-next";
 import { useRoute } from "vue-router";
 import * as echarts from "echarts";
 import axios from "axios";
+import AIPanel from "@/components/AIPanel.vue";
+
+const aiPanelVisible = ref(false);
+const aiContextLabel = ref("");
 
 const getThemeColor = () =>
   isDarkMode.value ? "rgba(255, 255, 255, 0.65)" : "rgba(0, 0, 0, 0.65)";
@@ -2226,6 +2254,26 @@ const triggerFileInput = async () => {
 
 const isRunning = ref(false);
 const currentGen = ref(0);
+
+// BO 阶段指示器：根据当前进度推断所处阶段
+const boPhaseLabel = computed(() => {
+  if (!isColdBo.value || !currentGen.value) return "";
+  const n = currentGen.value;
+  const initial = coldBoInitialBudget.value;
+  const total = coldBoBudget.value;
+  const confirmStart = total - (config.algo.bo?.confirmationCount ?? 3);
+  if (n <= 1) return "基准点";
+  if (n <= initial) return "敏感度分析";
+  if (n <= confirmStart) return "BO 选点";
+  return "复核验证";
+});
+const boPhaseDetail = computed(() => {
+  if (!boPhaseLabel.value) return "";
+  const n = currentGen.value;
+  const initial = coldBoInitialBudget.value;
+  if (n <= initial) return `第 ${n}/${initial} 点（基准 + 扰动）`;
+  return `第 ${n - initial}/${coldBoBudget.value - initial} 个选点`;
+});
 const bestMetrics = reactive({});
 const logs = ref(["[SYSTEM] WAITING FOR SAEA TASKS."]);
 const logWindowRef = ref(null);
