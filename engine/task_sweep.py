@@ -7,6 +7,7 @@ import numpy as np
 from database import SessionLocal, Task, Individual, Waveform
 from .cst_wrapper import run_single_simulation
 from .error_packager import ErrorPackager
+from .job_files import working_project
 
 
 def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.AbstractEventLoop, task_status_flags: dict):
@@ -16,21 +17,7 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
     try:
         import cst.interface
         cst_env = cst.interface.DesignEnvironment()
-    except Exception as e:
-        error_message = f"❌ CST 启动失败: {e}"
-        db = SessionLocal()
-        try:
-            db.query(Task).filter(Task.id == task_id).update({"status": "error"})
-            db.commit()
-        finally:
-            db.close()
-        task_status_flags[task_id] = "error"
-        err_msg = json.dumps({"type": "error", "message": error_message})
-        asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(err_msg, task_id), loop)
-        return
-
-    try:
-        cst_path = config_dict['cstPath']
+        cst_path = working_project(task_id, config_dict['cstPath'])
         # 1. 动态获取目标列表 (TargetsList)
         targets_list = config_dict.get('targetsList', [])
         env_cfg = dict(config_dict.get('env', {'useStableTime': True, 'stableTime': 20.0}))
@@ -77,6 +64,8 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
                 # 2. 扔给动态 CST Wrapper 提取数据
                 try:
                     m = run_single_simulation(project, current_params, targets_list, env_cfg, cst_path)
+                except InterruptedError:
+                    raise
                 except Exception as e:
                     print(f"⚠️ 组合 {current_step} 仿真失败: {e}，跳过该组合")
                     m = {"error": str(e)}
@@ -127,8 +116,8 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
                     db.add(new_wave)
                     db.commit()
                 except Exception as db_e:
-                    print(f"[{task_id}] ⚠️ 组合 {current_step} 写入数据库失败: {db_e}")
                     db.rollback()
+                    raise RuntimeError(f"组合 {current_step} 未能写入数据库") from db_e
                 finally:
                     db.close()
 
@@ -170,11 +159,12 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
         asyncio.run_coroutine_threadsafe(
             ws_manager.send_to_task(json.dumps({"type": "stopped", "message": "扫参任务已被手动终止"}), task_id), loop)
     except Exception as e:
-        db = SessionLocal()
-        db.query(Task).filter(Task.id == task_id).update({"status": "error"})
-        db.commit()
-        db.close()
-        if task_id in task_status_flags: task_status_flags[task_id] = "error"
+        task_status_flags[task_id] = "error"
+        try:
+            with SessionLocal.begin() as db:
+                db.query(Task).filter_by(id=task_id).update({"status": "error"})
+        except Exception as status_error:
+            print(f"[{task_id}] 无法写入错误状态: {status_error}", flush=True)
         err_msg = f"引擎异常中断: {str(e)}"
         print(f"[{task_id}] ❌ {err_msg}")
         asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(json.dumps({"type": "error", "message": err_msg}), task_id), loop)

@@ -8,12 +8,7 @@
           </svg>
         </div>
         <span class="ai-title">AI 优化助手</span>
-        <n-select
-          v-model:value="permissionLevel"
-          :options="permissionOptions"
-          size="tiny"
-          style="width: 110px; margin-left: auto"
-        />
+        <span class="readonly-note">任务快照 · 只读</span>
         <button class="collapse-btn" @click="$emit('close')" title="折叠">×</button>
       </div>
 
@@ -24,7 +19,7 @@
 
       <div class="chat-container" ref="chatContainer">
         <div v-if="messages.length === 0" class="empty-hint">
-          向 AI 助手提问当前优化状态，或讨论任何提议
+          可询问当前任务的进度或已保存的记录。
         </div>
         <div v-for="(msg, i) in messages" :key="i" :class="['chat-msg', msg.role]">
           <div v-if="msg.toolCalls?.length" class="tool-calls">
@@ -43,11 +38,12 @@
         <textarea
           ref="inputRef"
           v-model="inputText"
-          placeholder="输入问题..."
+          :placeholder="taskId ? '输入问题...' : '请先选择任务'"
+          :disabled="!taskId"
           rows="1"
           @keydown.enter.exact.prevent="sendMessage"
         />
-        <button class="send-btn" :disabled="loading || !inputText.trim()" @click="sendMessage">
+        <button class="send-btn" :disabled="!taskId || loading || !inputText.trim()" @click="sendMessage">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>
           </svg>
@@ -57,59 +53,59 @@
   </transition>
 
   <!-- 折叠后的标签条 -->
-  <div v-if="!visible" class="collapsed-tab" @click="$emit('open')">
+  <button v-if="!visible" type="button" class="collapsed-tab" aria-label="打开 AI 助手" @click="$emit('open')">
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
       <path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/>
     </svg>
-  </div>
+  </button>
 </template>
 
 <script setup>
-import { ref, watch, nextTick, computed } from 'vue'
+import { ref, watch, nextTick } from 'vue'
 
 const props = defineProps({
   visible: Boolean,
   taskId: String,
   contextLabel: String,
 })
-const emit = defineEmits(['open', 'close'])
+defineEmits(['open', 'close'])
 
 const messages = ref([])
 const inputText = ref('')
 const loading = ref(false)
-const permissionLevel = ref('report_only')
+let revision = 0
 const chatContainer = ref(null)
 const inputRef = ref(null)
 
-const permissionOptions = [
-  { label: '仅报告', value: 'report_only' },
-  { label: '逐条确认', value: 'confirm_each' },
-  { label: '自动调整', value: 'auto_adjust' },
-]
+watch(() => props.taskId, () => {
+  revision++
+  messages.value = []
+  inputText.value = ''
+  loading.value = false
+  if (props.visible && props.taskId) loadHistory()
+}, { immediate: true })
 
 watch(() => props.visible, async (v) => {
   if (v) {
     await nextTick()
     inputRef.value?.focus()
-    if (messages.value.length === 0 && props.taskId) {
-      loadHistory()
-    }
+    if (messages.value.length === 0 && props.taskId) loadHistory()
   }
 })
 
 async function loadHistory() {
+  const version = ++revision
   try {
-    const res = await fetch(`/api/llm/history/${props.taskId}`)
+    const res = await fetch(`/api/llm/history/${encodeURIComponent(props.taskId)}`)
     const data = await res.json()
-    if (data.status === 'success' && data.messages?.length) {
-      messages.value = data.messages
-    }
+    if (version === revision && data.status === 'success' && data.messages?.length) messages.value = data.messages
   } catch {}
 }
 
 async function sendMessage() {
   const text = inputText.value.trim()
   if (!text || loading.value || !props.taskId) return
+  const version = ++revision
   messages.value.push({ role: 'user', content: text })
   inputText.value = ''
   loading.value = true
@@ -119,32 +115,25 @@ async function sendMessage() {
     const res = await fetch('/api/llm/discuss', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        task_id: props.taskId,
-        message: text,
-        permission: permissionLevel.value,
-      }),
+      body: JSON.stringify({ task_id: props.taskId, message: text }),
     })
     const data = await res.json()
+    if (version !== revision) return
     const toolNames = (data.actions || []).map(a => a.tool)
-    messages.value.push({
-      role: 'ai',
-      content: data.reply || data.detail || '(空回复)',
-      toolCalls: toolNames,
-    })
+    messages.value.push({ role: 'ai', content: data.reply || data.detail || '(空回复)', toolCalls: toolNames })
   } catch (e) {
-    messages.value.push({ role: 'ai', content: `请求失败: ${e.message}` })
+    if (version === revision) messages.value.push({ role: 'ai', content: `请求失败: ${e.message}` })
   } finally {
-    loading.value = false
-    scrollToBottom()
+    if (version === revision) {
+      loading.value = false
+      scrollToBottom()
+    }
   }
 }
 
 function scrollToBottom() {
   nextTick(() => {
-    if (chatContainer.value) {
-      chatContainer.value.scrollTop = chatContainer.value.scrollHeight
-    }
+    if (chatContainer.value) chatContainer.value.scrollTop = chatContainer.value.scrollHeight
   })
 }
 </script>
@@ -167,6 +156,7 @@ function scrollToBottom() {
   display: flex; align-items: center; justify-content: center; color: #fff;
 }
 .ai-title { font-size: 14px; font-weight: 600; color: var(--n-text-color, #e6edf3); }
+.readonly-note { margin-left: auto; font-size: 11px; color: var(--n-text-color-disabled, #8b949e); }
 .collapse-btn {
   width: 24px; height: 24px; border-radius: 4px; border: none; background: transparent;
   color: var(--n-text-color-disabled, #8b949e); cursor: pointer; font-size: 18px;
@@ -233,6 +223,7 @@ function scrollToBottom() {
 .send-btn:not(:disabled):hover { filter: brightness(1.2); }
 
 .collapsed-tab {
+  border: 0;
   position: fixed; right: 0; top: 50%; transform: translateY(-50%);
   padding: 12px 6px; background: var(--n-color-primary, #1f6feb); color: #fff;
   border-radius: 6px 0 0 6px; cursor: pointer; z-index: 100;

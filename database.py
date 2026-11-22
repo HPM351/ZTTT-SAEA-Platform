@@ -1,10 +1,11 @@
 import os
 from datetime import datetime
-from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, JSON, DateTime, ForeignKey
+from sqlalchemy import create_engine, event, text, Column, Integer, String, Float, Boolean, JSON, DateTime, ForeignKey
 from sqlalchemy.orm import declarative_base, sessionmaker
+from project_config import PROJECT_ROOT
 
 # 1. 数据库文件路径
-DB_PATH = os.path.join(os.path.dirname(__file__), "saea_data.db")
+DB_PATH = str(PROJECT_ROOT / "saea_data.db")
 # 优先读取环境变量，默认回退到当前目录下的 db 文件
 SQLALCHEMY_DATABASE_URL = os.getenv("DB_PATH", f"sqlite:///{DB_PATH}")
 
@@ -12,6 +13,11 @@ SQLALCHEMY_DATABASE_URL = os.getenv("DB_PATH", f"sqlite:///{DB_PATH}")
 engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+
+@event.listens_for(engine, "connect")
+def _enable_foreign_keys(connection, _record):
+    connection.execute("PRAGMA foreign_keys=ON")
 
 # ==========================================
 # 3. 定义数据表结构 (去物理化版本)
@@ -78,3 +84,13 @@ class Checkpoint(Base):
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    # Some older releases deleted the task row but kept its learning logs.
+    # Restore only the known identity. Dates, configuration and paths are unknown.
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO tasks (id, name, status)
+            SELECT DISTINCT l.task_id, '历史在线学习日志', 'archived_logs'
+            FROM nn_online_logs AS l
+            WHERE l.task_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM tasks AS t WHERE t.id = l.task_id)
+        """))

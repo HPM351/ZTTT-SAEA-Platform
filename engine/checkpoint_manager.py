@@ -70,6 +70,8 @@ def save_checkpoint(
     opt_names: list,
     cache: dict,
     extra: Optional[Dict[str, Any]] = None,
+    *,
+    session=None,
 ) -> bool:
     """
     保存优化运行时状态快照。
@@ -99,7 +101,7 @@ def save_checkpoint(
         if extra:
             state.update(extra)
 
-        db = SessionLocal()
+        db = session if session is not None else SessionLocal()
         try:
             existing = db.query(Checkpoint).filter(Checkpoint.task_id == task_id).first()
             if existing:
@@ -114,15 +116,18 @@ def save_checkpoint(
                     gen=gen,
                     state_json=state,
                 ))
-            db.commit()
-            logger.debug(f"[{task_id}] ✓ Checkpoint 已保存: gen={gen}, algo={algo_type}")
+            if session is None:
+                db.commit()
+            else:
+                db.flush()
             return True
         except Exception as db_e:
             db.rollback()
             logger.error(f"[{task_id}] Checkpoint 写入 DB 失败: {db_e}")
             return False
         finally:
-            db.close()
+            if session is None:
+                db.close()
     except Exception as e:
         logger.error(f"[{task_id}] Checkpoint 序列化失败: {e}")
         return False
@@ -159,7 +164,7 @@ def load_checkpoint(task_id: str) -> Optional[Dict[str, Any]]:
             db.close()
     except Exception as e:
         logger.error(f"[{task_id}] Checkpoint 读取失败: {e}")
-        return None
+        raise RuntimeError(f"任务 {task_id} 的断点读取失败") from e
 
 
 def delete_checkpoint(task_id: str):

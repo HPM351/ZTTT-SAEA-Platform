@@ -3,10 +3,12 @@ import json
 import random
 import asyncio
 import traceback
+from copy import deepcopy
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from fastapi import BackgroundTasks,WebSocketDisconnect
-import time
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -20,6 +22,7 @@ from pydantic import BaseModel
 from typing import Dict, List
 
 from database import SessionLocal, Task, NnOnlineLog, Individual, Waveform
+from engine.job_files import working_project
 from engine.task_runtime import get_running_task_id, task_status_flags
 # ==========================================
 # 1. 全局状态与 Pydantic 数据模型
@@ -28,9 +31,69 @@ nn_router = APIRouter(prefix="/api/nn", tags=["Neural Network"])
 
 NN_STATE = {
     "model": None, "scaler_X": None, "scaler_y": None,
+    "model_id": None, "config": None, "metadata": None,
     "model_type": "single_head", "input_dim": 4,
     "outputs_config": []
 }
+
+_nn_task_metadata = {}
+
+
+def get_nn_task_metadata(task_id: str) -> dict:
+    if task_status_flags.get(task_id) not in {"running", "stopping"}:
+        return {}
+    return deepcopy(_nn_task_metadata.get(task_id, {}))
+
+
+def _monitor_config(config):
+    keys = ("bounds", "param_names", "pop_size", "n_gen", "pc", "pm", "target_freq",
+            "weights", "use_adaptive_mut", "mut_phases")
+    online_keys = ("enable", "kSamples", "cstPath", "taskName", "stableTime")
+    online = config.get("online") or {}
+    result = {key: config[key] for key in keys if key in config}
+    result["online"] = {key: online[key] for key in online_keys if key in online}
+    if "targetsList" in online:
+        target_keys = ("name", "display", "path", "mode", "extractMethod", "weight",
+                       "multiplier", "reference_scale", "target_val", "tolerance")
+        constraint_keys = ("enable", "min", "max", "fluc_type", "max_diff", "max_fluc", "max_side_ratio")
+        targets = []
+        for target in online["targetsList"]:
+            value = {key: target[key] for key in target_keys if key in target}
+            if "constraints" in target:
+                limits = target["constraints"] or {}
+                value["constraints"] = {key: limits[key] for key in constraint_keys if key in limits}
+            targets.append(value)
+        result["online"]["targetsList"] = targets
+    return deepcopy(result)
+
+
+def _save_finetuned_model(model, config, metadata, models_dir=Path("models")):
+    model_id = f"Finetuned_{uuid.uuid4().hex}"
+    manifest = dict(config, model_id=model_id,
+                    display_name=f"{config.get('display_name') or config['model_id']} · {model_id}")
+    models_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=models_dir) as folder:
+        stage = Path(folder)
+        weights = stage / f"{model_id}_traced.pt"
+        meta = stage / f"{model_id}_meta.pth"
+        descriptor = stage / f"{model_id}.json"
+        model.eval()
+        torch.jit.save(model, str(weights))
+        torch.save(metadata, meta)
+        descriptor.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        published = []
+        try:
+            # The model list discovers JSON manifests. Publish the manifest last.
+            for source in (weights, meta, descriptor):
+                destination = models_dir / source.name
+                source.replace(destination)
+                published.append(destination)
+        except OSError:
+            for path in published:
+                path.unlink(missing_ok=True)
+            raise
+    return manifest
+
 
 CST_EXECUTOR = ThreadPoolExecutor(max_workers=1)
 class LoadModelRequest(BaseModel):
@@ -167,6 +230,7 @@ async def start_nn_evolve(config: dict, background_tasks: BackgroundTasks):
         )
 
     task_id = f"nn_{uuid.uuid4().hex[:12]}"
+    _nn_task_metadata[task_id] = {"model_id": NN_STATE["model_id"], "nn_config": _monitor_config(config)}
     task_status_flags[task_id] = "running"
     background_tasks.add_task(run_nn_evolution_background, task_id, config)
 
@@ -200,6 +264,7 @@ async def load_model(req: LoadModelRequest):
         # 0. 确立 JSON 主权：直接将 JSON 作为唯一配置源
         with open(json_path, 'r', encoding='utf-8') as f:
             model_config = json.load(f)
+        model_config.setdefault("model_id", req.model_name)
 
         # 1. 加载“环境工具箱”（仅用于读取安全的 scikit-learn Scaler 对象）
         # 注意: weights_only=False 是必须的，因为 meta.pth 包含 sklearn StandardScaler 对象
@@ -211,14 +276,15 @@ async def load_model(req: LoadModelRequest):
         model.eval()  # 确保处于预测模式
 
         # 3. 极简挂载到全局状态
-        NN_STATE["model"] = model
-        NN_STATE["scaler_X"] = meta_data.get('scaler_X')
-        NN_STATE["scaler_y"] = meta_data.get('pout_scaler', meta_data.get('scaler_y'))
-
-        # 抛弃从 pth 读取配置，全部由 JSON 接管
-        NN_STATE["model_type"] = model_config.get('meta', {}).get('topology', 'single_head')
-        NN_STATE["input_dim"] = len(model_config.get('input_features', []))
-        NN_STATE["outputs_config"] = model_config.get('outputs', [])
+        NN_STATE.update(
+            model=model, model_id=model_config["model_id"],
+            config=model_config, metadata=meta_data,
+            scaler_X=meta_data.get('scaler_X'),
+            scaler_y=meta_data.get('pout_scaler', meta_data.get('scaler_y')),
+            model_type=model_config.get('meta', {}).get('topology', 'single_head'),
+            input_dim=len(model_config.get('input_features', [])),
+            outputs_config=model_config.get('outputs', []),
+        )
 
         return {
             "status": "success",
@@ -375,6 +441,8 @@ async def generate_3d_scan(data: ScanRequest):
 # ==========================================
 async def run_nn_evolution_background(task_id: str, config: dict):
     """从 WebSocket 剥离出来的纯后台演化线程"""
+    cst_env = project = None
+    saved_model_id = None
     try:
         # 1. 提取基础遗传参数
         bounds = config.get("bounds", [])
@@ -395,16 +463,14 @@ async def run_nn_evolution_background(task_id: str, config: dict):
         online_cfg = config.get("online", {})
         is_online = online_cfg.get("enable", False)
         k_samples = online_cfg.get("kSamples", 5)  # 默认 Top-5
-        cst_path = online_cfg.get("cstPath", "")
+        source_path = online_cfg.get("cstPath", "")
         eff_path = online_cfg.get("effPath", "")
 
-        cst_env = None
-        project = None
         # 注意：此处 task_id 由外部传入，故不再重新生成
 
         # 3. 如果开启了在线微调，提前拉起 CST 引擎并发送通知
         if is_online:
-            if not os.path.exists(cst_path):
+            if not os.path.isfile(source_path):
                 raise ValueError("在线验证失败: CST 项目路径不存在")
 
             # 任务初始化入库
@@ -417,7 +483,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 new_task = Task(
                     id=task_id,
                     name=display_name,
-                    cst_path=cst_path,
+                    cst_path=source_path,
                     status="running",
                     config_json=config
                 )
@@ -433,6 +499,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             import cst.interface
             loop = asyncio.get_running_loop()  # 获取当前事件循环
 
+            cst_path = await loop.run_in_executor(CST_EXECUTOR, working_project, task_id, source_path)
             # 改用 loop.run_in_executor 强绑定到单线程池
             cst_env = await loop.run_in_executor(CST_EXECUTOR, cst.interface.DesignEnvironment)
             project = await loop.run_in_executor(CST_EXECUTOR, cst_env.open_project, cst_path)
@@ -454,8 +521,11 @@ async def run_nn_evolution_background(task_id: str, config: dict):
         history_X = []
         history_Y_power = []
 
-        if is_online and NN_STATE["model"] is not None:
-            model = NN_STATE["model"]
+        model = NN_STATE["model"]
+        if is_online and model is not None:
+            # Keep the registered version intact if the update is stopped or saving fails.
+            with torch.no_grad():
+                model = deepcopy(model)
 
             # 1. 强制解锁 TorchScript 模型的梯度
             for param in model.parameters():
@@ -524,7 +594,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
 
             pop_scaled = NN_STATE["scaler_X"].transform(pop)
             with torch.no_grad():
-                model_out = NN_STATE["model"](torch.FloatTensor(pop_scaled))
+                model_out = model(torch.FloatTensor(pop_scaled))
 
                 # ========================================================
                 #第一步：动态解析多头模型输出
@@ -992,22 +1062,17 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             await asyncio.sleep(0.15)
 
         if is_online and len(total_online_collected_X) > 0:
-            timestamp = int(time.time())
-            new_model_name = f"Finetuned_{timestamp}"
-            save_path = os.path.join("models", f"{new_model_name}_traced.pt")
-
             try:
-                model.eval()
-                dummy_input = torch.randn(1, n_params)
-                traced_model = torch.jit.trace(model, dummy_input)
-                torch.jit.save(traced_model, save_path)
+                saved_config = _save_finetuned_model(model, NN_STATE["config"], NN_STATE["metadata"])
+                saved_model_id = saved_config["model_id"]
+                NN_STATE.update(model=model, model_id=saved_model_id, config=saved_config)
 
                 await nn_ws_manager.send_json(task_id, {
                     "type": "info",
-                    "message": f"💾 在线学习圆满结束！共探索 {len(total_online_collected_X)} 个真机数据，新模型已保存为: {new_model_name}"
+                    "message": f"💾 在线学习圆满结束！共探索 {len(total_online_collected_X)} 个真机数据，新模型已保存为: {saved_model_id}"
                 })
             except Exception as e:
-                await nn_ws_manager.send_json(task_id, {"type": "info", "message": f"⚠️ 新模型保存失败: {e}"})
+                raise RuntimeError(f"新模型保存失败: {e}") from e
 
         if is_online:
             db = SessionLocal()
@@ -1016,7 +1081,10 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             db.close()
 
         task_status_flags[task_id] = "completed"
-        await nn_ws_manager.send_json(task_id, {"status": "complete"})
+        completion = {"status": "complete"}
+        if saved_model_id:
+            completion["model_id"] = saved_model_id
+        await nn_ws_manager.send_json(task_id, completion)
 
     except InterruptedError:
         if 'is_online' in locals() and is_online:
@@ -1040,6 +1108,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
         task_status_flags[task_id] = "error"
         await nn_ws_manager.send_json(task_id, {"type": "error", "message": f"后台演化线程异常: {str(e)}"})
     finally:
+        _nn_task_metadata.pop(task_id, None)
         if project is not None:
             try:
                 project.close()

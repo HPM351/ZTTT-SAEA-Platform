@@ -35,7 +35,7 @@
               </div>
               <div class="task-actions">
                 <n-tag :type="getStatusType(task.status)" size="tiny" :bordered="false">
-                  {{ task.status }}
+                  {{ task.status === "archived_logs" ? "仅存日志" : task.status }}
                 </n-tag>
                 <n-button
                   v-if="task.has_checkpoint && task.status !== 'running'"
@@ -61,10 +61,11 @@
         <div class="detail-header">
           <div>
             <n-h1 style="margin: 0">{{ selectedTask.name }}</n-h1>
-            <n-text depth="3" class="detail-path">项目路径: {{ selectedTask.cst_path }}</n-text>
+            <n-text v-if="!isLogArchive" depth="3" class="detail-path">项目路径: {{ selectedTask.cst_path }}</n-text>
           </div>
           <n-space>
             <n-button
+              v-if="!isLogArchive"
               type="primary"
               secondary
               @click="exportToExcel(selectedTask.id)"
@@ -74,7 +75,7 @@
               ></template>
               导出 Excel
             </n-button>
-            <n-popconfirm @positive-click="deleteTask(selectedTask.id)">
+            <n-popconfirm :key="selectedTask.id" @positive-click="deleteTask(selectedTask.id)">
               <template #trigger>
                 <n-button
                   type="error"
@@ -92,7 +93,7 @@
           </n-space>
         </div>
 
-        <n-grid :x-gap="16" :y-gap="16" :cols="isSweepTask ? 3 : 4" class="stats-grid">
+        <n-grid v-if="!isLogArchive" :x-gap="16" :y-gap="16" :cols="isSweepTask ? 3 : 4" class="stats-grid">
           <n-gi>
             <n-card size="small" title="总迭代代数" class="stat-card">
               <span class="stat-value">{{ selectedTaskStats.totalGens }}</span>
@@ -151,7 +152,7 @@
           @update:value="handleMainTabChange"
           class="data-tabs"
         >
-          <n-tab-pane name="data" tab="详细数据列表" display-directive="show">
+          <n-tab-pane v-if="!isLogArchive" name="data" tab="详细数据列表" display-directive="show">
             <n-data-table
               :columns="columns"
               :data="individualData"
@@ -160,7 +161,7 @@
               style="padding: 0 16px 16px 16px"
             />
           </n-tab-pane>
-          <n-tab-pane name="config" tab="原始配置快照 (JSON)">
+          <n-tab-pane v-if="!isLogArchive" name="config" tab="原始配置快照 (JSON)">
             <div class="json-code">
               <pre>{{ JSON.stringify(selectedTask.config_json, null, 2) }}</pre>
             </div>
@@ -287,6 +288,9 @@ const tasks = ref([]);
 const taskFilter = ref("all");
 const selectedTaskId = ref(null);
 const selectedTask = ref(null);
+let taskRequest;
+let waveformRequest;
+let taskListRequest;
 const individualData = ref([]);
 const selectedTaskStats = reactive({
   totalGens: 0,
@@ -316,6 +320,7 @@ const handleMainTabChange = (val) => {
 };
 const isSweepTask = computed(() => selectedTask.value?.id?.startsWith("sweep_") || false);
 const isNnTask = computed(() => selectedTask.value?.id?.startsWith("nn_") || false);
+const isLogArchive = computed(() => selectedTask.value?.status === "archived_logs");
 const columns = ref([]);
 
 const filteredTasks = computed(() => {
@@ -327,9 +332,10 @@ const filteredTasks = computed(() => {
 });
 const nnLogChartRef = ref(null);
 let nnLogChart = null;
-const fetchAndRenderNnLogs = async (taskId) => {
+const fetchAndRenderNnLogs = async (taskId, signal) => {
   try {
-    const res = await axios.get(`${API_BASE}/tasks/${taskId}/nn_logs`);
+    const res = await axios.get(`${API_BASE}/tasks/${taskId}/nn_logs`, { signal });
+    if (signal.aborted) return;
     if (!res.data || res.data.length === 0) {
       if (nnLogChart) {
         nnLogChart.dispose();
@@ -339,7 +345,7 @@ const fetchAndRenderNnLogs = async (taskId) => {
     }
     if (res.data && res.data.length > 0) {
       nextTick(() => {
-        if (!nnLogChartRef.value) return;
+        if (signal.aborted || !nnLogChartRef.value) return;
         if (nnLogChart) nnLogChart.dispose();
         nnLogChart = echarts.init(nnLogChartRef.value);
 
@@ -364,18 +370,25 @@ const fetchAndRenderNnLogs = async (taskId) => {
       });
     }
   } catch (e) {
-    console.warn("暂无微调日志或后端未提供接口");
+    if (!signal.aborted) console.warn("暂无微调日志或后端未提供接口");
   }
 };
 
-const fetchAndShowWaveform = async (individualId) => {
+const fetchAndShowWaveform = async (row) => {
+  waveformRequest?.abort();
+  waveformRequest = new AbortController();
+  const { signal } = waveformRequest;
+  showWaveformModal.value = false;
+  currentViewingInd.value = row;
+  fetchedWaves.value = {};
+  activeWaveTab.value = "";
   try {
     message.loading("正在解析物理波形序列...", { duration: 800 });
     const res = await axios.get(
-      `${API_BASE}/individuals/${individualId}/waveform`,
+      `${API_BASE}/individuals/${row.id}/waveform`, { signal },
     );
 
-    if (res.data.status === "success") {
+    if (!signal.aborted && res.data.status === "success") {
       fetchedWaves.value = res.data.waveforms || {}; // ✨ 直接收纳后端的全量动态字典
       const availableKeys = Object.keys(fetchedWaves.value);
       if (availableKeys.length > 0) activeWaveTab.value = availableKeys[0];
@@ -383,7 +396,7 @@ const fetchAndShowWaveform = async (individualId) => {
       showWaveformModal.value = true;
 
       nextTick(() => {
-        if (waveformChartRef.value) {
+        if (!signal.aborted && waveformChartRef.value) {
           if (waveformChart != null) waveformChart.dispose();
           waveformChart = echarts.init(waveformChartRef.value);
           if (availableKeys.length > 0) renderSelectedWave(activeWaveTab.value);
@@ -391,7 +404,7 @@ const fetchAndShowWaveform = async (individualId) => {
       });
     }
   } catch (e) {
-    message.error("波形库调取失败 (可能未起振或提取异常)");
+    if (!signal.aborted) message.error("波形库调取失败 (可能未起振或提取异常)");
   }
 };
 
@@ -478,20 +491,49 @@ const resumeTask = async (task) => {
 };
 
 const fetchTasks = async () => {
+  taskListRequest?.abort();
+  taskListRequest = new AbortController();
+  const { signal } = taskListRequest;
   try {
-    const res = await axios.get(`${API_BASE}/tasks`);
+    const res = await axios.get(`${API_BASE}/tasks`, { signal });
+    if (signal.aborted) return;
     tasks.value = res.data.tasks ? res.data.tasks : res.data;
+    if (selectedTaskId.value) {
+      const latest = tasks.value.find(task => task.id === selectedTaskId.value);
+      if (latest) selectedTask.value = latest;
+      else selectTask(null);
+    }
   } catch (e) {
-    message.error(`数据获取失败`);
+    if (!signal.aborted) message.error("数据获取失败");
   }
 };
 
 const selectTask = async (task) => {
-  selectedTaskId.value = task.id;
+  taskRequest?.abort();
+  waveformRequest?.abort();
+  selectedTaskId.value = task?.id ?? null;
   selectedTask.value = task;
-  activeMainTab.value = "data";
+  activeMainTab.value = isLogArchive.value ? "monitor" : "data";
+  individualData.value = [];
+  columns.value = [];
+  Object.assign(selectedTaskStats, {
+    totalGens: 0, topScore: null, bestMetrics: {}, totalInds: 0, storage: 0,
+  });
+  currentViewingInd.value = null;
+  fetchedWaves.value = {};
+  showWaveformModal.value = false;
+  waveformChart?.dispose();
+  waveformChart = null;
+  nnLogChart?.dispose();
+  nnLogChart = null;
+  if (!task) return;
+  taskRequest = new AbortController();
+  const { signal } = taskRequest;
+  if (isNnTask.value) fetchAndRenderNnLogs(task.id, signal);
+  if (isLogArchive.value) return;
   try {
-    const res = await axios.get(`${API_BASE}/tasks/${task.id}/individuals`);
+    const res = await axios.get(`${API_BASE}/tasks/${task.id}/individuals`, { signal });
+    if (signal.aborted) return;
     const inds = Array.isArray(res.data)
       ? res.data
       : res.data.individuals || [];
@@ -530,7 +572,7 @@ const selectTask = async (task) => {
             return h("span", { style: "color: gray" }, "--");
           const cfgParams = selectedTask.value?.config_json?.paramsList;
           const optNames = cfgParams
-            ? new Set(cfgParams.filter(p => p.opt).map(p => p.name))
+            ? new Set(cfgParams.filter(p => isSweepTask.value ? p.isSweep : p.opt).map(p => p.name))
             : null;
           const entries = optNames
             ? Object.entries(row.params_json).filter(([k]) => optNames.has(k))
@@ -616,10 +658,8 @@ const selectTask = async (task) => {
             size: "small",
             type: "primary",
             secondary: true,
-            onClick: () => {
-              currentViewingInd.value = row;
-              fetchAndShowWaveform(row.id);
-            },
+            disabled: row.has_waveform === false,
+            onClick: () => fetchAndShowWaveform(row),
           },
           { default: () => "看波形" },
         );
@@ -627,15 +667,15 @@ const selectTask = async (task) => {
     };
 
     columns.value = [...baseCols, ...dynamicCols, actionCol];
-    if (isNnTask.value) {
-      fetchAndRenderNnLogs(task.id);
-    }
   } catch (e) {
-    message.error("无法读取任务明细数据");
+    if (!signal.aborted) message.error("无法读取任务明细数据");
   }
 };
 
 onUnmounted(() => {
+  taskListRequest?.abort();
+  taskRequest?.abort();
+  waveformRequest?.abort();
   if (waveformChart) {
     waveformChart.dispose();
     waveformChart = null;
@@ -650,7 +690,7 @@ const deleteTask = async (id) => {
   try {
     await axios.delete(`${API_BASE}/tasks/${id}`);
     message.success("任务已永久删除");
-    selectedTask.value = null;
+    if (selectedTaskId.value === id) selectTask(null);
     fetchTasks();
   } catch (e) {
     const detail =
@@ -668,7 +708,7 @@ const exportToExcel = (id) => {
 
 const getStatusType = (s) =>
   s === "completed" ? "success" : s === "error" ? "error" : "info";
-const formatDate = (d) => new Date(d).toLocaleString();
+const formatDate = (d) => d ? new Date(d).toLocaleString() : "—";
 
 onMounted(() => {
   fetchTasks();

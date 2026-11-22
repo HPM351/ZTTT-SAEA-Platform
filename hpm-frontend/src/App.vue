@@ -62,7 +62,7 @@
                           <div class="task-info">
                             <template v-if="routeKey === 'CstSweep' || routeKey === 'CstOpt'">
                               <span class="task-label">⚙️ {{ state.taskName || routeKey }}</span>
-                              <span class="task-subtext" :title="state.filePath">路径: {{ state.filePath }}</span>
+                              <span class="task-subtext" :title="state.filePath">{{ state.filePath || state.taskId }}</span>
                               <n-progress type="line" :percentage="state.progress" indicator-placement="inside" processing status="success" />
                             </template>
                             <template v-if="routeKey === 'NeuralNet'">
@@ -72,7 +72,8 @@
                               <n-progress type="line" :percentage="state.progress" indicator-placement="inside" processing color="#3b82f6" />
                             </template>
                           </div>
-                          <n-button size="tiny" type="error" quaternary @click="state.abortFn && state.abortFn()">终止</n-button>
+                          <n-button size="tiny" type="error" quaternary :disabled="!state.taskId" @click="stopTaskById(state.taskId)">终止</n-button>
+                          <span v-if="stopFeedback?.id === state.taskId" role="status">{{ stopFeedback.text }}</span>
                         </div>
                       </template>
                     </div>
@@ -222,7 +223,6 @@ const islandState = reactive({
     taskName: "",
     filePath: "",
     progress: 0,
-    abortFn: null,
   },
   CstOpt: {
     isRunning: false,
@@ -230,7 +230,6 @@ const islandState = reactive({
     taskName: "",
     filePath: "",
     progress: 0,
-    abortFn: null,
   },
   NeuralNet: {
     isRunning: false,
@@ -239,7 +238,6 @@ const islandState = reactive({
     progress: 0,
     isOnlineLearning: false,
     filePath: "",
-    abortFn: null,
   },
 });
 provide("islandState", islandState);
@@ -258,20 +256,29 @@ const getRouteKeyForTask = (taskId) => {
   return null;
 };
 
+const stopFeedback = ref(null);
 const stopTaskById = async (taskId) => {
   if (!taskId) return;
   try {
-    await fetch(`/api/stop_optimization/${taskId}`, { method: "POST" });
-  } catch {
-    // 页面级控制台会显示更具体的错误；全局轮询保持静默。
+    const response = await fetch(`/api/stop_optimization/${taskId}`, { method: "POST" });
+    const data = await response.json();
+    if (!response.ok || data.status !== "success") throw new Error(data.message || "停止请求失败");
+    stopFeedback.value = { id: taskId, text: data.message || "已发送停止请求" };
+  } catch (error) {
+    stopFeedback.value = { id: taskId, text: error.message };
   }
 };
 
+let pollInFlight = false;
 const syncGlobalTaskState = async () => {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  const previousIds = Object.values(islandState).map(state => state.taskId);
   try {
     const response = await fetch("/api/get_running_task");
     if (!response.ok) return;
     const data = await response.json();
+    if (Object.values(islandState).some((state, index) => state.taskId !== previousIds[index])) return;
     const activeTaskId = data.status === "success" ? data.task_id : null;
 
     Object.values(islandState).forEach((state) => {
@@ -279,7 +286,6 @@ const syncGlobalTaskState = async () => {
         state.isRunning = false;
         state.taskId = null;
         state.progress = 0;
-        state.abortFn = null;
       }
     });
 
@@ -287,16 +293,22 @@ const syncGlobalTaskState = async () => {
     if (!routeKey) return;
 
     const state = islandState[routeKey];
+    if (state.taskId !== activeTaskId) {
+      state.filePath = "";
+      if (routeKey === "NeuralNet") {
+        state.modelName = data.model_id || activeTaskId;
+        state.isOnlineLearning = Boolean(data.nn_config?.online?.enable);
+        state.filePath = data.nn_config?.online?.cstPath || "";
+      } else {
+        state.taskName = activeTaskId;
+      }
+    }
     state.isRunning = true;
     state.taskId = activeTaskId;
-    if (!state.abortFn) state.abortFn = () => stopTaskById(activeTaskId);
-    if (routeKey === "NeuralNet") {
-      state.modelName ||= activeTaskId;
-    } else {
-      state.taskName ||= activeTaskId;
-    }
   } catch {
     // 后端暂时不可达时保留当前显示，避免短暂网络波动误清任务状态。
+  } finally {
+    pollInFlight = false;
   }
 };
 

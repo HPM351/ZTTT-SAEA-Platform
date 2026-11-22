@@ -17,7 +17,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response, JSONResponse
 from pydantic import BaseModel
-from engine.nn_service import nn_router
+from engine.nn_service import get_nn_task_metadata, nn_router
 from engine.api_data_center import router as data_center_router
 import tkinter as tk
 from tkinter import filedialog
@@ -164,6 +164,9 @@ class LoadConfigRequest(BaseModel):
 @app.get("/api/get_task_data/{task_id}")
 async def get_task_data(task_id: str, include_waveforms: bool = True):
     """供前端刷新页面时，一键恢复所有历史数据（动态 JSON 版）"""
+    from collections import Counter
+    from engine.api_data_center import task_waveforms
+
     db = SessionLocal()
     try:
         task = db.query(Task).filter(Task.id == task_id).first()
@@ -172,20 +175,7 @@ async def get_task_data(task_id: str, include_waveforms: bool = True):
 
         # 1. 提取所有个体的散点数据 (修复核心：填补缺失的 scatter_data)
         inds = db.query(Individual).filter(Individual.task_id == task_id).all()
-        # 历史任务首屏只需要知道哪些个体有波形，不需要读取数百 MB 的波形 JSON。
-        if include_waveforms:
-            waves = db.query(Waveform).filter(Waveform.task_id == task_id).all()
-            wave_individual_ids = {w.individual_id for w in waves if w.individual_id is not None}
-            wave_positions = {(w.gen_index, w.ind_index) for w in waves}
-        else:
-            waves = []
-            wave_refs = db.query(
-                Waveform.individual_id,
-                Waveform.gen_index,
-                Waveform.ind_index,
-            ).filter(Waveform.task_id == task_id).all()
-            wave_individual_ids = {w.individual_id for w in wave_refs if w.individual_id is not None}
-            wave_positions = {(w.gen_index, w.ind_index) for w in wave_refs}
+        waves = task_waveforms(db, task_id, inds, include_payload=include_waveforms)
 
         scatter_data = [{
             "id": ind.id,
@@ -194,29 +184,21 @@ async def get_task_data(task_id: str, include_waveforms: bool = True):
             "score": ind.score,
             "metrics": ind.metrics_json or {},
             "params": ind.params_json or {},
-            "has_waveform": ind.id in wave_individual_ids
-            or (ind.gen_index, ind.ind_index) in wave_positions,
+            "has_waveform": ind.id in waves,
         } for ind in inds]
 
         #  2. 按需提取波形池数据；轻量历史恢复时保持为空。
         all_data_pool = {}
-        params_by_id = {ind.id: ind.params_json or {} for ind in inds}
-        params_by_position = {
-            (ind.gen_index, ind.ind_index): ind.params_json or {} for ind in inds
-        }
-        for w in waves:
-            g, i = w.gen_index, w.ind_index
-            if str(g) not in all_data_pool:
-                all_data_pool[str(g)] = {}
-
-            wave_dict = w.waves_json or {}
-            # 将参数挂载到波形字典上，供旧版全量恢复接口继续使用。
-            wave_dict["params"] = params_by_id.get(
-                w.individual_id,
-                params_by_position.get((g, i), {}),
-            )
-
-            all_data_pool[str(g)][str(i)] = wave_dict
+        if include_waveforms:
+            counts = Counter((ind.gen_index, ind.ind_index) for ind in inds)
+            for ind in inds:
+                position = (ind.gen_index, ind.ind_index)
+                # Old clients key this pool by position. A duplicated position is only
+                # addressable through the individual-ID endpoint.
+                if counts[position] == 1:
+                    all_data_pool.setdefault(str(ind.gen_index), {})[str(ind.ind_index)] = {
+                        **waves.get(ind.id, {}), "params": ind.params_json or {},
+                    }
 
         algo = (task.config_json or {}).get("algo", {})
         cold_bo = algo.get("type") in COLD_BO_TYPES
@@ -344,6 +326,7 @@ def get_running_task():
             "status": "success",
             "task_id": task_id,
             "task_status": task_status_flags.get(task_id),
+            **get_nn_task_metadata(task_id),
         }
     return {"status": "none"}
 
@@ -494,7 +477,7 @@ def get_recent_tasks(task_type: str = Query("all", description="任务类型: al
     """从数据库读取最近的 5 次历史任务及其真实进度 (智能兼容全类型)"""
     db = SessionLocal()
     try:
-        query = db.query(Task)
+        query = db.query(Task).filter(Task.status != "archived_logs")
         # 根据请求隔离类型，如果是 all 则全盘扫描
         if task_type == "sweep":
             query = query.filter(Task.id.like("sweep_%"))
@@ -790,41 +773,19 @@ class LlmDiscussResponse(PydanticBaseModel):
     error: bool = False
 
 @app.post("/api/llm/discuss", response_model=LlmDiscussResponse)
-async def llm_discuss(req: LlmDiscussRequest):
-    """AI 优化助手的对话入口。同一 task_id 共享对话上下文（LangGraph 记忆）。"""
+def llm_discuss(req: LlmDiscussRequest):
+    """Run blocking model I/O in FastAPI's worker pool, with this task's saved facts."""
+    from engine.task_chat import discuss
     try:
-        from engine.optimization_agent import run_agent, get_conversation_history, get_agent
-        if get_agent()[0] is None:
-            return LlmDiscussResponse(reply="AI 助手不可用（LangChain 未初始化或配置缺失）", error=True)
-
-        # 查找活跃任务的 policy/state（如果任务在跑就注入实时状态，否则只有对话历史）
-        policy = state = None
-        from engine.task_bo import _load_state
-        from engine.bo_cold import ColdBO
-        import sqlite3 as _sq
-        db = SessionLocal()
-        try:
-            task = db.query(Task).filter(Task.id == req.task_id).first()
-            if task and task.config_json:
-                cfg = task.config_json
-                if cfg.get("algo", {}).get("type") in ("BO-COLD", "BO-ONLINE"):
-                    policy = ColdBO(cfg)
-                    state = _load_state(req.task_id, policy)
-        except Exception:
-            pass  # 任务不在跑或不是 BO 任务，只用对话历史
-        finally:
-            db.close()
-
-        result = run_agent(req.task_id, policy, state, req.message, req.permission)
-        if result is None:
-            return LlmDiscussResponse(reply="Agent 调用失败", error=True)
-
-        history = get_conversation_history(req.task_id)
-        return LlmDiscussResponse(
-            reply=result["reply"],
-            actions=result.get("actions", []),
-            history_count=len(history),
-            error=result.get("error", False))
+        with SessionLocal() as db:
+            task = db.get(Task, req.task_id)
+            if task is None:
+                return LlmDiscussResponse(reply="任务不存在。", error=True)
+            snapshot = {"任务 ID": task.id, "名称": task.name,
+                        "状态": task_status_flags.get(task.id, task.status),
+                        "已保存的样本数": db.query(Individual).filter_by(task_id=task.id).count(),
+                        "已保存的批次数": db.query(Generation).filter_by(task_id=task.id).count()}
+        return LlmDiscussResponse(**discuss(req.task_id, snapshot, req.message))
     except Exception as e:
         return LlmDiscussResponse(reply=f"内部错误: {str(e)}", error=True)
 
@@ -833,8 +794,8 @@ async def llm_discuss(req: LlmDiscussRequest):
 async def llm_history(task_id: str):
     """获取某个任务的 AI 对话历史（供前端侧栏恢复）。"""
     try:
-        from engine.optimization_agent import get_conversation_history
-        messages = get_conversation_history(task_id)
+        from engine.task_chat import history
+        messages = history(task_id)
         return {"status": "success", "messages": messages, "count": len(messages)}
     except Exception as e:
         return {"status": "error", "message": str(e), "messages": []}

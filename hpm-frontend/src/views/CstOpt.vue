@@ -29,6 +29,7 @@
             <n-form-item label="快速回顾历史优化">
               <n-select
                 v-model:value="config.selectedHistoryTask"
+                :disabled="isRunning"
                 :options="historyTaskOptions"
                 placeholder="选择一个已完成的任务..."
                 @update:value="loadHistoricalTask"
@@ -1241,6 +1242,7 @@
           class="start-btn"
           style="flex: 1"
           @click="stopOptimization"
+          :disabled="!currentTaskId"
         >
           强制终止运转 (Kill)
         </n-button>
@@ -1746,8 +1748,8 @@
     <!-- AI 助手侧栏 -->
     <AIPanel
       :visible="aiPanelVisible"
-      :task-id="currentTaskId || ''"
-      :context-label="aiContextLabel"
+      :task-id="displayedTaskId"
+      :context-label="displayedTaskId"
       @open="aiPanelVisible = true"
       @close="aiPanelVisible = false"
     />
@@ -1777,7 +1779,7 @@ import axios from "axios";
 import AIPanel from "@/components/AIPanel.vue";
 
 const aiPanelVisible = ref(false);
-const aiContextLabel = ref("");
+const displayedTaskId = ref("");
 
 const getThemeColor = () =>
   isDarkMode.value ? "rgba(255, 255, 255, 0.65)" : "rgba(0, 0, 0, 0.65)";
@@ -1807,18 +1809,7 @@ const route = useRoute();
 const currentTaskId = ref(null);
 const generateId = () => Math.random().toString(36).substr(2, 9);
 const stopOptimization = async () => {
-  let targetTaskId = currentTaskId.value;
-  // currentTaskId 丢失（页面刷新/后端重启/跨页面）时兜底拉取活跃任务，消灭静默失败
-  if (!targetTaskId) {
-    try {
-      const resTask = await axios.get(`${API_BASE}/get_running_task`);
-      if (resTask.data.status === "success" && resTask.data.task_id) {
-        targetTaskId = resTask.data.task_id;
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  }
+  const targetTaskId = currentTaskId.value;
   if (!targetTaskId) {
     message.warning("当前没有运行中的任务可停止");
     return;
@@ -2889,6 +2880,7 @@ onMounted(async () => {
           // 用户点击接管：执行原有的恢复图表逻辑
           onPositiveClick: async () => {
             currentTaskId.value = activeTaskId;
+            displayedTaskId.value = activeTaskId;
             isRunning.value = true;
             connectWebSocket(activeTaskId);
 
@@ -2899,7 +2891,6 @@ onMounted(async () => {
               islandState.CstOpt.taskName = activeTaskId; // 临时显示 ID，等下面拿到详细数据后可覆盖
               islandState.CstOpt.filePath = config.cstPath || "恢复中...";
               islandState.CstOpt.progress = 0;
-              islandState.CstOpt.abortFn = stopOptimization;
             }
 
             message.loading("🔄 正在从数据库恢复历史波形与图表...");
@@ -3142,13 +3133,16 @@ const fetchHistoryTasks = async () => {
 };
 
 const loadHistoricalTask = async (taskId) => {
+  displayedTaskId.value = "";
   message.loading(`正在还原任务 [${taskId}] 的完整视图...`);
   try {
     const resData = await axios.get(`${API_BASE}/get_task_data/${taskId}`, {
       params: { include_waveforms: false },
     });
+    if (isRunning.value || config.selectedHistoryTask !== taskId || isPageUnmounting) return;
     if (resData.data.status === "success") {
       const d = resData.data;
+      displayedTaskId.value = taskId;
       runtimeTotal.value = d.total_gen || 0;
 
       // 与上面保持完全一致的配置恢复逻辑
@@ -3381,13 +3375,13 @@ const resetOptimizationRuntime = () => {
     ws = null;
     activeSocket.close();
   }
+  const taskId = currentTaskId.value;
   isRunning.value = false;
   currentTaskId.value = null;
-  if (islandState) {
+  if (islandState && islandState.CstOpt.taskId === taskId) {
     islandState.CstOpt.isRunning = false;
     islandState.CstOpt.taskId = null;
     islandState.CstOpt.progress = 0;
-    islandState.CstOpt.abortFn = null;
   }
 };
 
@@ -3427,6 +3421,7 @@ const connectWebSocket = (taskId) => {
   ws = socket;
   // 3. 监听后端发来的消息
   socket.onmessage = (event) => {
+    if (ws !== socket || currentTaskId.value !== taskId || isPageUnmounting) return;
     const data = JSON.parse(event.data);
     if (data.type === "individual_progress") {
       // 1. 打印终端日志 (动态读取第一个目标)
@@ -3604,13 +3599,6 @@ const startOptimization = async () => {
 
   // 2. 界面状态锁定，开始请求
   isRunning.value = true;
-  if (islandState) {
-    islandState.CstOpt.isRunning = true;
-    islandState.CstOpt.taskName = config.taskName || "新优化任务";
-    islandState.CstOpt.filePath = config.cstPath;
-    islandState.CstOpt.progress = 0;
-    islandState.CstOpt.abortFn = stopOptimization;
-  }
   logs.value.push(
     "<span style='color:#22a87a;'>[INFO]</span> 正在将配置发送至后台引擎...",
   );
@@ -3622,11 +3610,16 @@ const startOptimization = async () => {
 
     // 4. 后端接收成功，下发 Task ID
     if (response.data.status === "success") {
+      config.selectedHistoryTask = null;
       message.success("引擎指令下发成功！");
       const newTaskId = response.data.task_id;
       currentTaskId.value = newTaskId;
+      displayedTaskId.value = newTaskId;
       runtimeTotal.value = response.data.total_gen || 0;
-      if (islandState) islandState.CstOpt.taskId = newTaskId;
+      if (islandState) Object.assign(islandState.CstOpt, {
+        isRunning: true, taskId: newTaskId, progress: 0,
+        taskName: config.taskName || newTaskId, filePath: config.cstPath,
+      });
       logs.value.push(
         `<span style='color:#3b82f6;'>[SYSTEM]</span> 任务 ID: ${newTaskId}`,
       );

@@ -5,17 +5,16 @@
 2. 决策可追溯——每次调用的 prompt/回复/用量/延迟全量落盘到任务归档目录
 3. 评分权外置——本层只出建议文本/JSON，不参与任何数值决策
 
-配置来源（默认 C:/Users/11363/.hpm_llm.json，可用环境变量 HPM_LLM_CONFIG 覆盖）:
+支持项目 .env 或用户主目录的 .hpm_llm.json，可用 HPM_LLM_CONFIG 指定 JSON 文件:
 {"base_url": "https://api.z.ai/api/paas/v4", "api_key": "...", "model": "glm-5.3-flash"}
 """
 
 import json
-import os
 import time
 import urllib.request
 from pathlib import Path
 
-DEFAULT_CONFIG = Path(os.environ.get("HPM_LLM_CONFIG", r"C:\Users\11363\.hpm_llm.json"))
+from project_config import read_llm_config
 
 
 def extract_json(text):
@@ -47,14 +46,11 @@ class LLMAdvisor:
 
     def __init__(self, task_id=None, run_root=None, config_path=None):
         self.task_id = task_id
-        path = Path(config_path) if config_path else DEFAULT_CONFIG
         self.available, self.base_url, self.api_key, self.model = False, None, None, None
-        try:
-            cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg = read_llm_config(config_path)
+        if cfg:
             self.base_url, self.api_key, self.model = cfg["base_url"], cfg["api_key"], cfg.get("model")
-            self.available = bool(self.base_url and self.api_key)
-        except (OSError, ValueError, KeyError):
-            self.available = False
+            self.available = True
         self.log_path = None
         if task_id and run_root:
             folder = Path(run_root) / task_id / "llm"

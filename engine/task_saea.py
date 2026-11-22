@@ -3,24 +3,48 @@ import json
 import os
 import numpy as np
 import geatpy as ea
-from database import SessionLocal, Task, Generation, Individual, Waveform
-from datetime import datetime
+from database import SessionLocal, Task, Generation, Individual, Waveform, Checkpoint
+from sqlalchemy import text
 # 导入底层驱动和打分系统
 from .cst_wrapper import run_single_simulation
 from .evaluator import calc_score
-from .checkpoint_manager import save_checkpoint, load_checkpoint, delete_checkpoint
+from .checkpoint_manager import save_checkpoint, load_checkpoint
 from .error_packager import ErrorPackager
+from .job_files import working_project
+
+
+def recorded_batch(task_id, gen, population, names, fixed, planned):
+    """Reconcile durable positions before accepting any new rows for this batch."""
+    records = {}
+    with SessionLocal() as db:
+        rows = (db.query(Individual, Waveform)
+                .outerjoin(Waveform, Waveform.individual_id == Individual.id)
+                .filter(Individual.task_id == task_id, Individual.gen_index == gen)
+                .order_by(Individual.ind_index).all())
+        for row, wave in rows:
+            index = row.ind_index
+            if index in records or index is None or not 1 <= index <= len(population):
+                raise ValueError(f"第 {gen} 代位置 {index} 有重复或无效历史记录，已保留原数据")
+            params = row.params_json or {}
+            if (set(params) != set(names).union(fixed)
+                    or any(params.get(key) != val for key, val in fixed.items())
+                    or row.score is None):
+                raise ValueError(f"第 {gen} 代位置 {index} 的历史数据与配置不一致")
+            values = [params[key] for key in names]
+            if planned and not np.array_equal(population[index - 1], values):
+                raise ValueError(f"第 {gen} 代位置 {index} 的断点和历史参数冲突")
+            # Old checkpoints contain only the previous completed generation.
+            population[index - 1] = values
+            saved_waves = (wave.waves_json or {}) if wave is not None else {}
+            records[index] = (row.score, row.metrics_json or {}, saved_waves)
+    return records
 
 
 def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg, cst_path, ws_manager, task_id, loop,
-             task_status_flags, algo_type="SAEA-GA", global_cache=None):
-    """
-    评估当前种群中所有个体 (增加了单步实时推送)
-    去物理化版本：全量字典动态路由，不再做任何硬编码转换
-    """
+             task_status_flags, algo_type="SAEA-GA", global_cache=None, recorded=None):
     if global_cache is None:
         global_cache = {}
-
+    recorded = recorded or {}
     n = Phen.shape[0]
     Fit = np.zeros((n, 1))
     current_batch_logs = []
@@ -28,115 +52,60 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
 
     for i in range(n):
         if task_status_flags.get(task_id) in {"stopping", "stopped"}:
-            print(f"[{task_id}] 🛑 收到急停指令，终止当前代剩余个体的计算")
             raise InterruptedError("User stopped the task manually.")
-        try:
-            p = {**{k: float(v) for k, v in zip(opt_names, Phen[i, :])}, **fixed_dict}
-
-            # ==========================================
-            # 算力白嫖：参数哈希与缓存拦截
-            # ==========================================
-            param_key = tuple(round(p[k], 5) for k in sorted(p.keys()))
-
-            if param_key in global_cache:
-                print(f"  -> Gen {gen_idx} | 个体 {i + 1}/{n} 🎯 命中缓存！直接读取历史数据，跳过 CST...")
-                m = global_cache[param_key]
-            else:
-                print(f"  -> Gen {gen_idx} | 个体 {i + 1}/{n} ⚙️ 启动 CST 求解...")
-                m = run_single_simulation(project, p, targets_cfg, env_cfg, cst_path)
-                if 'error' not in m:
-                    global_cache[param_key] = m
+        index = i + 1
+        p = {**{k: float(v) for k, v in zip(opt_names, Phen[i, :])}, **fixed_dict}
+        if index in recorded:
+            scr, metrics, waves = recorded[index]
+        else:
+            try:
+                param_key = tuple(round(p[k], 5) for k in sorted(p.keys()))
+                if param_key in global_cache:
+                    print(f"  -> Gen {gen_idx} | 个体 {index}/{n} 🎯 命中缓存！直接读取历史数据，跳过 CST...")
+                    m = global_cache[param_key]
                 else:
-                    print(f"  -> Gen {gen_idx} | 个体 {i + 1}/{n} ❌ CST 返回错误: {m.get('error', '未知')}", flush=True)
-                    print(f"     metrics keys: {list(m.keys())}", flush=True)
+                    print(f"  -> Gen {gen_idx} | 个体 {index}/{n} ⚙️ 启动 CST 求解...")
+                    m = run_single_simulation(project, p, targets_cfg, env_cfg, cst_path)
+                    if 'error' not in m:
+                        global_cache[param_key] = m
+                    else:
+                        print(f"[{task_id}] 个体 {index} 求解失败: {m['error']}", flush=True)
+                scr = float(calc_score(m, targets_cfg, algo_type))
+                metrics = {k: v for k, v in m.items() if not k.endswith('_curve') and k != 'error'}
+                waves = {k: v for k, v in m.items() if k.endswith('_curve')}
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                print(f"[{task_id}] 第 {gen_idx} 代个体 {index} 评估出错: {exc}", flush=True)
+                scr = -50000.0 if algo_type == "BO" else -1e7
+                metrics, waves = {}, {}
+                try:
+                    ErrorPackager(
+                        name=f"{task_id}_gen{gen_idx}_ind{index}",
+                        cfg={'params': p, 'env_cfg': env_cfg}, project=os.path.splitext(cst_path)[0],
+                    ).capture()
+                except Exception:
+                    pass
 
-            # 核心联动：将前端传来的算法类型，喂给底层打分网关
-            scr = calc_score(m, targets_cfg, algo_type)
-            Fit[i, 0] = scr
-
-            # =======================================================
-            # 去物理化：数据智能分流
-            # 将字典中的标量 (数值) 与矢量 (曲线) 自动剥离
-            # =======================================================
-            current_metrics = {k: v for k, v in m.items() if not k.endswith('_curve') and k != 'error'}
-            current_waves = {k: v for k, v in m.items() if k.endswith('_curve')}
-
-            rec = {
-                "No": i + 1,
-                "Score": float(scr),
-                "metrics": current_metrics,
-                "params": p
-            }
-            current_batch_logs.append(rec)
-
-            waves_dict[str(i + 1)] = {
-                **current_waves,
-                "params": p
-            }
-
-            db = SessionLocal()
-            try:
-                is_valid = float(scr) > -1e6
-                new_individual = Individual(
-                    task_id=task_id,
-                    gen_index=gen_idx,
-                    ind_index=i + 1,
-                    params_json=p,
-                    score=float(scr),
-                    metrics_json=current_metrics,
-                    is_valid=is_valid
-                )
-                db.add(new_individual)
+            with SessionLocal.begin() as db:
+                # SQLite has historic duplicates, so installing a unique index on startup
+                # would break existing databases. Reserve the writer before checking.
+                db.execute(text("BEGIN IMMEDIATE"))
+                if db.query(Individual.id).filter_by(task_id=task_id, gen_index=gen_idx, ind_index=index).first():
+                    raise RuntimeError(f"第 {gen_idx} 代位置 {index} 已有记录，已保留原数据")
+                row = Individual(task_id=task_id, gen_index=gen_idx, ind_index=index, params_json=p,
+                                 score=scr, metrics_json=metrics, is_valid=scr > -1e6)
+                db.add(row)
                 db.flush()
+                db.add(Waveform(individual_id=row.id, task_id=task_id, gen_index=gen_idx,
+                                ind_index=index, waves_json=waves))
 
-                new_wave = Waveform(
-                    individual_id=new_individual.id,
-                    task_id=task_id,
-                    gen_index=gen_idx,
-                    ind_index=i + 1,
-                    waves_json=current_waves
-                )
-                db.add(new_wave)
-                db.commit()
-            except Exception as db_e:
-                print(f"[{task_id}] ⚠️ 个体 {i + 1} 写入数据库失败: {db_e}")
-                db.rollback()
-            finally:
-                db.close()
-
-            ind_msg = {
-                "type": "individual_progress",
-                "gen": gen_idx, "ind": i + 1, "total_ind": n,
-                "score": float(scr),
-                "metrics": current_metrics,
-                "wave_data": waves_dict[str(i + 1)]
-            }
-            asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(json.dumps(ind_msg), task_id), loop)
-
-        except InterruptedError:
-            raise
-        except Exception as e:
-            import traceback
-            print(f"❌ 个体 {i + 1} 评估崩溃: {e}", flush=True)
-            print(f"   完整堆栈:\n{traceback.format_exc()}", flush=True)
-            Fit[i, 0] = -50000.0 if algo_type == "BO" else -1e7
-            fallback_params = {**dict(zip(opt_names, Phen[i, :])), **fixed_dict}
-            # 报错自动打包: 参数快照 + CST 日志 + 项目文件清单
-            try:
-                ErrorPackager(
-                    name=f"{task_id}_gen{gen_idx}_ind{i + 1}",
-                    cfg={'params': fallback_params, 'env_cfg': env_cfg},
-                    project=os.path.splitext(cst_path)[0],
-                ).capture()
-            except Exception:
-                pass
-            current_batch_logs.append({
-                "No": i + 1, "Score": Fit[i, 0], "metrics": {}, "params": fallback_params
-            })
-            waves_dict[str(i + 1)] = {
-                "params": fallback_params
-            }
-
+        Fit[i, 0] = scr
+        current_batch_logs.append({"No": index, "Score": scr, "metrics": metrics, "params": p})
+        waves_dict[str(index)] = {**waves, "params": p}
+        message = {"type": "individual_progress", "gen": gen_idx, "ind": index, "total_ind": n,
+                   "score": scr, "metrics": metrics, "wave_data": waves_dict[str(index)]}
+        asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(json.dumps(message), task_id), loop)
     return Fit, current_batch_logs, waves_dict
 
 
@@ -148,26 +117,13 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
     print(f"[{task_id}] 🚀 多擎联合仿真核心已启动...")
 
     cst_env = None
+    cst_path = None
 
     try:
         import cst.interface
         cst_env = cst.interface.DesignEnvironment()
-    except Exception as e:
-        error_message = f"❌ CST 启动失败: {e}"
-        db = SessionLocal()
-        try:
-            db.query(Task).filter(Task.id == task_id).update({"status": "error"})
-            db.commit()
-        finally:
-            db.close()
-        task_status_flags[task_id] = "error"
-        err_msg = json.dumps({"type": "error", "message": error_message})
-        asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(err_msg, task_id), loop)
-        return
-
-    try:
         # === 1. 解析前端全量配置 ===
-        cst_path = config_dict['cstPath']
+        cst_path = working_project(task_id, config_dict['cstPath'])
         algo_cfg = config_dict['algo']
 
         targets_cfg = config_dict.get('targetsList', [])
@@ -208,34 +164,26 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
 
         # === 2.5. Checkpoint 断点恢复 (仅 SAEA-GA) ===
         start_gen = 1
+        pending_batch = None
         if algo_type == 'SAEA-GA':
             ckpt_state = load_checkpoint(task_id)
-            if ckpt_state and ckpt_state.get("algo_type") == "SAEA-GA":
-                ckpt_gen = ckpt_state["gen"]
-                if ckpt_gen < n_gen:
-                    ckpt_chrom = ckpt_state["Chrom"]
-                    ckpt_fitnv = ckpt_state["FitnV"]
-                    checkpoint_is_valid = (
-                        ckpt_chrom is not None
-                        and ckpt_fitnv is not None
-                        and ckpt_chrom.shape[0] > 0
-                        and ckpt_fitnv.shape[0] == ckpt_chrom.shape[0]
-                    )
-                    if checkpoint_is_valid:
-                        start_gen = ckpt_gen + 1
-                        Chrom = ckpt_chrom
-                        FitnV = ckpt_fitnv
-                        if ckpt_state.get("cache"):
-                            global_simulation_cache = ckpt_state["cache"]
-                        print(
-                            f"[{task_id}] 🔄 断点恢复: 从第 {start_gen} 代继续, "
-                            f"种群={Chrom.shape[0]}×{Chrom.shape[1]}, 缓存命中 {len(global_simulation_cache)} 组")
-                        asyncio.run_coroutine_threadsafe(
-                            ws_manager.send_to_task(
-                                json.dumps({"type": "info", "message": f"🔄 检测到断点，从第 {start_gen} 代恢复运行"}), task_id),
-                            loop)
-                    else:
-                        print(f"[{task_id}] ⚠️ checkpoint 数据不完整，将从第 1 代重新开始")
+            if ckpt_state:
+                start_gen = ckpt_state["gen"] + 1
+                Chrom = ckpt_state["Chrom"]
+                FitnV = ckpt_state["FitnV"]
+                if (ckpt_state.get("algo_type") != algo_type or ckpt_state.get("opt_names") != opt_names
+                        or Chrom.shape != (n_pop, len(opt_names)) or not 1 <= start_gen <= n_gen + 1):
+                    raise ValueError("断点与任务配置不一致，已保留历史记录")
+                pending_batch = ckpt_state.get("pending_gen")
+                if pending_batch is not None:
+                    if pending_batch != start_gen or pending_batch > n_gen:
+                        raise ValueError("断点中的待处理批次无效")
+                elif FitnV is None or FitnV.shape != (n_pop, 1):
+                    raise ValueError("已完成批次的断点数据不完整")
+                global_simulation_cache = ckpt_state["cache"]
+                asyncio.run_coroutine_threadsafe(
+                    ws_manager.send_to_task(json.dumps({"type": "info", "message": f"已读取第 {start_gen - 1} 代断点"}), task_id),
+                    loop)
 
         # === 3. 初始化各算法的独立大脑 ===
         FieldD = ea.crtfld('RI', np.zeros(len(opt_names)), ranges, np.ones((2, len(opt_names))))
@@ -320,7 +268,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                         bo_batch = bo_opt.ask(n_points=n_pop)
                     Chrom = np.array(bo_batch)
 
-                else:  # SAEA-GA
+                elif pending_batch != gen:  # SAEA-GA, fresh batch
                     if gen == 1:
                         Chrom = ea.crtpc('RI', n_pop, FieldD)
                         if injection_vec is not None: Chrom[0, :] = injection_vec
@@ -339,9 +287,18 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                         best_idx = np.argmax(FitnV)
                         Chrom = np.vstack([Chrom[best_idx, :], Sel])  # 精英 + n_pop-1 个后代 = n_pop，无需裁剪
 
+                existing = {}
+                if algo_type == 'SAEA-GA':
+                    existing = recorded_batch(task_id, gen, Chrom, opt_names, fixed_dict, pending_batch == gen)
+                    if pending_batch != gen and not save_checkpoint(
+                            task_id, algo_type, gen - 1, Chrom, None, opt_names, global_simulation_cache,
+                            extra={"pending_gen": gen}):
+                        raise RuntimeError(f"第 {gen} 代计划未能保存到断点")
+                    pending_batch = None
+
                 Fit, batch_logs, waves_dict = eval_pop(Chrom, gen, opt_names, fixed_dict, project, targets_cfg, env_cfg,
                                                        cst_path, ws_manager, task_id, loop, task_status_flags,
-                                                       algo_type, global_simulation_cache)
+                                                       algo_type, global_simulation_cache, recorded=existing)
 
                 if task_status_flags.get(task_id) in {"stopping", "stopped"}:
                     raise InterruptedError("User stopped the task manually.")
@@ -366,23 +323,21 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 best_idx = np.argmax(Fit)
                 best_ind = batch_logs[best_idx]
 
-                db = SessionLocal()
-                try:
-                    new_gen = Generation(
-                        task_id=task_id,
-                        gen_index=gen,
-                        best_score=float(best_ind['Score']),
-                        best_metrics_json=best_ind['metrics']
-                    )
+                with SessionLocal.begin() as db:
+                    db.execute(text("BEGIN IMMEDIATE"))
+                    rows = db.query(Generation).filter_by(task_id=task_id, gen_index=gen).all()
+                    if rows:
+                        if (len(rows) != 1 or rows[0].best_score != float(best_ind["Score"])
+                                or rows[0].best_metrics_json != best_ind["metrics"]):
+                            raise ValueError(f"第 {gen} 代汇总与历史记录冲突，已保留原数据")
+                    else:
+                        db.add(Generation(task_id=task_id, gen_index=gen, best_score=float(best_ind['Score']),
+                                          best_metrics_json=best_ind['metrics']))
                     if gen == 1:
-                        db.query(Task).filter(Task.id == task_id).update(
-                            {"name": config_dict.get('taskName', 'Unnamed_Task')})
-                    db.add(new_gen)
-                    db.commit()
-                except Exception as db_e:
-                    db.rollback()
-                finally:
-                    db.close()
+                        db.query(Task).filter_by(id=task_id).update({"name": config_dict.get('taskName', 'Unnamed_Task')})
+                    if algo_type == 'SAEA-GA' and not save_checkpoint(
+                            task_id, algo_type, gen, Chrom, FitnV, opt_names, global_simulation_cache, session=db):
+                        raise RuntimeError(f"第 {gen} 代结果和断点未能写入数据库")
 
                 telemetry_data = {}
                 try:
@@ -438,18 +393,6 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 }
                 asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(json.dumps(progress_data), task_id), loop)
 
-                # === Checkpoint 快照: 每代结束后保存运行时状态 (SAEA-GA) ===
-                if algo_type == 'SAEA-GA' and FitnV is not None:
-                    save_checkpoint(
-                        task_id=task_id,
-                        algo_type='SAEA-GA',
-                        gen=gen,
-                        chrom=Chrom,
-                        fitnv=FitnV,
-                        opt_names=opt_names,
-                        cache=global_simulation_cache,
-                    )
-
             finally:
                 # 项目可能已被 CST 关闭/失效, close 失败绝不能掩盖真实异常
                 try:
@@ -457,11 +400,9 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 except Exception as close_e:
                     print(f"[{task_id}] ⚠️ project.close() 失败(忽略, 防掩盖真实错误): {close_e}", flush=True)
 
-        db = SessionLocal()
-        db.query(Task).filter(Task.id == task_id).update({"status": "completed"})
-        db.commit()
-        db.close()
-        delete_checkpoint(task_id)
+        with SessionLocal.begin() as db:
+            db.query(Task).filter(Task.id == task_id).update({"status": "completed"})
+            db.query(Checkpoint).filter_by(task_id=task_id).delete()
         if task_id in task_status_flags: task_status_flags[task_id] = "completed"
         asyncio.run_coroutine_threadsafe(
             ws_manager.send_to_task(json.dumps({"type": "finish", "message": "✅ CST 联合优化全部完成！"}), task_id),
@@ -479,18 +420,19 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
             loop)
 
     except Exception as e:
-        db = SessionLocal()
-        db.query(Task).filter(Task.id == task_id).update({"status": "error"})
-        db.commit()
-        db.close()
+        task_status_flags[task_id] = "error"
+        try:
+            with SessionLocal.begin() as db:
+                db.query(Task).filter_by(id=task_id).update({"status": "error"})
+        except Exception as status_error:
+            print(f"[{task_id}] 无法写入错误状态: {status_error}", flush=True)
         # error 状态保留 checkpoint，方便用户手动恢复
-        if task_id in task_status_flags: task_status_flags[task_id] = "error"
         # 任务级致命异常自动打包
         try:
             ErrorPackager(
                 name=task_id,
                 cfg={'config': config_dict},
-                project=os.path.splitext(config_dict.get('cstPath', ''))[0] or None,
+                project=os.path.splitext(cst_path)[0] if cst_path else None,
             ).capture()
         except Exception:
             pass

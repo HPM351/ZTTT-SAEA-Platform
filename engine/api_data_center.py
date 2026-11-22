@@ -1,13 +1,16 @@
 import os
 import io
+from collections import defaultdict
+
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import func
-from sqlalchemy import text
+from sqlalchemy import and_, case, or_, select, text
 
-from database import SessionLocal, Task, Individual, Generation, Waveform, NnOnlineLog, Checkpoint, DB_PATH
+from database import SessionLocal, Task, Individual, Generation, Waveform, NnOnlineLog, Checkpoint
 
 router = APIRouter(prefix="/api", tags=["DataCenter"])
 
@@ -18,6 +21,49 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def task_waveforms(db, task_id, individuals, *, include_payload=False, requested=None):
+    """Resolve stored waveforms to individual IDs, including unambiguous legacy positions."""
+    positions = defaultdict(list)
+    ids = set()
+    for row in individuals:
+        ids.add(row.id)
+        positions[(row.gen_index, row.ind_index)].append(row.id)
+    if not ids:
+        return {}
+
+    data = Waveform.waves_json
+    # ORM-written nonempty objects start with '{"'. Handle legacy whitespace in SQLite
+    # without deserializing large waveform arrays into the Python process for a listing.
+    has_key = select(1).select_from(func.json_each(data).table_valued("key")).exists()
+    nonempty = case(
+        (func.substr(data, 1, 2) == '{"', True),
+        (func.json_valid(data) == 1, and_(func.json_type(data) == "object", has_key)),
+        else_=False,
+    )
+    query = db.query(Waveform.id, Waveform.individual_id, Waveform.gen_index, Waveform.ind_index)
+    if include_payload:
+        query = query.add_columns(data)
+    query = query.filter(Waveform.task_id == task_id, nonempty)
+    if requested is not None:
+        query = query.filter(or_(Waveform.individual_id == requested.id,
+                                 and_(Waveform.individual_id.is_(None),
+                                      Waveform.gen_index == requested.gen_index,
+                                      Waveform.ind_index == requested.ind_index)))
+
+    direct, legacy = {}, defaultdict(list)
+    for wave in query.order_by(Waveform.id):
+        value = wave.waves_json if include_payload else wave.id
+        if wave.individual_id in ids:
+            direct.setdefault(wave.individual_id, value)
+        elif wave.individual_id is None:
+            legacy[(wave.gen_index, wave.ind_index)].append(value)
+    for position, values in legacy.items():
+        owners = positions.get(position, [])
+        if len(owners) == 1 and len(values) == 1:
+            direct.setdefault(owners[0], values[0])
+    return direct
 
 
 @router.get("/tasks")
@@ -46,23 +92,30 @@ def get_task_individuals(task_id: str, db: Session = Depends(get_db)):
                                                                                       Individual.ind_index).all()
     total_inds = len(individuals)
     max_gen = db.query(func.max(Individual.gen_index)).filter(Individual.task_id == task_id).scalar() or 0
-    db_size_mb = round(os.path.getsize(DB_PATH) / (1024 * 1024), 2) if os.path.exists(DB_PATH) else 0
+    db_path = db.get_bind().url.database
+    db_size_mb = round(os.path.getsize(db_path) / (1024 * 1024), 2) if db_path and os.path.isfile(db_path) else 0
+    waves = task_waveforms(db, task_id, individuals)
 
     return {
-        "individuals": individuals,
+        "individuals": [{**jsonable_encoder(row), "has_waveform": row.id in waves} for row in individuals],
         "stats": {"totalGens": max_gen, "totalInds": total_inds, "storage": db_size_mb}
     }
 
 
 @router.get("/individuals/{individual_id}/waveform")
 def get_individual_waveform(individual_id: int, db: Session = Depends(get_db)):
-    wave = db.query(Waveform).filter(Waveform.individual_id == individual_id).first()
-    if not wave or not wave.waves_json:
+    owner = db.get(Individual, individual_id)
+    waves = {}
+    if owner is not None:
+        neighbors = db.query(Individual.id, Individual.gen_index, Individual.ind_index).filter_by(
+            task_id=owner.task_id, gen_index=owner.gen_index, ind_index=owner.ind_index).all()
+        waves = task_waveforms(db, owner.task_id, neighbors, include_payload=True, requested=owner)
+    if individual_id not in waves:
         raise HTTPException(status_code=404, detail="该个体由于报错等原因，未能生成波形数据")
 
     return {
         "status": "success",
-        "waveforms": wave.waves_json
+        "waveforms": waves[individual_id]
     }
 
 

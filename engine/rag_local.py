@@ -10,13 +10,22 @@
 import json
 from pathlib import Path
 
-import numpy as np
-
 KB_DIR = Path(r"C:\Users\11363\.openclaw\workspace\kb_data")
 COLLECTION = "magnetron_handbook"
 MODEL = "Qwen/Qwen3-Embedding-0.6B"
 
 _MODEL = None
+
+
+def collection_pointer(directory):
+    return Path(directory) / f"{COLLECTION}.active.json"
+
+
+def active_collection(directory):
+    try:
+        return json.loads(collection_pointer(directory).read_text(encoding="utf-8"))["active"]
+    except FileNotFoundError:
+        return COLLECTION
 
 
 def _get_model():
@@ -35,7 +44,7 @@ def search(query, top_k=4):
         vec = _get_model().encode([query], prompt_name="query",
                                   normalize_embeddings=True).tolist()[0]
         client = chromadb.PersistentClient(path=str(KB_DIR))
-        col = client.get_collection(COLLECTION)
+        col = client.get_collection(active_collection(KB_DIR))
         results = col.query(query_embeddings=[vec], n_results=top_k)
         docs = (results.get("documents") or [[]])[0]
         metas = (results.get("metadatas") or [[]])[0]

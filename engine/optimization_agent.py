@@ -6,35 +6,28 @@
 - 权限注入: 通过 deps_ctx 传入权限级别，工具内部检查
 - 降级: LangChain 不可用时 task_bo 回退到 llm_advisor 纯 API 路径
 """
-import json
 import logging
-from pathlib import Path
+from contextvars import ContextVar
+from threading import Lock
 from typing import Optional
+from project_config import read_llm_config
 
 logger = logging.getLogger(__name__)
 
 # 全局 agent 实例（懒加载）
 _agent_instance = None
+_agent_lock = Lock()
 _llm_instance = None
 _checkpointer = None
-
-CONFIG_PATH = Path(r"C:\Users\11363\.hpm_llm.json")
 
 # 权限级别
 PERMISSION_LEVELS = {"report_only": 0, "confirm_each": 1, "auto_adjust": 2}
 
 
-def _get_config():
-    try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError, KeyError):
-        return None
-
-
 def _get_llm():
     global _llm_instance
     if _llm_instance is None:
-        cfg = _get_config()
+        cfg = read_llm_config()
         if cfg is None:
             return None
         from langchain_openai import ChatOpenAI
@@ -53,17 +46,22 @@ def _get_tools():
 
     from langchain_core.tools import tool
 
-    # 用闭包持有当前任务上下文（由 task_bo 在调用前注入）
-    _ctx = {"policy": None, "state": None, "task_id": None, "permission": 0}
+    context = ContextVar("task_tool_context", default={
+        "policy": None, "state": None, "task_id": None, "permission": 0, "progress": None,
+    })
 
-    def set_context(policy, state, task_id, permission="report_only"):
-        _ctx.update(policy=policy, state=state, task_id=task_id,
-                    permission=PERMISSION_LEVELS.get(permission, 0))
+    def set_context(policy, state, task_id, permission="report_only", *, progress=None):
+        token = context.set({"policy": policy, "state": state, "task_id": task_id,
+                             "permission": PERMISSION_LEVELS.get(permission, 0), "progress": progress})
+        return lambda: context.reset(token)
 
     @tool
     def get_task_state(query: str) -> str:
         """获取当前优化任务的实时状态。可以查询：已完成点数、当前最优值、
         信赖域半径、约束满足情况、最近的选点记录、GP模型状态等。"""
+        _ctx = context.get()
+        if _ctx["progress"] is not None:
+            return f"任务 {_ctx['task_id']}，已记录 {_ctx['progress']} 个样本。"
         state = _ctx["state"]
         if state is None:
             return "错误：没有活跃的优化任务"
@@ -101,6 +99,7 @@ def _get_tools():
     def get_sensitivity_report(query: str) -> str:
         """获取灵敏度分析报告：各优化变量对各输出指标的带符号梯度。
         可以查询某个变量的灵敏度，或全量报告。"""
+        _ctx = context.get()
         policy, state = _ctx["policy"], _ctx["state"]
         if policy is None or state is None:
             return "错误：没有活跃任务"
@@ -119,6 +118,7 @@ def _get_tools():
         """调整信赖域半径。radius 为新的半径值(0.05~0.85)。
         需要至少 confirm_each 权限；auto_adjust 权限下自动生效，
         否则返回建议文本等待人工确认。"""
+        _ctx = context.get()
         if _ctx["permission"] < PERMISSION_LEVELS["confirm_each"]:
             return "权限不足: 当前为仅报告模式，无法调整信赖域"
         if not 0.05 <= radius <= 0.85:
@@ -156,9 +156,14 @@ def _get_tools():
 
 def get_agent():
     """获取或创建 LangGraph agent 实例。不可用时返回 None。"""
+    with _agent_lock:
+        return _get_or_create_agent()
+
+
+def _get_or_create_agent():
     global _agent_instance, _checkpointer
     if _agent_instance is not None:
-        return _agent_instance, _get_tools()[1]  # agent, set_context
+        return _agent_instance
 
     llm = _get_llm()
     if llm is None:
@@ -183,11 +188,12 @@ def get_agent():
         )
 
         _checkpointer = MemorySaver()
-        _agent_instance = create_react_agent(
+        agent = create_react_agent(
             llm, tools=tools, checkpointer=_checkpointer,
             prompt=SYSTEM_PROMPT,
         )
-        return _agent_instance, set_context
+        _agent_instance = (agent, set_context)
+        return _agent_instance
     except Exception as exc:
         logger.warning("LangGraph agent 初始化失败，将使用降级路径: %s", exc)
         return None, None
@@ -205,7 +211,9 @@ def run_agent(task_id: str, policy, state, message: str,
     if agent is None:
         return None
 
-    set_context(policy, state, task_id, permission)
+    # Background reports share a graph. Bind a read-only progress snapshot for this invocation.
+    progress = len(state.get("records", [])) if state is not None else None
+    reset_context = set_context(None, None, task_id, progress=progress)
 
     config = {"configurable": {"thread_id": task_id},
               "recursion_limit": 10,
@@ -223,6 +231,8 @@ def run_agent(task_id: str, policy, state, message: str,
     except Exception as exc:
         logger.exception("[%s] Agent invocation failed", task_id)
         return {"reply": f"Agent 调用失败: {exc}", "actions": [], "error": True}
+    finally:
+        reset_context()
 
 
 def get_conversation_history(task_id: str) -> list:

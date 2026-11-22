@@ -68,13 +68,14 @@
                 <n-input-group>
                   <n-select
                     v-model:value="selectedHistoryTaskId"
+                    :disabled="isRunning"
                     :options="historyTaskOptions"
                     placeholder="选择历史记录..."
                     filterable
                     clearable
                     style="flex: 1"
                   />
-                  <n-button @click="restoreHistoryTask" secondary type="info">恢复</n-button>
+                  <n-button @click="restoreHistoryTask" :disabled="isRunning" secondary type="info">恢复</n-button>
                 </n-input-group>
               </n-form-item>
               
@@ -498,6 +499,7 @@
           size="large"
           class="start-btn"
           @click="stopOptimization"
+          :disabled="!currentTaskId"
           style="flex: 1"
         >
           <template #icon
@@ -538,12 +540,13 @@
         >
           <n-select
             v-model:value="currentModelKey"
+            :disabled="isRunning"
             :options="modelOptions"
             size="large"
             placeholder="请选择预训练的神经网络模型"
             style="flex: 1"
           />
-          <n-button type="primary" secondary size="large" @click="loadModel"
+          <n-button type="primary" secondary size="large" :disabled="isRunning" @click="loadModel"
             >📂 加载 / 切换模型</n-button
           >
         </div>
@@ -2203,138 +2206,178 @@ onMounted(async () => {
     if (resTask.ok && taskData.status === "success") {
       const activeTaskId = taskData.task_id;
 
-      if (activeTaskId.startsWith("nn_")) {
-                dialog.info({
-                  title: "发现运行中的后台演化任务",
-                  content: `检测到代理演化任务 [${activeTaskId}] 正在后台独立运算中。是否无缝接管实时监控台？`,
-                  positiveText: "接管监控台",
-                  negativeText: "强制终止",
-                  onPositiveClick: async () => {
-                    currentTaskId.value = activeTaskId;
-                    isRunning.value = true;
-
-                    if (islandState) {
-                      islandState.NeuralNet.isRunning = true;
-                      islandState.NeuralNet.taskId = activeTaskId;
-                      islandState.NeuralNet.modelName = activeTaskId;
-                      islandState.NeuralNet.isOnlineLearning = true;
-                      islandState.NeuralNet.abortFn = stopOptimization;
-                    }
-
-                    // 1. 优先加载模型底座 (确保图表知道有几个维度)
-                    const possibleModelName = activeTaskId.split('_')[1];
-                    if (possibleModelName && modelRegistry.value[possibleModelName]) {
-                        currentModelKey.value = possibleModelName;
-                        await loadModel(); 
-                    }
-
-                    // 2. 恢复已有的历史数据到图表
-                    selectedHistoryTaskId.value = activeTaskId;
-                    await restoreHistoryTask();
-
-                    // 3. 连接纯监听 WebSocket 接收后续的新数据
-                    connectWebSocket(activeTaskId);
-                    message.success("✅ 成功接管后台数据引擎！");
-                  },
-                  onNegativeClick: async () => {
-                     await fetch(`${API_BASE}/stop_optimization/${activeTaskId}`, { method: 'POST' });
-                     message.success("✅ 终止指令已发送给后台引擎。");
-                     resetNeuralRuntime();
-                  }
-                });
-              }
+      if (activeTaskId.startsWith("nn_") && !isPageUnmounting) {
+        dialog.info({
+          title: "发现运行中的后台演化任务",
+          content: `检测到任务 [${activeTaskId}] 正在后台运行，是否接管监控台？`,
+          positiveText: "接管监控台",
+          negativeText: "强制终止",
+          onPositiveClick: () => attachRunningTask(activeTaskId),
+          onNegativeClick: async () => {
+            try {
+              const res = await fetch(`${API_BASE}/stop_optimization/${activeTaskId}`, { method: "POST" });
+              if (!res.ok) throw new Error("终止请求失败");
+              message.success("终止指令已发送");
+            } catch (err) {
+              message.error(err.message);
+            }
+          },
+        });
+      }
     }
   } catch (err) {
     console.error("检查后台任务失败:", err);
   }
 });
 
+const applyModelConfig = (configObj) => {
+  currentModelConfig.value = configObj; // 存入全局，供图表和预测使用
+
+  config.algo.weights = {}; // 清空上一个模型的权重
+
+  config.algo.targetFreq = configObj.meta?.target_freq || 6.0;
+
+  const optTargetsCount = configObj.outputs.filter(o => !o.name.toLowerCase().includes('logit')).length;
+  const defaultWeight = Math.floor(100 / (optTargetsCount || 1));
+
+  config.online.targetsList = configObj.outputs.map((out) => {
+    const isFreq = out.name.toLowerCase().includes("freq");
+    const isLogit = out.name.toLowerCase().includes("logit");
+
+    return {
+      name: out.name,
+      display: out.display,
+      path: "",
+      mode: isFreq ? "target" : "maximize",
+      extractMethod: isFreq ? "freq_peak" : "time_mean",
+      weight: isLogit ? 0 : defaultWeight,
+      constraints: {
+        enable: true,
+        fluc_type: 'relative',
+        min: null,
+        max: null,
+        max_diff: isFreq ? 0.5 : null,
+        max_fluc: null,
+        max_side_ratio: null
+      },
+    };
+  });
+
+  const optTargets =
+    configObj.outputs?.filter(
+      (out) => !out.name.toLowerCase().includes("logit"),
+    ) || [];
+  if (optTargets.length > 0) {
+    const avg = Math.floor(100 / optTargets.length);
+    optTargets.forEach((out, i) => {
+      config.algo.weights[out.name] =
+        i === optTargets.length - 1
+          ? 100 - avg * (optTargets.length - 1)
+          : avg;
+    });
+  }
+
+  currentParams.value = configObj.input_features.map((p) => ({
+    ...p,
+    cstName: p.cst_name,
+    predValue: p.default || (p.min + p.max) / 2, // 如果没写 default 就取中间值
+  }));
+
+  // 更新仪表盘的元数据
+  currentModelMeta.value.targetFreq = configObj.meta.target_freq || 0;
+  currentModelMeta.value.powerMax = configObj.meta.power_max || 1000;
+
+  if (currentParams.value.length >= 2) {
+    scanX.value = currentParams.value[0].cstName;
+    scanY.value = currentParams.value[1].cstName;
+  }
+
+  if (configObj.outputs && configObj.outputs.length > 0) {
+    const firstScanOutput = configObj.outputs.find((output) => {
+      const outputName = output.name.toLowerCase();
+      return !outputName.includes("logit") && !outputName.includes("class");
+    });
+    scanZ.value = firstScanOutput?.name || null;
+  }
+
+  isModelLoaded.value = true;
+};
+
+const attachRunningTask = async (taskId) => {
+  try {
+    const response = await fetch(`${API_BASE}/get_running_task`);
+    const active = await response.json();
+    if (isPageUnmounting) return;
+    if (!response.ok || active.task_id !== taskId) {
+      message.warning("任务已结束或当前任务已改变");
+      return;
+    }
+    const model = modelRegistry.value[active.model_id];
+    const saved = active.nn_config;
+    if (!model || !saved) {
+      message.error("无法读取当前任务的模型或配置，请刷新后重试");
+      return false;
+    }
+
+    currentModelKey.value = active.model_id;
+    applyModelConfig(model);
+    Object.assign(config.online, saved.online);
+    config.algo.nGen = saved.n_gen ?? config.algo.nGen;
+    config.algo.popSize = saved.pop_size ?? config.algo.popSize;
+    config.algo.pc = saved.pc ?? config.algo.pc;
+    config.algo.pm = saved.pm ?? config.algo.pm;
+    config.algo.targetFreq = saved.target_freq ?? config.algo.targetFreq;
+    config.algo.weights = saved.weights ?? config.algo.weights;
+    config.algo.useAdaptiveMut = saved.use_adaptive_mut ?? config.algo.useAdaptiveMut;
+    config.algo.mutPhases = saved.mut_phases ?? config.algo.mutPhases;
+    const bounds = new Map((saved.param_names || []).map((name, i) => [name, saved.bounds?.[i]]));
+    for (const param of currentParams.value) {
+      const range = bounds.get(param.cstName);
+      if (range) [param.min, param.max] = range;
+    }
+
+    currentTaskId.value = taskId;
+    isRunning.value = true;
+    if (islandState) {
+      Object.assign(islandState.NeuralNet, {
+        isRunning: true, taskId, modelName: model.display_name || active.model_id,
+        isOnlineLearning: config.online.enable, filePath: config.online.cstPath,
+      });
+    }
+    await nextTick();
+    if (isPageUnmounting || currentTaskId.value !== taskId) return;
+    initAllCharts();
+    if (config.online.enable) {
+      selectedHistoryTaskId.value = taskId;
+      await restoreHistoryTask();
+    } else {
+      clearAllData();
+    }
+    if (isPageUnmounting || currentTaskId.value !== taskId) return;
+    connectWebSocket(taskId);
+    message.success("已接管任务监控");
+  } catch (err) {
+    if (currentTaskId.value === taskId) resetNeuralRuntime();
+    message.error(`接管任务失败: ${err.message}`);
+    return false;
+  }
+};
+
 const loadModel = async () => {
   if (!currentModelKey.value) return message.warning("请选择模型！");
+  const requestedModel = currentModelKey.value;
   message.loading("正在从服务器加载模型与预处理张量...");
 
   try {
     const res = await fetch(`${API_BASE}/nn/load`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model_name: currentModelKey.value }),
+      body: JSON.stringify({ model_name: requestedModel }),
     });
     const data = await res.json();
 
     if (res.ok) {
-      const configObj = modelRegistry.value[currentModelKey.value];
-      currentModelConfig.value = configObj; // 存入全局，供图表和预测使用
-
-      const outputs = configObj.outputs || [];
-      config.algo.weights = {}; // 清空上一个模型的权重
-
-      config.algo.targetFreq = configObj.meta?.target_freq || 6.0;
-
-      const optTargetsCount = configObj.outputs.filter(o => !o.name.toLowerCase().includes('logit')).length;
-      const defaultWeight = Math.floor(100 / (optTargetsCount || 1));
-
-      config.online.targetsList = configObj.outputs.map((out, idx) => {
-        const isFreq = out.name.toLowerCase().includes("freq");
-        const isEff = out.name.toLowerCase().includes("eff");
-        const isLogit = out.name.toLowerCase().includes("logit");
-
-        return {
-          name: out.name,
-          display: out.display,
-          path: "",
-          mode: isFreq ? "target" : "maximize",
-          extractMethod: isFreq ? "freq_peak" : "time_mean",
-          weight: isLogit ? 0 : defaultWeight, 
-          constraints: {
-            enable: true,
-            fluc_type: 'relative',
-            min: null,
-            max: null,
-            max_diff: isFreq ? 0.5 : null,
-            max_fluc: null,
-            max_side_ratio: null
-          },
-        };
-      });
-
-      const optTargets =
-        configObj.outputs?.filter(
-          (out) => !out.name.toLowerCase().includes("logit"),
-        ) || [];
-      if (optTargets.length > 0) {
-        const avg = Math.floor(100 / optTargets.length);
-        optTargets.forEach((out, i) => {
-          config.algo.weights[out.name] =
-            i === optTargets.length - 1
-              ? 100 - avg * (optTargets.length - 1)
-              : avg;
-        });
-      }
-
-      currentParams.value = configObj.input_features.map((p) => ({
-        ...p,
-        cstName: p.cst_name,
-        predValue: p.default || (p.min + p.max) / 2, // 如果没写 default 就取中间值
-      }));
-
-      // 更新仪表盘的元数据
-      currentModelMeta.value.targetFreq = configObj.meta.target_freq || 0;
-      currentModelMeta.value.powerMax = configObj.meta.power_max || 1000;
-
-      if (currentParams.value.length >= 2) {
-        scanX.value = currentParams.value[0].cstName;
-        scanY.value = currentParams.value[1].cstName;
-      }
-
-      if (configObj.outputs && configObj.outputs.length > 0) {
-        const firstScanOutput = configObj.outputs.find((output) => {
-          const outputName = output.name.toLowerCase();
-          return !outputName.includes("logit") && !outputName.includes("class");
-        });
-        scanZ.value = firstScanOutput?.name || null;
-      }
-
-      isModelLoaded.value = true;
+      applyModelConfig(modelRegistry.value[requestedModel]);
       message.success(`模型载入完毕: 识别到 ${data.input_dim} 维输入特征`);
       fetch(`${API_BASE}/nn/global_importance`)
         .then((r) => r.json())
@@ -2418,13 +2461,13 @@ const resetNeuralRuntime = () => {
     wsClient = null;
     activeSocket.close();
   }
+  const taskId = currentTaskId.value;
   isRunning.value = false;
   currentTaskId.value = null;
-  if (islandState) {
+  if (islandState && islandState.NeuralNet.taskId === taskId) {
     islandState.NeuralNet.isRunning = false;
     islandState.NeuralNet.taskId = null;
     islandState.NeuralNet.progress = 0;
-    islandState.NeuralNet.abortFn = null;
   }
 };
 
@@ -2466,7 +2509,8 @@ const connectWebSocket = (taskId) => {
      onlineLogs.value.push(`> [SYSTEM] 成功接管数据管道: ${taskId}`);
   };
 
-  socket.onmessage = (event) => {
+  socket.onmessage = async (event) => {
+    if (wsClient !== socket || currentTaskId.value !== taskId || isPageUnmounting) return;
     const data = JSON.parse(event.data);
     if (data.type === "info") {
       onlineLogs.value.push(data.message);
@@ -2486,6 +2530,16 @@ const connectWebSocket = (taskId) => {
     if (data.status === "complete") {
       message.success("🧬 演化完成！");
       resetNeuralRuntime();
+      const previousModel = currentModelConfig.value;
+      if (data.model_id) {
+        await fetchModelsList();
+        const updatedModel = modelRegistry.value[data.model_id];
+        if (updatedModel && !isPageUnmounting && !isRunning.value &&
+            currentModelConfig.value === previousModel && currentModelKey.value === previousModel?.model_id) {
+          currentModelKey.value = data.model_id;
+          currentModelConfig.value = updatedModel;
+        }
+      }
       return;
     }
 
@@ -2544,21 +2598,8 @@ const startOptimization = async () => {
   }
 
   // 1. 初始化界面状态
+  historyRequest?.abort();
   isRunning.value = true;
-  if (islandState) {
-    islandState.NeuralNet.isRunning = true;
-    // 使用当前已加载配置的显示名称
-    islandState.NeuralNet.modelName =
-      currentModelConfig.value?.display_name || "未命名模型";
-    // 对应 config.online.enable
-    islandState.NeuralNet.isOnlineLearning = config.online.enable;
-    // 对应 config.online.cstPath
-    islandState.NeuralNet.filePath = config.online.enable
-      ? config.online.cstPath
-      : "";
-    islandState.NeuralNet.progress = 0;
-    islandState.NeuralNet.abortFn = stopOptimization;
-  }
   currentGen.value = 0;
   bestGlobalMetrics.value = { power: null, eff: null, freq: null };
   parallelData.length = 0;
@@ -2621,7 +2662,11 @@ const startOptimization = async () => {
     }
 
     currentTaskId.value = data.task_id;
-    if (islandState) islandState.NeuralNet.taskId = data.task_id;
+    if (islandState) Object.assign(islandState.NeuralNet, {
+      isRunning: true, taskId: data.task_id, progress: 0,
+      modelName: currentModelConfig.value?.display_name || data.task_id,
+      isOnlineLearning: config.online.enable, filePath: config.online.cstPath,
+    });
     connectWebSocket(data.task_id);
     message.success("反向演化引擎已启动");
   } catch (error) {
@@ -3023,10 +3068,11 @@ const predictSingle = async () => {
 
 const historyTasks = ref([]);
 const selectedHistoryTaskId = ref(null);
+let historyRequest;
 
 const historyTaskOptions = computed(() => {
   return historyTasks.value
-    .filter(t => t.id.startsWith('nn_'))
+    .filter(t => t.id.startsWith('nn_') && t.status !== "archived_logs")
     .map(t => ({
       label: `${t.name} (${new Date(t.created_at).toLocaleString()})`,
       value: t.id
@@ -3047,15 +3093,20 @@ const fetchHistoryTasks = async () => {
 const restoreHistoryTask = async () => {
   if (!selectedHistoryTaskId.value) return message.warning("请先选择一个历史任务");
   const taskId = selectedHistoryTaskId.value;
+  historyRequest?.abort();
+  historyRequest = new AbortController();
+  const { signal } = historyRequest;
+  const stillViewing = () => !signal.aborted && selectedHistoryTaskId.value === taskId;
   
   clearAllData(); // 先清空当前看板
-  message.loading("正在回溯历史演化数据...", { duration: 0 });
+  const loading = message.loading("正在回溯历史演化数据...", { duration: 0 });
 
   try {
     // 1. 恢复微调日志图表 (Loss/Error)
-    const logRes = await fetch(`${API_BASE}/tasks/${taskId}/nn_logs`);
+    const logRes = await fetch(`${API_BASE}/tasks/${taskId}/nn_logs`, { signal });
     if (logRes.ok) {
       const logData = await logRes.json();
+      if (!stillViewing()) return;
       
       if (logData && logData.length > 0) {
         // 发现存在历史微调数据，强制开启面板
@@ -3063,6 +3114,7 @@ const restoreHistoryTask = async () => {
         
         // 等待 Vue 将 v-if 容器渲染到 DOM 中
         await nextTick(); 
+        if (!stillViewing()) return;
         
         // 补救初始化：如果图表未实例化但容器已就绪，立即初始化
         if (!onlineLossChart && onlineLossChartRef.value) {
@@ -3086,8 +3138,10 @@ const restoreHistoryTask = async () => {
     }
 
     // 2. 恢复个体演化数据 (Pareto/Boxplot/Parallel)
-    const indRes = await fetch(`${API_BASE}/tasks/${taskId}/individuals`);
+    const indRes = await fetch(`${API_BASE}/tasks/${taskId}/individuals`, { signal });
+    if (!indRes.ok) throw new Error("无法读取样本");
     const indData = await indRes.json();
+    if (!stillViewing()) return;
     const inds = indData.individuals || [];
 
     if (inds.length > 0) {
@@ -3167,12 +3221,12 @@ const restoreHistoryTask = async () => {
       if (parallelChart) {
         parallelChart.setOption({ series: [{ data: parallelData }] });
       }
-      message.destroyAll();
       message.success("历史数据重载完成");
     }
   } catch (e) {
-    message.destroyAll();
-    message.error("恢复任务失败：" + e.message);
+    if (stillViewing()) message.error("恢复任务失败：" + e.message);
+  } finally {
+    loading.destroy();
   }
 };
 
@@ -3377,6 +3431,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   isPageUnmounting = true;
+  historyRequest?.abort();
   if (reconnectTimer) window.clearTimeout(reconnectTimer);
   if (wsClient) {
     wsClient.close();
