@@ -2,29 +2,37 @@
 
 ## 1. 项目概述
 
-**HPM_OPT_WEB** 是一个面向高效率微波（HPM）器件专业优化的全栈 Web 平台。
-平台将 **CST Studio Suite 参数扫描**、**代理模型辅助演化算法（SAEA）优化** 以及 **神经网络代理建模** 集成到统一的浏览器工作流中。
+**HPM_OPT_WEB** 是一个面向高功率微波（HPM）器件专业优化的全栈 Web 平台。
+平台将 **CST Studio Suite 参数扫描**、**多算法优化**（SAEA-GA / PSO / 贝叶斯优化）、**神经网络代理建模**、**LLM 顾问介入** 以及 **MAGIC 跨代码验证** 集成到统一的浏览器工作流中。
 
-- **简称**: HPM = High-Power Microwave（高效率微波）
+- **简称**: HPM = High-Power Microwave（高功率微波）
 - **应用领域**: 相对论磁控管及其他真空电子器件
-- **所属人**: ZTTT
+- **研究主线**: 物理先验增强的 LLM-in-the-loop 贝叶斯优化（论文方向）
 
 ---
 
 ## 2. 架构总览
 
 ```
-浏览器 (Vue 3 + Naive UI)
+浏览器 (Vue 3 + Naive UI + ECharts)
        |
        | HTTP / WebSocket  (Vite 开发代理 :5173 -> :8000)
        v
-FastAPI 后端 (main.py)
-  |-- engine/task_saea.py   --> SAEA 优化引擎  (Geatpy + CST)
-  |-- engine/task_sweep.py  --> 网格参数扫描引擎  (CST)
-  |-- engine/nn_service.py  --> 神经网络代理模型 (PyTorch)
-  |-- engine/cst_wrapper.py --> CST COM/Python 互操作层
-  |-- engine/evaluator.py   --> 物理感知打分函数
-  |-- database.py            --> SQLite ORM (SQLAlchemy)
+FastAPI 后端 (main.py, 37 条路由)
+  |-- engine/task_saea.py         --> SAEA-GA/PSO 优化引擎 (Geatpy + CST)
+  |-- engine/task_bo.py           --> BO 任务编排 (暂停/LLM 挂钩/断点)
+  |-- engine/bo_cold.py           --> ColdBO 核心算法 (GP+ARD / 信赖域 / 约束EI / NN混合)
+  |-- engine/task_sweep.py        --> 网格参数扫描引擎 (CST)
+  |-- engine/llm_advisor.py       --> LLM 服务层 (OpenAI 兼容 / 思考流式 / 降级 / 落盘)
+  |-- engine/llm_hooks.py         --> LLM 五介入点 (体检/审计/候选/策略/复盘)
+  |-- engine/optimization_agent.py--> LangGraph ReAct Agent (4 工具 / 3 权限档)
+  |-- engine/rag_local.py         --> 本地知识库检索 (chromadb + Qwen3 向量)
+  |-- engine/magic_bridge.py      --> MAGIC PIC 仿真桥接 (deck 生成/运行/解析/复算)
+  |-- engine/cst_wrapper.py       --> CST COM 互操作层 (含 PIC 验证链与看门狗)
+  |-- engine/evaluator.py         --> 物理感知打分函数
+  |-- engine/nn_service.py        --> 神经网络代理模型 (PyTorch)
+  |-- engine/task_runtime.py / task_chat.py / checkpoint_manager.py / job_files.py / error_packager.py
+  |-- database.py                 --> SQLite ORM (SQLAlchemy, 6 张表)
 ```
 
 平台遵循**全去物理化数据契约**设计：仿真结果、波形字典及各项指标均以动态 JSON 形式存储，不硬编码任何字段名，确保跨器件拓扑的扩展能力。
@@ -35,52 +43,55 @@ FastAPI 后端 (main.py)
 
 ```
 HPM_opt_Web/
-├── main.py                  # FastAPI 入口，静态文件挂载，API 路由定义
+├── main.py                  # FastAPI 入口，API 路由，WebSocket，静态文件挂载
 ├── start.py                 # 一键启动器（同时拉起后端 + 前端）
-├── setup_env.py             # CST Python 库路径配置
-├── auto_gen_deps.py         # 从源码导入自动生成 requirements.txt
-├── database.py              # SQLAlchemy ORM：6 张表，数据库初始化，会话工厂
-├── schemas.py               # Pydantic v2 请求/响应模型
-├── requirements.txt          # 后端 Python 依赖
-├── SAEA_知识图谱.md             # SAEA 知识图谱文档
-├── KNOWLEDGE_GRAPH.md        # 本文件（跨 AI 迁移认知用知识图谱）
+├── setup_env.py             # CST Python 库路径 + LLM 配置向导（写 .env）
+├── project_config.py        # 全局配置（生产/开发模式等）
+├── database.py              # SQLAlchemy ORM：6 张表
+├── schemas.py               # Pydantic v2 模型（含 BoConfig.llmAssist）
+├── requirements.txt          # 后端依赖（pip freeze 全量）
+├── README.md                # 用户部署与使用说明
+├── SAEA_知识图谱.md          # 110 概念技术栈教学文档
+├── KNOWLEDGE_GRAPH.md        # 本文件（跨 AI 迁移认知用）
 │
-├── engine/                   # 核心算法引擎
-│   ├── __init__.py
-│   ├── cst_wrapper.py        # CST DesignEnvironment 封装，参数解析
-│   ├── evaluator.py          # 时域/频谱指标提取，综合评分计算
-│   ├── task_saea.py          # SAEA 优化任务（GA / PSO / BO）
-│   ├── task_sweep.py         # 网格扫描任务执行器
-│   ├── nn_service.py         # PyTorch 代理模型训练与推理路由
-│   └── api_data_center.py    # 历史任务/数据管理 API
+├── engine/                   # 核心引擎（见 §2 架构总览）
 │
-├── models/                   # 已训练的神经网络权重
-│   ├── S_Band Six_Cavities_*.pth / *.pt
-│   └── trihead_magnetron_model_*.pth / *.pt
+├── tests/                    # unittest 测试（15 个文件，111 个用例）
+│   ├── test_cold_bo.py / test_ensemble.py          # BO 算法与混合代理
+│   ├── test_llm_advisor.py / test_llm_hooks.py / test_llm2.py  # LLM 层
+│   ├── test_kb_rebuild.py                            # 知识库
+│   ├── test_soft_pause.py                            # 软暂停
+│   └── test_task_* / test_platform_repairs.py 等     # 任务引擎与平台契约
 │
-├── configs/                  # 用户保存的优化配置（JSON）
+├── tools/                    # 实验与分析工具（研究脚本，非平台运行时依赖）
+│   ├── launch_wide_ab.py / night_run_wide_ab.py     # 宽框 A/B 实验与夜跑接力
+│   ├── llm_replay/           # LLM 候选离线重放工具链（P1 实验）
+│   ├── ab_monitor.py / ab_backend.log               # 实验监控
+│   └── kb_search.py 等       # 知识库检索入口
+│
+├── reports/                  # 实验报告（Markdown）
+│   ├── T4A_AB_llm_injection_report.md   # 窄框 LLM 注入 A/B（负结果）
+│   └── T4B_BO_vs_GA_comparison.md       # BO vs GA 对比（8.3x 每点评效率）
+│
+├── backups/                  # 运行数据与归档（gitignore 主体）
+│   ├── bo_runs/<任务ID>/     # BO 任务档案（summary.json / llm/ / magic_verify/）
+│   ├── ga_runs/ · task_projects/ · zeroshot_cst_test/
+│   └── saea_data_backup_*.db
+│
+├── models/                   # 已训练的神经网络权重 (.pth/.pt)
+├── configs/                  # 用户保存的优化配置 (conf_{名}_{hash}.json)
 │
 ├── hpm-frontend/             # Vue 3 + Vite 前端
-│   ├── package.json
-│   ├── vite.config.js         # 代理 API->:8000，构建输出->../dist
-│   ├── index.html
+│   ├── vite.config.js        # 代理 API->:8000，构建输出->../dist
 │   └── src/
-│       ├── main.js
-│       ├── App.vue
-│       ├── router/index.js    # 6 条路由（首页、扫描、联合优化、结构优化、神经网络、数据中心）
-│       ├── views/
-│       │   ├── Home.vue
-│       │   ├── CstSweep.vue
-│       │   ├── CstOpt.vue
-│       │   ├── NeuralNet.vue
-│       │   ├── StructOpt.vue
-│       │   └── DataCenter.vue
+│       ├── router/index.js   # 6 条路由
+│       ├── views/            # Home / CstSweep / CstOpt / NeuralNet / StructOpt / DataCenter
 │       └── components/
-│           ├── ScoreSandbox.vue
-│           └── HelloWorld.vue
+│           ├── AIPanel.vue   # AI 助手侧栏（对话历史共用任务上下文）
+│           └── ScoreSandbox.vue
 │
-├── dist/                     # 生产构建产物（Vite -> ../dist）
-└── .venv/                    # Python 虚拟环境（已 gitignore）
+├── dist/                     # 生产构建产物
+└── .venv/                    # Python 虚拟环境（gitignore）
 ```
 
 ---
@@ -89,10 +100,12 @@ HPM_opt_Web/
 
 | 组件 | 版本 / 说明 |
 |---|---|
-| **Python** | 3.9 – 3.12（实测稳定：3.10.11） |
+| **Python** | 3.10+（实测稳定：3.10.11） |
 | **Node.js** | LTS（18.x+），需自带 npm |
-| **CST Studio Suite** | 2024 或更高版本，需安装 **Python COM 库** |
-| **CST Python 路径** | 环境变量 `CST_PYTHON_PATH`，默认值为 `D:\CST Studio Suite 2024\AMD64\python_cst_libraries` |
+| **CST Studio Suite** | 2024+，需安装 **Python COM 库**（`CST_PYTHON_PATH`，默认 `D:\CST Studio Suite 2024\AMD64\python_cst_libraries`） |
+| **MAGIC**（可选） | 跨代码验证用，`F:\Magic\magic3d_Dbl.exe`，单实例 |
+| **LLM 通道**（可选） | OpenAI 兼容 API；`.env` 或 `~/.hpm_llm.json`（`HPM_LLM_CONFIG` 可指定） |
+| **知识库**（可选） | chromadb `magnetron_handbook` + Qwen3-Embedding-0.6B（懒加载） |
 | **操作系统** | Windows（CST COM 互操作仅支持 Windows） |
 
 ---
@@ -104,7 +117,7 @@ HPM_opt_Web/
 ```bash
 cd HPM_opt_Web
 pip install -r requirements.txt
-python setup_env.py          # 配置 CST 库路径
+python setup_env.py          # CST 库路径 + LLM 配置向导
 ```
 
 ### 5.2 前端配置
@@ -117,29 +130,27 @@ npm install
 ### 5.3 一键启动（推荐）
 
 ```bash
-# 在项目根目录下执行：
-python start.py
-# 该命令会在同一个终端中同时启动 FastAPI（:8000）和 Vite 开发服务器（:5173）。
-# 终端打印"数据库与 SAEA 引擎初始化完成"及网址后即启动成功，浏览器访问 http://localhost:5173 即可。
+python start.py    # 同终端拉起 FastAPI(:8000) + Vite(:5173)
 ```
 
-### 5.4 手动启动（备用方案）
+### 5.4 手动启动（备用）
 
 ```bash
-# 终端 1 — 后端
-python main.py
-
-# 终端 2 — 前端
-cd hpm-frontend
-npm run dev
+python main.py            # 终端 1 — 后端
+cd hpm-frontend && npm run dev   # 终端 2 — 前端
 ```
 
 ### 5.5 生产构建
 
 ```bash
-cd hpm-frontend
-npm run build                    # 输出至 ../dist
-# 然后将 main.py 中的 IS_PRODUCTION_MODE 设为 True，运行 python main.py
+cd hpm-frontend && npm run build   # 输出至 ../dist
+# main.py 中 IS_PRODUCTION_MODE = True 后 python main.py
+```
+
+### 5.6 测试
+
+```bash
+.venv/Scripts/python.exe -m unittest discover -s tests -q    # 111 个用例
 ```
 
 ---
@@ -148,54 +159,72 @@ npm run build                    # 输出至 ../dist
 
 ### 6.1 `main.py` — 应用外壳
 
-- FastAPI 应用，配置 CORS（允许所有来源），WebSocket 端点 `/ws/{task_id}`
-- 环境探测端点：`GET /api/env_info`
-- 配置存取：`POST /api/save_config`、`POST /api/load_config`
-- 任务数据检索：`GET /api/get_task_data/{task_id}`
-- 任务控制：`POST /api/start_opt`、`POST /api/start_sweep`、`POST /api/stop_task/{task_id}`
-- 生产模式自动切换 Vite 开发代理与静态 `dist/` 文件服务
-- 已注册子路由：`nn_router`、`data_center_router`
+- FastAPI 应用 + CORS + WebSocket `/ws/{task_id}`
+- 任务控制：`start_opt`、`stop_task`、`resume_optimization`、`pause_optimization`、`resume_pause`
+- LLM 端点：`POST /api/llm/discuss`（任务助手对话）、`GET /api/llm/history/{task_id}`
+- 生产模式自动切换 Vite 代理与静态 `dist/` 服务
+- 子路由：`nn_router`（神经网络）、`data_center_router`（数据中心）
 
-### 6.2 `engine/cst_wrapper.py` — CST 互操作层
+### 6.2 `engine/bo_cold.py` — ColdBO 贝叶斯优化核心
 
-- 从 `Model/Parameters.json` 或 `.cst` 文件 XML 中解析 CST 项目参数
-- 通过 `cst.interface.DesignEnvironment` 执行单点仿真
-- 提取 S 参数、时域信号及场结果
+- **两种模式**：BO-COLD（直接 BO · GP 代理）/ BO-ONLINE（混合代理 BO · GP+NN），内部类型值向后兼容
+- **GP**：ARD 逐维长度尺度、噪声自适应、核先验；可选物理先验均值框架（`PHYSICS_PRIOR_ENABLED=False` 默认关，另设参数覆盖率检查双重保险）
+- **初始设计**：基准 + 单变量 ±扰动 + 成对扰动的敏感度注入（一次开局同时得梯度与 GP 锚定样本）
+- **搜索**：信赖域（成功扩/失败缩/重启）+ 约束 EI；`extra_candidates` 参数支持外部候选（LLM 注入）与 GP 候选同场打分
+- **在线混合**（BO-ONLINE）：18 样本起训小 MLP，滚动验证 <0.95×GP MAE 准入，误差加权融合 + 分歧抬方差
+- **持久化契约**：`bo_state` dict（records/radius/network/...）随 checkpoint 落库
 
-### 6.3 `engine/evaluator.py` — 打分函数
+### 6.3 `engine/task_bo.py` — BO 任务编排
 
-- `get_time_domain_metric()` — 从时域结果中提取平均功率、波动幅度
-- `analyze_spectrum()` — 基于 FFT 的频域分析
-- `calc_score()` — 带物理有效性校验的多目标综合评分
+- 循环头检查软暂停信号（文件轮询，CST 保持打开）
+- LLM 挂钩全部走"agent 优先、llm_hooks 兜底"链路
+- 每点落 individuals 表 + 归档 `backups/bo_runs/<task_id>/summary.json`
 
-### 6.4 `engine/task_saea.py` — SAEA 优化引擎
+### 6.4 `engine/llm_advisor.py` — LLM 服务层
 
-- 实现代理模型辅助演化算法
-- 支持的算法类型：**SAEA-GA**、**SAEA-PSO**、**SAEA-BO**
-- 使用 **Geatpy** 作为演化计算框架
-- 内置参数哈希缓存，自动跳过重复的 CST 仿真
-- 通过 WebSocket 实时推送种群指标和收敛数据
-- 可通过 `task_status_flags` 字典进行启停控制
+- OpenAI 兼容 API；思考模式 SSE 流式（非流式 + thinking 会被网关掐断）
+- 重试/超时/降级（返回 None 不抛异常）；全量落盘 `llm_log.jsonl`（含 tag/latency/token）
+- 配置解析顺序：进程环境变量 > `HPM_LLM_CONFIG` 指定 JSON > `.env` > `~/.hpm_llm.json`
 
-### 6.5 `engine/task_sweep.py` — 网格参数扫描
+### 6.5 `engine/llm_hooks.py` — LLM 五介入点
 
-- 对扫描变量进行笛卡尔积枚举
-- 固定参数在所有扫描点中保持恒定
-- 直接集成 CST，与 SAEA 共用同一套 WebSocket 推流机制
+| 编号 | 时机 | 作用 | 权限 |
+|---|---|---|---|
+| LLM-0 | 启动前 | 配置物理合理性体检 | 纯报告 |
+| LLM-1 | 敏感度断点 | 可行域 vs 参数框审计 | 报告+提案，人审后执行 |
+| LLM-2 | 搜索阶段 | 候选注入（方向+幅度协议，`should_inject` 扳机） | 候选池同场竞分 |
+| LLM-3 | 每 N 点 | 信赖域元策略建议 | 纯建议 |
+| LLM-5 | 终态 | 机制复盘报告（接 RAG） | 纯报告 |
 
-### 6.6 `engine/nn_service.py` — 神经网络代理模型
+### 6.6 `engine/optimization_agent.py` — LangGraph Agent
 
-- 基于 PyTorch 的多层感知机（MLP）代理建模
-- 支持单头和多头（三头）输出配置
-- 训练端点：从数据库加载数据、训练、保存 traced `.pt` 模型
-- 推理端点：接收特征向量，返回预测值
-- 在线学习日志通过 `NnOnlineLog` 持久化
+- ReAct 结构，4 个工具：任务状态 / 灵敏度报告 / 调整信赖域 / 检索知识库
+- 权限档位：`report_only`(0) / `confirm_each`(1) / `auto_adjust`(2)
+- MemorySaver 按 task_id 持久对话（上下文跨轮共用）
 
-### 6.7 数据中心
+### 6.7 `engine/rag_local.py` — 本地知识库
 
-| 模块 | 前缀 | 关键端点 |
-|---|---|---|
-| `api_data_center.py` | `/api/data` | 历史任务浏览、导出、删除 |
+- chromadb `magnetron_handbook`（设计手册 + 相对论磁控管论文集 + HPM2 教材，约 3500 chunks）
+- Qwen3-Embedding-0.6B（1024 维；文档 passage / 查询 query 提示）
+- `search()` 任何失败返回 `[]`（零侵入降级）
+
+### 6.8 `engine/magic_bridge.py` — MAGIC 跨代码验证
+
+- `generate_deck`（模板参数替换）→ `run_magic`（子进程 + 单实例锁 + 轮询）→ `extract_results`（h*.csv 解析，与 CST 同格式指标）→ `verify_point/verify_best`（一致性对比）
+- 结果归档 `backups/bo_runs/<task_id>/magic_verify/comparison.json`
+
+### 6.9 其余模块
+
+| 模块 | 职责 |
+|---|---|
+| `cst_wrapper.py` | CST COM 参数写入/结果读取/PIC 验证链/看门狗 |
+| `evaluator.py` | 时域/频域指标提取 + `calc_score` 打分网关（BO 平滑死区 / GA 断崖死区） |
+| `task_saea.py` | GA/PSO 优化（Geatpy，参数哈希缓存） |
+| `task_sweep.py` | 网格扫描 |
+| `nn_service.py` | PyTorch 代理训练/推理路由 |
+| `task_chat.py` | 任务助手对话（基于已存样本与批次） |
+| `api_data_center.py` | 历史任务浏览/导出/删除 |
+| `checkpoint_manager.py` / `job_files.py` / `error_packager.py` | 断点、任务文件、错误打包 |
 
 ---
 
@@ -203,14 +232,14 @@ npm run build                    # 输出至 ../dist
 
 | 表名 | 用途 | 关键字段 |
 |---|---|---|
-| `tasks` | 优化/扫描任务注册表 | `id`（UUID）、`name`、`cst_path`、`status`、`config_json` |
-| `generations` | 每代最优得分快照 | `task_id`、`gen_index`、`best_score`、`best_metrics_json` |
-| `individuals` | 每个被评估的个体 | `task_id`、`gen_index`、`ind_index`、`params_json`、`score`、`metrics_json` |
-| `waveforms` | 个体的时域曲线数据 | `individual_id`、`task_id`、`gen_index`、`ind_index`、`waves_json` |
-| `nn_online_logs` | 神经网络训练遥测 | `task_id`、`gen_index`、`loss`、`error`、`details_json` |
-| `checkpoints` | 优化断点续跑状态 | `task_id`、`algo_type`、`gen`、`state_json`、`updated_at` |
+| `tasks` | 任务注册表 | `id`、`name`、`cst_path`、`status`、`config_json` |
+| `generations` | 每代最优快照 | `task_id`、`gen_index`、`best_score` |
+| `individuals` | 每个被评估个体 | `task_id`、`gen_index`、`ind_index`、`params_json`、`score`、`metrics_json` |
+| `waveforms` | 时域曲线 | `individual_id`、`waves_json` |
+| `nn_online_logs` | 网络训练遥测 | `task_id`、`gen_index`、`loss`、`error` |
+| `checkpoints` | 断点续跑 | `task_id`、`algo_type`、`gen`、`state_json`（BO 任务含 `bo_state`） |
 
-**设计原则**：指标和波形数据均以 JSON 列（`metrics_json`、`waves_json`）存储，不绑定固定字段结构——前端可按任意 key 动态渲染。
+**设计原则**：指标与波形以 JSON 列存储，不绑定固定字段结构。
 
 ---
 
@@ -218,42 +247,50 @@ npm run build                    # 输出至 ../dist
 
 | 路径 | 组件 | 说明 |
 |---|---|---|
-| `/` | 重定向 → `/home` | 默认首页 |
-| `/home` | `Home.vue` | 仪表盘，系统状态概览与快捷入口 |
-| `/cst-sweep` | `CstSweep.vue` | 参数扫描：定义网格、运行、可视化 |
-| `/cst-opt` | `CstOpt.vue` | SAEA 优化：GA/PSO/BO，收敛曲线展示 |
-| `/struct-opt` | `StructOpt.vue` | 结构优化规划页面 |
+| `/home` | `Home.vue` | 仪表盘 |
+| `/cst-sweep` | `CstSweep.vue` | 参数扫描 |
+| `/cst-opt` | `CstOpt.vue` | 联合优化（GA/PSO/BO，BO 阶段步骤条 + AI 侧栏挂载） |
+| `/struct-opt` | `StructOpt.vue` | 结构优化规划 |
 | `/nn` | `NeuralNet.vue` | 代理模型训练与预测 |
-| `/data-center` | `DataCenter.vue` | 历史任务浏览，波形查看器 |
+| `/data-center` | `DataCenter.vue` | 历史任务与波形查看 |
 
-**技术栈**：Vue 3（组合式 API）、Vue Router 4、Naive UI、ECharts 5 + echarts-gl、Axios、Lucide 图标
+**技术栈**：Vue 3 组合式 API、Vue Router 4、Naive UI、ECharts 5 + echarts-gl、Axios。组件：`AIPanel.vue`（AI 助手侧栏，对话历史共用任务上下文）、`ScoreSandbox.vue`。
 
 ---
 
 ## 9. 核心设计决策
 
 ### 9.1 去物理化数据契约
-所有仿真输出均为动态 JSON。后端绝不硬编码 `power_val`、`eff_val` 等字段名。目标在运行时通过 `targetsList` 定义，指标以任意键值字典存储。这使同一平台无需数据库迁移即可优化磁控管、速调管或未来任何 HPM 拓扑结构。
+所有仿真输出均为动态 JSON，目标运行时经 `targetsList` 定义。同一平台无需迁移即可优化不同 HPM 拓扑。
 
-### 9.2 参数哈希缓存
-`task_saea.py` 维护一个以取整参数元组为键的 `global_cache` 字典。若在跨代或重启任务中遇到相同参数组合，将完全跳过 CST 仿真，直接复用缓存结果。
+### 9.2 BO 决策权与 LLM 红线
+LLM 无评分权（候选必须过 GP 同场竞分）、可降级（任何 LLM 失败主流程零感知）、决策全量落盘（`llm_log.jsonl` + `selection_audit`）。LLM 是顾问层，GP 是决策层。
 
-### 9.3 单任务串行执行
-受限于 CST COM 接口的单线程特性（不支持并发仿真），平台强制串行执行任务。用户应将任务排队而非并行运行。
+### 9.3 候选注入协议
+LLM 输出"方向向量（-1~1）+ 幅度（0~1）"，落点 = 信赖域中心 + 幅度×半径×方向，clip + 网格量化。避免 LLM 直接给坐标导致越界/重复。
 
-### 9.4 WebSocket 任务推流
-每个任务开启一个专用 WebSocket（`/ws/{task_id}`），实时向前端推送每个个体的评估结果、每代摘要、波形数据及错误信息。
+### 9.4 软暂停 human-in-the-loop
+暂停 = 当前点算完存档后进入文件信号等待，CST 保持打开。恢复可携带 Agent 调整（如信赖域半径）继续。
+
+### 9.5 单任务串行执行
+CST COM 单线程 + MAGIC 单实例许可，平台强制串行。实验夜跑用接力脚本（`tools/night_run_wide_ab.py`）串行两臂。
+
+### 9.6 参数哈希缓存
+`task_saea.py` 以取整参数元组为键跳过重复 CST 仿真（精英保留/收敛期命中）。
+
+### 9.7 WebSocket 任务推流
+每任务一个 `/ws/{task_id}`：评估结果、代摘要、波形、错误实时推送；急停走逆向通道。
 
 ---
 
 ## 10. 开发约定
 
-- **后端**：Python 3.10+，推荐使用类型注解。遵循 FastAPI 最佳实践进行路由分离。
-- **前端**：Vue 3 组合式 API（`<script setup>`）。统一使用 Naive UI 组件，不引入其他竞争性 UI 库。
-- **配置持久化**：保存至 `configs/conf_{项目名}_{hash8}.json`，以标准化 CST 路径为键。
-- **模型文件**：Traced PyTorch 模型存放于 `models/`。元数据（`_meta.pth`）存储归一化参数和输出配置。
-- **分支命名**：功能分支使用 `codex/` 前缀（如 `codex/add-sweep-2d`）。
-- **编码**：所有源码文件采用 UTF-8 编码。CST `.cst` 项目文件可能以系统默认编码读取。
+- **后端**：Python 3.10+，类型注解，路由分离；新引擎能力必须有对应 unittest（当前 111 用例全绿为合入门槛）
+- **前端**：Vue 3 `<script setup>`，统一 Naive UI；禁用 emoji（用 CSS/几何/SVG/文字）
+- **实验脚本**：落在 `tools/`，报告落在 `reports/`，产物数据落 `backups/`——不污染项目根目录
+- **配置持久化**：`configs/conf_{项目名}_{hash8}.json`
+- **LLM key**：不入库不入 git（`.env` / `~/.hpm_llm.json`）
+- **分支**：功能开发在 feature 分支；`master` 为稳定线
 
 ---
 
@@ -293,6 +330,7 @@ npm run build                    # 输出至 ../dist
 - 如果发现了无关的死代码，提一嘴，但别删。
 
 清理范围仅限于你的改动造成的问题：
+
 - 删除你的改动导致不再使用的 import/变量/函数。
 - 不删除改动前就存在的死代码，除非明确要求。
 
@@ -324,12 +362,17 @@ npm run build                    # 输出至 ../dist
 
 | 现象 | 可能原因 | 解决方案 |
 |---|---|---|
-| "CST 启动失败" | CST Python 库未加入 `sys.path` | 运行 `setup_env.py` 或设置 `CST_PYTHON_PATH` 环境变量 |
-| 前端无法访问 API | Vite 代理配置错误 | 确保 `vite.config.js` 中 `/api` 代理指向 `http://localhost:8000` |
-| 生产模式找不到 `dist/` | 未执行 `npm run build` | 执行构建；`outDir` 相对于 `hpm-frontend` 为 `../dist` |
-| `geatpy` 导入报错 | 依赖未安装 | `pip install geatpy==2.7.0`（参见 `requirements.txt`） |
-| 数据库被锁定 | 存在多个后端进程 | 关闭多余的 `python main.py` 进程；SQLite 仅支持单写入者 |
+| "CST 启动失败" | CST Python 库未入 `sys.path` | 运行 `setup_env.py` 或设 `CST_PYTHON_PATH` |
+| 前端无法访问 API | Vite 代理配置错误 | 确认 `vite.config.js` 代理指向 `:8000` |
+| 生产模式找不到 `dist/` | 未构建 | `npm run build`（outDir 为 `../dist`） |
+| `geatpy` 导入报错 | 依赖未安装 | `pip install -r requirements.txt` |
+| 数据库被锁定 | 多个后端进程 | 关闭多余 `python main.py`；SQLite 单写入者 |
+| CST 工程打不开/锁死 | 僵尸 CST 用户态进程持锁 | tasklist 查 `CST*.exe`，杀用户态实例（Services 会话的常驻服务不算）后重启后端 |
+| LLM 候选/报告全为空 | key 未配置或网络失败 | 看 `backups/bo_runs/<task>/llm/llm_log.jsonl`；主流程不受影响属正常降级 |
+| 思考模式响应被掐断 | 非流式长思考触发网关空闲超时 | 已内置 SSE 流式；若自定义调用需走流式 |
+| 知识库检索返回空 | embedding 懒加载失败/库未就绪 | `rag_local.search()` 静默降级为 `[]`；检查 chromadb 目录与模型缓存 |
+| MAGIC 运行被拒 | 另一实例在跑 | 单实例锁设计；等当前算例结束 |
 
 ---
 
-*面向 Codex CLI 及 GitHub 协作者生成。最后更新：2026-05-14。*
+*面向 Codex CLI 及 GitHub 协作者生成。最后更新：2026-11-23（对齐 feature/frontend-redesign @ c329c3e）。*
