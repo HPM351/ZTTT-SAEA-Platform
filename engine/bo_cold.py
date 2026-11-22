@@ -446,12 +446,17 @@ class ColdBO:
             if (value := r["constraints"].get(self.frequency)) is not None
         )
 
+    # 物理先验总开关：离线验证(2026-11-22)表明 ARD 已隐式学到物理关系，
+    # 叠加粗物理公式反而引入偏差(功率 MAE 0.299→0.383)。仅在宽参数框/新器件
+    # 场景下手动置 True 启用；默认 False 保证不被意外触发。
+    PHYSICS_PRIOR_ENABLED = False
+
     def _fit_physics_prior(self, records):
         """从已有实算数据拟合物理先验公式，返回 (objective_fn, freq_fn or None)。
 
-        频率: f = a / sqrt(cav_r·cav_ang/100 + slot_z2·slot_ang/1000) + b  (LC 谐振)
-        功率: P = a · cath_r · Va + b  (互作用强度)
-        系数从全部有值记录拟合；解释 >30% 方差才启用，否则返回 None。
+        默认不激活（PHYSICS_PRIOR_ENABLED=False），需手动开启。
+        激活条件: 变量覆盖范围 > 归一化量程的 40%（窄敏感度数据拟合出的
+        系数不稳定，是 2026-11-22 离线验证中先验反而恶化的根因）。
         """
         idx_cav_r = self.names.index("anode_cavity_r") if "anode_cavity_r" in self.names else None
         idx_cav_ang = self.names.index("anode_cavity_angle") if "anode_cavity_angle" in self.names else None
@@ -465,6 +470,15 @@ class ColdBO:
             return p
 
         obj_fn, freq_fn = None, None
+        if not self.PHYSICS_PRIOR_ENABLED:
+            return obj_fn, freq_fn
+
+        # 参数覆盖检查：变量实际使用的归一化范围须 > 40%，否则拟合不稳
+        if records:
+            xs = np.array([r["x"] for r in records])
+            coverage = np.ptp(xs, axis=0)
+            if np.any(coverage < 0.4):
+                return obj_fn, freq_fn
 
         # 目标先验（功率型）
         if idx_cath is not None and idx_va is not None:
