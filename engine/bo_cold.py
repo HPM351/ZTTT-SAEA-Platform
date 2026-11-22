@@ -54,25 +54,51 @@ class Limit:
         return max(float(np.ptp(values)) if len(values) else 0.0, *finite_limits, 1e-9)
 
 
-def gp(x, y, length_scale_prior=None):
-    """带 ARD 与噪声学习的 GP：每个变量独立长度尺度，超参数从数据自适应。
+def gp(x, y, length_scale_prior=None, physics_prior=None):
+    """带 ARD、噪声学习与物理先验均值的 GP。
 
-    length_scale_prior: 可选的初始长度尺度向量（敏感度梯度预热用）。
-    灵敏度高的变量给较小的初始值（"这个方向走小步"），灵敏度低的给较大值。
+    length_scale_prior: 初始长度尺度向量（敏感度梯度预热）。
+    physics_prior: 可调用 (x_norm -> y_physics)，返回物理公式预测值。
+        GP 只学 y - physics_prior(x) 的残差；预测时加回物理基线。
+        残差比原始信号更平滑，稀疏数据下 GP 表现更好。
     """
-    x, y = np.asarray(x), np.asarray(y)
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
     n_vars = x.shape[1] if x.ndim > 1 else 1
     if length_scale_prior is not None:
         init_ls = np.asarray(length_scale_prior, dtype=float)
     else:
         init_ls = np.full(n_vars, 0.3)
-    # 噪声容差: 取信号方差的 1%（至少 1e-4），让 PIC 粒子涨落不毒化模型
     noise_floor = max(float(np.var(y)) * 0.01, 1e-4)
-    return GaussianProcessRegressor(
+    if physics_prior is not None:
+        baseline = np.array([physics_prior(xi) for xi in x], dtype=float)
+        residual = y - baseline
+    else:
+        baseline = None
+        residual = y
+    model = GaussianProcessRegressor(
         kernel=Matern(length_scale=init_ls, length_scale_bounds=(1e-2, 1e2), nu=2.5),
         normalize_y=True, alpha=noise_floor, optimizer="fmin_l_bfgs_b",
         n_restarts_optimizer=2, random_state=42,
-    ).fit(x, y)
+    ).fit(x, residual)
+    if baseline is not None:
+        return PhysicsGPWrapper(model, physics_prior)
+    return model
+
+
+class PhysicsGPWrapper:
+    """GP + 物理先验均值的透明包装：predict 返回 物理 + GP 残差。"""
+
+    def __init__(self, gp_model, physics_fn):
+        self.gp = gp_model
+        self.physics = physics_fn
+
+    def predict(self, x, return_std=False):
+        x = np.asarray(x, dtype=float)
+        base = np.array([self.physics(xi) for xi in x])
+        if return_std:
+            mu, sd = self.gp.predict(x, return_std=True)
+            return mu + base, sd
+        return self.gp.predict(x) + base
 
 
 def log_interval_probability(mu, sd, low, high):
@@ -420,6 +446,66 @@ class ColdBO:
             if (value := r["constraints"].get(self.frequency)) is not None
         )
 
+    def _fit_physics_prior(self, records):
+        """从已有实算数据拟合物理先验公式，返回 (objective_fn, freq_fn or None)。
+
+        频率: f = a / sqrt(cav_r·cav_ang/100 + slot_z2·slot_ang/1000) + b  (LC 谐振)
+        功率: P = a · cath_r · Va + b  (互作用强度)
+        系数从全部有值记录拟合；解释 >30% 方差才启用，否则返回 None。
+        """
+        idx_cav_r = self.names.index("anode_cavity_r") if "anode_cavity_r" in self.names else None
+        idx_cav_ang = self.names.index("anode_cavity_angle") if "anode_cavity_angle" in self.names else None
+        idx_cath = self.names.index("cathode_r") if "cathode_r" in self.names else None
+        idx_slot_z2 = self.names.index("slot_z2") if "slot_z2" in self.names else None
+        idx_slot_ang = self.names.index("slot_angle") if "slot_angle" in self.names else None
+        idx_va = self.names.index("Va") if "Va" in self.names else None
+
+        def _phys(x):
+            p = self.physical(x)
+            return p
+
+        obj_fn, freq_fn = None, None
+
+        # 目标先验（功率型）
+        if idx_cath is not None and idx_va is not None:
+            xs, ys = [], []
+            for r in records:
+                if r["objective"] is None:
+                    continue
+                p = _phys(r["x"])
+                xs.append(p["cathode_r"] * p["Va"] / 1e6)  # 归一化
+                ys.append(r["objective"])
+            if len(xs) >= 6:
+                a, b = np.polyfit(xs, ys, 1)
+                r = abs(np.corrcoef(xs, ys)[0, 1]) if len(set(xs)) > 1 else 0
+                if r > 0.5:
+                    obj_fn = lambda x, _a=a, _b=b: _a * (_phys(x)["cathode_r"] * _phys(x)["Va"] / 1e6) + _b
+
+        # 频率先验（LC 谐振型）
+        freq_limit = next((lim for lim in self.limits if lim.metric == self.frequency), None)
+        if freq_limit is not None and idx_cav_r is not None:
+            xs, ys = [], []
+            for r in records:
+                v = r["constraints"].get(self.frequency)
+                if v is None:
+                    continue
+                p = _phys(r["x"])
+                cap = p["anode_cavity_r"] * p.get("anode_cavity_angle", 16) / 100
+                if idx_slot_z2 is not None:
+                    cap += p["slot_z2"] * p.get("slot_angle", 10) / 1000
+                xs.append(1.0 / np.sqrt(cap))
+                ys.append(v)
+            if len(xs) >= 6 and len(set(xs)) > 1:
+                a, b = np.polyfit(xs, ys, 1)
+                r = abs(np.corrcoef(xs, ys)[0, 1])
+                if r > 0.5:
+                    freq_fn = lambda x, _a=a, _b=b: _a / np.sqrt(
+                        _phys(x)["anode_cavity_r"] * _phys(x).get("anode_cavity_angle", 16) / 100
+                        + _phys(x).get("slot_z2", 33) * _phys(x).get("slot_angle", 10) / 1000
+                    ) + _b
+
+        return obj_fn, freq_fn
+
     def _kernel_prior(self, records):
         """敏感度梯度 -> GP 初始长度尺度先验：灵敏度高的变量走小步（短长度尺度）。"""
         grads, known = self._sensitivities(records, self.objective)
@@ -437,6 +523,7 @@ class ColdBO:
         center = self._center(records)
         radius = state["radius"]
         ls_prior = self._kernel_prior(records)
+        obj_prior, freq_prior = self._fit_physics_prior(records)
         lo, hi = (np.zeros(len(self.names)), np.ones(len(self.names))) if state["restart"] else (
             np.maximum(0, center - radius), np.minimum(1, center + radius)
         )
@@ -490,8 +577,10 @@ class ColdBO:
             if not rows:
                 log_probabilities += np.log(0.5)
                 continue
+            constraint_prior = freq_prior if b.metric == self.frequency else None
             mu, sd = gp([r["x"] for r in rows], [r["constraints"][b.metric] for r in rows],
-                       length_scale_prior=ls_prior).predict(pool, return_std=True)
+                       length_scale_prior=ls_prior,
+                       physics_prior=constraint_prior).predict(pool, return_std=True)
             if b.metric == self.frequency:
                 frequency_prediction = mu
             log_probabilities += log_interval_probability(mu, np.maximum(sd, 1e-12), b.low, b.high)
@@ -503,7 +592,8 @@ class ColdBO:
         if rows:
             x = np.array([r["x"] for r in rows])
             y = np.array([r["objective"] for r in rows])
-            mu, sd = gp(x, y, length_scale_prior=ls_prior).predict(pool, return_std=True)
+            mu, sd = gp(x, y, length_scale_prior=ls_prior,
+                       physics_prior=obj_prior).predict(pool, return_std=True)
             net = state.get("network")
             if net and net["accepted"]:
                 w = self._ensemble_weight(state)
