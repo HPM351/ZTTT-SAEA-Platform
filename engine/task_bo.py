@@ -15,6 +15,12 @@ from .bo_cold import ColdBO, number
 from .cst_wrapper import run_single_simulation
 from .llm_advisor import LLMAdvisor
 
+try:
+    from .optimization_agent import run_agent, get_agent
+    _AGENT_AVAILABLE = get_agent()[0] is not None
+except ImportError:
+    _AGENT_AVAILABLE = False
+
 
 logger = logging.getLogger(__name__)
 ARCHIVE_ROOT = Path(__file__).resolve().parents[1] / "backups" / "bo_runs"
@@ -292,23 +298,46 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             if status == "sensitivity_paused":
                 audit_note = ""
                 if advisor is not None and advisor.available and llm_cfg.get("spaceAudit", True):
-                    try:
-                        audit = llm_hooks.run_space_audit(policy, state, advisor)
-                    except Exception:  # noqa: BLE001 红线：审计失败不阻塞断点保存
-                        logger.exception("[%s] LLM space audit failed", task_id)
-                        audit = None
-                    if audit:
-                        verdict = audit["json"].get("verdict")
-                        proposals = audit["json"].get("proposals") or []
+                    # 优先走 LangGraph agent（带工具调用+对话记忆），降级走旧路径
+                    agent_result = None
+                    if _AGENT_AVAILABLE:
+                        try:
+                            agent_result = run_agent(
+                                task_id, policy, state,
+                                "敏感度阶段刚完成。请用工具查看任务状态和灵敏度数据，"
+                                "判断可行域是否在当前参数范围内（in_bounds/out_of_bounds/contradictory），"
+                                "并给出具体建议。如有需要可查询知识库获取设计公式支撑。",
+                                permission=llm_cfg.get("permission", "report_only"))
+                        except Exception:
+                            logger.exception("[%s] Agent space audit failed, falling back", task_id)
+
+                    if agent_result and not agent_result.get("error"):
                         _persist_proposal(task_id, policy, state)
-                        audit_note = (f" LLM 空间审计：{verdict}"
-                                      + (f"，{len(proposals)} 条边界修正提案（详见归档 llm/）" if proposals else "")
-                                      + "。")
+                        audit_note = f" AI 审计：{agent_result['reply'][:120]}"
                         emit({"type": "progress", "gen": len(state["records"]),
                               "total_gen": policy.max_calls, "best_metrics": {},
-                              "telemetry": {"阶段": "LLM 空间审计", "判定": verdict},
-                              "message": f"LLM 空间审计判定：{verdict}",
+                              "telemetry": {"阶段": "AI 空间审计",
+                                            "工具调用": [a["tool"] for a in agent_result.get("actions", [])]},
+                              "message": agent_result["reply"][:200],
                               "batch_logs": [], "waves_dict": {}})
+                    else:
+                        try:
+                            audit = llm_hooks.run_space_audit(policy, state, advisor)
+                        except Exception:  # noqa: BLE001
+                            logger.exception("[%s] LLM space audit failed", task_id)
+                            audit = None
+                        if audit:
+                            verdict = audit["json"].get("verdict")
+                            proposals = audit["json"].get("proposals") or []
+                            _persist_proposal(task_id, policy, state)
+                            audit_note = (f" LLM 空间审计：{verdict}"
+                                          + (f"，{len(proposals)} 条边界修正提案（详见归档 llm/）" if proposals else "")
+                                          + "。")
+                            emit({"type": "progress", "gen": len(state["records"]),
+                                  "total_gen": policy.max_calls, "best_metrics": {},
+                                  "telemetry": {"阶段": "LLM 空间审计", "判定": verdict},
+                                  "message": f"LLM 空间审计判定：{verdict}",
+                                  "batch_logs": [], "waves_dict": {}})
                 status = "stopped"
                 message = ("基准和敏感度阶段已结束，断点已保存。可在数据中心恢复任务，进入 BO 选点。"
                            + audit_note)
@@ -349,16 +378,43 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                 and llm_cfg.get("report", True) and status in {"completed", "stopped"}
                 and policy.best(state["records"]) is not None
                 and len(state["records"]) > len(policy.initial)):
-            try:
-                review = llm_hooks.run_review(policy, state, advisor)
-            except Exception:  # noqa: BLE001
-                logger.exception("[%s] LLM review failed", task_id)
-                review = None
-            if review:
-                summary = str(review["json"].get("summary") or "")[:120]
+            # 优先走 LangGraph agent（能查知识库+引用出处），降级走旧路径
+            agent_review = None
+            if _AGENT_AVAILABLE:
+                try:
+                    agent_review = run_agent(
+                        task_id, policy, state,
+                        "优化任务已完成。请用工具查看最终任务状态和灵敏度数据，"
+                        "然后生成一份复盘报告，重点从物理机制上解释："
+                        "(1)优化是否成功，在哪些参数方向上成功 "
+                        "(2)为什么这些参数变化带来了指标提升（谐振/场分布/电子群聚/模式竞争角度）"
+                        "(3)失败模式与下一轮建议。请查询知识库获取手册公式支撑你的解释。",
+                        permission=llm_cfg.get("permission", "report_only"))
+                except Exception:
+                    logger.exception("[%s] Agent review failed, falling back", task_id)
+
+            if agent_review and not agent_review.get("error"):
+                review_text = agent_review["reply"]
                 (folder / "llm" / "review.json").write_text(
-                    json.dumps(review["json"], ensure_ascii=False, indent=2), encoding="utf-8")
+                    json.dumps({"agent_reply": review_text,
+                                "tool_calls": agent_review.get("actions", [])},
+                               ensure_ascii=False, indent=2), encoding="utf-8")
                 emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
-                      "best_metrics": {}, "telemetry": {"阶段": "LLM 复盘报告"},
-                      "message": f"LLM 复盘与机制报告已生成：{summary}（详见任务归档 llm/review.json）",
+                      "best_metrics": {}, "telemetry": {"阶段": "AI 复盘报告",
+                      "工具调用": [a["tool"] for a in agent_review.get("actions", [])]},
+                      "message": f"AI 复盘报告已生成（详见任务归档 llm/review.json）：{review_text[:150]}",
                       "batch_logs": [], "waves_dict": {}})
+            else:
+                try:
+                    review = llm_hooks.run_review(policy, state, advisor)
+                except Exception:  # noqa: BLE001
+                    logger.exception("[%s] LLM review failed", task_id)
+                    review = None
+                if review:
+                    summary = str(review["json"].get("summary") or "")[:120]
+                    (folder / "llm" / "review.json").write_text(
+                        json.dumps(review["json"], ensure_ascii=False, indent=2), encoding="utf-8")
+                    emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
+                          "best_metrics": {}, "telemetry": {"阶段": "LLM 复盘报告"},
+                          "message": f"LLM 复盘与机制报告已生成：{summary}（详见任务归档 llm/review.json）",
+                          "batch_logs": [], "waves_dict": {}})

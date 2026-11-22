@@ -110,3 +110,7 @@ wcwidth==0.6.0
 webencodings==0.5.1
 websockets==16.0
 yarg==0.1.9
+langchain==1.4.10
+langgraph==1.2.24
+langsmith==0.14.17
+openai==3.57.0

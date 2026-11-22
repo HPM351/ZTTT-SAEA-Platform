@@ -744,6 +744,75 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
     except Exception as e:
         return Response(status_code=500, content=f"恢复失败: {str(e)}")
 
+
+# ==========================================
+# AI Agent 对话接口（侧栏/命令面板共用）
+# ==========================================
+from pydantic import BaseModel as PydanticBaseModel
+from typing import List as TypingList, Optional as TypingOptional
+
+class LlmDiscussRequest(PydanticBaseModel):
+    task_id: str
+    message: str
+    permission: str = "report_only"  # report_only / confirm_each / auto_adjust
+
+class LlmDiscussResponse(PydanticBaseModel):
+    reply: str
+    actions: TypingList[dict] = []
+    history_count: int = 0
+    error: bool = False
+
+@app.post("/api/llm/discuss", response_model=LlmDiscussResponse)
+async def llm_discuss(req: LlmDiscussRequest):
+    """AI 优化助手的对话入口。同一 task_id 共享对话上下文（LangGraph 记忆）。"""
+    try:
+        from engine.optimization_agent import run_agent, get_conversation_history, get_agent
+        if get_agent()[0] is None:
+            return LlmDiscussResponse(reply="AI 助手不可用（LangChain 未初始化或配置缺失）", error=True)
+
+        # 查找活跃任务的 policy/state（如果任务在跑就注入实时状态，否则只有对话历史）
+        policy = state = None
+        from engine.task_bo import _load_state
+        from engine.bo_cold import ColdBO
+        import sqlite3 as _sq
+        db = SessionLocal()
+        try:
+            task = db.query(Task).filter(Task.id == req.task_id).first()
+            if task and task.config_json:
+                cfg = task.config_json
+                if cfg.get("algo", {}).get("type") in ("BO-COLD", "BO-ONLINE"):
+                    policy = ColdBO(cfg)
+                    state = _load_state(req.task_id, policy)
+        except Exception:
+            pass  # 任务不在跑或不是 BO 任务，只用对话历史
+        finally:
+            db.close()
+
+        result = run_agent(req.task_id, policy, state, req.message, req.permission)
+        if result is None:
+            return LlmDiscussResponse(reply="Agent 调用失败", error=True)
+
+        history = get_conversation_history(req.task_id)
+        return LlmDiscussResponse(
+            reply=result["reply"],
+            actions=result.get("actions", []),
+            history_count=len(history),
+            error=result.get("error", False))
+    except Exception as e:
+        return LlmDiscussResponse(reply=f"内部错误: {str(e)}", error=True)
+
+
+@app.get("/api/llm/history/{task_id}")
+async def llm_history(task_id: str):
+    """获取某个任务的 AI 对话历史（供前端侧栏恢复）。"""
+    try:
+        from engine.optimization_agent import get_conversation_history
+        messages = get_conversation_history(task_id)
+        return {"status": "success", "messages": messages, "count": len(messages)}
+    except Exception as e:
+        return {"status": "error", "message": str(e), "messages": []}
+
+
 @app.get("/api/get_model_image")
 async def get_model_image(cst_path: str):
     """
