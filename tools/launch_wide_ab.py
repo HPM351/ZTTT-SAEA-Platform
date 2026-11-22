@@ -22,15 +22,15 @@ from engine.bo_cold import ColdBO  # noqa: E402
 SOURCE_TASK = "sim_fa0e460ce7ab"  # 5.325 GHz 历史任务
 ARCHIVE = ROOT / "backups" / "bo_runs"
 
-# 宽参数框（对照原范围的扩大倍数标注在注释里）
+# 宽参数框（参照用户 GA 历史设置 style，体积比 ~2400x）
 WIDE_RANGES = {
-    "anode_cavity_r":     (26.0, 31.0),   # 2→5mm (2.5x)
-    "anode_cavity_angle": (12.0, 20.0),    # 4→8°  (2x)
-    "cathode_r":          (9.0, 13.0),     # 2→4mm (2x)
-    "slot_angle":         (7.0, 12.0),     # ~2.5→5° (2x)
-    "slot_z2":            (29.0, 37.0),    # 4→8mm (2x)
-    "plug_angle":         (15.0, 20.0),    # 2→5°  (2.5x)
-    "Va":                 (420000, 580000), # 80-100k→160k (2x)
+    "anode_cavity_r":     (25.5, 32.5),    # 2→7mm（用户 GA 用 6mm）
+    "anode_cavity_angle": (12.0, 22.0),    # 4→10°（用户 GA 用 6°）
+    "cathode_r":          (8.0, 14.0),     # 2→6mm（用户风格）
+    "slot_angle":         (6.0, 14.0),     # 2.6→8°（远大于原始）
+    "slot_z2":            (27.0, 39.0),    # 4→12mm（远大于原始）
+    "plug_angle":         (13.0, 22.0),    # 2→9°（用户 GA 用 6°）
+    "Va":                 (390000, 610000), # 100k→220k（用户 GA 用 100k）
 }
 
 
