@@ -361,6 +361,33 @@ async def stop_optimization(task_id: str):
     # 与旧版行为对齐，避免前端把"任务已结束"误报成"后端连接异常"
     return {"status": "success", "message": "任务不在运行队列，可能已结束或已被清理"}
 
+
+# ==========================================
+# 软暂停（点间隙等待，CST 保持打开，Agent 可实时调参）
+# ==========================================
+from pathlib import Path as _Path
+
+@app.post("/api/pause_optimization/{task_id}")
+async def pause_optimization(task_id: str):
+    """请求软暂停：当前 CST 点算完后暂停，等待用户/Agent 指令后恢复。
+    暂停期间可通过 /api/llm/discuss 让 Agent 调整信赖域等参数。"""
+    if task_status_flags.get(task_id) not in ("running", "stopping"):
+        return {"status": "error", "message": "任务不在运行中"}
+    pause_file = _Path(f"backups/bo_runs/{task_id}/pause_requested")
+    pause_file.parent.mkdir(parents=True, exist_ok=True)
+    pause_file.write_text("paused", encoding="utf-8")
+    return {"status": "success", "message": "暂停指令已发送，当前点算完后进入等待状态"}
+
+
+@app.post("/api/resume_pause/{task_id}")
+async def resume_pause(task_id: str):
+    """解除软暂停，优化继续。"""
+    pause_file = _Path(f"backups/bo_runs/{task_id}/pause_requested")
+    if pause_file.exists():
+        pause_file.unlink()
+        return {"status": "success", "message": "已恢复优化"}
+    return {"status": "success", "message": "当前没有暂停请求"}
+
 @app.post("/api/parse_cst_params")
 async def api_parse_cst_params(req: CstPathRequest):
     """供前端调用的提取变量接口"""

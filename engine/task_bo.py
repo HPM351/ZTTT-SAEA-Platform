@@ -151,6 +151,25 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
                              0, "interrupted"))
     consecutive_errors = 0
     while not is_stopping():
+        # 软暂停：点间隙等待用户/Agent 指令（CST 保持打开，state 可被 agent 工具实时修改）
+        _pause_file = ARCHIVE_ROOT / task_id / "pause_requested"
+        if _pause_file.exists():
+            emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
+                  "best_metrics": {}, "telemetry": {"阶段": "已暂停"},
+                  "message": "优化已暂停（点间隙），可通过 AI 助手调整参数后恢复",
+                  "batch_logs": [], "waves_dict": {}})
+            logger.info("[%s] Soft pause engaged", task_id)
+            import time as _time
+            while _pause_file.exists() and not is_stopping():
+                _time.sleep(5)
+            if is_stopping():
+                break
+            emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
+                  "best_metrics": {}, "telemetry": {"阶段": "已恢复"},
+                  "message": f"优化已恢复，信赖域半径={state['radius']:.3f}",
+                  "batch_logs": [], "waves_dict": {}})
+            logger.info("[%s] Soft pause released, radius=%.3f", task_id, state["radius"])
+
         if pause_after_initial and len(state["records"]) == initial_calls:
             return "sensitivity_paused"
         # LLM-2 候选注入：同步阻塞式——选点步骤内完成（或超时降级）才提交仿真，杜绝时序错位
