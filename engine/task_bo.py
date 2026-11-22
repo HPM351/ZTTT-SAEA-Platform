@@ -177,7 +177,8 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
         if (advisor is not None and advisor.available
                 and llm_hooks.should_inject(policy, state, llm_cfg)):
             try:
-                extra_candidates, llm_diagnosis = llm_hooks.run_candidates(policy, state, advisor)
+                extra_candidates, llm_diagnosis = llm_hooks.run_candidates(
+                    policy, state, advisor, use_kb=llm_cfg.get("useKb", False))
             except Exception:  # noqa: BLE001 红线：LLM 失败绝不阻塞选点
                 logger.exception("[%s] LLM candidate injection failed, degrading", task_id)
                 extra_candidates = []

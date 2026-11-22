@@ -177,8 +177,11 @@ CANDIDATE_SYSTEM = (
 )
 
 
-def candidate_prompt(policy, records, radius, restart):
-    """重放实验验证过的选点 prompt（P1 思考组：中位排名 3/544、38% 时刻第一名）。"""
+def candidate_prompt(policy, records, radius, restart, kb_context=None):
+    """重放实验验证过的选点 prompt（P1 思考组：中位排名 3/544、38% 时刻第一名）。
+
+    kb_context: 可选的知识库检索结果文本（useKb=True 时由调用方注入）。
+    """
     import numpy as np
 
     names = policy.names
@@ -212,6 +215,9 @@ def candidate_prompt(policy, records, radius, restart):
     else:
         lines.append("\n当前还没有满足全部约束的可行点。")
     lines.append(f"\n信赖域: 半径 {radius:.3f}（归一化）{'，已重启全域搜索' if restart else ''}")
+    if kb_context:
+        lines.append("\n## 磁控管设计手册与论文知识（供物理推理参考，非直接答案）")
+        lines.append(kb_context)
     lines.append("\n## 你的任务\n从当前信赖域中心出发，提出 5 个下一步最值得真机仿真验证的搜索方向。\n\n"
                  "输出严格 JSON（不要多余文字）:\n"
                  '{\n  "diagnosis": "对当前优化状态的一句物理判断",\n'
@@ -254,14 +260,29 @@ def should_inject(policy, state, llm_cfg):
     return bool(not network.get("accepted")) or policy.seeking_band(records)
 
 
-def run_candidates(policy, state, advisor):
-    """LLM-2 入口。返回 (落点列表, 诊断文本)；失败降级为 ([], None)，绝不阻塞选点。"""
+def run_candidates(policy, state, advisor, use_kb=False):
+    """LLM-2 入口。返回 (落点列表, 诊断文本)；失败降级为 ([], None)，绝不阻塞选点。
+
+    use_kb: True 时检索知识库并将结果注入 prompt（C 臂实验用，默认关）。
+    """
     if advisor is None:
         return [], None
+    kb_context = None
+    if use_kb:
+        try:
+            from .rag_local import search
+            query = f"磁控管 {', '.join(policy.names)} {policy.objective} 优化 调谐"
+            hits = search(query, top_k=3)
+            if hits:
+                kb_context = "\n---\n".join(
+                    f"[{h['source'][:30]}|{h['chapter'][:12]}] {h['content'][:400]}"
+                    for h in hits)
+        except Exception:
+            logger.warning("知识库检索失败，本次候选不含手册上下文")
     result = advisor.ask(CANDIDATE_SYSTEM, candidate_prompt(
-        policy, state["records"], state["radius"], state["restart"]),
+        policy, state["records"], state["radius"], state["restart"], kb_context=kb_context),
         thinking="enabled", max_tokens=32768, timeout=240, retries=1,
-        tag="candidates", want_json=True)
+        tag="candidates_kb" if use_kb else "candidates", want_json=True)
     if result is None:
         return [], None
     center = policy._center(state["records"])

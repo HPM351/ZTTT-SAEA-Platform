@@ -39,6 +39,7 @@ class LlmAssistConfig(BaseModel):
     precheck: bool = True                  # LLM-0 启动前配置体检（纯报告）
     spaceAudit: bool = True                # LLM-1 敏感度断点空间审计
     candidates: bool = False               # LLM-2 候选注入（默认关，等重放数据结论）
+    useKb: bool = False                    # 候选注入时检索知识库（C 臂实验用，默认关）
     policyInterval: Optional[int] = Field(default=None, ge=2, le=24)  # LLM-3 每 N 点元策略建议
     report: bool = True                    # LLM-5 结束复盘与机制报告
 
