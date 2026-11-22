@@ -4248,10 +4248,10 @@ watch(isDarkMode, () => {
 }
 
 /* 统一强调色卡片 */
-.metric-accent-cyan { --metric-accent: var(--hp-accent, #58a6ff); }
-.metric-accent-green { --metric-accent: var(--hp-ok, #58a6ff); }
-.metric-accent-orange { --metric-accent: var(--hp-warn, #e3b341); }
-.metric-accent-blue { --metric-accent: var(--hp-accent, #58a6ff); }
+.metric-accent-cyan { --metric-accent: #22d3ee; }
+.metric-accent-green { --metric-accent: #22a87a; }
+.metric-accent-orange { --metric-accent: #f59e0b; }
+.metric-accent-blue { --metric-accent: #3b82f6; }
 .metric-accent-white { --metric-accent: var(--n-text-color); }
 
 /* 首卡带左侧蓝色竖条（Linear 式强调） */
