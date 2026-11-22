@@ -54,11 +54,25 @@ class Limit:
         return max(float(np.ptp(values)) if len(values) else 0.0, *finite_limits, 1e-9)
 
 
-def gp(x, y):
+def gp(x, y, length_scale_prior=None):
+    """带 ARD 与噪声学习的 GP：每个变量独立长度尺度，超参数从数据自适应。
+
+    length_scale_prior: 可选的初始长度尺度向量（敏感度梯度预热用）。
+    灵敏度高的变量给较小的初始值（"这个方向走小步"），灵敏度低的给较大值。
+    """
+    x, y = np.asarray(x), np.asarray(y)
+    n_vars = x.shape[1] if x.ndim > 1 else 1
+    if length_scale_prior is not None:
+        init_ls = np.asarray(length_scale_prior, dtype=float)
+    else:
+        init_ls = np.full(n_vars, 0.3)
+    # 噪声容差: 取信号方差的 1%（至少 1e-4），让 PIC 粒子涨落不毒化模型
+    noise_floor = max(float(np.var(y)) * 0.01, 1e-4)
     return GaussianProcessRegressor(
-        kernel=Matern(length_scale=0.3, nu=2.5),
-        normalize_y=True, alpha=1e-6, optimizer=None,
-    ).fit(np.asarray(x), np.asarray(y))
+        kernel=Matern(length_scale=init_ls, length_scale_bounds=(1e-2, 1e2), nu=2.5),
+        normalize_y=True, alpha=noise_floor, optimizer="fmin_l_bfgs_b",
+        n_restarts_optimizer=2, random_state=42,
+    ).fit(x, y)
 
 
 def log_interval_probability(mu, sd, low, high):
@@ -406,10 +420,23 @@ class ColdBO:
             if (value := r["constraints"].get(self.frequency)) is not None
         )
 
+    def _kernel_prior(self, records):
+        """敏感度梯度 -> GP 初始长度尺度先验：灵敏度高的变量走小步（短长度尺度）。"""
+        grads, known = self._sensitivities(records, self.objective)
+        if not known:
+            return None
+        norm = np.linalg.norm(grads)
+        if norm < 1e-9:
+            return None
+        rel = grads / norm  # 各变量相对灵敏度 ∈ [0,1]
+        # 灵敏度高 → 长度尺度小（0.1）；灵敏度低 → 长度尺度大（0.5）
+        return np.clip(0.5 - 0.4 * np.abs(rel), 0.1, 0.5)
+
     def _search(self, state, extra_candidates=()):
         records = state["records"]
         center = self._center(records)
         radius = state["radius"]
+        ls_prior = self._kernel_prior(records)
         lo, hi = (np.zeros(len(self.names)), np.ones(len(self.names))) if state["restart"] else (
             np.maximum(0, center - radius), np.minimum(1, center + radius)
         )
@@ -463,7 +490,8 @@ class ColdBO:
             if not rows:
                 log_probabilities += np.log(0.5)
                 continue
-            mu, sd = gp([r["x"] for r in rows], [r["constraints"][b.metric] for r in rows]).predict(pool, return_std=True)
+            mu, sd = gp([r["x"] for r in rows], [r["constraints"][b.metric] for r in rows],
+                       length_scale_prior=ls_prior).predict(pool, return_std=True)
             if b.metric == self.frequency:
                 frequency_prediction = mu
             log_probabilities += log_interval_probability(mu, np.maximum(sd, 1e-12), b.low, b.high)
@@ -475,7 +503,7 @@ class ColdBO:
         if rows:
             x = np.array([r["x"] for r in rows])
             y = np.array([r["objective"] for r in rows])
-            mu, sd = gp(x, y).predict(pool, return_std=True)
+            mu, sd = gp(x, y, length_scale_prior=ls_prior).predict(pool, return_std=True)
             net = state.get("network")
             if net and net["accepted"]:
                 w = self._ensemble_weight(state)

@@ -240,7 +240,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
         # === 3. 初始化各算法的独立大脑 ===
         FieldD = ea.crtfld('RI', np.zeros(len(opt_names)), ranges, np.ones((2, len(opt_names))))
 
-        pso_cfg = algo_cfg.get('pso', {})
+        pso_cfg = algo_cfg.get('pso') or {}
         p_w, p_c1, p_c2 = pso_cfg.get('w', 0.8), pso_cfg.get('c1', 1.5), pso_cfg.get('c2', 1.5)
         pso_V, pbest_X, pbest_Fit, gbest_X, gbest_Fit = None, None, None, None, -np.inf
 
