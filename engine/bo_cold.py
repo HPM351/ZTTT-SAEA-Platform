@@ -189,6 +189,10 @@ class ColdBO:
         self.limits = self._limits()
         self.frequency = next((t["name"] for t in self.targets.values()
                                if t.get("mode") == "target" and t.get("extractMethod") in FREQUENCY_METHODS), None)
+        # 所有"逼近定值"型目标及其中心：方向生成按 mode 驱动，与指标名、提取方法无关
+        self.target_centers = {
+            t["name"]: float(t["target_val"]) for t in self.targets.values()
+            if t.get("mode") == "target" and t.get("target_val") is not None}
         self._initial = None   # 惰性求值：初始设计在首次访问时生成，
         self._max_calls = None  # 让任务启动时的 agent 语义绑定（配对提案缓存）能赶上
 
@@ -477,18 +481,35 @@ class ColdBO:
         return output
 
     def _directions(self, records):
+        """候选生成用的搜索方向（归一化到最大分量 1）。
+
+        - 主目标：沿梯度 × sign，保证"沿它走目标更优"
+        - 每个逼近定值（mode=target）的指标：梯度带符号，指向"朝目标带走"。
+          符号由出发点的实测值在目标带的哪一侧决定——过冲了就反向，
+          所以同一个指标在带下方时方向朝上、冲过带后自动朝下。
+        - 主目标去掉某个定值指标分量后的切向：在该指标不变的前提下改进主目标
+        - 联合扰动中主目标变好的方向
+        """
         grad, _ = self._sensitivities(records, self.objective)
         grad *= self.sign
         dirs = []
         if np.linalg.norm(grad) > 0:
             dirs.append(grad)
-        if self.frequency:
-            fg, _ = self._sensitivities(records, self.frequency)
-            if np.linalg.norm(fg) > 0:
-                dirs.append(fg)
-                tangent = grad - fg * np.dot(fg, grad) / np.dot(fg, fg)
-                if np.linalg.norm(tangent) > 1e-10 * max(1, np.linalg.norm(grad)):
-                    dirs.append(tangent)
+        start = self._center(records)
+        for metric, center in self.target_centers.items():
+            fg, _ = self._sensitivities(records, metric)
+            if np.linalg.norm(fg) <= 0:
+                continue
+            # 出发点的实测值：取离该点最近的实测记录（信赖域中心本身若未实测则退回最近邻）
+            here = self._value_near(records, start, metric)
+            if here is None or center >= here:
+                signed = fg                      # 不知道在哪侧、或未高于目标：沿梯度（正负候选都会生成）
+            else:
+                signed = -fg                     # 已高于目标（过冲）：反向，朝目标带回退
+            dirs.append(signed)
+            tangent = grad - fg * np.dot(fg, grad) / np.dot(fg, fg)
+            if np.linalg.norm(tangent) > 1e-10 * max(1, np.linalg.norm(grad)):
+                dirs.append(tangent)
         base = self.metric(records[0]["metrics"], self.objective) if records else None
         for r in records:
             if not r.get("pair"):
@@ -497,6 +518,22 @@ class ColdBO:
             if value is not None and (base is None or self.sign * (value - base) > 0):
                 dirs.append(np.array(r["x"]) - self.anchor)
         return [d / np.max(np.abs(d)) for d in dirs if np.max(np.abs(d)) > 0]
+
+    @staticmethod
+    def _value_near(records, x, metric):
+        """离 x 最近的、且该指标有实测值的记录的指标值；没有则返回 None。"""
+        x = np.asarray(x, dtype=float)
+        best, best_d = None, np.inf
+        for r in records:
+            v = r.get("constraints", {}).get(metric)
+            if v is None:
+                v = (r.get("metrics") or {}).get(metric)
+            if v is None:
+                continue
+            d = float(np.max(np.abs(np.asarray(r["x"], dtype=float) - x)))
+            if d < best_d:
+                best, best_d = v, d
+        return best
 
     def seeking_band(self, records):
         """全部已观测载频都在带外时为真——此时评分退化为可行概率，是 LLM 建议的扳机之一。"""
