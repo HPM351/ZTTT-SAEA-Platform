@@ -20,6 +20,33 @@ def _bounds_table(policy):
         for i, n in enumerate(names))
 
 
+def _coupling_context(policy, records):
+    """交互项 + 规律库规律的组合上下文。任何失败返回 None（prompt 不变）。"""
+    lines = []
+    try:
+        inter = policy.interaction_report(records)
+    except AttributeError:
+        inter = {}
+    if inter:
+        lines.append("## 联合扰动交互分析（实测，交互项=联合变化-两主效应之和；ratio>=0.3 为显著）")
+        for metric, pairs in inter.items():
+            for (a, b, s), v in pairs.items():
+                d = "++" if s > 0 else "--"
+                lines.append(f"  - {metric}: {a} ⊗ {b} [{d}] 主效应 {v['main_a']:+.3g}/{v['main_b']:+.3g}，"
+                             f"联合 {v['joint']:+.3g}，交互项 {v['interaction']:+.3g} (ratio {v['ratio']:.0%})")
+    try:
+        from . import lawlib
+        laws = lawlib.load_laws(policy.names)
+    except Exception:
+        laws = []
+    if laws:
+        lines.append("## 已验证物理规律库（可信度为使用记录的 Beta 后验；candidate 表示待更多证据）")
+        for lw in laws:
+            tag = f"{lw['cred']:.0%}" + ("|候选" if lw["status"] == "candidate" else "")
+            lines.append(f"  - [{lw['law_id']} {tag}] {lw['statement']}")
+    return "\n".join(lines) if lines else None
+
+
 def precheck_prompt(policy):
     """LLM-0：启动前对配置本身的物理合理性做快速审查。"""
     lines = ["## 待审查的优化配置", "",
@@ -65,8 +92,11 @@ def space_audit_prompt(policy, records):
     for target, grads in policy.sensitivity_report(records).items():
         if grads:
             lines.append(f"  - {target}: " + ", ".join(f"{k}={v:+.3g}" for k, v in grads.items()))
-    lines += ["", "优化变量（物理单位）:", _bounds_table(policy), "",
-              "逐点记录:"]
+    lines += ["", "优化变量（物理单位）:", _bounds_table(policy), ""]
+    coupling = _coupling_context(policy, records)
+    if coupling:
+        lines += [coupling, ""]
+    lines += ["逐点记录:"]
     for r in records:
         obj = None if r["objective"] is None else round(r["objective"], 4)
         cons = {k: round(v, 4) for k, v in r["constraints"].items() if v is not None}
@@ -201,6 +231,9 @@ def candidate_prompt(policy, records, radius, restart, kb_context=None):
     for target, grads in policy.sensitivity_report(records).items():
         if grads:
             lines.append(f"  - {target}: " + ", ".join(f"{k}={v:+.3g}" for k, v in grads.items()))
+    coupling = _coupling_context(policy, records)
+    if coupling:
+        lines.append(coupling)
     lines.append("\n## 已评估的点（物理参数与结果）")
     for r in records:
         phys = {k: round(v, 3) for k, v in policy.physical(r["x"]).items() if k in policy.names}

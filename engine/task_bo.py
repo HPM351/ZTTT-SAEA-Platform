@@ -10,7 +10,7 @@ from time import monotonic
 import numpy as np
 
 from database import Checkpoint, Generation, Individual, SessionLocal, Task, Waveform
-from . import llm_hooks
+from . import llm_hooks, lawlib
 from .bo_cold import ColdBO, number
 from .cst_wrapper import run_single_simulation
 from .llm_advisor import LLMAdvisor
@@ -384,6 +384,9 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             except Exception:
                 logger.exception("[%s] BO summary could not be written", task_id)
                 message += "。summary.json 写入失败，实算记录仍在任务库中"
+        if policy is not None and state is not None:
+            # 规律库收尾回写：配对探针交互项 + 单调律符号一致性（内部全降级，不影响任务）
+            lawlib.writeback_task_outcomes(task_id, policy, _load_state(task_id, policy)["records"])
         with SessionLocal.begin() as db:
             db.query(Task).filter(Task.id == task_id).update({"status": status})
             if status == "completed":

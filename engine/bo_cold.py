@@ -416,6 +416,44 @@ class ColdBO:
             output[name] = {name_: float(grad[i]) for i, name_ in enumerate(self.names) if name_ in known}
         return output
 
+    def interaction_report(self, records):
+        """配对扰动交互项（每指标）。只读 records，不改任何状态。
+
+        返回 {metric: {(name_a, name_b, 方向正负): {"main_a","main_b","joint","interaction","ratio"}}}，
+        其中 交互项 = 联合变化 - 主效应a - 主效应b；ratio = |交互| / max(|主效应和|, 1e-12)。
+        无配对点或数据不全时返回 {}。
+        """
+        output = {}
+        if not records:
+            return output
+        base_rec = records[0]
+        for metric in self.targets:
+            base = self.metric(base_rec.get("metrics") or {}, metric)
+            if base is None:
+                continue
+            axis, pair = {}, {}
+            for r in records[1:]:
+                v = self.metric(r.get("metrics") or {}, metric)
+                if v is None:
+                    continue
+                if r.get("axis") is not None:
+                    axis[(r["axis"], 1 if r["x"][r["axis"]] > base_rec["x"][r["axis"]] else -1)] = v
+                elif r.get("pair"):
+                    i, j = r["pair"]
+                    pair[(i, j, 1 if r["x"][i] > base_rec["x"][i] else -1)] = v
+            for (i, j, s), pij in pair.items():
+                pi, pj = axis.get((i, s)), axis.get((j, s))
+                if pi is None or pj is None:
+                    continue
+                main_a, main_b = pi - base, pj - base
+                joint = pij - base
+                inter = joint - main_a - main_b
+                output.setdefault(metric, {})[(self.names[i], self.names[j], s)] = {
+                    "main_a": main_a, "main_b": main_b, "joint": joint,
+                    "interaction": inter,
+                    "ratio": abs(inter) / max(abs(main_a + main_b), 1e-12)}
+        return output
+
     def _directions(self, records):
         grad, _ = self._sensitivities(records, self.objective)
         grad *= self.sign
