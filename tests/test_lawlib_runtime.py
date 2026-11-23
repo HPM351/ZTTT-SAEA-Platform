@@ -85,6 +85,11 @@ CREATE TABLE law_usage (
   law_id TEXT, ts TEXT, task_id TEXT,
   binding TEXT, applied_as TEXT,
   outcome TEXT DEFAULT 'no_data', evidence TEXT);
+CREATE TABLE law_bindings (
+  vars_key TEXT, law_id TEXT, mapping TEXT, confidence TEXT, adapted TEXT, ts TEXT,
+  UNIQUE(vars_key, law_id));
+CREATE TABLE pair_proposals (
+  vars_key TEXT, pair TEXT, reason TEXT, ts TEXT, UNIQUE(vars_key, pair));
 """
 
 
@@ -168,6 +173,86 @@ class LawlibRuntimeTests(unittest.TestCase):
     def test_writeback_degrades_without_db(self):
         with patch.object(lawlib, "DB_PATH", Path("Z:/nonexistent/lawlib.db")):
             lawlib.writeback_task_outcomes("t", ColdBO(two_var_config()), [])  # 不抛异常即通过
+
+
+class SemanticBindingTests(unittest.TestCase):
+    """语义绑定三级匹配与配对建议。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "lawlib.db"
+        db = sqlite3.connect(str(self.db_path))
+        db.executescript(SCHEMA)
+        db.execute("INSERT INTO laws VALUES ('LX','t0','measured','','[\"Va\",\"cathode_r\"]',"
+                   "'compensating','Eff','测律','{\"interaction_sign\": {\"(+,+)\": \"positive\"}}',"
+                   "'active',3.0,1.0)")
+        db.execute("INSERT INTO laws VALUES ('LW','t0','measured','','[\"weird_x\",\"Va\"]',"
+                   "'compensating','Eff','异名律','{}','active',3.0,1.0)")
+        db.commit()
+        db.close()
+        patcher = patch.object(lawlib, "DB_PATH", self.db_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_normalized_matching(self):
+        # cathode_radius ≈ cathode_r，anode_voltage ≈ Va（归一化匹配）
+        laws = lawlib.load_laws(["cathode_radius", "anode_voltage", "slot_z2"])
+        ids = {l["law_id"] for l in laws}
+        self.assertIn("LX", ids)
+        self.assertNotIn("LW", ids)     # weird_len 无对应任务变量
+
+    def test_agent_binding_via_cache(self):
+        task_vars = ["cathode_radius", "anode_voltage", "weird_length"]
+        advisor = type("A", (), {})()
+        advisor.ask = lambda *a, **k: {"json": {
+            "bindings": [{"law_id": "LW", "mapping": {"weird_len": "weird_length", "Va": "anode_voltage"},
+                          "confidence": "medium", "adapted_statement": "异名律(已适配)"}],
+            "pairs": [{"vars": ["cathode_radius", "weird_length"], "reason": "测试提案"}]}}
+        n_bind, n_pair = lawlib.agent_bind(task_vars, advisor)
+        self.assertEqual((n_bind, n_pair), (1, 1))
+        laws = lawlib.load_laws(task_vars)
+        lw = next(l for l in laws if l["law_id"] == "LW")
+        self.assertTrue(lw["bound"])
+        self.assertIn("已适配", lw["statement"])
+
+    def _db(self):
+        db = sqlite3.connect(str(self.db_path))
+        self.addCleanup(db.close)
+        return db
+
+    def test_suggest_pairs_laws_then_proposals(self):
+        # 规律对（归一化匹配）+ agent 提案补位
+        key = lawlib._vars_key(["cathode_radius", "anode_voltage", "weird_length"])
+        db = self._db()
+        db.execute("INSERT INTO pair_proposals VALUES (?,?,?,?)",
+                   (key, '["cathode_radius", "weird_length"]', "r", "t"))
+        db.commit()
+        pairs = lawlib.suggest_pairs(["cathode_radius", "anode_voltage", "weird_length"])
+        self.assertEqual(pairs, [("anode_voltage", "cathode_radius"),
+                                 ("cathode_radius", "weird_length")])
+        # 可信度不足的律不参与：LX 降到 40%
+        db.execute("UPDATE laws SET alpha=1.0, beta=1.5 WHERE law_id='LX'")
+        db.commit()
+        pairs2 = lawlib.suggest_pairs(["cathode_radius", "anode_voltage", "weird_length"])
+        self.assertEqual(pairs2, [("cathode_radius", "weird_length")])
+
+    def test_coldbo_pairs_gate(self):
+        def cfg(law_pairs=False):
+            c = two_var_config()
+            c["algo"]["bo"]["lawAssist"] = {"pairs": law_pairs}
+            return c
+
+        # 开关门控：关 -> 硬编码回退（Va+cathode_r 恰好是硬编码对，点数相同）
+        p_off = ColdBO(cfg(law_pairs=False))
+        labels_off = [pt["label"] for pt in p_off.initial if "联合扰动" in pt["label"]]
+        # 规律库当前指向测试库（LX 补偿律 Va⊗cathode_r active 75%）
+        p_on = ColdBO(cfg(law_pairs=True))
+        labels_on = [pt["label"] for pt in p_on.initial if "联合扰动" in pt["label"]]
+        self.assertEqual(len(labels_off), 2)
+        self.assertEqual(len(labels_on), 2)     # 同一对，来源不同
+        # 惰性求值等价性：max_calls 与预算公式一致
+        self.assertEqual(p_on.max_calls, len(p_on.initial) + p_on.search_calls + p_on.confirm_calls)
 
 
 if __name__ == "__main__":

@@ -44,6 +44,11 @@ class LlmAssistConfig(BaseModel):
     report: bool = True                    # LLM-5 结束复盘与机制报告
 
 
+class LawAssistConfig(BaseModel):
+    """规律库辅助开关（语义绑定随 LLM 通道自动进行；pairs 显式开关保证实验可归因）。"""
+    pairs: bool = False                    # 初始设计配对由规律库/agent 提案驱动（默认关）
+
+
 class BoConfig(BaseModel):
     acqFunc: str = "EI"
     useAutoAcq: Optional[bool] = True
@@ -58,6 +63,7 @@ class BoConfig(BaseModel):
     parameterDecimals: Optional[Literal[2]] = None
     seed: int = Field(default=7, ge=0, lt=2**32)
     llmAssist: Optional[LlmAssistConfig] = None
+    lawAssist: Optional[LawAssistConfig] = None
 
 class AlgoConfig(BaseModel):
     type: str = "SAEA-GA"  # ✨ 核心修复 1：注册算法类型，确保 BO 和 PSO 能被识别

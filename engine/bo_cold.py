@@ -189,8 +189,20 @@ class ColdBO:
         self.limits = self._limits()
         self.frequency = next((t["name"] for t in self.targets.values()
                                if t.get("mode") == "target" and t.get("extractMethod") in FREQUENCY_METHODS), None)
-        self.initial = self._initial_points()
-        self.max_calls = len(self.initial) + self.search_calls + self.confirm_calls
+        self._initial = None   # 惰性求值：初始设计在首次访问时生成，
+        self._max_calls = None  # 让任务启动时的 agent 语义绑定（配对提案缓存）能赶上
+
+    @property
+    def initial(self):
+        if self._initial is None:
+            self._initial = self._initial_points()
+        return self._initial
+
+    @property
+    def max_calls(self):
+        if self._max_calls is None:
+            self._max_calls = len(self.initial) + self.search_calls + self.confirm_calls
+        return self._max_calls
 
     def _parameter_grid(self, baseline):
         self.grid_scale = 10 ** self.parameter_decimals
@@ -353,9 +365,19 @@ class ColdBO:
                     continue
                 axis[(i, direction)] = x[i]
                 points.append(self._point(x, "sensitivity", f"{name} {'+' if direction > 0 else '−'}", axis=i))
-        pairs = [(self.names.index(a), self.names.index(b))
-                 for a, b in (("anode_cavity_r", "slot_angle"), ("cathode_r", "Va"))
-                 if a in self.names and b in self.names]
+        pairs = []
+        if ((self.config.get("algo", {}).get("bo") or {}).get("lawAssist") or {}).get("pairs"):
+            # 规律库/agent 提案驱动的配对选择（config 开关保证实验可归因）
+            try:
+                from .lawlib import suggest_pairs
+                pairs = [(self.names.index(a), self.names.index(b))
+                         for a, b in suggest_pairs(self.names)]
+            except Exception:  # noqa: BLE001 规律库不可用时回退硬编码
+                pairs = []
+        if not pairs:
+            pairs = [(self.names.index(a), self.names.index(b))
+                     for a, b in (("anode_cavity_r", "slot_angle"), ("cathode_r", "Va"))
+                     if a in self.names and b in self.names]
         if not pairs and len(self.names) > 1:
             pairs = [(0, 1)]
         for i, j in pairs:
