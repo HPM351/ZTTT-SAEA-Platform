@@ -236,3 +236,60 @@ class KnowledgeReachesRecordTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StatusBriefTests(unittest.TestCase):
+    """提示词里的"当前状态"说明：系统已算出的结论要直接告诉 LLM，并附上判断依据。"""
+
+    def _policy_state(self, values, target=TARGET):
+        p = ColdBO(config())
+        return p, search_state(p, values, target=target)["records"]
+
+    def test_below_target_says_raise(self):
+        p, recs = self._policy_state([5.0, 5.5, 6.0])
+        brief = llm_hooks._status_brief(p, recs)
+        self.assertIn("低于目标带", brief)
+        self.assertIn("需要升高", brief)
+        # 附上依据：最近 4 个点的实测值（含最后一个敏感度点 5.0），能看到趋势
+        self.assertIn("最近几个点的实测值: [5.0, 5.0, 5.5, 6.0]", brief)
+        self.assertIn("[9, 11]", brief)                   # 和目标带
+
+    def test_overshoot_says_lower(self):
+        """过冲后必须明说"已高于上沿，需要降低"——这是窄框失败时 LLM 缺的那条信息。"""
+        p, recs = self._policy_state([5.0, 5.5, 14.0])
+        brief = llm_hooks._status_brief(p, recs)
+        self.assertIn("已过冲", brief)
+        self.assertIn("需要降低", brief)
+        self.assertIn("14.0", brief)
+
+    def test_no_brief_when_already_feasible(self):
+        """已可行时没有"该往哪边走"的明确结论，不写状态说明。"""
+        p, recs = self._policy_state([10.0, 10.1])
+        for r in recs:
+            if r.get("phase") == "search":
+                r["feasible"] = True
+        self.assertIsNone(llm_hooks._status_brief(p, recs))
+
+    def test_brief_reaches_the_prompt(self):
+        p, recs = self._policy_state([5.0, 5.5, 14.0])
+        prompt = llm_hooks.candidate_prompt(p, recs, 0.35, False)
+        self.assertIn("## 当前状态", prompt)
+        self.assertIn("需要降低", prompt)
+
+    def test_diagnose_failure_does_not_break_the_prompt(self):
+        from unittest.mock import patch
+        p, recs = self._policy_state([5.0, 5.5, 14.0])
+        with patch("engine.kb_query.diagnose", side_effect=RuntimeError("boom")):
+            self.assertIsNone(llm_hooks._status_brief(p, recs))
+            prompt = llm_hooks.candidate_prompt(p, recs, 0.35, False)   # 提示词照常生成
+        self.assertNotIn("## 当前状态", prompt)
+
+    def test_not_hardcoded_to_frequency(self):
+        cfg = config()
+        cfg["targetsList"][1] = {"name": "任意量", "path": "t", "mode": "target",
+                                 "target_val": 100.0, "tolerance": 5.0, "extractMethod": "custom"}
+        p = ColdBO(cfg)
+        recs = search_state(p, [115.0, 114.0, 113.0], target="任意量")["records"]
+        brief = llm_hooks._status_brief(p, recs)
+        self.assertIn("任意量", brief)
+        self.assertIn("需要降低", brief)

@@ -215,6 +215,37 @@ CANDIDATE_SYSTEM = (
 )
 
 
+def _status_brief(policy, records):
+    """把系统已经算出的优化状态写进提示词，并附上判断依据（最近几个点的实测值）。
+
+    没有这一段时，LLM 要自己从几十行数据里看出"最新一点已经过冲"。窄框 #20 冲到 6.017 后，
+    它仍按前 19 个点的趋势判成"频率系统性偏低、需抬入带内"，给出的候选方向全是反的。
+    系统自己知道的事（kb_query.diagnose 的结论）应该直接告诉它。任何失败返回 None。
+    """
+    try:
+        from . import kb_query
+        diag = kb_query.diagnose(policy, records)
+    except Exception:  # noqa: BLE001 红线：状态说明失败不影响候选
+        return None
+    state = diag["state"]
+    if state not in ("no_feasible_band_below", "no_feasible_band_above"):
+        return None                      # 其余状态没有"该往哪边走"的明确结论，不写
+    lines = ["", "## 当前状态（系统判定，以此为准，不要按历史点的整体趋势推断）"]
+    lines.append(f"{diag['why']}。")
+    for metric, center in (getattr(policy, "target_centers", {}) or {}).items():
+        limit = next((b for b in policy.limits if b.metric == metric), None)
+        recent = [r.get("constraints", {}).get(metric) for r in records[-4:]]
+        recent = [round(v, 4) for v in recent if v is not None]
+        if limit is not None and recent:
+            if state == "no_feasible_band_above":
+                lines.append(f"- {metric} 最近几个点的实测值: {recent}，目标带 [{limit.low:g}, {limit.high:g}]，"
+                             f"已高于上沿，需要降低")
+            else:
+                lines.append(f"- {metric} 最近几个点的实测值: {recent}，目标带 [{limit.low:g}, {limit.high:g}]，"
+                             f"仍低于下沿，需要升高")
+    return "\n".join(lines)
+
+
 def candidate_prompt(policy, records, radius, restart, kb_context=None):
     """重放实验验证过的选点 prompt（P1 思考组：中位排名 3/544、38% 时刻第一名）。
 
@@ -258,6 +289,9 @@ def candidate_prompt(policy, records, radius, restart, kb_context=None):
     else:
         lines.append("\n当前还没有满足全部约束的可行点。")
     lines.append(f"\n信赖域: 半径 {radius:.3f}（归一化）{'，已重启全域搜索' if restart else ''}")
+    status = _status_brief(policy, records)
+    if status:
+        lines.append(status)
     if kb_context:
         lines.append("\n## 磁控管设计手册与论文知识（供物理推理参考，非直接答案）")
         lines.append(kb_context)
