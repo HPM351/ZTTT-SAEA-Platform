@@ -314,7 +314,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
 
             if advisor is not None and advisor.available:
                 # agent 语义绑定与配对提案（缓存在规律库；初始设计惰性求值会读到）
-                lawlib.agent_bind(policy.names, advisor)
+                lawlib.agent_bind(policy.names, advisor, values=policy.physical(policy.anchor))
             status = execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping,
                                      advisor=advisor, llm_cfg=llm_cfg)
             best = policy.best(state["records"])

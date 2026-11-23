@@ -79,83 +79,206 @@ def _vars_compatible(law_var, task_var):
     return False
 
 
-def _resolve(law_vars, var_names):
-    """规律变量 -> 任务变量映射（精确/归一化）。返回 dict 或 None（有变量无法映射）。"""
-    mapping = {}
-    for lv in law_vars:
-        hit = next((tv for tv in var_names if _vars_compatible(lv, tv)), None)
-        if hit is None or hit in mapping.values():
-            return None
-        mapping[lv] = hit
-    return mapping
-
-
 def _vars_key(var_names):
     return hashlib.md5("|".join(sorted(var_names)).encode()).hexdigest()[:16]
 
 
-def load_laws(var_names, min_cred=0.4):
-    """返回变量可映射到 var_names、可信度达标且未退役的规律（三级匹配）。
+ACCEPTED_CONFIDENCE = ("high", "medium")
 
+# 数值健全性：规律变量在任务变量上的量级窗口（单位按 CST 惯例 mm / V / deg）。
+# 只拦明显不合理的映射（如把阴极半径绑到电压），宽松取窗，不替代 agent 判断。
+_PLAUSIBLE_RANGE = {
+    "Va": (2e4, 2e6), "Bz": (0.05, 5.0),
+}
+_RADIUS_RATIO = ("cathode_r", "anode_cavity_r")   # 阴极半径 / 阳极腔内半径的合理区间
+_CATHODE_TO_CAVITY = (0.25, 0.75)
+
+
+def _loads(text):
+    try:
+        return json.loads(text) if text else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _numeric_sanity(law_vars, mapping, values):
+    """数值健全性：有参数值时才检查，无值（None）一律放行。
+
+    返回 (出问题的规律变量列表, 原因)。只标出真正不合理的变量——一条规律因某个变量绑错
+    被否决，不代表它其余变量的绑定也错。
+    """
+    if not values:
+        return [], ""
+    for lv in law_vars:
+        tv = mapping.get(lv)
+        v = values.get(tv)
+        if v is None:
+            continue
+        window = _PLAUSIBLE_RANGE.get(lv)
+        if window and not (window[0] <= abs(float(v)) <= window[1]):
+            return [lv], f"{lv}->{tv}={v} 超出量级窗口 {window}"
+    a, b = _RADIUS_RATIO
+    if a in law_vars and b in law_vars and a != b:
+        va, vb = values.get(mapping.get(a)), values.get(mapping.get(b))
+        if va and vb and float(vb) > 0:
+            ratio = float(va) / float(vb)
+            if not (_CATHODE_TO_CAVITY[0] <= ratio <= _CATHODE_TO_CAVITY[1]):
+                # 比值异常无法归因到单个变量，两个半径角色都标为可疑
+                return [a, b], f"阴极/腔半径比 {ratio:.2f} 超出 {_CATHODE_TO_CAVITY}"
+    return [], ""
+
+
+def _mapping_for(vars_, var_names, binding):
+    """单条规律的变量映射。
+
+    优先级：过了置信度闸的 agent 绑定（agent 看过变量名+当前值，可纠正规则层）> 规则归一化。
+    agent 绑定须覆盖该规律的全部变量；agent 不可用时回退规则层，规则匹不全则该规律不匹配。
+    返回 (mapping, via_agent)；无法映射返回 (None, False)。
+    """
+    if binding is not None:
+        if (binding["confidence"] or "").lower() not in ACCEPTED_CONFIDENCE:
+            logger.info("规律 %s 的 agent 绑定被置信度闸拦下（confidence=%s），回退规则层",
+                        binding["law_id"], binding["confidence"])
+        else:
+            agent_map = _loads(binding["mapping"])
+            if (set(agent_map) == set(vars_)
+                    and all(isinstance(v, str) and v in var_names for v in agent_map.values())
+                    and len(set(agent_map.values())) == len(agent_map)):   # 两个规律变量不得指向同一任务变量
+                return dict(agent_map), True
+    mapping = {}
+    for lv in vars_:
+        hit = next((tv for tv in var_names
+                    if _vars_compatible(lv, tv) and tv not in mapping.values()), None)
+        if hit is None:
+            return None, False
+        mapping[lv] = hit
+    return mapping, False
+
+
+def _gate(law_maps, values):
+    """一致性闸 + 数值健全性闸，对所有规律统一生效（规则匹配与 agent 绑定一视同仁）。
+
+    law_maps: {law_id: (vars, mapping)}。
+    返回 (通过的 law_id 集合, 被否决的 (规律变量, 任务变量) 集合)；被拦的写 info 日志留痕。
+    """
+    ok, rejected = set(), set()
+    for law_id, (vars_, mapping) in law_maps.items():
+        bad, why = _numeric_sanity(vars_, mapping, values)
+        if not bad:
+            ok.add(law_id)
+            continue
+        logger.info("规律 %s 被数值健全性闸拦下：%s", law_id, why)
+        rejected.update((lv, mapping.get(lv)) for lv in bad)
+    # 同一规律变量落到多个任务变量：涉及的规律作废，该变量的全部候选都不可信
+    by_var = {}
+    for law_id in ok:
+        for lv, tv in law_maps[law_id][1].items():
+            by_var.setdefault(lv, {}).setdefault(tv, set()).add(law_id)
+    for lv, groups in by_var.items():
+        if len(groups) > 1:
+            involved = set().union(*groups.values())
+            ok -= involved
+            rejected.update((lv, tv) for tv in groups)
+            logger.info("规律变量 %s 被绑到多个任务变量 %s，一致性闸作废规律 %s",
+                        lv, {k: sorted(v) for k, v in groups.items()}, sorted(involved))
+    return ok, rejected
+
+
+def load_laws(var_names, min_cred=0.4, values=None):
+    """返回变量可映射到 var_names、可信度达标且未退役的规律（三级匹配 + 验收闸）。
+
+    values: 可选的任务变量基准值 dict（供数值健全性闸使用）；不传则只做置信度与一致性闸。
+    验收闸对规则匹配与 agent 绑定统一生效：置信度闸（仅 agent 绑定）、一致性闸、数值健全性闸。
     返回 [{law_id, statement, relation, metric, cred, bound}]；库不存在/异常返回 []。
     """
     try:
-        db = _connect()
-        if db is None:
+        resolved = _resolve_all(var_names)
+        if resolved is None:
             return []
+        rows, law_maps, via_agent, bindings = resolved
+        accepted, _ = _gate(law_maps, values)
+        return _pack(rows, law_maps, via_agent, bindings, accepted, min_cred)
+    except Exception:  # noqa: BLE001 红线：规律库任何异常静默降级
+        logger.warning("规律库读取失败，本次注入跳过", exc_info=True)
+        return []
+
+
+def _resolve_all(var_names):
+    """读库并求出每条规律的映射。返回 (rows, law_maps, via_agent, bindings)；库不可用返回 None。"""
+    db = _connect()
+    if db is None:
+        return None
+    try:
         rows = db.execute(
             "SELECT law_id, vars, relation, metric, statement, status, alpha, beta "
             "FROM laws WHERE status != 'falsified'").fetchall()
         bindings = {r["law_id"]: r for r in db.execute(
             "SELECT law_id, mapping, confidence, adapted FROM law_bindings WHERE vars_key=?",
             (_vars_key(var_names),)).fetchall()}
+    finally:
         db.close()
-    except Exception:  # noqa: BLE001 红线：规律库任何异常静默降级
-        logger.warning("规律库读取失败，本次注入跳过", exc_info=True)
-        return []
-    out = []
+    law_maps, via_agent = {}, {}
     for r in rows:
         try:
             vars_ = json.loads(r["vars"])
         except (TypeError, ValueError):
             continue
-        bound = False
-        if _resolve(vars_, var_names) is None:
-            b = bindings.get(r["law_id"])
-            if not b:
-                continue
-            try:
-                mapping = json.loads(b["mapping"])
-            except (TypeError, ValueError):
-                continue
-            if not mapping or not all(str(v) in var_names and v is not None for v in mapping.values()):
-                continue
-            bound = True
+        mapping, bound = _mapping_for(vars_, var_names, bindings.get(r["law_id"]))
+        if mapping is not None:
+            law_maps[r["law_id"]] = (vars_, mapping)
+            via_agent[r["law_id"]] = bound
+    return rows, law_maps, via_agent, bindings
+
+
+def _rejected_roles(var_names, values=None):
+    """被验收闸否决的 (规律变量, 任务变量) 角色对集合，供配对提案过滤使用。
+
+    例如数值闸判定 curr 不是 Bz，则 (Bz, curr) 进入集合——agent 的配对提案若用到 curr，
+    suggest_pairs 不采用。只含真正出问题的变量，不连累同规律其余变量。
+    库不可用/异常返回空集（不过滤）。
+    """
+    try:
+        resolved = _resolve_all(var_names)
+        if resolved is None:
+            return set()
+        _, law_maps, _, _ = resolved
+        return _gate(law_maps, values)[1]
+    except Exception:  # noqa: BLE001 红线：过滤失败不过滤
+        return set()
+
+
+def _pack(rows, law_maps, via_agent, bindings, accepted, min_cred):
+    out = []
+    for r in rows:
+        if r["law_id"] not in accepted:
+            continue
         cred = r["alpha"] / max(r["alpha"] + r["beta"], 1e-9)
         if cred < min_cred:
             continue
-        b = bindings.get(r["law_id"])
+        b, bound = bindings.get(r["law_id"]), via_agent[r["law_id"]]
         statement = (b["adapted"] if bound and b and b["adapted"] else r["statement"])
         out.append({"law_id": r["law_id"], "statement": statement,
                     "relation": r["relation"], "metric": r["metric"],
-                    "cred": round(cred, 2), "status": r["status"], "bound": bound})
+                    "cred": round(cred, 2), "status": r["status"], "bound": bound,
+                    "mapping": law_maps[r["law_id"]][1]})
     return out
 
 
-def agent_bind(var_names, advisor):
+def agent_bind(var_names, advisor, values=None):
     """agent 语义绑定与配对提案：规律变量映射 + 本器件联合扰动配对建议，缓存落库。
 
-    决策权在 agent（读变量名/模型语义现场判断），规则归一化只是其不可用时的降级。
+    决策权在 agent（读变量名、当前值、模型语义现场判断），规则归一化只是其不可用时的降级。
+    values: 任务变量当前值 dict，供 agent 做数值合理性判断（强烈建议传）。
     返回 (绑定规律数, 提案配对数)；无 advisor/任何失败返回 (0, 0)（降级）。
     """
     try:
-        return _agent_bind(var_names, advisor)
+        return _agent_bind(var_names, advisor, values)
     except Exception:  # noqa: BLE001
         logger.warning("规律库语义绑定失败（降级为规则匹配）", exc_info=True)
         return 0, 0
 
 
-def _agent_bind(var_names, advisor):
+def _agent_bind(var_names, advisor, values=None):
     if advisor is None:
         return 0, 0
     db = _connect()
@@ -163,19 +286,37 @@ def _agent_bind(var_names, advisor):
         return 0, 0
     rows = db.execute("SELECT law_id, vars, statement FROM laws WHERE status != 'falsified'").fetchall()
     db.close()
-    todo = []
+    todo, pre = [], []
     for r in rows:
         try:
             vars_ = json.loads(r["vars"])
         except (TypeError, ValueError):
             continue
-        if _resolve(vars_, var_names) is None:
+        mapping = _mapping_for(vars_, var_names, None)[0]
+        if mapping is None:
             todo.append({"law_id": r["law_id"], "vars": vars_, "statement": r["statement"]})
-    prompt = (f"## 任务优化变量\n{', '.join(var_names)}\n\n## 待绑定规律\n"
+        else:
+            pre.append({"law_id": r["law_id"], "mapping": mapping})
+    if not todo and not pre:
+        return 0, 0
+
+    def show(v):
+        val = values.get(v) if values else None
+        return f"{v}" + (f"={val:g}" if isinstance(val, (int, float)) else "")
+
+    prompt = (f"## 任务优化变量（名称=当前值；单位按 CST 惯例 mm/V/deg/T）\n"
+              + ", ".join(show(v) for v in var_names)
+              + "\n\n## 规则层无法匹配、需你绑定的规律\n"
               + ("\n".join(f"- {t['law_id']}: 变量 {t['vars']}；{t['statement'][:80]}" for t in todo)
-                 if todo else "（无——规律库规律已全部规则匹配）")
+                 if todo else "（无）")
+              + "\n\n## 规则层已给出的映射（请按数值合理性复核；不合理的在 corrections 里改）\n"
+              + ("\n".join(f"- {p['law_id']}: {p['mapping']}" for p in pre) if pre else "（无）")
+              + "\n\n要求：只做物理上成立的对应，结合变量名与当前值判断（阴极半径应明显小于阳极半径，"
+                "电压量级为 1e5~1e6）；该器件没有的结构不要硬绑，映射给 null。"
               + '\n\n输出 JSON: {"bindings": [{"law_id": "...", "mapping": {"规律变量": "任务变量或null"}, '
                 '"confidence": "high|medium|low", "adapted_statement": "改写到任务术语的规律一句话"}], '
+                '"corrections": [{"law_id": "...", "mapping": {"规律变量": "任务变量"}, '
+                '"confidence": "high|medium|low"}], '
                 '"pairs": [{"vars": ["变量A", "变量B"], "reason": "一句话物理理由"}]}')
     result = advisor.ask(BINDING_SYSTEM, prompt, thinking="disabled",
                          tag="law_binding", want_json=True)
@@ -187,10 +328,12 @@ def _agent_bind(var_names, advisor):
     n_bind = n_pair = 0
     db = _connect()
     try:
-        for b in payload.get("bindings", []):
+        offered = {t["law_id"] for t in todo} | {p["law_id"] for p in pre}
+        for b in [*payload.get("bindings", []), *payload.get("corrections", [])]:
             law_id, mapping = b.get("law_id"), b.get("mapping") or {}
-            if law_id not in {t["law_id"] for t in todo}:
+            if law_id not in offered:
                 continue
+            # 映射必须覆盖该规律的全部变量且都指向任务变量；任一为 null = agent 判定该器件无此结构
             if not mapping or not all(
                     isinstance(v, str) and v in var_names for v in mapping.values()):
                 continue
@@ -216,10 +359,11 @@ def _agent_bind(var_names, advisor):
     return n_bind, n_pair
 
 
-def suggest_pairs(var_names, min_cred=PAIR_MIN_CRED, max_pairs=PAIR_MAX):
+def suggest_pairs(var_names, min_cred=PAIR_MIN_CRED, max_pairs=PAIR_MAX, values=None):
     """配对建议：规律库可信 compensating 律 + agent 缓存提案 -> 任务变量名对列表。
 
     规律对优先（已验证知识），agent 提案补位（本器件客制化判断）；去重后截断。
+    values: 任务变量基准值，传给绑定验收闸做数值健全性检查。
     供 ColdBO 初始设计的联合扰动选择；异常/无匹配返回 []（调用方自行回退）。
     """
     out, seen = [], set()
@@ -230,39 +374,38 @@ def suggest_pairs(var_names, min_cred=PAIR_MIN_CRED, max_pairs=PAIR_MAX):
             seen.add(k)
             out.append((a, b))
 
-    for law in load_laws(var_names, min_cred=min_cred):
+    for law in load_laws(var_names, min_cred=min_cred, values=values):
         if law["relation"] != "compensating" or law["status"] != "active":
             continue
-        try:
-            db = _connect()
-            if db is None:
-                break
-            vars_ = json.loads(db.execute("SELECT vars FROM laws WHERE law_id=?",
-                                          (law["law_id"],)).fetchone()[0])
-            db.close()
-        except (TypeError, ValueError, sqlite3.Error):
-            continue
-        mapping = _resolve(vars_, var_names)
+        mapping = law.get("mapping")
         if mapping and len(mapping) == 2:
             a, b = list(mapping.values())
             add(a, b)
         if len(out) >= max_pairs:
             return out
+    # agent 提案补位：含被验收闸否决过的任务变量的提案不采用
+    rejected_vars = {tv for _, tv in _rejected_roles(var_names, values)}
     try:
         db = _connect()
         if db is None:
             return out
-        for row in db.execute("SELECT pair FROM pair_proposals WHERE vars_key=?",
-                              (_vars_key(var_names),)).fetchall():
-            try:
-                a, b = json.loads(row["pair"])
-            except (TypeError, ValueError):
-                continue
-            add(a, b)
-            if len(out) >= max_pairs:
-                break
+        proposals = [r["pair"] for r in db.execute(
+            "SELECT pair FROM pair_proposals WHERE vars_key=?",
+            (_vars_key(var_names),)).fetchall()]
         db.close()
     except sqlite3.Error:
+        return out
+    for text in proposals:
+        try:
+            a, b = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        if a in rejected_vars or b in rejected_vars:
+            logger.info("agent 配对提案 (%s, %s) 含被闸否决的变量，不采用", a, b)
+            continue
+        add(a, b)
+        if len(out) >= max_pairs:
+            break
         pass
     return out
 

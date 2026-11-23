@@ -36,7 +36,7 @@ def _coupling_context(policy, records):
                              f"联合 {v['joint']:+.3g}，交互项 {v['interaction']:+.3g} (ratio {v['ratio']:.0%})")
     try:
         from . import lawlib
-        laws = lawlib.load_laws(policy.names)
+        laws = lawlib.load_laws(policy.names, values=policy.physical(policy.anchor))
     except Exception:
         laws = []
     if laws:

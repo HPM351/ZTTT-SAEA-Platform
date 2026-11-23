@@ -371,7 +371,7 @@ class ColdBO:
             try:
                 from .lawlib import suggest_pairs
                 pairs = [(self.names.index(a), self.names.index(b))
-                         for a, b in suggest_pairs(self.names)]
+                         for a, b in suggest_pairs(self.names, values=self.physical(self.anchor))]
             except Exception:  # noqa: BLE001 规律库不可用时回退硬编码
                 pairs = []
         if not pairs:

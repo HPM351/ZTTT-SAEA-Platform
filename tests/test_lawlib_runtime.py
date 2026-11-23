@@ -206,7 +206,7 @@ class SemanticBindingTests(unittest.TestCase):
         task_vars = ["cathode_radius", "anode_voltage", "weird_length"]
         advisor = type("A", (), {})()
         advisor.ask = lambda *a, **k: {"json": {
-            "bindings": [{"law_id": "LW", "mapping": {"weird_len": "weird_length", "Va": "anode_voltage"},
+            "bindings": [{"law_id": "LW", "mapping": {"weird_x": "weird_length", "Va": "anode_voltage"},
                           "confidence": "medium", "adapted_statement": "异名律(已适配)"}],
             "pairs": [{"vars": ["cathode_radius", "weird_length"], "reason": "测试提案"}]}}
         n_bind, n_pair = lawlib.agent_bind(task_vars, advisor)
@@ -220,6 +220,97 @@ class SemanticBindingTests(unittest.TestCase):
         db = sqlite3.connect(str(self.db_path))
         self.addCleanup(db.close)
         return db
+
+    def test_confidence_gate_blocks_low(self):
+        """置信度闸：agent 自报 low 的绑定只留档，不进 prompt/配对。"""
+        task_vars = ["Va", "cathode_r", "weird_length"]
+        advisor = type("A", (), {})()
+        advisor.ask = lambda *a, **k: {"json": {
+            "bindings": [{"law_id": "LW", "mapping": {"weird_x": "weird_length", "Va": "Va"},
+                          "confidence": "low", "adapted_statement": "低置信"}], "pairs": []}}
+        lawlib.agent_bind(task_vars, advisor)
+        db = sqlite3.connect(str(self.db_path))
+        n = db.execute("SELECT COUNT(*) FROM law_bindings WHERE law_id='LW'").fetchone()[0]
+        db.close()
+        self.assertEqual(n, 1)                                   # 留档
+        self.assertNotIn("LW", {l["law_id"] for l in lawlib.load_laws(task_vars)})   # 不采用
+
+    def test_consistency_gate_blocks_split_binding(self):
+        """一致性闸：同一规律变量被绑到两个不相关任务变量 -> 两条规律整组作废。
+
+        复现 ACO-RM-PIC 实测错绑：L001.cathode_r->R_cath_emit，L006.cathode_r->rcathode。
+        """
+        key = lawlib._vars_key(["Va", "R_cath_emit", "rcathode", "weird_length"])
+        db = sqlite3.connect(str(self.db_path))
+        db.execute("INSERT INTO laws VALUES ('LZ','t0','measured','','[\"weird_x\",\"Va\"]',"
+                   "'compensating','Eff','异名律','{}','active',3.0,1.0)")
+        db.execute("INSERT INTO laws VALUES ('LSPLIT','t0','measured','','[\"cathode_r\",\"Va\"]',"
+                   "'compensating','Eff','同物律','{}','active',3.0,1.0)")
+        # 复现 ACO-RM-PIC 实测错绑：两条规律都含 cathode_r，agent 却绑到了两个不同任务变量
+        db.execute("INSERT INTO law_bindings VALUES (?,?,?,?,?,?)",
+                   (key, "LX", json.dumps({"Va": "Va", "cathode_r": "R_cath_emit"}), "high", "", "t"))
+        db.execute("INSERT INTO law_bindings VALUES (?,?,?,?,?,?)",
+                   (key, "LSPLIT", json.dumps({"Va": "Va", "cathode_r": "rcathode"}), "high", "", "t"))
+        db.execute("INSERT INTO law_bindings VALUES (?,?,?,?,?,?)",
+                   (key, "LZ", json.dumps({"weird_x": "weird_length", "Va": "Va"}), "high", "", "t"))
+        db.commit()
+        db.close()
+        ids = {l["law_id"] for l in lawlib.load_laws(["Va", "R_cath_emit", "rcathode", "weird_length"])}
+        self.assertNotIn("LX", ids)      # cathode_r 分裂：两条都作废（哪怕各自信报 high）
+        self.assertNotIn("LSPLIT", ids)
+        self.assertIn("LZ", ids)         # 不涉及该变量的规律不受牵连
+
+    def test_numeric_sanity_blocks_implausible_values(self):
+        """数值健全性：阴极/腔半径比明显不合理 -> 作废；合理 -> 放行。"""
+        task_vars = ["Va", "cathode_r", "anode_cavity_r"]
+        key = lawlib._vars_key(task_vars)
+        db = sqlite3.connect(str(self.db_path))
+        db.execute("INSERT INTO laws VALUES ('LQ','t0','measured','','[\"anode_cavity_r\",\"cathode_r\"]',"
+                   "'compensating','Eff','腔阴律','{}','active',3.0,1.0)")
+        db.execute("INSERT INTO law_bindings VALUES (?,?,?,?,?,?)",
+                   (key, "LQ", json.dumps({"anode_cavity_r": "anode_cavity_r",
+                                            "cathode_r": "cathode_r"}), "high", "", "t"))
+        db.commit()
+        db.close()
+        good = {"Va": 500000, "cathode_r": 11.0, "anode_cavity_r": 28.0}     # 比 0.39
+        bad = {"Va": 500000, "cathode_r": 5.0, "anode_cavity_r": 60.0}       # 比 0.08
+        self.assertIn("LQ", {l["law_id"] for l in lawlib.load_laws(task_vars, values=good)})
+        self.assertNotIn("LQ", {l["law_id"] for l in lawlib.load_laws(task_vars, values=bad)})
+        self.assertIn("LQ", {l["law_id"] for l in lawlib.load_laws(task_vars)})   # 无值则放行
+
+    def test_numeric_sanity_blocks_voltage_magnitude(self):
+        """数值健全性：电压量级不符（把 Va 绑到非电压变量）-> 作废。"""
+        task_vars = ["Vaa", "cathode_r"]
+        key = lawlib._vars_key(task_vars)
+        db = sqlite3.connect(str(self.db_path))
+        db.execute("INSERT INTO law_bindings VALUES (?,?,?,?,?,?)",
+                   (key, "LX", json.dumps({"Va": "Vaa", "cathode_r": "cathode_r"}), "high", "", "t"))
+        db.commit()
+        db.close()
+        self.assertIn("LX", {l["law_id"] for l in lawlib.load_laws(task_vars, values={"Vaa": 450000, "cathode_r": 8.0})})
+        self.assertNotIn("LX", {l["law_id"] for l in lawlib.load_laws(task_vars, values={"Vaa": 12.5, "cathode_r": 8.0})})
+
+    def test_pair_proposal_with_rejected_variable_is_dropped(self):
+        """配对提案过闸：agent 把线圈电流 curr 当磁场用，数值闸否决后其配对也不采用。"""
+        task_vars = ["Vaa", "Remitter", "curr"]
+        key = lawlib._vars_key(task_vars)
+        values = {"Vaa": 450000, "Remitter": 8.0, "curr": 320.0}
+        db = sqlite3.connect(str(self.db_path))
+        db.execute("INSERT INTO laws VALUES ('LBH','t0','measured','','[\"Va\",\"Bz\"]',"
+                   "'unimodal','Eff','B-H 窗','{}','active',3.0,1.0)")
+        db.execute("INSERT INTO law_bindings VALUES (?,?,?,?,?,?)",
+                   (key, "LBH", json.dumps({"Va": "Vaa", "Bz": "curr"}), "medium", "", "t"))
+        db.execute("INSERT INTO pair_proposals VALUES (?,?,?,?)",
+                   (key, json.dumps(["Vaa", "Remitter"]), "B-H 补偿", "t"))
+        db.execute("INSERT INTO pair_proposals VALUES (?,?,?,?)",
+                   (key, json.dumps(["Vaa", "curr"]), "把 curr 当 Bz", "t"))
+        db.commit()
+        db.close()
+        # LBH 因 Bz->curr 量级不符被数值闸否决；Va->Vaa 本身没问题，不应被连累
+        self.assertNotIn("LBH", {l["law_id"] for l in lawlib.load_laws(task_vars, values=values)})
+        self.assertEqual(lawlib._rejected_roles(task_vars, values), {("Bz", "curr")})
+        # 规律层无可用的 compensating 律（LX 变量 cathode_r 匹不上），只剩提案
+        self.assertEqual(lawlib.suggest_pairs(task_vars, values=values), [("Vaa", "Remitter")])
 
     def test_suggest_pairs_laws_then_proposals(self):
         # 规律对（归一化匹配）+ agent 提案补位
