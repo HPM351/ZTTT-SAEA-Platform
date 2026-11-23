@@ -370,6 +370,16 @@ def run_candidates(policy, state, advisor, use_kb=False):
     except Exception:  # noqa: BLE001
         logger.warning("规律卡读取失败，本次候选不带规律卡", exc_info=True)
         knowledge["laws_error"] = "读取失败"
+    # 优化状态始终判定并记录：知识库检索词靠它，规律对账判断"该往哪边走"也靠它
+    diag_state = None
+    try:
+        from . import kb_query
+        _, diag = kb_query.build_query(policy, state["records"])
+        diag_state = diag["state"]
+        knowledge["state"] = diag_state
+        knowledge["why"] = diag["why"]
+    except Exception:  # noqa: BLE001
+        logger.warning("优化状态判定失败", exc_info=True)
     kb_context = None
     if use_kb:
         kb_context, kb_record = _kb_lookup(policy, state["records"])
@@ -383,6 +393,15 @@ def run_candidates(policy, state, advisor, use_kb=False):
         return [], None, knowledge
     payload = result["json"]
     _reconcile(knowledge, payload)
+    # 规律对账：LLM 自报用了的规律，它的候选方向是否真的与之相符（验证"多报"）
+    try:
+        from . import law_audit, lawlib
+        knowledge["law_audit"] = law_audit.check_candidates(
+            payload.get("candidates") or [], knowledge.get("llm_claimed_laws") or [],
+            diag_state, lawlib.DB_PATH)
+    except Exception:  # noqa: BLE001 红线：对账失败不影响候选
+        logger.warning("规律对账失败", exc_info=True)
+        knowledge["law_audit"] = {"error": "对账失败"}
     center = policy._center(state["records"])
     landed = land_candidates(policy, state, payload, center)
     return landed, payload.get("diagnosis"), knowledge
