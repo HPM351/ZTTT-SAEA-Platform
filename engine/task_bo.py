@@ -174,10 +174,11 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
             return "sensitivity_paused"
         # LLM-2 候选注入：同步阻塞式——选点步骤内完成（或超时降级）才提交仿真，杜绝时序错位
         extra_candidates = []
+        knowledge = None
         if (advisor is not None and advisor.available
                 and llm_hooks.should_inject(policy, state, llm_cfg)):
             try:
-                extra_candidates, llm_diagnosis = llm_hooks.run_candidates(
+                extra_candidates, llm_diagnosis, knowledge = llm_hooks.run_candidates(
                     policy, state, advisor, use_kb=llm_cfg.get("useKb", False))
             except Exception:  # noqa: BLE001 红线：LLM 失败绝不阻塞选点
                 logger.exception("[%s] LLM candidate injection failed, degrading", task_id)
@@ -188,6 +189,9 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
         proposal = policy.propose(state, extra_candidates)
         if proposal is None:
             return "completed"
+        # 知识块随 proposal 进入 observe -> selection_audit，事后可查这次 LLM 看到了什么、用了什么
+        if knowledge is not None:
+            proposal["knowledge"] = knowledge
         if is_stopping():
             break
         state["pending"] = proposal

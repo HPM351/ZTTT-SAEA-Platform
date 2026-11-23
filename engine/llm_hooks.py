@@ -3,6 +3,9 @@
 两者都是纯报告产出：不改配置、不阻断启动、失败降级为 None。
 输入全部来自 ColdBO 策略对象与实算 records，保证建议锚定真实数据。
 """
+import logging
+
+logger = logging.getLogger(__name__)
 
 AUDIT_SYSTEM = (
     "你是高功率微波器件（相对论磁控管）的PIC仿真优化顾问。"
@@ -21,7 +24,10 @@ def _bounds_table(policy):
 
 
 def _coupling_context(policy, records):
-    """交互项 + 规律库规律的组合上下文。任何失败返回 None（prompt 不变）。"""
+    """交互项 + 规律库规律的组合上下文。任何失败返回 None（prompt 不变）。
+
+    返回 (文本, [在场的规律 id])。规律 id 用于写入 selection_audit，事后可对账。
+    """
     lines = []
     try:
         inter = policy.interaction_report(records)
@@ -34,6 +40,7 @@ def _coupling_context(policy, records):
                 d = "++" if s > 0 else "--"
                 lines.append(f"  - {metric}: {a} ⊗ {b} [{d}] 主效应 {v['main_a']:+.3g}/{v['main_b']:+.3g}，"
                              f"联合 {v['joint']:+.3g}，交互项 {v['interaction']:+.3g} (ratio {v['ratio']:.0%})")
+    law_ids = []
     try:
         from . import lawlib
         laws = lawlib.load_laws(policy.names, values=policy.physical(policy.anchor))
@@ -42,9 +49,10 @@ def _coupling_context(policy, records):
     if laws:
         lines.append("## 已验证物理规律库（可信度为使用记录的 Beta 后验；candidate 表示待更多证据）")
         for lw in laws:
+            law_ids.append(lw["law_id"])
             tag = f"{lw['cred']:.0%}" + ("|候选" if lw["status"] == "candidate" else "")
             lines.append(f"  - [{lw['law_id']} {tag}] {lw['statement']}")
-    return "\n".join(lines) if lines else None
+    return ("\n".join(lines) if lines else None), law_ids
 
 
 def precheck_prompt(policy):
@@ -93,7 +101,7 @@ def space_audit_prompt(policy, records):
         if grads:
             lines.append(f"  - {target}: " + ", ".join(f"{k}={v:+.3g}" for k, v in grads.items()))
     lines += ["", "优化变量（物理单位）:", _bounds_table(policy), ""]
-    coupling = _coupling_context(policy, records)
+    coupling, _ = _coupling_context(policy, records)
     if coupling:
         lines += [coupling, ""]
     lines += ["逐点记录:"]
@@ -211,6 +219,8 @@ def candidate_prompt(policy, records, radius, restart, kb_context=None):
     """重放实验验证过的选点 prompt（P1 思考组：中位排名 3/544、38% 时刻第一名）。
 
     kb_context: 可选的知识库检索结果文本（useKb=True 时由调用方注入）。
+    要求 LLM 在 JSON 里报告用了哪些规律、引用了哪些手册片段——这是"可观测"的依据，
+    事后与实际在场的规律、实际检索到的片段比对。
     """
     import numpy as np
 
@@ -231,7 +241,7 @@ def candidate_prompt(policy, records, radius, restart, kb_context=None):
     for target, grads in policy.sensitivity_report(records).items():
         if grads:
             lines.append(f"  - {target}: " + ", ".join(f"{k}={v:+.3g}" for k, v in grads.items()))
-    coupling = _coupling_context(policy, records)
+    coupling, law_ids = _coupling_context(policy, records)
     if coupling:
         lines.append(coupling)
     lines.append("\n## 已评估的点（物理参数与结果）")
@@ -255,12 +265,16 @@ def candidate_prompt(policy, records, radius, restart, kb_context=None):
                  "输出严格 JSON（不要多余文字）:\n"
                  '{\n  "diagnosis": "对当前优化状态的一句物理判断",\n'
                  '  "candidates": [\n    {"directions": {"变量名": -1到1之间的相对位移分量, ...}, '
-                 '"magnitude": 0到1, "reason": "物理理由(一句话)"}\n  ]\n}\n'
+                 '"magnitude": 0到1, "reason": "物理理由(一句话)"}\n  ],\n'
+                 '  "used_laws": ["你的候选方向遵循或参考了的规律编号，如 L001；没有则空数组"],\n'
+                 f'  "used_kb": ["你参考了的手册片段序号；没有则空数组"]\n}}\n'
                  "要求:\n"
                  "- directions 各分量在 [-1, 1] 内，表示各变量的相对移动方向和比例（会归一化后乘 magnitude*信赖域半径）\n"
                  "- magnitude 在 (0, 1] 内，1 表示移动到信赖域边界\n"
                  "- 至少一个候选偏保守(magnitude<0.4)，至少一个偏激进(magnitude>0.7)\n"
-                 "- 结合灵敏度梯度和磁控管物理推理，避免与已评估点重复")
+                 "- 结合灵敏度梯度和磁控管物理推理，避免与已评估点重复\n"
+                 "- used_laws 只能填上面规律库里出现过的编号；used_kb 只能填手册片段的序号，"
+                 "没参考就不要编造")
     return "\n".join(lines)
 
 
@@ -293,34 +307,85 @@ def should_inject(policy, state, llm_cfg):
     return bool(not network.get("accepted")) or policy.seeking_band(records)
 
 
-def run_candidates(policy, state, advisor, use_kb=False):
-    """LLM-2 入口。返回 (落点列表, 诊断文本)；失败降级为 ([], None)，绝不阻塞选点。
+def _kb_lookup(policy, records):
+    """按当前优化状态检索知识库。返回 (片段文本, 记录 dict)；任何失败返回 (None, 记录 dict)。
 
-    use_kb: True 时检索知识库并将结果注入 prompt（C 臂实验用，默认关）。
+    每个片段带序号 [K1] [K2] [K3]，LLM 在 used_kb 里报告用了哪个，事后可核对。
     """
+    record = {"enabled": True}
+    try:
+        from . import kb_query, rag_local
+        query, diag = kb_query.build_query(policy, records)
+        record.update(state=diag["state"], why=diag["why"], query=query)
+        hits = rag_local.search(query, top_k=3)
+        record["hits"] = [{"id": f"K{i + 1}", "source": h["source"][:40], "chapter": h["chapter"][:24],
+                           "page": h["page"], "score": h["score"]} for i, h in enumerate(hits)]
+        if not hits:
+            record["note"] = "无命中"
+            return None, record
+        text = "\n---\n".join(f"[K{i + 1} {h['source'][:30]}|{h['chapter'][:12]}] {h['content'][:400]}"
+                            for i, h in enumerate(hits))
+        return text, record
+    except Exception:  # noqa: BLE001 红线：知识库不可用则不带手册上下文，绝不阻塞候选
+        logger.warning("知识库检索失败，本次候选不含手册上下文", exc_info=True)
+        record["error"] = "检索失败"
+        return None, record
+
+
+def _reconcile(record, payload):
+    """把 LLM 自报的引用与实际在场的做比对。自报了但不在场里的 = 编造；在场但没报 = 没用上。"""
+    claimed_laws = [str(x).strip() for x in (payload.get("used_laws") or [])]
+    present = set(record.get("laws") or [])
+    record["llm_claimed_laws"] = claimed_laws
+    record["laws_followed"] = sorted(set(claimed_laws) & present)
+    record["laws_hallucinated"] = sorted(set(claimed_laws) - present)
+    record["laws_unused"] = sorted(present - set(claimed_laws))
+    if record.get("enabled"):
+        claimed_kb = [str(x).strip() for x in (payload.get("used_kb") or [])]
+        present_kb = {h["id"] for h in record.get("hits") or []}
+        record["llm_claimed_kb"] = claimed_kb
+        record["kb_used"] = sorted(set(claimed_kb) & present_kb)
+        record["kb_hallucinated"] = sorted(set(claimed_kb) - present_kb)
+        record["kb_unused"] = sorted(present_kb - set(claimed_kb))
+
+
+def run_candidates(policy, state, advisor, use_kb=False):
+    """LLM-2 入口。返回 (落点列表, 诊断文本, 知识块)；失败降级为 ([], None, 知识块)，绝不阻塞选点。
+
+    use_kb: True 时按当前状态检索知识库并注入 prompt。
+
+    知识块记录"这次 LLM 看到了什么、说自己用了什么"，写进 selection_audit，事后可对账：
+      laws           本次提示词里在场的规律 id（不管开不开知识库都记——规律库始终在场）
+      enabled/state/query/hits   知识库检索的状态、检索词、命中片段
+      laws_followed / laws_hallucinated / laws_unused   规律卡的使用情况
+      kb_used / kb_hallucinated / kb_unused             手册片段的使用情况（仅开知识库时）
+    """
+    knowledge = {"laws": [], "enabled": bool(use_kb)}
     if advisor is None:
-        return [], None
+        knowledge["note"] = "LLM 通道不可用"
+        return [], None, knowledge
+    try:
+        _, law_ids = _coupling_context(policy, state["records"])
+        knowledge["laws"] = law_ids
+    except Exception:  # noqa: BLE001
+        logger.warning("规律卡读取失败，本次候选不带规律卡", exc_info=True)
+        knowledge["laws_error"] = "读取失败"
     kb_context = None
     if use_kb:
-        try:
-            from .rag_local import search
-            query = f"磁控管 {', '.join(policy.names)} {policy.objective} 优化 调谐"
-            hits = search(query, top_k=3)
-            if hits:
-                kb_context = "\n---\n".join(
-                    f"[{h['source'][:30]}|{h['chapter'][:12]}] {h['content'][:400]}"
-                    for h in hits)
-        except Exception:
-            logger.warning("知识库检索失败，本次候选不含手册上下文")
+        kb_context, kb_record = _kb_lookup(policy, state["records"])
+        knowledge.update(kb_record)
     result = advisor.ask(CANDIDATE_SYSTEM, candidate_prompt(
         policy, state["records"], state["radius"], state["restart"], kb_context=kb_context),
         thinking="enabled", max_tokens=32768, timeout=240, retries=1,
         tag="candidates_kb" if use_kb else "candidates", want_json=True)
     if result is None:
-        return [], None
+        knowledge["note"] = "LLM 调用失败，已降级"
+        return [], None, knowledge
+    payload = result["json"]
+    _reconcile(knowledge, payload)
     center = policy._center(state["records"])
-    landed = land_candidates(policy, state, result["json"], center)
-    return landed, result["json"].get("diagnosis")
+    landed = land_candidates(policy, state, payload, center)
+    return landed, payload.get("diagnosis"), knowledge
 
 
 def run_review(policy, state, advisor):

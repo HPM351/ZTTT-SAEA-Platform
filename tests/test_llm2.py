@@ -78,8 +78,15 @@ class LandingTests(unittest.TestCase):
     def test_run_candidates_degrades_on_failure(self):
         policy = ColdBO(config(search=4, confirmations=0))
         state = state_with_search(policy, n_extra=1)
-        self.assertEqual(llm_hooks.run_candidates(policy, state, None), ([], None))
-        self.assertEqual(llm_hooks.run_candidates(policy, state, FakeAdvisor(payload=None)), ([], None))
+        # 无通道：落点为空、诊断为空，但知识块仍在，并记下原因（可观测）
+        landed, diagnosis, knowledge = llm_hooks.run_candidates(policy, state, None)
+        self.assertEqual((landed, diagnosis), ([], None))
+        self.assertEqual(knowledge["note"], "LLM 通道不可用")
+        self.assertFalse(knowledge["enabled"])
+        # LLM 调用失败：同样降级，知识块记下原因
+        landed, diagnosis, knowledge = llm_hooks.run_candidates(policy, state, FakeAdvisor(payload=None))
+        self.assertEqual((landed, diagnosis), ([], None))
+        self.assertEqual(knowledge["note"], "LLM 调用失败，已降级")
 
     def test_run_candidates_returns_landed_points(self):
         policy = ColdBO(config(search=4, confirmations=0))
@@ -88,13 +95,17 @@ class LandingTests(unittest.TestCase):
             "diagnosis": "升压增功率",
             "candidates": [{"directions": {"Va": 0.6}, "magnitude": 0.8, "reason": "r"}],
         })
-        landed, diagnosis = llm_hooks.run_candidates(policy, state, advisor)
+        landed, diagnosis, knowledge = llm_hooks.run_candidates(policy, state, advisor)
         self.assertEqual(diagnosis, "升压增功率")
         self.assertEqual(len(landed), 1)
         kwargs = advisor.calls[0][2]
         self.assertEqual(kwargs["tag"], "candidates")
         self.assertEqual(kwargs["thinking"], "enabled")
         self.assertEqual(kwargs["timeout"], 240)
+        # 知识库默认关：知识块里 enabled 为假，且没有检索记录
+        self.assertFalse(knowledge["enabled"])
+        self.assertNotIn("query", knowledge)
+        self.assertIn("laws", knowledge)
 
 
 class SearchInjectionTests(unittest.TestCase):
