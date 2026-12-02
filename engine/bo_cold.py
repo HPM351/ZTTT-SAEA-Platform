@@ -193,6 +193,42 @@ class ColdBO:
         self.target_centers = {
             t["name"]: float(t["target_val"]) for t in self.targets.values()
             if t.get("mode") == "target" and t.get("target_val") is not None}
+        # 开局设计：axial（默认，基准点加轴向扰动加联合扰动）或 hybrid（铺开点加基准点附近的联合扰动）。
+        # hybrid 用于可行区只占参数框很小一部分的场合：随机点看全局，联合点给出基准点附近的方向。
+        self.init_design = str(options.get("initDesign", "axial")).lower()
+        if self.init_design not in {"axial", "hybrid"}:
+            raise ValueError("初始设计类型只能是 axial 或 hybrid")
+        self.hybrid_random = int(options.get("hybridRandom", 10))
+        if self.hybrid_random < 1:
+            raise ValueError("混合初始设计的铺开点数须为正")
+        self.warm_points = []   # 归一化坐标的开局建议点，由任务运行器在首次读取 initial 之前设置
+        # 还没有可行点时生效的有界先验：某变量低于下限的候选，分数乘以 multiplier（0 到 1）
+        self.stage_a_priors = []
+        for prior in options.get("stageAPriors") or []:
+            name = prior.get("name") if isinstance(prior, dict) else None
+            below = required_number(prior.get("below"), "先验下限") if isinstance(prior, dict) else None
+            multiplier = required_number(prior.get("multiplier"), "先验乘子") if isinstance(prior, dict) else None
+            if name not in self.names or not 0 <= below <= 1 or not 0 < multiplier <= 1:
+                raise ValueError("可行前先验的变量名、下限或乘子无效")
+            self.stage_a_priors.append({"index": self.names.index(name), "below": below, "multiplier": multiplier})
+        # 带内靠近偏好：逼近定值型目标（如频率）进了带以后，再按"预测值离带中心的距离"加分，越近分越高，
+        # 到带边为止（带外由区间概率负责）。默认关闭；开启时给 {"weight": (0,1], "scale": >0}，scale 是半带宽的倍数。
+        self.target_pull_weight = 0.0
+        self.target_pulls = {}
+        pull = options.get("targetPull")
+        if pull is not None:
+            weight = required_number(pull.get("weight"), "靠近偏好权重") if isinstance(pull, dict) else None
+            scale = required_number(pull.get("scale", 1.0), "靠近偏好尺度") if isinstance(pull, dict) else None
+            if weight is None or not 0 < weight <= 1 or scale is None or scale <= 0:
+                raise ValueError("靠近偏好须是一个含 weight (0,1] 与正尺度 scale 的对象")
+            bands = {b.metric: b for b in self.limits}
+            self.target_pull_weight = weight
+            self.target_pulls = {metric: ((b.low + b.high) / 2, scale * (b.high - b.low) / 2)
+                                 for metric, b in bands.items() if metric in self.target_centers
+                                 and np.isfinite(b.low) and np.isfinite(b.high)}
+        # 归档的轴向灵敏度（物理单位）：{指标: {变量: 斜率}}。混合开局里没有轴向扰动点，当前运行算不出敏感度时
+        # _sensitivities 回退到它——核先验、方向候选、运行中的 LLM 提示词由此拿到敏感度。由任务运行器设置。
+        self.archived_slopes = {}
         self._initial = None   # 惰性求值：初始设计在首次访问时生成，
         self._max_calls = None  # 让任务启动时的 agent 语义绑定（配对提案缓存）能赶上
 
@@ -360,15 +396,35 @@ class ColdBO:
     def _initial_points(self):
         points = [self._point(self.anchor, "baseline", "基准")]
         axis = {}
-        for i, name in enumerate(self.names):
-            for direction in (-1, 1):
-                x = self.anchor.copy()
-                x[i] = np.clip(x[i] + direction * self.step, 0.0, 1.0)
-                x = self._snap(x)
-                if np.isclose(x[i], self.anchor[i], atol=1e-9, rtol=0):
+        if self.init_design == "hybrid":
+            # 铺开点（拉丁超立方），其中前几个换成任务运行器给的开局建议点；没有轴向点，
+            # 所以搜索阶段没有核先验和梯度方向，只有下面联合扰动给出的方向。
+            design = qmc.LatinHypercube(len(self.names), scramble=True, seed=self.seed).random(self.hybrid_random)
+            seen = {self._point_key(self.anchor)}
+            for k in range(self.hybrid_random):
+                if k < len(self.warm_points):
+                    x = self._snap(np.clip(np.asarray(self.warm_points[k], dtype=float), 0.0, 1.0))
+                    label = "开局建议"
+                    if self._point_key(x) in seen:
+                        x = self._snap(design[k])
+                        label = "铺开"
+                else:
+                    x = self._snap(design[k])
+                    label = "铺开"
+                if self._point_key(x) in seen:
                     continue
-                axis[(i, direction)] = x[i]
-                points.append(self._point(x, "sensitivity", f"{name} {'+' if direction > 0 else '−'}", axis=i))
+                seen.add(self._point_key(x))
+                points.append(self._point(x, "sensitivity", label))
+        else:
+            for i, name in enumerate(self.names):
+                for direction in (-1, 1):
+                    x = self.anchor.copy()
+                    x[i] = np.clip(x[i] + direction * self.step, 0.0, 1.0)
+                    x = self._snap(x)
+                    if np.isclose(x[i], self.anchor[i], atol=1e-9, rtol=0):
+                        continue
+                    axis[(i, direction)] = x[i]
+                    points.append(self._point(x, "sensitivity", f"{name} {'+' if direction > 0 else '−'}", axis=i))
         pairs = []
         if ((self.config.get("algo", {}).get("bo") or {}).get("lawAssist") or {}).get("pairs"):
             # 规律库/agent 提案驱动的配对选择（config 开关保证实验可归因）
@@ -386,10 +442,19 @@ class ColdBO:
             pairs = [(0, 1)]
         for i, j in pairs:
             for d in (-1, 1):
-                if (i, d) in axis and (j, d) in axis:
-                    x = self.anchor.copy()
+                x = self.anchor.copy()
+                if self.init_design == "hybrid":
+                    x[i] = np.clip(x[i] + d * self.step, 0.0, 1.0)
+                    x[j] = np.clip(x[j] + d * self.step, 0.0, 1.0)
+                    x = self._snap(x)
+                    if (np.isclose(x[i], self.anchor[i], atol=1e-9, rtol=0)
+                            or np.isclose(x[j], self.anchor[j], atol=1e-9, rtol=0)):
+                        continue
+                elif (i, d) in axis and (j, d) in axis:
                     x[i], x[j] = axis[i, d], axis[j, d]
-                    points.append(self._point(x, "sensitivity", f"联合扰动 {self.names[i]} / {self.names[j]}", pair=[i, j]))
+                else:
+                    continue
+                points.append(self._point(x, "sensitivity", f"联合扰动 {self.names[i]} / {self.names[j]}", pair=[i, j]))
         return points
 
     @staticmethod
@@ -432,6 +497,10 @@ class ColdBO:
             pts = sorted((x, y) for x, y in pts if y is not None)
             if len(pts) >= 2 and pts[-1][0] > pts[0][0]:
                 grads[i] = (pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0])
+                known.append(name)
+            elif metric in self.archived_slopes and name in self.archived_slopes[metric]:
+                # 当前运行在这个变量上没有轴向记录（混合开局）：用同一根管子归档的斜率，换成当前的归一化坐标
+                grads[i] = self.archived_slopes[metric][name] * self.width[i]
                 known.append(name)
         return grads, known
 
@@ -629,7 +698,9 @@ class ColdBO:
         # 灵敏度高 → 长度尺度小（0.1）；灵敏度低 → 长度尺度大（0.5）
         return np.clip(0.5 - 0.4 * np.abs(rel), 0.1, 0.5)
 
-    def _search(self, state, extra_candidates=()):
+    def _search(self, state, extra_candidates=(), judge=None):
+        """搜索阶段选点。judge 是 list 时，按 extra_candidates 的顺序为每个外部候选追加一条“当时的裁判记录”
+        （GP 预测、可行概率、采集值、在全部候选里的名次），用于影子评估：事后区分是 LLM 错还是 GP 错。"""
         records = state["records"]
         center = self._center(records)
         radius = state["radius"]
@@ -661,22 +732,28 @@ class ColdBO:
                 seen.add(key)
         # LLM 建议候选：落点已在 land 阶段完成 clip/量化，这里只做与池的撞车去重
         llm_added = 0
+        extra_at = []                       # judge 用：每个外部候选在池里的位置（与已有点撞车的记 None）
         for x in extra_candidates:
             key = self._point_key(x)
             if key not in seen:
+                extra_at.append(len(pool))
                 pool.append(np.asarray(x))
                 labels.append("LLM建议")
                 seen.add(key)
                 llm_added += 1
+            else:
+                extra_at.append(None)
         if not pool:
             if self.grid_steps is not None and not state["restart"]:
                 state["restart"] = True
-                return self._search(state, extra_candidates)
+                return self._search(state, extra_candidates, judge)
             raise RuntimeError("当前搜索域内没有可用的新候选点")
         pool = np.asarray(pool)
         seeking_band = self.seeking_band(records)
         log_probabilities = np.zeros(len(pool))
+        log_pull = np.zeros(len(pool))
         frequency_prediction = None
+        frequency_sd = None
         scoring_constraints = []
         for b in self.limits:
             # With every observed carrier off band, the side ratio includes that carrier.
@@ -693,8 +770,10 @@ class ColdBO:
                        length_scale_prior=ls_prior,
                        physics_prior=constraint_prior).predict(pool, return_std=True)
             if b.metric == self.frequency:
-                frequency_prediction = mu
+                frequency_prediction, frequency_sd = mu, sd
             log_probabilities += log_interval_probability(mu, np.maximum(sd, 1e-12), b.low, b.high)
+            if b.metric in self.target_pulls:
+                log_pull += self._target_pull(b.metric, mu)
         best = self.best(records)
         rows = [r for r in records if r["objective"] is not None]
         model = "GP"
@@ -731,15 +810,38 @@ class ColdBO:
         else:
             scores = log_probabilities
             strategy = "寻找可行点"
+        adjustment = self._stage_a_adjustment(pool, best is not None)
+        scores = scores + log_pull + adjustment
         ranking = np.lexsort((distances, log_probabilities, scores))
         index = int(ranking[-1])
         coverage_index = next((int(i) for i in ranking[::-1] if labels[i] == "覆盖"), None)
+        if judge is not None:
+            # 影子评估的裁判记录：外部候选在当时 GP 眼里的样子。rank 是它在整个候选池里按采集值的名次
+            rank_of = {int(i): k + 1 for k, i in enumerate(ranking[::-1])}
+            for pos in extra_at:
+                if pos is None:
+                    judge.append({"duplicate": True})
+                    continue
+                i = int(pos)
+                judge.append({
+                    "log_score": number(scores[i]), "log_feasible": number(log_probabilities[i]),
+                    "feasible_prob": number(float(np.exp(log_probabilities[i]))),
+                    "predicted_frequency": number(frequency_prediction[i]) if frequency_prediction is not None else None,
+                    "frequency_sd": number(frequency_sd[i]) if frequency_sd is not None else None,
+                    "predicted_objective": number(mu[i]) if mu is not None else None,
+                    "objective_sd": number(sd[i]) if sd is not None else None,
+                    "ei": number(float(np.exp(scores[i] - log_probabilities[i] - log_pull[i] - adjustment[i]))),
+                    "rank": rank_of[i], "pool": len(pool), "strategy": strategy,
+                    "selected_label": labels[index], "llm_selected": int(pos) == index,
+                    "best_objective": number(best["objective"]) if best else None,
+                })
 
         def describe_choice(i):
             physical = self.physical(pool[i])
             return {
                 "parameters": {name: physical[name] for name in self.names},
                 "log_score": number(scores[i]),
+                **({"target_pull": number(log_pull[i])} if self.target_pulls else {}),
                 "predicted_frequency": number(frequency_prediction[i]) if frequency_prediction is not None else None,
                 "predicted_objective": number(mu[i]) if mu is not None else None,
             }
@@ -764,6 +866,21 @@ class ColdBO:
                            ensemble_weight=ensemble_weight)
 
     ERROR_WINDOW = 5
+
+    def _target_pull(self, metric, mu):
+        """带内靠近偏好的对数加分：预测值在带中心为 0，到带边为 -weight，带外封顶在带边的值。"""
+        center, half = self.target_pulls[metric]
+        return -self.target_pull_weight * np.minimum(((mu - center) / half) ** 2, 1.0)
+
+    def _stage_a_adjustment(self, pool, has_feasible):
+        """还没有可行点时，可行前先验给每个候选的分数增量（有界乘子的对数）；已有可行点则全零。"""
+        adjustment = np.zeros(len(pool))
+        if has_feasible:
+            return adjustment
+        for prior in self.stage_a_priors:
+            adjustment = adjustment + np.where(pool[:, prior["index"]] < prior["below"],
+                                               np.log(prior["multiplier"]), 0.0)
+        return adjustment
 
     def _ensemble_weight(self, state):
         """近 ERROR_WINDOW 个实测点的两预测器误差 -> 混合权重。
@@ -815,14 +932,14 @@ class ColdBO:
              "hybrid": float(abs(hybrid[0] - target["objective"]))})
         del state["predictor_errors"][:-self.ERROR_WINDOW]
 
-    def propose(self, state, extra_candidates=()):
+    def propose(self, state, extra_candidates=(), judge=None):
         records = state["records"]
         count = len(records)
         if count < len(self.initial):
             return self.initial[count]
         confirmation = count - len(self.initial) - self.search_calls
         if confirmation < 0:
-            return self._search(state, extra_candidates)
+            return self._search(state, extra_candidates, judge)
         best = self.best(records[:len(self.initial) + self.search_calls])
         if best is None or confirmation >= self.confirm_calls:
             return None

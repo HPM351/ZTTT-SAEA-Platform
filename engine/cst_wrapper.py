@@ -237,7 +237,24 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             if any(path.startswith("Tables\\") for path in target_paths):
                 names.append("Postprocessing.log")
             previous_writes = {name: _file_timestamp(native_dir / name) for name in names}
-        modeler.start_solver()
+        # 参数化重建后给前端一点沉降时间: 历史列表长的工程(如 ACO FR, 127 步)重建慢, 紧接着启动会报
+        # "Simulation could not be started", 且前端卡在"求解器运行中"(没有求解器进程, 工程也关不掉)
+        rebuild_settle = float(env_cfg.get('rebuildSettle', 3.0))
+        if rebuild_settle > 0:
+            time.sleep(rebuild_settle)
+        try:
+            modeler.start_solver()
+        except InterruptedError:
+            raise                      # 停止指令, 不重试
+        except Exception as start_exc:
+            # 启动失败: CST 前端会留下"求解器运行中"的假状态, 先中止清掉它, 再重试一次
+            _log(f"  [CST] 启动求解器失败({start_exc}), 中止后重试一次")
+            try:
+                modeler.abort_solver()
+            except Exception as abort_e:  # noqa: BLE001
+                _log(f"  [CST] abort_solver() 失败(仅记录): {abort_e}")
+            time.sleep(float(env_cfg.get('restartWait', 8.0)))
+            modeler.start_solver()
 
         # 非阻塞启动后求解器进程可能尚未注册运行态: 先等到它确认真在运行,
         # 避免立即读成 False 而直接进入参数写入, 撞上"运行中写参数"的竞态

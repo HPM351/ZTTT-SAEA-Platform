@@ -1,11 +1,25 @@
-"""LLM 介入点的事前体检（LLM-0）与空间审计（LLM-1）。
+"""LLM 介入点的事前体检（LLM-0）、空间审计（LLM-1）与混合开局的启动编译（开局建议点）。
 
-两者都是纯报告产出：不改配置、不阻断启动、失败降级为 None。
+前两者都是纯报告产出：不改配置、不阻断启动、失败降级为 None。开局建议点在仿真开始前一次性取得，
+失败降级为空列表（按纯铺开开局）；解析与校验在 parse_warm_designs 里，越界或缺变量的建议直接丢弃。
 输入全部来自 ColdBO 策略对象与实算 records，保证建议锚定真实数据。
 """
+import json
 import logging
+from math import isfinite
+from pathlib import Path
+
+import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# 建模历史里与管型和仿真设置有关的条目；参数改值、视图、拾取、监视器、网格切换这些不带
+HISTORY_KEEP = ("new component", "define cylinder", "define rotate", "define brick", "define sphere", "define cone",
+                "define torus", "define extrude", "define sweep", "transform:", "boolean ", "blend ", "delete ",
+                "define material", "change material", "change problem type", "define boundaries",
+                "define discrete port", "define port", "define frequency range", "define particle source",
+                "define active particle sources", "predefined analytic field settings", "define excitation signal",
+                "define pic solver", "define special pic solver")
 
 AUDIT_SYSTEM = (
     "你是高功率微波器件（相对论磁控管）的PIC仿真优化顾问。"
@@ -126,6 +140,304 @@ def run_precheck(policy, advisor):
         return None
     return advisor.ask(AUDIT_SYSTEM, precheck_prompt(policy), thinking="disabled",
                        tag="precheck", want_json=True)
+
+
+def model_history_text(project_path, policy=None):
+    """把 CST 工程的建模历史树整理成给 LLM 看的管型描述：参数表（名称、当前值、说明、是否优化变量）加工几何与
+    仿真设置的历史原文。只读工程目录里的 Model/Parameters.json 和 Model/3D/ModelHistory.json，缺文件或格式
+    不对时返回空串。参数改值、视图、拾取、监视器、网格切换这类条目不带；文字完全相同的重复条目只留一条。"""
+    folder = Path(project_path)
+    if not (folder / "Model").is_dir():
+        folder = folder.with_suffix("")     # cstPath 指向 .cst 文件时，工程数据在同名的无后缀目录里
+    try:
+        parameters = json.loads((folder / "Model" / "Parameters.json").read_text(encoding="utf-8"))["parameters"]
+        history = json.loads((folder / "Model" / "3D" / "ModelHistory.json").read_text(encoding="utf-8"))["history"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    lines = ["参数（名称 = 值 说明；优化变量给的是本次任务的基准值）:"]
+    anchor = policy.physical(policy.anchor) if policy is not None else {}
+    for p in parameters if isinstance(parameters, list) else []:
+        name = str(p.get("name", ""))
+        try:
+            value = f"{float(p.get('value')):.6g}"
+        except (TypeError, ValueError):
+            value = str(p.get("value"))
+        if policy is not None and name in policy.names:
+            index = policy.names.index(name)
+            value = f"{anchor[name]:.6g}"
+            role = f"[优化变量 {policy.low[index]:g}–{policy.high[index]:g}]"
+        elif policy is not None:
+            value = f"{policy.fixed[name]:.6g}" if name in policy.fixed else value   # 任务没列的参数按工程里的值
+            role = "[固定]"
+        else:
+            role = ""
+        lines.append(f"  {name} = {value} {p.get('descr') or ''} {role}".rstrip())
+    lines.append("建模与仿真设置历史（VBA 原文；已省略参数改值、视图、拾取、监视器和网格切换条目）:")
+    seen = set()
+    for item in history if isinstance(history, list) else []:
+        caption = str(item.get("caption") or "")
+        code = item.get("code")
+        if not caption.startswith(HISTORY_KEEP) or not isinstance(code, list):
+            continue
+        body = "\n".join(str(line).rstrip() for line in code if str(line).strip())
+        if not body or (caption, body) in seen:
+            continue
+        seen.add((caption, body))
+        lines += [caption, body]
+    return "\n".join(lines)
+
+
+WARM_START_SYSTEM = (
+    "你是高功率微波器件（相对论磁控管）的PIC仿真优化顾问。"
+    "一次贝叶斯优化即将开始，仿真很贵，你要在开始前给出几个你认为最可能同时满足全部约束的设计，"
+    "作为开局的一部分。判断要用磁控管物理（谐振频率随腔体几何、阴极半径与电压对起振和功率的影响、"
+    "Buneman-Hartree 条件、模式竞争）和给出的实测信息，不确定时明确说不确定。"
+    "深度思考务必从简收敛，优先保证在预算内输出完整 JSON。只输出 JSON。"
+)
+
+
+def warm_start_prompt(policy, cfg):
+    """混合开局的启动编译：仿真开始前请 LLM 给出若干它认为能工作的设计（物理单位）。"""
+    count = int((cfg or {}).get("count", 4))
+    lines = ["## 任务：为一台相对论磁控管的 PIC 仿真优化给出开局设计", "",
+             f"主目标: {'最大化' if policy.sign > 0 else '最小化'} {policy.objective}", "约束:"]
+    for b in policy.limits:
+        low = None if b.low == float("-inf") else round(b.low, 4)
+        high = None if b.high == float("inf") else round(b.high, 4)
+        pull = (getattr(policy, "target_pulls", None) or {}).get(b.metric)
+        note = f"（带内越接近 {pull[0]:g} 越好）" if pull else ""
+        lines.append(f"  - {b.metric}: [{low}, {high}]{note}")
+    lines += ["优化变量（物理单位，数值必须落在上下限内）:", _bounds_table(policy), ""]
+    coupling, _ = _coupling_context(policy, [])
+    if coupling:
+        lines += [coupling, ""]
+    tube = (cfg or {}).get("tube")
+    if tube:
+        lines += ["## 管型", str(tube), ""]
+    directions = (cfg or {}).get("directions")
+    if directions:
+        lines += [str(directions), ""]
+    context = (cfg or {}).get("context")
+    if context:
+        lines += ["## 同一器件已有的实测信息（来自先前的仿真，不是本次优化的预算）", str(context), ""]
+    lines += ["## 要求",
+              f"1. 给出 {count} 个互不相同的设计；每个设计给出全部优化变量的物理数值。",
+              "2. 目标是满足上面列出的全部约束，并尽量提高主目标；没有列出的量不是约束。",
+              "3. 有实测灵敏度时可以据此外推，但外推距离远时灵敏度会变，几个设计要分散一些，不要全押在一个外推点上。",
+              "4. 说明每个设计的物理依据和你的把握。",
+              "5. 灵敏度表和规律只说明方向和相对大小，不包含能不能起振的信息；从已知能工作的点出发，单次改动越大，"
+              "离开起振区的风险越高。四个设计中至少有一个只对已知能工作的点做最小改动（只动一两个变量，各改动在 10% 以内），作为保险。",
+              "6. 实测信息里没有给出的量，不要默认它等于基准值；把这类假设写出来，并让至少一个设计对它不敏感。",
+              "7. Buneman-Hartree 阈值按每个设计自己预期的工作频率计算，给出 Va 与 π 模、2π/3 模阈值的比值；"
+              "不要拿目标频率下的阈值去比在别的频率上工作的实测点。",
+              f"8. 除保险设计外，其余设计要分布在至少两个明显不同的区域（用阳极腔半径、耦合缝角、缝长、挡板角的组合区分），"
+              "不要全部挤在同一个局部最优附近；后面的贝叶斯优化需要全局信息。阴极半径和电压按规律联合调整，"
+              "不要拿它们制造“不同区域”；管型节给了阴-阳极直径比的范围时，阴极不要出这个范围。"
+              "灵敏度方向只在该变量标注的实测范围内有效，取值出了范围就是外推，要在 reason 里写明。", "",
+              "输出 JSON: {\"designs\": [{\"params\": {\"变量名\": 数值}, \"reason\": \"...\", \"confidence\": \"low|medium|high\", "
+              "\"expected_freq\": 预期工作频率(GHz), \"expected_eff\": 预期效率(%)}], \"rationale\": \"...\"}"]
+    return "\n".join(lines)
+
+
+def _landing(policy, values):
+    """一组物理数值 → 归一化坐标（clip 到框、网格量化）。数值差了三个量级（把 V 写成 kV、mm 写成 m）时按 ×1000 修正。
+    缺变量、非数值、修正后仍越界返回 None。"""
+    if not isinstance(values, dict) or any(name not in values for name in policy.names):
+        return None
+    try:
+        physical = np.array([float(values[name]) for name in policy.names])
+    except (TypeError, ValueError):
+        return None
+    tolerance = 1e-2 * policy.width
+    low, high = policy.low - tolerance, policy.high + tolerance
+    # 逐个变量：低于下限且 ×1000 后落在框内的，认为单位差了三个量级
+    for i in range(physical.size):
+        if physical[i] > 0 and physical[i] < low[i] and low[i] <= physical[i] * 1e3 <= high[i]:
+            physical[i] *= 1e3
+    if np.any(physical < low) or np.any(physical > high):
+        return None
+    physical = np.clip(physical, policy.low, policy.high)
+    return np.clip(policy._snap((physical - policy.low) / policy.width), 0.0, 1.0)
+
+
+def parse_warm_designs(policy, payload):
+    """把 LLM 的开局建议变成归一化坐标的点。缺变量、非数值、越界的建议丢弃，重复的只留一个。"""
+    points, seen = [], set()
+    for item in (payload or {}).get("designs") or []:
+        x = _landing(policy, (item or {}).get("params") if isinstance(item, dict) else None)
+        if x is None:
+            continue
+        key = policy._point_key(x)
+        if key in seen or key == policy._point_key(policy.anchor):
+            continue
+        seen.add(key)
+        points.append(x.tolist())
+    return points
+
+
+def anchor_context_text(policy, found):
+    """开局提示词里“已知能工作的点”：基准点（各参数取基准值）的完整实测，来自同一根管子先前的任务。
+    只给这一个点、给全（主指标、波动、杂模比、全部参数），不做任何挑选。found 来自 archived_slopes.find_anchor_record。"""
+    metrics, physical = found["metrics"], found["physical"]
+    parts = []
+    for name in [t["name"] for t in policy.targets.values()] + [k for k in metrics if k.endswith(("_fluc_rel", "_side_ratio"))]:
+        value = metrics.get(name)
+        if value is None:
+            continue
+        text = f"{name.replace('_fluc_rel', ' 相对波动').replace('_side_ratio', ' 杂模比')} {value:.4g}"
+        limit = next((b for b in policy.limits if b.metric == name), None)
+        if limit is not None and isfinite(limit.low) and isfinite(limit.high):
+            text += f"（{'在带内' if limit.low <= value <= limit.high else '在带外'}，要求 {limit.low:g}–{limit.high:g}）"
+        parts.append(text)
+    params = "，".join(f"{k} {physical[k] / 1e3:.0f} kV" if k == "Va" else f"{k} {physical[k]:.3g}" for k in policy.names)
+    return (f"基准点实测（本管，来自先前的任务 {found['task']}，各参数取基准值）：{'，'.join(parts)}；参数 {params}。"
+            "本管没有别的实测信息给你。")
+
+
+def run_warm_start(policy, advisor, cfg, info=None):
+    """开局建议入口：返回归一化坐标的点列表；LLM 不可用、回答无法解析或全部越界时返回空列表。
+
+    思考模式的预算与候选注入相同（32k、从简指令、流式）：16k 时推理会把输出预算烧空，回复为空。
+    带了建模历史树的提示词更长，cfg["timeout"] 可以放宽等待时间（秒，默认 300）。
+    info 是 dict 时写入实际使用的模型、是否回退、提示词长度和 LLM 原始设计（含预期值和理由），供运行记录留痕。
+    """
+    if advisor is None:
+        return []
+    thinking = (cfg or {}).get("thinking", "enabled")
+    prompt = warm_start_prompt(policy, cfg)
+    result = advisor.ask(WARM_START_SYSTEM, prompt, thinking=thinking,
+                         effort=(cfg or {}).get("effort"),
+                         max_tokens=int((cfg or {}).get("maxTokens", 32768)), timeout=int((cfg or {}).get("timeout", 300)),
+                         retries=1, tag="warm_start", want_json=True)
+    if info is not None:
+        meta = (result or {}).get("meta") or {}
+        info.update({"model": meta.get("model"), "fell_back": bool(meta.get("fell_back")), "prompt_chars": len(prompt),
+                     "designs": ((result or {}).get("json") or {}).get("designs"), "error": (result or {}).get("error")})
+    if not result:
+        return []
+    return parse_warm_designs(policy, result["json"])
+
+
+INRUN_SYSTEM = (
+    "你是高功率微波器件（相对论磁控管）的PIC仿真优化顾问，正在配合一个贝叶斯优化器工作。"
+    "优化已经开始，你会看到到目前为止全部的仿真结果。仿真很贵，你要给出下一步最值得仿真的几个完整设计。"
+    "你的长处是判断哪些区域能起振、频率大概落在哪、下一个最值得试的地方；这些判断要用磁控管物理"
+    "（谐振频率随腔体几何、阴极半径与电压对起振和功率的影响、Buneman-Hartree 条件、模式竞争）、给出的规律和已评估点。"
+    "不确定时明确说不确定。深度思考务必从简收敛，优先保证在预算内输出完整 JSON。只输出 JSON。"
+)
+
+
+def _short_metric(name):
+    return name.replace("_fluc_rel", "波动").replace("_side_ratio", "杂模比")
+
+
+def _fmt_phys(name, value):
+    return f"{name} {value / 1e3:.0f} kV" if name == "Va" else f"{name} {value:.3g}"
+
+
+def working_ratio(policy, record, bh):
+    """一个已评估点的工作比：Va ÷ π 模 Buneman-Hartree 阈值，阈值按该点的实测频率和阴极半径算；没起振的按目标中心频率算。
+    bh 的 n 是腔数 N，π 模的模式数是 N/2。"""
+    if not bh or "Va" not in policy.names or not bh.get("n"):
+        return None, False
+    from .tube_describe import v_bh
+    physical = policy.physical(record["x"])
+    eff = ((record.get("metrics") or {}).get(bh["eff"]) if bh.get("eff") else None) or 0
+    alive = eff >= 2
+    freq = (record.get("metrics") or {}).get(policy.frequency) if alive else None
+    if not freq:
+        freq = policy.target_centers.get(policy.frequency)
+    if not freq:
+        return None, False
+    return physical["Va"] / 1e3 / v_bh(freq, bh["r_a"], physical.get("cathode_r", bh.get("r_c")), bh["b"], int(bh["n"]) // 2), alive
+
+
+def inrun_prompt(policy, state, cfg):
+    """三件套在优化过程中的提议提示词：完整的已评估表（带工作比列）+ 管型 + 规律库 + 方向表，
+    要完整设计，并对每个设计报三层预期：能不能起振 / 满足约束的把握、预期频率、预期效率和功率。
+    cfg: {count, tube, directions, bh: {r_a, n, b, eff}}。"""
+    records = state["records"]
+    count = int((cfg or {}).get("count", 3))
+    lines = ["## 任务：贝叶斯优化进行中，为下一步仿真提出设计", "",
+             f"主目标: {'最大化' if policy.sign > 0 else '最小化'} {policy.objective}", "约束:"]
+    for b in policy.limits:
+        low = None if b.low == float("-inf") else round(b.low, 4)
+        high = None if b.high == float("inf") else round(b.high, 4)
+        lines.append(f"  - {b.metric}: [{low}, {high}]")
+    lines += ["优化变量（物理单位，数值必须落在上下限内）:", _bounds_table(policy), ""]
+    coupling, _ = _coupling_context(policy, records)
+    if coupling:
+        lines += [coupling, ""]
+    tube = (cfg or {}).get("tube")
+    if tube:
+        lines += ["## 管型", str(tube), ""]
+    directions = (cfg or {}).get("directions")
+    if directions:
+        lines += [str(directions), ""]
+    bh = (cfg or {}).get("bh") or {}
+    lines.append("## 已评估的点（全部，按评估顺序；物理参数与结果）")
+    for r in records:
+        physical = policy.physical(r["x"])
+        metrics = r.get("metrics") or {}
+        values = "，".join(f"{_short_metric(k)} {v:.4g}" for k, v in metrics.items()
+                       if v is not None and not k.endswith("_curve") and not k.endswith("_fluc_abs"))
+        obj = None if r["objective"] is None else round(r["objective"], 4)
+        ratio, alive = working_ratio(policy, r, bh)
+        ratio_text = "" if ratio is None else f"，工作比 {ratio:.2f}{'' if alive else '（按目标频率算）'}"
+        lines.append(f"  - #{r['index']} [{r['status']}] 主目标 {obj}；{values}{ratio_text}；"
+                     + "，".join(_fmt_phys(k, physical[k]) for k in policy.names))
+    best = policy.best(records)
+    if best:
+        lines.append("\n当前最优可行点: " + f"#{best['index']} 主目标 {round(best['objective'], 4)}")
+    else:
+        lines.append("\n当前还没有满足全部约束的可行点。")
+    lines += ["", "## 要求",
+              f"1. 给出 {count} 个完整设计（全部变量的物理数值），角色分别是：改进（在当前最优可行点附近提高主目标，改动小）；"
+              "修正（从最接近可行的点或最优可行点出发，针对它最主要的不满足或不稳定因素改）；"
+              "探索（不同的腔 / 缝 / 挡板区域，但仍在规律和管型允许的范围内）。没有可行点时，三个都以找到可行点为目标、分布在不同区域。",
+              "2. 频率先用已评估点做局部差分估计（相邻点的频率差 ÷ 参数差），再用方向表核对；给出预期频率。已评估点里实测和预期有偏差时，以实测为准。",
+              "3. 工作比按你自己的预期频率和阴极半径算，给出数值；窗口约 0.9–1.3，1.0–1.1 效率最高。管型给了阴-阳极直径比范围的，阴极不要出范围。",
+              "4. 每个设计报：预期频率（GHz）、预期效率（%）、预期功率（GW）、会不会起振（yes / likely / unlikely）、"
+              "满足全部约束的把握（yes / likely / no）、confidence（low / medium / high）和理由。把握要如实：离已评估点越远越低。",
+              "5. 不要和已评估点重复；实测里没有的量不要默认等于基准值。", "",
+              "输出 JSON: {\"diagnosis\": \"对当前状态的一句判断\", \"candidates\": [{\"role\": \"improve|repair|explore\", "
+              "\"params\": {\"变量名\": 数值}, \"expected_freq\": 数值, \"expected_eff\": 数值, \"expected_power\": 数值, "
+              "\"oscillate\": \"yes|likely|unlikely\", \"feasible\": \"yes|likely|no\", \"confidence\": \"low|medium|high\", "
+              "\"working_ratio\": 数值, \"reason\": \"...\"}]}"]
+    return "\n".join(lines)
+
+
+def parse_inrun_candidates(policy, payload):
+    """优化过程中的提议 → [(归一化坐标, LLM 的原始条目)]；落不了地的条目丢弃，重复的只留第一个。"""
+    out, seen = [], set()
+    for item in (payload or {}).get("candidates") or []:
+        x = _landing(policy, (item or {}).get("params") if isinstance(item, dict) else None)
+        if x is None:
+            continue
+        key = policy._point_key(x)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((x, item))
+    return out
+
+
+def run_inrun_proposals(policy, state, advisor, cfg, info=None):
+    """优化过程中三件套提议的入口：返回 [(x, LLM 原始条目)]；LLM 不可用或解析失败返回 []。
+    info 是 dict 时写入模型、是否回退、提示词长度。不改动优化状态，选不选由调用方决定。"""
+    if advisor is None:
+        return []
+    prompt = inrun_prompt(policy, state, cfg)
+    result = advisor.ask(INRUN_SYSTEM, prompt, thinking=(cfg or {}).get("thinking", "enabled"),
+                         effort=(cfg or {}).get("effort"), max_tokens=int((cfg or {}).get("maxTokens", 32768)),
+                         timeout=int((cfg or {}).get("timeout", 300)), retries=1, tag="inrun", want_json=True)
+    if info is not None:
+        meta = (result or {}).get("meta") or {}
+        info.update({"model": meta.get("model"), "fell_back": bool(meta.get("fell_back")), "prompt_chars": len(prompt),
+                     "payload": (result or {}).get("json"), "reasoning": (result or {}).get("reasoning") or ""})
+    if not result:
+        return []
+    return parse_inrun_candidates(policy, result["json"])
 
 
 def run_space_audit(policy, state, advisor):
@@ -425,6 +737,10 @@ def run_candidates(policy, state, advisor, use_kb=False):
     if result is None:
         knowledge["note"] = "LLM 调用失败，已降级"
         return [], None, knowledge
+    meta = result.get("meta") or {}
+    knowledge["model"] = meta.get("model")          # 实际使用的模型：主模型被限流时是备用模型
+    if meta.get("fell_back"):
+        knowledge["fell_back"] = True
     payload = result["json"]
     _reconcile(knowledge, payload)
     # 规律对账：LLM 自报用了的规律，它的候选方向是否真的与之相符（验证"多报"）

@@ -422,5 +422,397 @@ class ColdBOApiTests(unittest.TestCase):
         self.assertEqual(len(set(submitted)), 4)
 
 
+
+class HybridStartTests(unittest.TestCase):
+    """混合开局（initDesign=hybrid）、可行前先验与 LLM 开局建议点的校验。"""
+
+    @staticmethod
+    def variables():
+        return [params("anode_cavity_r", 25.5, 29.3, 32.5), params("anode_cavity_angle", 12, 15, 22),
+                params("cathode_r", 8, 11, 14), params("slot_angle", 6, 8.5, 14),
+                params("slot_z2", 27, 33, 39), params("plug_angle", 13, 17, 22),
+                params("Va", 390000, 450000, 610000), params("slot_z1", 15, 15, 15, False),
+                params("anode_h", 48, 48, 48, False)]
+
+    def test_hybrid_design_replaces_axial_points_with_spread_and_keeps_joint_probes(self):
+        payload = config(parameters=self.variables(), search=28)
+        payload["algo"]["bo"].update(initDesign="hybrid", hybridRandom=10, centeredSlot=True, parameterDecimals=2)
+        policy = ColdBO(payload)
+        self.assertEqual(policy.max_calls, 46)
+        initial = policy.initial
+        self.assertEqual(len(initial), 15)
+        self.assertEqual(len([p for p in initial if "pair" in p]), 4)
+        self.assertFalse(any("axis" in p for p in initial))
+        self.assertEqual(len([p for p in initial if p["label"] == "铺开"]), 10)
+        for p in initial:
+            actual = policy.physical(p["x"])
+            self.assertEqual(actual["slot_z1"] + actual["slot_z2"], 48)
+            self.assertTrue(all(0 <= v <= 1 for v in p["x"]))
+        self.assertEqual([p["x"] for p in initial], [p["x"] for p in ColdBO(payload).initial])
+        payload["algo"]["bo"]["initDesign"] = "grid"
+        with self.assertRaisesRegex(ValueError, "初始设计"):
+            ColdBO(payload)
+
+    def test_warm_points_replace_spread_points_and_ignore_duplicates(self):
+        payload = config(parameters=self.variables(), search=28)
+        payload["algo"]["bo"].update(initDesign="hybrid", hybridRandom=10, parameterDecimals=2)
+        policy = ColdBO(payload)
+        policy.warm_points = [[0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], list(policy.anchor), [1.5, 0, 0, 0, 0, 0, 0]]
+        initial = policy.initial
+        offered = [p for p in initial if p["label"] == "开局建议"]
+        self.assertEqual(len(offered), 2)          # 与基准点重复的那条被换成铺开点
+        self.assertEqual(offered[0]["x"], [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8])
+        self.assertEqual(offered[1]["x"][0], 1.0)  # 越界的建议被夹回框内
+        self.assertEqual(len([p for p in initial if p["label"] == "铺开"]), 8)
+
+    def test_stage_a_prior_penalises_candidates_below_the_floor_only_before_a_feasible_point(self):
+        payload = config(parameters=[params("Va", 390000, 450000, 610000)], search=3)
+        payload["algo"]["bo"]["stageAPriors"] = [{"name": "Va", "below": 0.5, "multiplier": 0.1}]
+        policy = ColdBO(payload)
+        pool = np.array([[0.2], [0.6], [0.9]])
+        np.testing.assert_allclose(policy._stage_a_adjustment(pool, False), [np.log(0.1), 0.0, 0.0])
+        np.testing.assert_allclose(policy._stage_a_adjustment(pool, True), [0.0, 0.0, 0.0])
+        picked = []
+        for seed in range(1, 9):
+            payload["algo"]["bo"]["seed"] = seed
+            policy = ColdBO(payload)
+            state = policy.new_state()
+            for point in policy.initial:
+                policy.observe(state, point, {"Eff": 10.0, "Freq": 5.3}, 1.0)
+            self.assertFalse(any(r["feasible"] for r in state["records"]))
+            picked.append(policy.propose(state)["x"][0])
+        self.assertTrue(all(x >= 0.5 for x in picked))
+        payload["algo"]["bo"]["stageAPriors"] = [{"name": "missing", "below": 0.5, "multiplier": 0.1}]
+        with self.assertRaisesRegex(ValueError, "先验"):
+            ColdBO(payload)
+
+    def test_warm_designs_are_validated_before_use(self):
+        from engine import llm_hooks
+        payload = config(parameters=self.variables(), search=28)
+        payload["algo"]["bo"].update(initDesign="hybrid", parameterDecimals=2)
+        policy = ColdBO(payload)
+        good = {name: policy.physical(policy.anchor)[name] for name in policy.names}
+        answer = {"designs": [
+            {"params": {**good, "anode_cavity_r": 27.0}},
+            {"params": {k: v for k, v in good.items() if k != "Va"}},   # 缺变量
+            {"params": {**good, "Va": 700000}},                          # 越界
+            {"params": {**good, "Va": "高"}},                            # 非数值
+            {"params": {**good, "anode_cavity_r": 27.0}},                # 重复
+            {"params": good},                                            # 与基准点重复
+        ]}
+        points = llm_hooks.parse_warm_designs(policy, answer)
+        self.assertEqual(len(points), 1)
+        self.assertEqual(policy.physical(points[0])["anode_cavity_r"], 27.0)
+        self.assertEqual(llm_hooks.parse_warm_designs(policy, None), [])
+
+
+class TargetPullAndTubeTests(unittest.TestCase):
+    """带内靠近偏好（targetPull）与建模历史树管型描述。"""
+
+    @staticmethod
+    def trajectory(weight, seed):
+        """频率随变量线性上升（带 5.7–5.9 对应归一化坐标 0.2–0.6，中心在 0.4），主目标随变量下降：
+        主目标把搜索往低频带边拉。返回搜索阶段每个选中点的 GP 预测频率。"""
+        payload = config(parameters=[params("len", 1, 5, 10)], search=8, confirmations=0)
+        payload["algo"]["bo"]["seed"] = seed
+        if weight:
+            payload["algo"]["bo"]["targetPull"] = {"weight": weight}
+        policy = ColdBO(payload)
+        state = policy.new_state()
+        predicted = []
+        while True:
+            proposal = policy.propose(state)
+            if proposal is None:
+                return predicted
+            choice = (proposal.get("selection_audit") or {}).get("selected_choice") or {}
+            if choice.get("predicted_frequency") is not None:
+                predicted.append(choice["predicted_frequency"])
+            x = proposal["x"][0]
+            policy.observe(state, proposal, {"Eff": 10.0 - 2.0 * x, "Freq": 5.6 + 0.5 * x}, 1.0)
+
+    def test_target_pull_scores_closeness_to_the_band_center_and_stops_at_the_edge(self):
+        payload = config()
+        payload["algo"]["bo"]["targetPull"] = {"weight": 0.5}
+        policy = ColdBO(payload)
+        self.assertEqual(list(policy.target_pulls), ["Freq"])
+        np.testing.assert_allclose(policy.target_pulls["Freq"], [5.8, 0.1])
+        np.testing.assert_allclose(policy._target_pull("Freq", np.array([5.8, 5.85, 5.9, 5.95])),
+                                   [0.0, -0.125, -0.5, -0.5])
+        payload["algo"]["bo"]["targetPull"] = {"weight": 1.0, "scale": 0.5}
+        np.testing.assert_allclose(ColdBO(payload)._target_pull("Freq", np.array([5.85])), [-1.0])
+        self.assertEqual(ColdBO(config()).target_pulls, {})
+        for bad in ({"weight": 0}, {"weight": 1.5}, {"weight": 0.5, "scale": 0}, "strong", {"scale": 1.0}):
+            payload["algo"]["bo"]["targetPull"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "靠近偏好"):
+                ColdBO(payload)
+
+    def test_target_pull_pulls_the_search_back_toward_the_center_inside_the_band(self):
+        plain = [f for seed in range(1, 9) for f in self.trajectory(None, seed)]
+        pulled = [f for seed in range(1, 9) for f in self.trajectory(1.0, seed)]
+        self.assertEqual((len(plain), len(pulled)), (64, 64))
+        self.assertGreater(np.mean(pulled), np.mean(plain))
+        self.assertLess(np.mean(np.abs(np.array(pulled) - 5.8)), np.mean(np.abs(np.array(plain) - 5.8)))
+
+    def test_model_history_text_keeps_geometry_and_drops_noise(self):
+        from engine import llm_hooks
+        anode = {"caption": "define cylinder: component1:anode",
+                 "code": ["With Cylinder ", '     .Name "anode" ', '     .OuterRadius "anode_out_r"', "End With"]}
+        history = [{"caption": "StoreParameter", "code": ['StoreParameter("anode_out_r", "30")']},
+                   {"caption": "new component: component1", "code": ['Component.New "component1"']}, anode,
+                   {"caption": "define monitor: e-field", "code": ["With Monitor", "End With"]}, dict(anode),
+                   {"caption": "pick edge", "code": ['Pick.PickEdgeFromId "component2:endcap", "2"']}]
+        parameters = {"parameters": [{"name": "anode_out_r", "value": "33.799999999", "descr": "阳极腔半径"},
+                                     {"name": "Bz", "value": "0.54", "descr": "外加磁场"},
+                                     {"name": "anode_h", "value": "80", "descr": "阳极长度"}]}
+        with TemporaryDirectory() as folder:
+            tube = Path(folder) / "tube"                      # 工程目录与 .cst 文件同名并列
+            (tube / "Model" / "3D").mkdir(parents=True)
+            (tube / "Model" / "Parameters.json").write_text(json.dumps(parameters), encoding="utf-8")
+            (Path(folder) / "tube.cst").write_text("", encoding="utf-8")
+            self.assertEqual(llm_hooks.model_history_text(tube), "")             # 缺历史文件
+            (tube / "Model" / "3D" / "ModelHistory.json").write_text(
+                json.dumps({"history": history}), encoding="utf-8")
+            variables = [params("anode_out_r", 30, 33.8, 40), params("Bz", 0.54, 0.54, 0.54, False)]
+            policy = ColdBO(config(parameters=variables))
+            text = llm_hooks.model_history_text(folder + "/tube.cst", policy)    # 配置里的 cstPath 指向文件
+            self.assertEqual(text, llm_hooks.model_history_text(tube, policy))
+            self.assertEqual(llm_hooks.model_history_text(folder + "/missing.cst"), "")
+        self.assertIn("anode_out_r = 33.8 阳极腔半径 [优化变量 30–40]", text)
+        self.assertIn("Bz = 0.54 外加磁场 [固定]", text)
+        self.assertIn("anode_h = 80 阳极长度 [固定]", text)                     # 任务里没列的参数按固定处理
+        self.assertEqual(text.count('.OuterRadius "anode_out_r"'), 1)          # 重复条目只留一条
+        self.assertIn('Component.New "component1"', text)
+        for dropped in ("StoreParameter", "Pick.", "Monitor"):
+            self.assertNotIn(dropped, text)
+
+    def test_warm_start_prompt_carries_the_tube_description_and_the_pull_note(self):
+        from engine import llm_hooks
+        prompt = llm_hooks.warm_start_prompt(ColdBO(config()), {"tube": "TUBE-TEXT"})
+        self.assertIn("## 管型\nTUBE-TEXT", prompt)                                     # 标题不再写“建模历史树”，内容是几何级描述
+        self.assertNotIn("本工程的 CST 建模历史树", prompt)
+        self.assertIn("TUBE-TEXT", prompt)
+        payload = config()
+        payload["algo"]["bo"]["targetPull"] = {"weight": 0.5}
+        prompt = llm_hooks.warm_start_prompt(ColdBO(payload), {})
+        self.assertIn("- Freq: [5.7, 5.9]（带内越接近 5.8 越好）", prompt)
+
+
+class HybridKitTests(unittest.TestCase):
+    """三件套在引擎里的开关：归档轴向斜率回退、方向表、B-H 推导、开局提示词的拼接。"""
+
+    def test_archived_slopes_fill_in_when_the_hybrid_layout_has_no_axial_points(self):
+        payload = config(parameters=[params("len", 1, 5, 10)], search=3)
+        payload["algo"]["bo"]["initDesign"] = "hybrid"
+        policy = ColdBO(payload)
+        state = policy.new_state()
+        for point in policy.initial:
+            policy.observe(state, point, {"Eff": 10.0, "Freq": 5.8}, 1.0)
+        self.assertEqual(policy._sensitivities(state["records"], "Eff")[1], [])       # 混合开局没有轴向点
+        self.assertIsNone(policy._kernel_prior(state["records"]))
+        policy.archived_slopes = {"Eff": {"len": -2.0}}                               # 物理单位：每 mm
+        grad, known = policy._sensitivities(state["records"], "Eff")
+        self.assertEqual(known, ["len"])
+        self.assertAlmostEqual(grad[0], -2.0 * policy.width[0])                      # 换成当前的归一化坐标
+        self.assertIsNotNone(policy._kernel_prior(state["records"]))
+        self.assertEqual(ColdBO(payload).archived_slopes, {})                         # 默认为空
+
+    def test_direction_table_gives_arrows_only(self):
+        from engine import archived_slopes
+        payload = config(parameters=[params("len", 1, 5, 10), params("Va", 400000, 500000, 600000)])
+        policy = ColdBO(payload)
+        slopes = {"task": "sim_x", "names": ["len", "Va"], "n_axis": 4,
+                  "slopes": {"Eff": {"len": -80.0, "Va": -0.5}, "Freq": {"len": -0.4, "Va": 0.0}}}
+        text = archived_slopes.direction_table_text(slopes, policy)
+        self.assertIn("| len | — | ↓ | ↓ |", text)                                      # 没给实测范围时留空
+        self.assertIn("| Va | — | ≈0 | ≈0 |", text)                                     # 相对最强变量不到 5% 记为 ≈0
+        self.assertNotIn("80", text.replace("sim_x", ""))
+        slopes["ranges"] = {"len": (1.0, 10.0), "Va": (400000.0, 600000.0)}
+        text = archived_slopes.direction_table_text(slopes, policy)
+        self.assertIn("| len | 1–10 | ≈0 | ↓ |", text)                                   # 实测范围随方向一起给
+        self.assertIn("| Va | 4e+05–6e+05 | ↓ | ≈0 |", text)                             # 有范围时 ≈0 按步长效应判：这个假例子 Va 的效率效应按半步长算远大于 len
+        self.assertEqual(archived_slopes.direction_table_text({"task": "t", "names": [], "n_axis": 0, "slopes": {}}, policy), "")
+
+    def test_arrow_significance_uses_step_not_physical_units(self):
+        """真机上的错误：Va 的功率斜率是 2e-5 GW/V（单位小），按物理斜率比被记成 ≈0；按步长效应它是最强的一个。"""
+        from engine import archived_slopes
+        payload = config(parameters=[params("cathode_r", 10, 11, 12), params("Va", 400000, 500000, 600000)])
+        policy = ColdBO(payload)
+        slopes = {"task": "sim_x", "names": ["cathode_r", "Va"], "n_axis": 4,
+                  "slopes": {"Eff": {"cathode_r": -80.0, "Va": 0.0}, "Freq": {"cathode_r": -0.0625, "Va": 2.0e-5}},
+                  "ranges": {"cathode_r": (10.8, 11.2), "Va": (492000.0, 508000.0)}}
+        text = archived_slopes.direction_table_text(slopes, policy)
+        self.assertIn("| Va | 4.92e+05–5.08e+05 | ≈0 | ↑ |", text)                      # Va ×8 kV 的效应 0.16，比 cathode ×0.2 mm 的 0.0125 大
+        self.assertIn("| cathode_r | 10.8–11.2 | ↓ | ↓ |", text)
+
+    def test_direction_table_flags_a_source_task_with_different_fixed_parameters(self):
+        """真机上的情况：方向表来源任务 sim_908fb5b4e621 的 anode_h / slot_z1 / coaxial_in_r 与当前任务不同，表里要说明。"""
+        from engine import archived_slopes
+        fixed = [params("Bz", 0.5, 0.54, 0.6, opt=False)]
+        source = ColdBO(config(parameters=[params("len", 1, 5, 10), *fixed, params("h", 48, 50, 52, opt=False)]))
+        current = ColdBO(config(parameters=[params("len", 1, 5, 10), *fixed, params("h", 48, 48, 52, opt=False)]))
+        self.assertEqual(archived_slopes._fixed_diff(source, current), {"h": (50.0, 48.0)})   # 只报不同的项
+        slopes = {"task": "sim_x", "names": ["len"], "n_axis": 2, "slopes": {"Freq": {"len": -0.4}},
+                  "fixed_diff": {"h": (50.0, 48.0)}}
+        self.assertIn("来源任务的固定参数与当前任务不同——h 50（当前 48）", archived_slopes.direction_table_text(slopes, current))
+        slopes["fixed_diff"] = {}
+        self.assertNotIn("固定参数与当前任务不同", archived_slopes.direction_table_text(slopes, current))
+
+    def test_measured_ranges_come_from_the_axis_records(self):
+        from engine import archived_slopes
+        payload = config(parameters=[params("len", 1, 5, 10), params("Va", 400000, 500000, 600000)])
+        policy = ColdBO(payload)
+        records = [{"x": [0.5, 0.5], "axis": None}, {"x": [0.4, 0.5], "axis": 0}, {"x": [0.7, 0.5], "axis": 0}, {"x": [0.5, 0.8], "axis": 1}]
+        self.assertEqual(archived_slopes.measured_ranges(policy, records), {"len": (4.6, 7.3), "Va": (500000.0, 560000.0)})  # 含基准点
+
+    def test_bh_threshold_matches_the_hand_calculation(self):
+        from engine import tube_describe
+        self.assertAlmostEqual(tube_describe.v_bh(2.45, 15.9187, 8.3691, 0.35, 3), 145.3, places=0)
+        self.assertAlmostEqual(tube_describe.v_bh(5.7875, 21.0, 11.0, 0.54, 6), 475.3, places=0)
+        text = tube_describe.bh_derivation_text({"r_tip": 15.9187, "cathode_r": 8.3691, "n": 6}, 2.45, 0.35)
+        self.assertIn("π 模（n = 3）145 kV", text)
+        self.assertIn("相邻模式（n = 2）202 kV", text)
+        self.assertEqual(tube_describe.bh_derivation_text({"r_tip": 15.9, "n": 6}, 2.45, 0.35), "")
+
+    def test_sigma_range_from_the_handbook(self):
+        from engine import tube_describe
+        text = tube_describe.sigma_text({"r_tip": 21.0, "cathode_r": 11.0, "n": 12})
+        self.assertIn("N = 12 的实际管子在 0.50–0.58", text)
+        self.assertIn("对应阴极半径 10.5–12.2 mm", text)                                 # 手册范围换算成本管的阴极半径
+        self.assertIn("基准点 σ = 0.52", text)
+        self.assertIn("不要把阴极推出范围", text)
+        text6 = tube_describe.sigma_text({"r_tip": 15.9187, "cathode_r": 8.3691, "n": 6})
+        self.assertIn("没有 N = 6", text6)                                                # 表里没有的腔数如实说明
+        self.assertIn("基准点 σ = 0.53", text6)
+        self.assertEqual(tube_describe.sigma_text({"r_tip": 21.0, "n": 12}), "")
+        self.assertIn("阴-阳极直径比", tube_describe.bh_derivation_text({"r_tip": 21.0, "cathode_r": 11.0, "n": 12}, 5.8, 0.54))
+
+    def test_warm_start_prompt_carries_directions_spread_rule_and_effort(self):
+        from engine import llm_hooks
+        policy = ColdBO(config())
+        prompt = llm_hooks.warm_start_prompt(policy, {"directions": "## 灵敏度方向（测试）", "tube": "TUBE"})
+        self.assertLess(prompt.index("## 管型"), prompt.index("## 灵敏度方向（测试）"))
+        self.assertIn("8. 除保险设计外，其余设计要分布在至少两个明显不同的区域", prompt)
+        self.assertNotIn("阴极半径或阳极内半径差别明显", prompt)                            # 这句曾让每次抽样都出一个小阴极设计
+        self.assertIn("实测范围内有效", prompt)
+        self.assertIn("\"expected_freq\"", prompt)
+        seen = {}
+        advisor = SimpleNamespace(available=True, ask=lambda *a, **k: seen.update(k) or {"text": "{}", "json": {}})
+        llm_hooks.run_warm_start(policy, advisor, {"effort": "high", "maxTokens": 65536})
+        self.assertEqual(seen["effort"], "high")
+        self.assertEqual(seen["max_tokens"], 65536)
+
+
+class WarmStartRobustnessTests(unittest.TestCase):
+    """真实运行路径上的几处防护：单位差三个量级、续跑沿用建议点、模型留痕、基准点实测的自动查找。"""
+
+    def test_design_with_kilovolts_is_rescaled_not_dropped(self):
+        from engine import llm_hooks
+        policy = ColdBO(config(parameters=[params("Va", 400000, 500000, 600000), params("r", 20, 25, 30)]))
+        designs = {"designs": [{"params": {"Va": 480, "r": 22}}, {"params": {"Va": 50, "r": 22}}, {"params": {"Va": 4.8e5, "r": 22}}]}
+        points = llm_hooks.parse_warm_designs(policy, designs)
+        self.assertEqual(len(points), 1)                                               # 480 kV 和 4.8e5 V 是同一个点，50 不在框内
+        self.assertAlmostEqual(points[0][0], (480000 - 400000) / 200000)
+
+    def test_warm_points_survive_a_resume(self):
+        payload = config()
+        payload["algo"]["bo"]["initDesign"] = "hybrid"
+        policy = ColdBO(payload)
+        state = ColdBO.new_state()
+        state["warm_points"] = [[0.8], [0.2]]
+        policy.warm_points = [list(x) for x in state.get("warm_points") or []]  # task_bo 续跑时这么做
+        self.assertEqual(policy.initial[1]["x"], [0.8])                                 # 不再调 LLM 也拿到同一份初始列表
+        self.assertEqual(policy.initial[2]["x"], [0.2])
+        self.assertEqual(policy.initial[1]["label"], "开局建议")
+
+    def test_run_warm_start_reports_the_model_that_answered(self):
+        from engine import llm_hooks
+        policy = ColdBO(config())
+        answer = {"text": "{}", "json": {"designs": [{"params": {"Va": 480000}, "expected_eff": 50, "reason": "r"}]},
+                  "meta": {"model": "glm-5.3-flash", "fell_back": True}}
+        info = {}
+        advisor = SimpleNamespace(available=True, ask=lambda *a, **k: answer)
+        points = llm_hooks.run_warm_start(policy, advisor, {"effort": "high"}, info)
+        self.assertEqual(len(points), 1)
+        self.assertEqual(info["model"], "glm-5.3-flash")
+        self.assertTrue(info["fell_back"])
+        self.assertEqual(info["designs"][0]["expected_eff"], 50)
+        self.assertGreater(info["prompt_chars"], 100)
+
+    def test_anchor_context_is_one_complete_point(self):
+        from engine import archived_slopes, llm_hooks
+        policy = ColdBO(config())
+        metrics = {"Eff": 58.0, "Eff_fluc_rel": 0.158, "Freq": 5.325, "Freq_side_ratio": 0.02, "P": 2.0, "P_fluc_rel": 0.13}
+        text = llm_hooks.anchor_context_text(policy, {"task": "sim_old", "metrics": metrics, "physical": {"Va": 450000.0}})
+        self.assertIn("来自先前的任务 sim_old", text)
+        self.assertIn("Eff 相对波动 0.158", text)
+        self.assertIn("Freq 5.325（在带外，要求 5.7–5.9）", text)                      # 频率的带就是任务的约束
+        self.assertIn("Freq 杂模比 0.02", text)
+        self.assertIn("参数 Va 450 kV", text)
+        self.assertIn("本管没有别的实测信息", text)
+        self.assertIsNone(archived_slopes.find_anchor_record(policy, "no_such_project.cst"))  # 找不到就返回 None，不抛
+
+
+class InrunProposalTests(unittest.TestCase):
+    """优化过程中的三件套提议和影子评估的裁判记录。"""
+
+    def _to_search(self, policy, state):
+        while len(state["records"]) < len(policy.initial):
+            policy.observe(state, policy.propose(state), {"Eff": 50, "Freq": 5.8, "Eff_fluc_rel": 0.1}, 1)
+
+    def test_judge_reports_how_the_gp_saw_each_extra_candidate(self):
+        import numpy as np
+        policy = ColdBO(config())
+        state = ColdBO.new_state()
+        self._to_search(policy, state)
+        judge = []
+        proposal = policy.propose(state, [np.array([0.3]), state["records"][0]["x"]], judge)   # 第二个与已评估点撞车
+        self.assertEqual(proposal["phase"], "search")
+        self.assertEqual(len(judge), 2)
+        self.assertTrue(judge[1]["duplicate"])
+        for key in ("log_score", "log_feasible", "feasible_prob", "predicted_frequency", "frequency_sd",
+                    "predicted_objective", "ei", "rank", "pool", "strategy", "selected_label", "llm_selected", "best_objective"):
+            self.assertIn(key, judge[0])
+        self.assertLessEqual(judge[0]["rank"], judge[0]["pool"])
+
+    def test_working_ratio_uses_pi_mode_and_measured_frequency(self):
+        from engine import llm_hooks, tube_describe
+        policy = ColdBO(config(parameters=[params("Va", 400000, 500000, 600000), params("cathode_r", 10, 11, 12)]))
+        bh = {"r_a": 21.0, "n": 12, "b": 0.54, "eff": "Eff"}                      # n 是腔数，π 模用 N/2
+        ratio, alive = llm_hooks.working_ratio(policy, {"x": [(475000 - 400000) / 200000, 0.5], "metrics": {"Eff": 52.0, "Freq": 5.7875}}, bh)
+        self.assertTrue(alive)
+        self.assertAlmostEqual(ratio, 475.0 / 475.3, places=2)                     # 基准几何下 π 模阈值 475 kV
+        ratio, alive = llm_hooks.working_ratio(policy, {"x": [0.5, 0.5], "metrics": {"Eff": 0.5, "Freq": 6.0}}, bh)
+        self.assertFalse(alive)                                                    # 没起振的按目标中心频率算
+        self.assertAlmostEqual(ratio, 500.0 / tube_describe.v_bh(5.8, 21, 11, 0.54, 6), places=4)
+        self.assertEqual(llm_hooks.working_ratio(policy, {"x": [0.5, 0.5], "metrics": {}}, {}), (None, False))
+
+    def test_inrun_prompt_carries_table_tube_directions_and_three_roles(self):
+        from engine import llm_hooks
+        policy = ColdBO(config(parameters=[params("Va", 400000, 500000, 600000), params("cathode_r", 10, 11, 12)]))
+        state = ColdBO.new_state()
+        state["records"] = [{"x": [(475000 - 400000) / 200000, 0.5], "index": 1, "status": "feasible", "objective": 1.4, "feasible": True,
+                             "constraints": {"Eff_fluc_rel": 0.1, "Freq": 5.7875, "Eff_fluc_abs": 3.0},
+                             "metrics": {"Eff": 52.0, "Freq": 5.7875, "Eff_fluc_rel": 0.1, "Eff_fluc_abs": 3.0}}]
+        prompt = llm_hooks.inrun_prompt(policy, state, {"tube": "TUBE", "directions": "DIRECTIONS", "bh": {"r_a": 21.0, "n": 12, "b": 0.54, "eff": "Eff"}})
+        self.assertIn("## 管型\nTUBE", prompt)
+        self.assertIn("DIRECTIONS", prompt)
+        self.assertIn("#1 [feasible] 主目标 1.4；", prompt)
+        self.assertIn("工作比 1.00；", prompt)
+        self.assertNotIn("波动 3.0", prompt)                                       # 绝对波动不进表，只给相对波动
+        self.assertIn("improve|repair|explore", prompt)
+        self.assertIn("\"expected_freq\"", prompt)
+        self.assertIn("当前最优可行点: #1", prompt)
+
+    def test_parse_inrun_candidates_keeps_raw_items(self):
+        from engine import llm_hooks
+        policy = ColdBO(config())
+        out = llm_hooks.parse_inrun_candidates(policy, {"candidates": [
+            {"role": "improve", "params": {"Va": 480000}, "expected_eff": 50},
+            {"role": "repair", "params": {"Va": 480000}, "expected_eff": 51},      # 落点重复
+            {"role": "explore", "params": {"Va": 50}, "expected_eff": 51}]})       # 越界
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0][1]["role"], "improve")
+        self.assertAlmostEqual(out[0][0][0], 0.4)
+
 if __name__ == "__main__":
     unittest.main()
