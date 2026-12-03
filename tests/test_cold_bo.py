@@ -701,6 +701,15 @@ class HybridKitTests(unittest.TestCase):
         self.assertEqual(seen["effort"], "high")
         self.assertEqual(seen["max_tokens"], 65536)
 
+    def test_warm_start_defaults_are_the_validated_setting(self):
+        """三根管的开局设计都是 思考开启 + high + 64k + 1500 s 跑出来的，引擎默认值必须是这一组（12-03 定档）。"""
+        from engine import llm_hooks
+        seen = {}
+        advisor = SimpleNamespace(available=True, ask=lambda *a, **k: seen.update(k) or {"text": "{}", "json": {}})
+        llm_hooks.run_warm_start(ColdBO(config()), advisor, None)
+        self.assertEqual((seen["thinking"], seen["effort"], seen["max_tokens"], seen["timeout"]),
+                         ("enabled", "high", 65536, 1500))
+
 
 class WarmStartRobustnessTests(unittest.TestCase):
     """真实运行路径上的几处防护：单位差三个量级、续跑沿用建议点、模型留痕、基准点实测的自动查找。"""
@@ -786,6 +795,49 @@ class InrunProposalTests(unittest.TestCase):
         self.assertAlmostEqual(ratio, 500.0 / tube_describe.v_bh(5.8, 21, 11, 0.54, 6), places=4)
         self.assertEqual(llm_hooks.working_ratio(policy, {"x": [0.5, 0.5], "metrics": {}}, {}), (None, False))
 
+    def test_working_ratio_uses_the_points_own_bz_and_anode_radius_when_they_are_variables(self):
+        """C_260515（10 腔）的 Bz 和 anode_in_r 都是优化变量：固定参数里没有 Bz，原来阈值按 B = 0 算。"""
+        from engine import llm_hooks, tube_describe
+        policy = ColdBO(config(parameters=[params("Va", 350000, 450000, 500000), params("anode_in_r", 20, 22.5, 25), params("Bz", 0.28, 0.32, 0.38)]))
+        bh = {"r_a": 22.5, "r_a_var": "anode_in_r", "n": 10, "b": 0.32, "eff": "Eff", "r_c": 9.5}
+        x = [0.5, (21.0 - 20) / 5, (0.36 - 0.28) / 0.1]                                      # 425 kV、r_a 21、Bz 0.36
+        record = {"x": x, "metrics": {"Eff": 50.0, "Freq": 5.8}}
+        ratio, alive = llm_hooks.working_ratio(policy, record, bh)
+        self.assertTrue(alive)
+        self.assertAlmostEqual(ratio, 425.0 / tube_describe.v_bh(5.8, 21.0, 9.5, 0.36, 5), places=4)    # 用该点自己的 r_a 和 Bz
+        ratio_fixed, _ = llm_hooks.working_ratio(policy, record, {"r_a": 22.5, "n": 10, "b": 0.32, "eff": "Eff", "r_c": 9.5})
+        self.assertAlmostEqual(ratio_fixed, 425.0 / tube_describe.v_bh(5.8, 22.5, 9.5, 0.36, 5), places=4)   # 没给 r_a_var 时 r_a 用 bh 的值，Bz 仍是该点自己的
+        self.assertEqual(llm_hooks.working_ratio(policy, record, {"r_a": 22.5, "n": 10, "b": 0.32, "eff": "Eff"}), (None, False))   # 阴极固定又没给 r_c：算不了
+
+    def test_tube_description_survives_solids_without_parsed_geometry(self):
+        """C_260515 的 solid5 轮廓点求不出来，原来在列“其余部件”时抛 ValueError。"""
+        from engine import tube_describe
+        empty = tube_describe.Solid("component1:solid5", "component1", "PEC", [tube_describe.Cell("sector", poly=[], a0=0.0, a1=1.0)])
+        self.assertIsNone(empty.extent())
+        self.assertIn("无法从建模历史算出尺寸", tube_describe.describe_shape(empty))
+        whole = tube_describe.Solid("component1:anode", "component1", "PEC", [tube_describe.Cell("cyl", ri=20.0, ro=30.0, z0=0.0, z1=40.0)])
+        model = tube_describe.Model({"a": whole, "b": empty})
+        self.assertEqual((model.rmax, model.zmin, model.zmax), (30.0, 0.0, 40.0))
+        info = {"r_tip": 21.57, "r_tip_expr": "anode_in_r", "n": 10, "cathode_r": 9.5}
+        text = tube_describe.bh_derivation_text(info, 5.9, 0.32, variable_b=True)
+        self.assertIn("Bz 是优化变量", text)
+        self.assertIn("参数 anode_in_r 的基准值", text)
+        self.assertIn("随 r_a、r_c、Bz 变化", text)
+        self.assertNotIn("Bz 是优化变量", tube_describe.bh_derivation_text(info, 5.9, 0.32))
+        fixed = dict(info, cathode_variable=False)                                                 # 阴极固定（C_260515）：σ 一段不要让 LLM 去凑手册范围
+        self.assertIn("阴极在本任务里是固定的", tube_describe.sigma_text(fixed))
+        self.assertIn("不要把阴极推出范围", tube_describe.sigma_text(dict(info, cathode_variable=True)))
+
+    def test_direction_table_labels_regression_tables_differently(self):
+        """没有轴向实验的管子（C_260515）：方向来自归档点的局部回归，表头不能写成轴向扰动记录。"""
+        from engine import archived_slopes
+        policy = ColdBO(config(parameters=[params("len", 1, 5, 10)]))
+        slopes = {"task": "归档局部回归", "method": "regression", "names": ["len"], "n_axis": 76,
+                  "slopes": {"Freq": {"len": -0.4}}, "ranges": {"len": (2.0, 8.0)}}
+        text = archived_slopes.direction_table_text(slopes, policy)
+        self.assertIn("76 个点的加权局部回归", text)
+        self.assertNotIn("轴向扰动记录", text)
+
     def test_inrun_prompt_carries_table_tube_directions_and_three_roles(self):
         from engine import llm_hooks
         policy = ColdBO(config(parameters=[params("Va", 400000, 500000, 600000), params("cathode_r", 10, 11, 12)]))
@@ -813,6 +865,83 @@ class InrunProposalTests(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0][1]["role"], "improve")
         self.assertAlmostEqual(out[0][0][0], 0.4)
+
+
+class TubeArchiveTests(unittest.TestCase):
+    """本管归档给三件套的两样东西：工作比窗口文本、归档回归方向表（12-03 定稿，不依赖轴向实验）。"""
+
+    def _policy(self):
+        return ColdBO(config(parameters=[params("Va", 350000, 450000, 500000), params("anode_in_r", 20, 22.5, 25),
+                                        params("Bz", 0.28, 0.32, 0.38), params("anode_h", 35, 41, 47)]))
+
+    def test_working_ratio_uses_each_design_own_field_and_anode_radius(self):
+        from engine import tube_archive, tube_describe
+        policy, info = self._policy(), {"r_tip": 22.5, "r_tip_expr": "anode_in_r", "n": 10, "cathode_r": 9.5, "cathode_variable": False}
+        full = {"Va": 450000.0, "anode_in_r": 21.0, "Bz": 0.36, "cathode_r": 9.5}
+        self.assertAlmostEqual(tube_archive.wr_of(full, 5.8, info, policy), 450.0 / tube_describe.v_bh(5.8, 21.0, 9.5, 0.36, 5), places=4)
+        self.assertAlmostEqual(tube_archive.wr_of(full, None, info, policy), 450.0 / tube_describe.v_bh(5.8, 21.0, 9.5, 0.36, 5), places=4)   # 死点按设计自己的 r_a、目标频率
+        fixed = {"r_tip": 21.0, "r_tip_expr": "anode_inner_r", "n": 12, "cathode_r": 11.0, "cathode_variable": True}
+        self.assertAlmostEqual(tube_archive.wr_of({"Va": 475000.0, "cathode_r": 11.0, "Bz": 0.54}, 5.7875, fixed, policy), 475.0 / tube_describe.v_bh(5.7875, 21.0, 11.0, 0.54, 6), places=4)
+        self.assertIsNone(tube_archive.wr_of({"Va": 450000.0}, 5.8, {}, policy))
+
+    def test_units_are_normalised_per_task_and_rubbish_dropped(self):
+        from engine import tube_archive
+        rows = tube_archive._normalise([{"eff": 0.45, "pw": 891.0}, {"eff": 0.02, "pw": 30.0}, {"eff": 0.0, "pw": 0.0}])
+        self.assertEqual([r["eff"] for r in rows], [45.0, 2.0, 0.0])                    # 小数 → 百分数
+        self.assertAlmostEqual(rows[0]["pw"], 0.891)                                        # MW → GW（起振者功率中位 > 50）
+        rows = tube_archive._normalise([{"eff": 52.0, "pw": 1.43}, {"eff": 0.3, "pw": 0.01}])
+        self.assertEqual((rows[0]["eff"], rows[0]["pw"]), (52.0, 1.43))                   # 已经是百分数、GW 的不动
+
+    def test_window_text_highlights_the_peak_bin_and_falls_back_to_cross_tube(self):
+        from engine import tube_archive
+        pts = []
+        for wr, eff in ((0.8, 0.0), (0.95, 30.0), (0.95, 40.0), (1.05, 50.0), (1.05, 55.0), (1.15, 20.0), (1.4, 0.0)):
+            pts.append({"wr": wr, "eff": eff, "pw": 0.5 if eff >= 5 else None, "alive": eff >= 5, "stable": eff >= 5, "f": 5.8})
+        text = tube_archive.window_text(tube_archive._bin_stats(pts, (5.6, 6.0)), "本管归档 7 个点")
+        self.assertIn("效率峰值在 1–1.1（52%）", text)
+        self.assertIn("1–1.1：2 个点里起振 100%", text)
+        self.assertIn("三根别的管子", tube_archive.CROSS_TUBE_TEXT)                       # 没有归档时的跨管统计也在
+        policy = self._policy()
+        self.assertEqual(tube_archive.working_ratio_window_text(policy, "Z:/nope/none.cst", {"n": 10, "cathode_r": 9.5, "r_tip": 22.5}),
+                         tube_archive.CROSS_TUBE_TEXT)                                      # 读不到本管归档 → 跨管统计，不抛异常
+
+    def test_regression_table_comes_from_the_archive_near_the_baseline(self):
+        from engine import tube_archive, archived_slopes
+        policy = self._policy()
+        x0 = policy.anchor
+        rng = np.random.default_rng(1)
+        pts = []
+        for _ in range(120):                                    # 基线附近的点：频率随 anode_in_r 线性下降，效率随 Bz 上升
+            x = np.clip(x0 + rng.normal(0, 0.08, size=4), 0, 1)
+            full = policy.physical(x)
+            pts.append({"p": full, "x": x.tolist(), "eff": 30 + 100 * (full["Bz"] - 0.32), "pw": 0.5, "f": 6.5 - 0.2 * full["anode_in_r"],
+                        "fluc": 0.01, "alive": True, "stable": True, "wr": 1.05})
+        far = [{"p": policy.physical([0.1, 0.1, 0.1, 0.1]), "x": [0.1] * 4, "eff": 0.0, "pw": None, "f": 9.0, "alive": False, "stable": False, "wr": 0.5}
+               for _ in range(80)]                               # 远处的死点不该把方向带偏
+        original = tube_archive.load_points
+        original_tasks = archived_slopes.matching_tasks
+        tube_archive.load_points = lambda *a, **k: pts + far
+        archived_slopes.matching_tasks = lambda *a, **k: []
+        try:
+            slopes = tube_archive.regression_slopes(policy, "X.cst", {"n": 10, "cathode_r": 9.5, "r_tip": 22.5})
+        finally:
+            tube_archive.load_points = original
+            archived_slopes.matching_tasks = original_tasks
+        self.assertEqual(slopes["method"], "regression")
+        self.assertLess(slopes["slopes"]["Freq"]["anode_in_r"], 0)                         # 阳极内半径加大 → 频率下降
+        self.assertGreater(slopes["slopes"]["Eff"]["Bz"], 0)                               # 磁场加大 → 效率上升
+        text = archived_slopes.direction_table_text(slopes, policy, "本管归档点")
+        self.assertIn("加权局部回归", text)
+        self.assertIn("| anode_in_r |", text)
+
+    def test_start_failure_is_told_apart_from_solver_failure(self):
+        from engine.task_bo import _start_failure
+        self.assertTrue(_start_failure("An error occurred while trying to execute start_solver:\nSimulation could not be started. Unknown error."))
+        self.assertTrue(_start_failure("Simulation already running."))
+        self.assertTrue(_start_failure("CST 求解器仍在运行且 120s 内未退出, 拒绝写入参数(防竞态)"))
+        self.assertFalse(_start_failure("Terminated on unknown error"))
+        self.assertFalse(_start_failure(None))
+
 
 if __name__ == "__main__":
     unittest.main()

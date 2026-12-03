@@ -72,25 +72,41 @@ def measured_ranges(policy, records):
     return ranges
 
 
-def find_anchor_record(policy, project_path):
-    """在归档里找当前任务基准点（优化变量全取基准值）的实测记录，给开局提示词当“已知能工作的点”。
-    只认同一工程文件、固定参数相同、优化变量集合相同的任务；按任务从新到旧找，返回
-    {"task", "metrics", "physical", "status"} 或 None。任何一条读不了就跳过。"""
-    from .bo_cold import ColdBO
-    name, target = Path(project_path).name, policy.physical(policy.anchor)
+def matching_tasks(policy, project_path):
+    """同一根管子的归档任务：工程文件名相同、优化变量集合相同、固定参数相同，从新到旧。返回 [(task_id, config)]。
+    只看配置，不建策略对象——GA 时代的配置格式建不了现在的策略对象。任何一条读不了就跳过。"""
+    name = Path(project_path).name
     db = sqlite3.connect(f"file:{ROOT / 'saea_data.db'}?mode=ro", uri=True)
     rows = db.execute("SELECT id, config_json FROM tasks ORDER BY rowid DESC").fetchall()
     db.close()
+    out = []
     for task_id, config_json in rows:
         try:
             cfg = json.loads(config_json) if config_json else {}
             if Path(cfg.get("cstPath") or "").name != name:
                 continue
+            params = cfg.get("paramsList") or []
+            names = {p["name"] for p in params if p.get("opt", True)}
+            fixed = {p["name"]: p.get("val") for p in params if not p.get("opt", True)}
+            if names != set(policy.names) or set(fixed) != set(policy.fixed):
+                continue
+            if any(abs(float(fixed[k]) - float(policy.fixed[k])) > 1e-9 for k in policy.fixed):
+                continue
+            out.append((task_id, cfg))
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def find_anchor_record(policy, project_path):
+    """在归档里找当前任务基准点（优化变量全取基准值）的实测记录，给开局提示词当“已知能工作的点”。
+    只认同一根管子先前用现在引擎跑过的任务（有 summary.json）；按任务从新到旧找，返回
+    {"task", "metrics", "physical", "status"} 或 None。任何一条读不了就跳过。"""
+    from .bo_cold import ColdBO
+    target = policy.physical(policy.anchor)
+    for task_id, cfg in matching_tasks(policy, project_path):
+        try:
             source = ColdBO(cfg)
-            if set(source.fixed) != set(policy.fixed) or set(source.names) != set(policy.names):
-                continue
-            if any(abs(float(source.fixed[k]) - float(policy.fixed[k])) > 1e-9 for k in policy.fixed):
-                continue
             path = ROOT / "backups" / "bo_runs" / task_id / "summary.json"
             if not path.exists():
                 continue
@@ -136,12 +152,20 @@ def direction_table_text(slopes, policy, label="本管先前的轴向实验"):
     if not metrics:
         return ""
     header = [m if m != policy.objective else f"{m}（主目标）" for m in metrics]
-    lines = [f"## 灵敏度方向（来自{label}：{slopes['task']} 的 {slopes['n_axis']} 个轴向扰动记录，"
-             f"{len(slopes['names'])} 个变量每个单独 ±1 步）",
-             "只给方向，幅度是在另一个工作点上测的，不要当量级用；换工作区后方向可能翻转，拿不准时按工作比窗口分情况判断。"
-             "≈0 的意思是该变量按一步的效应不到最强变量的 5%，不是绝对为零。实测范围是该变量在轴向实验里真正取过的最小–最大值（含基准点）："
-             "范围内方向可信，范围外是外推，越远越不可靠。",
-             "| 变量加大 | 实测范围 | " + " | ".join(header) + " |", "|---|---|" + "---|" * len(metrics)]
+    if slopes.get("method") == "regression":
+        # 没有轴向实验的管子：方向来自归档点在基线附近的局部回归（观察性，变量之间相关），表头要说清楚
+        lines = [f"## 灵敏度方向（来自{label}：{slopes['task']}，{slopes['n_axis']} 个点的加权局部回归）",
+                 "只给方向。回归是观察性的，变量之间相关，只有最强的几个方向可信；换工作区后方向可能翻转，拿不准时按工作比窗口分情况判断。"
+                 "≈0 的意思是该变量按一步的效应不到最强变量的 5%，不是绝对为零。范围是回归用到的点在该变量上的 5–95% 分位："
+                 "范围内方向可信，范围外是外推，越远越不可靠。",
+                 "| 变量加大 | 范围 | " + " | ".join(header) + " |", "|---|---|" + "---|" * len(metrics)]
+    else:
+        lines = [f"## 灵敏度方向（来自{label}：{slopes['task']} 的 {slopes['n_axis']} 个轴向扰动记录，"
+                 f"{len(slopes['names'])} 个变量每个单独 ±1 步）",
+                 "只给方向，幅度是在另一个工作点上测的，不要当量级用；换工作区后方向可能翻转，拿不准时按工作比窗口分情况判断。"
+                 "≈0 的意思是该变量按一步的效应不到最强变量的 5%，不是绝对为零。实测范围是该变量在轴向实验里真正取过的最小–最大值（含基准点）："
+                 "范围内方向可信，范围外是外推，越远越不可靠。",
+                 "| 变量加大 | 实测范围 | " + " | ".join(header) + " |", "|---|---|" + "---|" * len(metrics)]
     diff = slopes.get("fixed_diff") or {}
     if diff:
         lines.insert(2, "注意：来源任务的固定参数与当前任务不同——"

@@ -228,10 +228,10 @@ def warm_start_prompt(policy, cfg):
               "5. 灵敏度表和规律只说明方向和相对大小，不包含能不能起振的信息；从已知能工作的点出发，单次改动越大，"
               "离开起振区的风险越高。四个设计中至少有一个只对已知能工作的点做最小改动（只动一两个变量，各改动在 10% 以内），作为保险。",
               "6. 实测信息里没有给出的量，不要默认它等于基准值；把这类假设写出来，并让至少一个设计对它不敏感。",
-              "7. Buneman-Hartree 阈值按每个设计自己预期的工作频率计算，给出 Va 与 π 模、2π/3 模阈值的比值；"
-              "不要拿目标频率下的阈值去比在别的频率上工作的实测点。",
-              f"8. 除保险设计外，其余设计要分布在至少两个明显不同的区域（用阳极腔半径、耦合缝角、缝长、挡板角的组合区分），"
-              "不要全部挤在同一个局部最优附近；后面的贝叶斯优化需要全局信息。阴极半径和电压按规律联合调整，"
+              "7. Buneman-Hartree 阈值按每个设计自己预期的工作频率计算（磁场或阳极内半径是变量时也按设计自己的值），给出 Va 与 π 模、"
+              "相邻模式阈值的比值（相邻模式的 n 看管型节）；不要拿目标频率下的阈值去比在别的频率上工作的实测点。",
+              f"8. 除保险设计外，其余设计要分布在至少两个明显不同的区域（用腔尺寸、腔张角、plug / 挡板角、缝长这类几何变量的组合区分），"
+              "不要全部挤在同一个局部最优附近；后面的贝叶斯优化需要全局信息。电压、磁场、阴极半径这类有规律的变量按规律联合调整，"
               "不要拿它们制造“不同区域”；管型节给了阴-阳极直径比的范围时，阴极不要出这个范围。"
               "灵敏度方向只在该变量标注的实测范围内有效，取值出了范围就是外推，要在 reason 里写明。", "",
               "输出 JSON: {\"designs\": [{\"params\": {\"变量名\": 数值}, \"reason\": \"...\", \"confidence\": \"low|medium|high\", "
@@ -297,8 +297,9 @@ def anchor_context_text(policy, found):
 def run_warm_start(policy, advisor, cfg, info=None):
     """开局建议入口：返回归一化坐标的点列表；LLM 不可用、回答无法解析或全部越界时返回空列表。
 
-    思考模式的预算与候选注入相同（32k、从简指令、流式）：16k 时推理会把输出预算烧空，回复为空。
-    带了建模历史树的提示词更长，cfg["timeout"] 可以放宽等待时间（秒，默认 300）。
+    默认值就是三根管的开局设计验证过的那一组（12-03 定稿）：思考开启、推理强度 high、预算 64k、等待 1500 s。
+    三件套全给的提示词约 2.3 万字，high 档的推理常用到 4 万 token 以上，32k 会把输出预算烧空、回复为空（10 腔考题实测）；
+    R2 那次 32k 能用是因为提示词短、没开 high。cfg 的 effort / maxTokens / timeout / thinking 可以覆盖。
     info 是 dict 时写入实际使用的模型、是否回退、提示词长度和 LLM 原始设计（含预期值和理由），供运行记录留痕。
     """
     if advisor is None:
@@ -306,8 +307,8 @@ def run_warm_start(policy, advisor, cfg, info=None):
     thinking = (cfg or {}).get("thinking", "enabled")
     prompt = warm_start_prompt(policy, cfg)
     result = advisor.ask(WARM_START_SYSTEM, prompt, thinking=thinking,
-                         effort=(cfg or {}).get("effort"),
-                         max_tokens=int((cfg or {}).get("maxTokens", 32768)), timeout=int((cfg or {}).get("timeout", 300)),
+                         effort=(cfg or {}).get("effort", "high"),
+                         max_tokens=int((cfg or {}).get("maxTokens", 65536)), timeout=int((cfg or {}).get("timeout", 1500)),
                          retries=1, tag="warm_start", want_json=True)
     if info is not None:
         meta = (result or {}).get("meta") or {}
@@ -337,7 +338,8 @@ def _fmt_phys(name, value):
 
 def working_ratio(policy, record, bh):
     """一个已评估点的工作比：Va ÷ π 模 Buneman-Hartree 阈值，阈值按该点的实测频率和阴极半径算；没起振的按目标中心频率算。
-    bh 的 n 是腔数 N，π 模的模式数是 N/2。"""
+    bh 的 n 是腔数 N，π 模的模式数是 N/2。Bz 是优化变量时用该点自己的 Bz（否则用 bh 的 b）；bh 给了 r_a_var（阳极内半径
+    对应的变量名，如 anode_in_r）时 r_a 也取该点自己的值。"""
     if not bh or "Va" not in policy.names or not bh.get("n"):
         return None, False
     from .tube_describe import v_bh
@@ -349,7 +351,12 @@ def working_ratio(policy, record, bh):
         freq = policy.target_centers.get(policy.frequency)
     if not freq:
         return None, False
-    return physical["Va"] / 1e3 / v_bh(freq, bh["r_a"], physical.get("cathode_r", bh.get("r_c")), bh["b"], int(bh["n"]) // 2), alive
+    r_a = physical.get(bh["r_a_var"]) if bh.get("r_a_var") and bh["r_a_var"] in physical else bh.get("r_a")
+    b = physical.get("Bz", bh.get("b"))
+    r_c = physical.get("cathode_r", bh.get("r_c"))
+    if not r_a or not b or not r_c:
+        return None, False
+    return physical["Va"] / 1e3 / v_bh(freq, r_a, r_c, b, int(bh["n"]) // 2), alive
 
 
 def inrun_prompt(policy, state, cfg):

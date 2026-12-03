@@ -139,7 +139,13 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
     }
 
 
-def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor=None, llm_cfg=None):
+def _start_failure(message):
+    """求解器没能启动的几种表现（前端假运行态，重开工程能恢复），区别于求解本身失败。"""
+    text = str(message or "")
+    return any(s in text for s in ("could not be started", "already running", "未进入求解状态", "拒绝写入参数"))
+
+
+def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor=None, llm_cfg=None, reopen=None):
     """Stop between attempts or at the CST interrupt, preserving a single row per attempt."""
     initial_calls = len(policy.initial)
     pause_after_initial = policy.pause_after_sensitivity and len(state["records"]) < initial_calls
@@ -199,6 +205,11 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
         start = monotonic()
         try:
             raw = evaluate(policy.physical(proposal["x"]))
+            if "error" in raw and reopen is not None and _start_failure(raw.get("error")) and not is_stopping():
+                # 启动失败是前端状态问题，不是这个设计的仿真结果：不记录，重开工程后把同一个点再跑一次
+                logger.warning("[%s] 求解器没能启动（%s），重开工程后重试一次", task_id, str(raw["error"])[:80])
+                reopen()
+                raw = evaluate(policy.physical(proposal["x"]))
         except InterruptedError as exc:
             emit(_record_attempt(task_id, policy, state, proposal, {"error": str(exc)},
                                  monotonic() - start, "interrupted"))
@@ -270,6 +281,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
 
     status, message = "error", "CST 贝叶斯优化 BO 未完成"
     env = project = policy = state = None
+    holder = {}                                  # 当前打开的 CST 工程和环境；求解器启动失败时会重开并替换
     advisor, llm_cfg = None, {}
     folder = ARCHIVE_ROOT / task_id
     try:
@@ -308,13 +320,39 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             env = DesignEnvironment.new()
             env.set_quiet_mode(True)
             project = env.open_project(str(work))
+            holder = {"env": env, "project": project}
             cfg = {**config_dict["env"], "task_id": task_id, "jobName": task_id, "requireFreshResults": True}
             if policy.parameter_decimals is not None:
                 names = [*policy.names, "slot_z1"] if policy.centered_slot else policy.names
                 cfg["parameterPrecision"] = dict.fromkeys(names, policy.parameter_decimals)
 
             def evaluate(parameters):
-                return run_single_simulation(project, parameters, list(policy.targets.values()), cfg, str(work), env)
+                return run_single_simulation(holder["project"], parameters, list(policy.targets.values()), cfg, str(work), holder["env"])
+
+            def reopen_project():
+                """求解器没能启动时 CST 前端会卡在“运行中”的假状态（没有求解器进程，工程也关不掉），只有关掉重开才能清掉。
+                换到长历史树的工程（C_260515，556 步）第一次就会撞上；12-03 加。"""
+                import time as _t
+                try:
+                    holder["project"].model3d.abort_solver()
+                except Exception:  # noqa: BLE001
+                    pass
+                for key in ("project", "env"):
+                    resource = holder.pop(key, None)
+                    if resource is not None:
+                        try:
+                            resource.close()
+                        except Exception:  # noqa: BLE001
+                            logger.exception("[%s] CST close failed during reopen", task_id)
+                lock = work.with_suffix("") / "Model.lok"
+                waited = 0.0
+                while lock.exists() and waited < 90.0:
+                    _t.sleep(3.0)
+                    waited += 3.0
+                new_env = DesignEnvironment.new()
+                new_env.set_quiet_mode(True)
+                holder["env"] = new_env
+                holder["project"] = new_env.open_project(str(work))
 
             if advisor is not None and advisor.available:
                 # agent 语义绑定与配对提案（缓存在规律库；初始设计惰性求值会读到）
@@ -339,10 +377,21 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             if (advisor is not None and advisor.available and warm_cfg
                     and not state["records"] and policy.init_design == "hybrid"):
                 # 混合开局：仿真开始前请 LLM 给出开局建议点，替换部分铺开点。任何失败都按纯铺开开局。
+                info = {}
                 try:
                     if warm_cfg.get("structure") == "geometry":
                         # 三件套之“知识”：几何级结构描述 + 部件作用 + B-H 阈值推导和 σ 范围
-                        warm_cfg["tube"] = tube_describe.tube_section(work, policy)
+                        tube = tube_describe.tube_section(work, policy)
+                        _text, _model, info = tube_describe.describe(work, policy)
+                        try:
+                            # 工作比窗口：按本管归档统计（不够 100 点给三根管的跨管统计）。三根管上都成立的规律，
+                            # 不再经过按变量名匹配的规律库（阴极固定的管子载入不了 L008）
+                            from . import tube_archive
+                            window = tube_archive.working_ratio_window_text(policy, work, info)
+                        except Exception:  # noqa: BLE001
+                            logger.exception("[%s] 工作比窗口生成失败，管型节不带它", task_id)
+                            window = None
+                        warm_cfg["tube"] = tube + (f"\n\n{window}" if window else "")
                     elif warm_cfg.get("modelHistory"):
                         # 把工程的建模历史树（参数说明加几何构造步骤）作为管型描述一并给 LLM；读不到就当没有
                         warm_cfg["tube"] = llm_hooks.model_history_text(work, policy)
@@ -355,6 +404,17 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                         warm_cfg["directions"] = archived_slopes.direction_table_text(archived, policy)
                     except Exception:  # noqa: BLE001
                         logger.exception("[%s] 方向表生成失败，开局提示词不带方向", task_id)
+                elif warm_cfg.get("structure") == "geometry":
+                    # 敏感度来源的优先级：自己的轴向实验 > 本管归档在基线附近的局部回归 > 不带；别的管子移植的表不用。
+                    # 回归表只进提示词，不进 GP 的核先验（观察性的，变量之间相关）
+                    try:
+                        from . import archived_slopes, tube_archive
+                        regression = tube_archive.regression_slopes(policy, work, info)
+                        if regression:
+                            warm_cfg["directions"] = archived_slopes.direction_table_text(regression, policy, "本管归档点")
+                            logger.info("[%s] 没有轴向实验，方向表来自归档局部回归（有效点 %s）", task_id, regression["n_axis"])
+                    except Exception:  # noqa: BLE001
+                        logger.exception("[%s] 归档回归方向表生成失败，开局提示词不带方向", task_id)
                 if not warm_cfg.get("context"):
                     # 基准点的完整实测：配置里没手写时，从同一根管子先前的任务里找各参数取基准值的记录
                     try:
@@ -381,7 +441,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                                  f"{policy.hybrid_random - len(policy.warm_points)} 个铺开点，4 个联合扰动点",
                       "batch_logs": [], "waves_dict": {}})
             status = execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping,
-                                     advisor=advisor, llm_cfg=llm_cfg)
+                                     advisor=advisor, llm_cfg=llm_cfg, reopen=reopen_project)
             best = policy.best(state["records"])
             if status == "sensitivity_paused":
                 audit_note = ""
@@ -439,7 +499,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
         logger.exception("[%s] Cold BO failed", task_id)
         status, message = "error", str(exc)
     finally:
-        for resource in (project, env):
+        for resource in (holder.get("project", project), holder.get("env", env)):
             if resource is not None:
                 try:
                     resource.close()

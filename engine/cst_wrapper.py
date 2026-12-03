@@ -237,9 +237,18 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             if any(path.startswith("Tables\\") for path in target_paths):
                 names.append("Postprocessing.log")
             previous_writes = {name: _file_timestamp(native_dir / name) for name in names}
-        # 参数化重建后给前端一点沉降时间: 历史列表长的工程(如 ACO FR, 127 步)重建慢, 紧接着启动会报
-        # "Simulation could not be started", 且前端卡在"求解器运行中"(没有求解器进程, 工程也关不掉)
-        rebuild_settle = float(env_cfg.get('rebuildSettle', 3.0))
+        # 参数化重建后给前端一点沉降时间: 历史列表长的工程重建慢, 紧接着启动会报 "Simulation could not be started",
+        # 且前端卡在"求解器运行中"(没有求解器进程, 工程也关不掉)。没给 rebuildSettle 时按建模历史树的长度算：
+        # 每步 0.06 s、下限 3 s、上限 40 s（12-03 实测：12 腔 74 步 3 s 够，ACO FR 128 步要更长，C_260515 556 步要 30 s）
+        if env_cfg.get('rebuildSettle') is None:
+            try:
+                history = Path(cst_path).with_suffix('') / 'Model' / '3D' / 'ModelHistory.json'
+                steps = len(json.loads(history.read_text(encoding='utf-8')).get('history') or [])
+            except Exception:  # noqa: BLE001 读不到历史树就按原来的默认 3 s
+                steps = 50
+            rebuild_settle = min(40.0, max(3.0, 0.06 * steps))
+        else:
+            rebuild_settle = float(env_cfg['rebuildSettle'])
         if rebuild_settle > 0:
             time.sleep(rebuild_settle)
         try:

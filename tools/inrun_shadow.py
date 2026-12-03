@@ -58,7 +58,8 @@ def setup():
     eff = next((t["name"] for t in policy.targets.values() if "效率" in t["name"] or "eff" in t["name"].lower()), None)
     inrun_cfg = {"count": 3, "tube": tube_describe.tube_section(cfg["cstPath"], policy),
                  "directions": archived_slopes.direction_table_text(archived, policy),
-                 "bh": {"r_a": params["r_tip"], "n": params["n"], "b": float(policy.fixed.get("Bz") or 0), "eff": eff},
+                 "bh": {"r_a": params["r_tip"], "r_a_var": params.get("r_tip_expr") if params.get("r_tip_expr") in policy.names else None,
+                        "n": params["n"], "b": float(policy.fixed.get("Bz") or policy.physical(policy.anchor).get("Bz") or 0), "eff": eff},
                  "effort": "high", "maxTokens": 65536, "timeout": 1500}
     return cfg, policy, records, archived, inrun_cfg
 

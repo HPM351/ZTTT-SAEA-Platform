@@ -131,6 +131,8 @@ class Cell:
             x0, x1, y0, y1, z0, z1 = self.box
             return 0.0, math.hypot(max(abs(x0), abs(x1)), max(abs(y0), abs(y1))), z0, z1
         if self.kind == "sector":
+            if not self.poly:
+                return None                  # 轮廓点没求出来的旋转体（C_260515 的 solid5 这类）
             rs = [p[0] for p in self.poly]
             zs = [p[1] for p in self.poly]
             return min(rs), max(rs), min(zs), max(zs)
@@ -162,7 +164,9 @@ class Solid:
         return not any(s.contains(r, phi, z) for s in self.excluded)
 
     def extent(self):
-        xs = [c.extent() for c in self.cells]
+        xs = [e for e in (c.extent() for c in self.cells) if e is not None]
+        if not xs:
+            return None                   # 建模历史里没解析出几何单元的实体（C_260515 的 solid5 这类），调用方要能处理
         r0 = min(x[0] for x in xs); r1 = max(x[1] for x in xs)
         z0 = min(x[2] for x in xs) + min(s[2] for s in self.shifts)
         z1 = max(x[3] for x in xs) + max(s[2] for s in self.shifts)
@@ -251,7 +255,7 @@ class Model:
         live = [s for s in solids.values() if not s.consumed]
         self.vac = [s for s in live if s.material.lower().startswith("vac")]
         self.metal = [s for s in live if not s.material.lower().startswith("vac")]
-        extents = [s.extent() for s in live]
+        extents = [e for e in (s.extent() for s in live) if e is not None]
         self.rmax = max(e[1] for e in extents)
         self.zmin, self.zmax = min(e[2] for e in extents), max(e[3] for e in extents)
 
@@ -305,7 +309,10 @@ def find(solids, *keywords):
 
 
 def describe_shape(s):
-    r0, r1, z0, z1 = s.extent()
+    box = s.extent()
+    if box is None:
+        return "无法从建模历史算出尺寸（没有解析出几何单元）"
+    r0, r1, z0, z1 = box
     a0, a1, n = s.angle_span()
     kinds = {c.kind for c in s.cells}
     shape = []
@@ -313,6 +320,8 @@ def describe_shape(s):
         if c.kind == "cyl":
             shape.append("实心圆柱" if (c.ri or 0) < 1e-9 and c.ro > 0 else f"圆筒（内 {fmt(c.ri)}、外 {fmt(c.ro)}）")
         elif c.kind == "sector":
+            if not c.poly:
+                continue
             rs = [p[0] for p in c.poly]; zs = [p[1] for p in c.poly]
             rect = len(c.poly) == 4
             shape.append((f"扇形棱柱（r {fmt(min(rs))}–{fmt(max(rs))}，z {fmt(min(zs))}–{fmt(max(zs))}，张角 {fmt(c.a1 - c.a0)}°）" if rect else
@@ -420,6 +429,7 @@ def describe(project_path, policy=None):
         cav_cells = [c for c in cav.cells if c.kind == "sector"]
         cr = [p[0] for c in cav_cells for p in c.poly]; cz = [p[1] for c in cav_cells for p in c.poly]
         r_tip = block.cells[0].ri if block.cells[0].kind == "cyl" else max(cr)
+        r_tip_expr = block.cells[0].expr.get("内半径") if block.cells[0].kind == "cyl" else None   # 叶片顶端半径的原始表达式（可能是优化变量，如 anode_in_r）
         r_out = b1
         depth = min(max(cr), r_out) - max(min(cr), r_tip)
         vane = FULL / n - (ca1 - ca0)
@@ -529,8 +539,10 @@ def describe(project_path, policy=None):
             open_text += f"轴向：阳极顶面（z = {fmt(bz1)}）上方腔的 r {spans(cav_top_open)} 段开口；"
         if vane_slot:
             open_text += f"叶片上有贯穿狭缝 φ {spans(vane_slot)}；"
-        params = dict(r_tip=r_tip, n=n, cav_center=cav_center, vane_center=vane_center, vane=vane, cav_angle=ca1 - ca0, block=(b0, b1, bz0, bz1), open_text=open_text,
-                      cathode_r=cath_main.extent()[1] if cath_main else None)   # 阴极主体半径，B-H 推导用
+        params = dict(r_tip=r_tip, r_tip_expr=r_tip_expr, n=n, cav_center=cav_center, vane_center=vane_center, vane=vane, cav_angle=ca1 - ca0, block=(b0, b1, bz0, bz1), open_text=open_text,
+                      cathode_r=cath_main.extent()[1] if cath_main else None,   # 阴极主体半径，B-H 推导用
+                      # 阴极半径是不是优化变量（C_260515 的阴极固定，σ 一段的说法不同）；没有策略对象时为 None
+                      cathode_variable=(str(cath_main.cells[0].expr.get("外半径", "")).strip() in policy.names) if (policy is not None and cath_main and cath_main.cells) else None)
     else:
         L.append("- 没有识别出用旋转复制的工具挖出的谐振腔，阳极结构需从下面的剖面图判断。")
         params = {}
@@ -546,7 +558,9 @@ def describe(project_path, policy=None):
             continue
         L.append(f"- {s.name}：{describe_shape(s)}")
     vacs = [s for s in solids.values() if s.material.lower().startswith("vac") and not s.consumed]
-    L.append("- 真空区由这些实体围出：" + "；".join(f"{s.name.split(':')[-1]}（{describe_shape(s).split('；轴向')[0]}；z {fmt(s.extent()[2])}–{fmt(s.extent()[3])}，最大半径 {fmt(s.extent()[1])}）" for s in vacs))
+    L.append("- 真空区由这些实体围出：" + "；".join(
+        f"{s.name.split(':')[-1]}（{describe_shape(s).split('；轴向')[0]}；z {fmt(s.extent()[2])}–{fmt(s.extent()[3])}，最大半径 {fmt(s.extent()[1])}）"
+        if s.extent() is not None else f"{s.name.split(':')[-1]}（{describe_shape(s)}）" for s in vacs))
     L.append("- 工程设置：" + "；".join(settings(history)))
     # ---- 部件随参数的变化：哪个部件的哪个尺寸是哪个参数的表达式（避免把它们当成固定尺寸）----
     if policy is not None:
@@ -701,18 +715,21 @@ def v_bh(f_ghz, r_a_mm, r_c_mm, b_t, n):
     return first - M0C2_KEV * (1 - math.sqrt(max(1 - x ** 2, 0.0)))
 
 
-def bh_derivation_text(info, f0, b_t):
+def bh_derivation_text(info, f0, b_t, variable_b=False):
     """本地推导段：由结构表得到的 r_a、r_c、腔数、磁场算基准几何下的阈值，并给出公式让 LLM 按预期频率重算。
-    info 是 describe() 返回的 params（r_tip、n、cathode_r），f0 是基准频率（GHz），b_t 是磁场（T）。"""
+    info 是 describe() 返回的 params（r_tip、n、cathode_r），f0 是基准频率（GHz），b_t 是磁场（T）。
+    Bz 是优化变量时（variable_b）b_t 是它的基准值，文字里说明每个设计按自己的 Bz 代入。"""
     r_a, n = info["r_tip"], info["n"]
     r_c = info.get("cathode_r")
     if r_c is None:
         return ""
     v_pi = v_bh(f0, r_a, r_c, b_t, n // 2)
     v_next = v_bh(f0, r_a, r_c, b_t, n // 2 - 1)
+    r_a_note = f"（参数 {info['r_tip_expr']} 的基准值，它是优化变量，每个设计按自己的值代入）" if re.fullmatch(r"[A-Za-z_]\w*", str(info.get("r_tip_expr") or "")) else ""
+    b_note = f"（Bz 的基准值；Bz 是优化变量，每个设计按它自己的 Bz 代入）" if variable_b else ""
     return chr(10).join([
-        f"本地推导（由上面的结构表算出；r_a = {r_a:g} mm 是叶片顶端半径，r_c = cathode_r（基准 {r_c:g} mm），N = {n}，"
-        f"π 模 n = {n // 2}，相邻模式 n = {n // 2 - 1}，B = {b_t:g} T，频率按 {f0:g} GHz）：",
+        f"本地推导（由上面的结构表算出；r_a = {r_a:g} mm 是叶片顶端半径{r_a_note}，r_c = cathode_r（基准 {r_c:g} mm），N = {n}，"
+        f"π 模 n = {n // 2}，相邻模式 n = {n // 2 - 1}，B = {b_t:g} T{b_note}，频率按 {f0:g} GHz）：",
         f"- 互作用间隙 r_a − r_c = {r_a - r_c:.2f} mm。",
         sigma_text(info),
         f"- Buneman-Hartree 阈值电压（Andreev 2019 式 2，与 C 波段相对论磁控管论文式 3 一致到相对论修正量级）："
@@ -720,7 +737,7 @@ def bh_derivation_text(info, f0, b_t):
         f"π 模（n = {n // 2}）{v_pi:.0f} kV，相邻模式（n = {n // 2 - 1}）{v_next:.0f} kV（{v_next / v_pi:.2f} 倍）。",
         "- Hull 截止（相对论）：V = (m0 c^2/e)[sqrt(1 + (e B r_a/(m0 c))^2 (1 − r_c^2/r_a^2)^2) − 1] = "
         f"{M0C2_KEV * (math.sqrt(1 + (E_M / C * b_t * r_a * 1e-3) ** 2 * (1 - (r_c / r_a) ** 2) ** 2) - 1):.0f} kV。",
-        "这些量随 r_a、r_c 变化，改 cathode_r 或 anode 内半径时请按上面的公式重算，不要凭印象报数。"])
+        "这些量随 r_a、r_c" + ("、Bz" if variable_b else "") + " 变化，改 cathode_r、anode 内半径" + (" 或 Bz " if variable_b else " ") + "时请按上面的公式重算，不要凭印象报数。"])
 
 
 # 磁控管设计手册 第三章 表 3.2：阴-阳极直径比 σ = d_c/d_a 在实际磁控管里的范围（计算式 σ = 0.85 − 3.83/N）。
@@ -747,6 +764,10 @@ def sigma_text(info):
     else:
         head = (f"- 阴-阳极直径比 σ = r_c/r_a：手册（磁控管设计手册 第三章 表 3.2）从 N = 8 起列出实际管子的范围（N = 8 为 0.37–0.42，腔数越多越大），"
                 f"没有 N = {n}；计算式 σ = 0.85 − 3.83/N 给 {calc:.2f}，表外仅供参考。本管 r_a = {r_a:g} mm，基准点 σ = {sigma0:.2f}。")
+    if info.get("cathode_variable") is False:
+        # 阴极固定（C_260515：σ 0.42，低于手册 N = 10 的范围，实测 55%）：不要让 LLM 为了凑范围去改阳极内半径
+        return head + ("阴极在本任务里是固定的，σ 随阳极内半径变。手册范围来自常规磁控管，相对论管在 ACO 型上实测偏低"
+                       "（ACO FR 的高效点在 σ 0.30–0.40），不要为了凑这个范围去改阳极内半径；阳极内半径的方向看灵敏度和实测。")
     return head + SIGMA_NOTE
 
 
@@ -756,11 +777,13 @@ def tube_section(project_path, policy, f0=None):
     parameters, history = read_project(project_path)
     solids, _ = build_model(history, parameter_values(parameters, policy))
     roles = "\n".join(roles_text(solids))
-    b_t = float(policy.fixed.get("Bz") or 0.0)
+    # Bz 是优化变量时（C_260515 这类）固定参数里没有它，用基准值做推导，文字里说明每个设计按自己的 Bz 代入
+    variable_b = "Bz" in policy.names
+    b_t = float(policy.fixed.get("Bz") or (policy.physical(policy.anchor).get("Bz") if variable_b else 0.0) or 0.0)
     if f0 is None:
         freq = next((t["name"] for t in policy.targets.values() if t.get("mode") == "target"), None)
         f0 = policy.target_centers.get(freq) if freq else None
-    derivation = bh_derivation_text(params, f0, b_t) if (params and f0 and b_t) else ""
+    derivation = bh_derivation_text(params, f0, b_t, variable_b) if (params and f0 and b_t) else ""
     if params and not derivation:                      # 没有基准频率或磁场时 B-H 算不了，σ 范围仍然给
         sigma = sigma_text(params)
         derivation = f"本地推导（由上面的结构表算出）：\n{sigma}" if sigma else ""
