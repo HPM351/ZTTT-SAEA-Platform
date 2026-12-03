@@ -542,7 +542,9 @@ def describe(project_path, policy=None):
         params = dict(r_tip=r_tip, r_tip_expr=r_tip_expr, n=n, cav_center=cav_center, vane_center=vane_center, vane=vane, cav_angle=ca1 - ca0, block=(b0, b1, bz0, bz1), open_text=open_text,
                       cathode_r=cath_main.extent()[1] if cath_main else None,   # 阴极主体半径，B-H 推导用
                       # 阴极半径是不是优化变量（C_260515 的阴极固定，σ 一段的说法不同）；没有策略对象时为 None
-                      cathode_variable=(str(cath_main.cells[0].expr.get("外半径", "")).strip() in policy.names) if (policy is not None and cath_main and cath_main.cells) else None)
+                      cathode_variable=(str(cath_main.cells[0].expr.get("外半径", "")).strip() in policy.names) if (policy is not None and cath_main and cath_main.cells) else None,
+                      # 叶片顶端半径的参数是不是优化变量（12 腔的 anode_inner_r 是固定参数，B-H 一段不能说它是变量）；没有策略对象时为 None
+                      r_tip_variable=(str(r_tip_expr).strip() in policy.names) if (policy is not None and r_tip_expr) else None)
     else:
         L.append("- 没有识别出用旋转复制的工具挖出的谐振腔，阳极结构需从下面的剖面图判断。")
         params = {}
@@ -725,7 +727,8 @@ def bh_derivation_text(info, f0, b_t, variable_b=False):
         return ""
     v_pi = v_bh(f0, r_a, r_c, b_t, n // 2)
     v_next = v_bh(f0, r_a, r_c, b_t, n // 2 - 1)
-    r_a_note = f"（参数 {info['r_tip_expr']} 的基准值，它是优化变量，每个设计按自己的值代入）" if re.fullmatch(r"[A-Za-z_]\w*", str(info.get("r_tip_expr") or "")) else ""
+    r_a_note = (f"（参数 {info['r_tip_expr']} 的基准值，它是优化变量，每个设计按自己的值代入）"
+                if info.get("r_tip_variable") and re.fullmatch(r"[A-Za-z_]\w*", str(info.get("r_tip_expr") or "")) else "")
     b_note = f"（Bz 的基准值；Bz 是优化变量，每个设计按它自己的 Bz 代入）" if variable_b else ""
     return chr(10).join([
         f"本地推导（由上面的结构表算出；r_a = {r_a:g} mm 是叶片顶端半径{r_a_note}，r_c = cathode_r（基准 {r_c:g} mm），N = {n}，"

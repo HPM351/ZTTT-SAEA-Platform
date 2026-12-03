@@ -37,11 +37,20 @@ def _bounds_table(policy):
         for i, n in enumerate(names))
 
 
-def _coupling_context(policy, records):
+def _coupling_context(policy, records, laws=None):
     """交互项 + 规律库规律的组合上下文。任何失败返回 None（prompt 不变）。
 
-    返回 (文本, [在场的规律 id])。规律 id 用于写入 selection_audit，事后可对账。
+    laws 给定时是 [[规律 id, 陈述], ...]，直接渲染这几条、不读规律库（先验来源 = 无的试验：只给手册陈述，
+    本管归档里总结出来的规律一条都不进提示词）。返回 (文本, [在场的规律 id])。
     """
+    if laws is not None:
+        lines = ["## 物理规律（本次只给这几条陈述，不含任何实测数据）"]
+        ids = []
+        for item in laws:
+            if isinstance(item, (list, tuple)) and len(item) >= 2 and item[1]:
+                ids.append(str(item[0]))
+                lines.append(f"  - [{item[0]}] {item[1]}")
+        return ("\n".join(lines) if ids else None), ids
     lines = []
     try:
         inter = policy.interaction_report(records)
@@ -208,7 +217,7 @@ def warm_start_prompt(policy, cfg):
         note = f"（带内越接近 {pull[0]:g} 越好）" if pull else ""
         lines.append(f"  - {b.metric}: [{low}, {high}]{note}")
     lines += ["优化变量（物理单位，数值必须落在上下限内）:", _bounds_table(policy), ""]
-    coupling, _ = _coupling_context(policy, [])
+    coupling, _ = _coupling_context(policy, [], laws=(cfg or {}).get("laws"))
     if coupling:
         lines += [coupling, ""]
     tube = (cfg or {}).get("tube")
@@ -219,7 +228,8 @@ def warm_start_prompt(policy, cfg):
         lines += [str(directions), ""]
     context = (cfg or {}).get("context")
     if context:
-        lines += ["## 同一器件已有的实测信息（来自先前的仿真，不是本次优化的预算）", str(context), ""]
+        title = (cfg or {}).get("contextTitle") or "同一器件已有的实测信息（来自先前的仿真，不是本次优化的预算）"
+        lines += [f"## {title}", str(context), ""]
     lines += ["## 要求",
               f"1. 给出 {count} 个互不相同的设计；每个设计给出全部优化变量的物理数值。",
               "2. 目标是满足上面列出的全部约束，并尽量提高主目标；没有列出的量不是约束。",
@@ -275,10 +285,8 @@ def parse_warm_designs(policy, payload):
     return points
 
 
-def anchor_context_text(policy, found):
-    """开局提示词里“已知能工作的点”：基准点（各参数取基准值）的完整实测，来自同一根管子先前的任务。
-    只给这一个点、给全（主指标、波动、杂模比、全部参数），不做任何挑选。found 来自 archived_slopes.find_anchor_record。"""
-    metrics, physical = found["metrics"], found["physical"]
+def _measured_point_text(policy, metrics, physical):
+    """一个实测点的完整文本：主指标、波动、杂模比（带内外标注）和全部参数，不做任何挑选。"""
     parts = []
     for name in [t["name"] for t in policy.targets.values()] + [k for k in metrics if k.endswith(("_fluc_rel", "_side_ratio"))]:
         value = metrics.get(name)
@@ -290,8 +298,23 @@ def anchor_context_text(policy, found):
             text += f"（{'在带内' if limit.low <= value <= limit.high else '在带外'}，要求 {limit.low:g}–{limit.high:g}）"
         parts.append(text)
     params = "，".join(f"{k} {physical[k] / 1e3:.0f} kV" if k == "Va" else f"{k} {physical[k]:.3g}" for k in policy.names)
-    return (f"基准点实测（本管，来自先前的任务 {found['task']}，各参数取基准值）：{'，'.join(parts)}；参数 {params}。"
-            "本管没有别的实测信息给你。")
+    return f"{'，'.join(parts)}；参数 {params}"
+
+
+def anchor_context_text(policy, found):
+    """开局提示词里“已知能工作的点”：基准点（各参数取基准值）的完整实测，来自同一根管子先前的任务。
+    只给这一个点、给全（主指标、波动、杂模比、全部参数），不做任何挑选。found 来自 archived_slopes.find_anchor_record。"""
+    return (f"基准点实测（本管，来自先前的任务 {found['task']}，各参数取基准值）："
+            f"{_measured_point_text(policy, found['metrics'], found['physical'])}。本管没有别的实测信息给你。")
+
+
+def baseline_context_text(policy, record):
+    """同上，但实测取自本次运行的第 1 次仿真（基准点）。先验来源 = 无的试验用：不查归档，
+    LLM 能看到的实测只有这一个点，而它本来就计在本臂的预算里。记录没有指标（仿真出错）时返回 None。"""
+    if not record or not record.get("metrics"):
+        return None
+    return (f"基准点实测（本次优化的第 1 次仿真，各参数取基准值）："
+            f"{_measured_point_text(policy, record['metrics'], policy.physical(record['x']))}。除这一个点外没有别的实测信息给你。")
 
 
 def run_warm_start(policy, advisor, cfg, info=None):
@@ -372,7 +395,7 @@ def inrun_prompt(policy, state, cfg):
         high = None if b.high == float("inf") else round(b.high, 4)
         lines.append(f"  - {b.metric}: [{low}, {high}]")
     lines += ["优化变量（物理单位，数值必须落在上下限内）:", _bounds_table(policy), ""]
-    coupling, _ = _coupling_context(policy, records)
+    coupling, _ = _coupling_context(policy, records, laws=(cfg or {}).get("laws"))
     if coupling:
         lines += [coupling, ""]
     tube = (cfg or {}).get("tube")

@@ -818,7 +818,7 @@ class InrunProposalTests(unittest.TestCase):
         whole = tube_describe.Solid("component1:anode", "component1", "PEC", [tube_describe.Cell("cyl", ri=20.0, ro=30.0, z0=0.0, z1=40.0)])
         model = tube_describe.Model({"a": whole, "b": empty})
         self.assertEqual((model.rmax, model.zmin, model.zmax), (30.0, 0.0, 40.0))
-        info = {"r_tip": 21.57, "r_tip_expr": "anode_in_r", "n": 10, "cathode_r": 9.5}
+        info = {"r_tip": 21.57, "r_tip_expr": "anode_in_r", "r_tip_variable": True, "n": 10, "cathode_r": 9.5}
         text = tube_describe.bh_derivation_text(info, 5.9, 0.32, variable_b=True)
         self.assertIn("Bz 是优化变量", text)
         self.assertIn("参数 anode_in_r 的基准值", text)
@@ -900,7 +900,8 @@ class TubeArchiveTests(unittest.TestCase):
         text = tube_archive.window_text(tube_archive._bin_stats(pts, (5.6, 6.0)), "本管归档 7 个点")
         self.assertIn("效率峰值在 1–1.1（52%）", text)
         self.assertIn("1–1.1：2 个点里起振 100%", text)
-        self.assertIn("三根别的管子", tube_archive.CROSS_TUBE_TEXT)                       # 没有归档时的跨管统计也在
+        self.assertIn("来自别的管子", tube_archive.CROSS_TUBE_TEXT)                       # 没有归档时的跨管统计也在
+        self.assertIn("12 腔 C 波段（500 点）", tube_archive.CROSS_TUBE_TEXT)
         policy = self._policy()
         self.assertEqual(tube_archive.working_ratio_window_text(policy, "Z:/nope/none.cst", {"n": 10, "cathode_r": 9.5, "r_tip": 22.5}),
                          tube_archive.CROSS_TUBE_TEXT)                                      # 读不到本管归档 → 跨管统计，不抛异常
@@ -941,6 +942,123 @@ class TubeArchiveTests(unittest.TestCase):
         self.assertTrue(_start_failure("CST 求解器仍在运行且 120s 内未退出, 拒绝写入参数(防竞态)"))
         self.assertFalse(_start_failure("Terminated on unknown error"))
         self.assertFalse(_start_failure(None))
+
+
+class FirewallTests(unittest.TestCase):
+    """先验来源 = 无的试验（12-03 三臂）：规律由配置给、工作比窗口只取别的管子、不碰本管归档、基准点先仿真再问 LLM。"""
+
+    def _policy(self):
+        variables = [params("anode_cavity_r", 25.5, 29.3, 32.5), params("cathode_r", 8, 11, 14),
+                     params("Va", 390000, 450000, 610000)]
+        cfg = config(parameters=variables, search=6)
+        cfg["algo"]["bo"].update(initDesign="hybrid", hybridRandom=4, seed=21)
+        return ColdBO(cfg)
+
+    def test_explicit_laws_replace_the_library(self):
+        from engine import llm_hooks, lawlib
+        policy = self._policy()
+        laws = [["H1", "手册陈述甲"], ["H2", "手册陈述乙"]]
+        with patch.object(lawlib, "load_laws", side_effect=AssertionError("不该读规律库")):
+            text, ids = llm_hooks._coupling_context(policy, [], laws=laws)
+            prompt = llm_hooks.warm_start_prompt(policy, {"laws": laws, "tube": "TUBE"})
+        self.assertEqual(ids, ["H1", "H2"])
+        self.assertIn("[H1] 手册陈述甲", prompt)
+        self.assertIn("[H2] 手册陈述乙", prompt)
+        self.assertNotIn("已验证物理规律库", prompt)
+        self.assertLess(prompt.index("[H1]"), prompt.index("## 管型"))
+        self.assertIsNone(llm_hooks._coupling_context(policy, [], laws=[["H1", ""]])[0])   # 空陈述 → 不出这一节
+
+    def test_cross_tube_window_can_leave_out_a_tube_without_touching_the_archive(self):
+        from engine import tube_archive, archived_slopes
+        text = tube_archive.cross_tube_window_text(["c10", "aco_fr"])
+        self.assertIn("10 腔 C 波段", text)
+        self.assertIn("ACO FR", text)
+        self.assertNotIn("12 腔", text)
+        self.assertIn("12 腔 C 波段（500 点）", tube_archive.CROSS_TUBE_TEXT)
+        self.assertEqual(tube_archive.cross_tube_window_text(["nope"]), "")
+        policy = self._policy()
+        with patch.object(archived_slopes, "matching_tasks", side_effect=AssertionError("不该碰归档")):
+            out = tube_archive.working_ratio_window_text(policy, "X.cst", {}, tubes=["aco_fr"])
+        self.assertIn("ACO FR", out)
+        self.assertNotIn("10 腔", out)
+
+    def test_anode_radius_is_called_a_variable_only_when_it_is_one(self):
+        from engine import tube_describe
+        info = {"r_tip": 21.0, "r_tip_expr": "anode_inner_r", "r_tip_variable": False, "cathode_r": 11.0, "n": 12}
+        self.assertNotIn("它是优化变量", tube_describe.bh_derivation_text(info, 5.8, 0.54))
+        self.assertIn("它是优化变量", tube_describe.bh_derivation_text({**info, "r_tip_variable": True}, 5.8, 0.54))
+
+    def test_prepare_warm_start_with_archive_off_never_reads_the_archive(self):
+        from engine import task_bo, tube_describe, tube_archive, archived_slopes
+        policy = self._policy()
+
+        def boom(*args, **kwargs):
+            raise AssertionError("不该碰本管归档")
+
+        for warm_cfg, expect_window in (({"structure": "geometry", "archive": False, "windowTubes": ["c10", "aco_fr"],
+                                          "afterBaseline": True}, True),
+                                        ({"structure": "geometry", "archive": False}, False)):
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(tube_describe, "tube_section", lambda work, p: "TUBE"))
+                stack.enter_context(patch.object(tube_describe, "describe", lambda work, p: ("", None, {})))
+                for name in ("regression_slopes", "load_points"):
+                    stack.enter_context(patch.object(tube_archive, name, boom))
+                for name in ("find_anchor_record", "matching_tasks", "load_archived_slopes"):
+                    stack.enter_context(patch.object(archived_slopes, name, boom))
+                task_bo.prepare_warm_start(policy, "X.cst", warm_cfg, "t")
+            self.assertTrue(warm_cfg["tube"].startswith("TUBE"))
+            self.assertEqual("工作比窗口（来自别的管子" in warm_cfg["tube"], expect_window)
+            if expect_window:
+                self.assertIn("10 腔 C 波段", warm_cfg["tube"])
+                self.assertNotIn("12 腔", warm_cfg["tube"])
+            self.assertNotIn("directions", warm_cfg)
+            self.assertNotIn("context", warm_cfg)
+
+    def test_after_baseline_rebuilds_the_initial_design_with_llm_points(self):
+        from engine import task_bo
+        policy = self._policy()
+        state = policy.new_state()
+        state["records"].append({**policy.initial[0], "index": 1, "objective": 40.0, "constraints": {"Freq": 5.3},
+                                 "metrics": {"Eff": 40.0, "Freq": 5.3, "Eff_fluc_rel": 0.01}, "feasible": False})
+        before = len(policy.initial)
+        seen = {}
+
+        def ask(system, prompt, **kwargs):
+            seen["prompt"] = prompt
+            return {"text": "{}", "json": {"designs": [
+                {"params": {"anode_cavity_r": 27.0, "cathode_r": 11.5, "Va": 470000}},
+                {"params": {"anode_cavity_r": 26.0, "cathode_r": 12.0, "Va": 480000}}]}}
+        with patch.object(task_bo, "_persist_proposal", lambda *a, **k: None):
+            task_bo.run_deferred_warm_start(policy, state, SimpleNamespace(ask=ask), {"count": 2}, "t", lambda payload: None)
+        self.assertEqual(len(policy.initial), before)                                     # 重建后点数不变
+        self.assertEqual([p["label"] for p in policy.initial[:3]], ["基准", "开局建议", "开局建议"])
+        self.assertEqual(len(state["warm_points"]), 2)
+        self.assertTrue(state["warm_done"])
+        self.assertIn("本次优化的第 1 次仿真", seen["prompt"])                                # 实测来自本次运行的基准点
+        self.assertIn("Eff 40", seen["prompt"])
+        self.assertIn("5.3（在带外", seen["prompt"])
+
+    def test_execute_cold_bo_runs_the_deferred_warm_start_once_after_the_first_record(self):
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine)
+        with session.begin() as db:
+            db.add(Task(id="t", name="Cold BO", cst_path="dummy.cst", config_json="{}", status="running"))
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        policy = self._policy()
+        state = policy.new_state()
+        calls = []
+
+        def deferred():
+            calls.append(len(state["records"]))
+            state["warm_done"] = True
+        with patch.object(task_bo, "SessionLocal", session), patch.object(task_bo, "ARCHIVE_ROOT", Path(temp.name)):
+            status = task_bo.execute_cold_bo("t", policy, state, lambda physical: {"Eff": 10.0, "Freq": 5.0},
+                                             lambda payload: None, lambda: False, deferred_warm=deferred)
+        self.assertEqual(calls, [1])                                                     # 第 1 个记录落地后、第 2 个点之前，只一次
+        self.assertEqual(len(state["records"]), len(policy.initial) + policy.search_calls)  # 没有可行点 → 没有复核点
 
 
 if __name__ == "__main__":

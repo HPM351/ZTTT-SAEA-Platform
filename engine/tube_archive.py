@@ -158,20 +158,33 @@ def window_text(stats, label):
 
 
 # 三根管都算过的跨管统计（12-03，口径同 load_points：干净点、去重、死点按目标频率算阈值）：
-# 没有本管归档时给这一段。
-CROSS_TUBE_TEXT = (
-    "工作比窗口（来自三根别的管子的归档统计，本管没有归档）：工作比 = Va ÷ π 模 Buneman-Hartree 阈值，阈值按设计自己的频率、阴极半径、磁场、阳极内半径算"
-    "（没起振的按目标频率算）。按工作比分档的 起振率 / 起振者效率中位："
-    "12 腔 C 波段（500 点）：0.9–1.0 81% / 56%，1.0–1.1 78% / 53%，1.1–1.2 69% / 45%，1.2–1.3 58% / 33%，1.3 以上 3 个点全死；"
-    "10 腔 C 波段（1,035 点）：0.9–1.0 57% / 37%，1.0–1.1 82% / 41%，1.1–1.2 80% / 34%，1.2–1.3 78% / 22%，1.3 以上 49% / 10%；"
-    "6 腔 S 波段 ACO FR（159 点）：0.9–1.0 76% / 29%，1.0–1.1 100% / 48%，1.1–1.2 96% / 14%，1.2–1.3 82% / 10%，1.3 以上 31% / 6%。"
-    "三根管一致：低于 0.9 不起振或很弱，效率峰值在 0.9–1.1，功率随工作比上升而起振率下降，1.3 以上大多不起振。"
-    "给设计时按它自己的值算工作比，目标落在 1.0–1.1；边界附近的点是否起振还取决于几何，不要只凭工作比判死。"
-)
+# 没有本管归档时给这一段。按管子拆开，调用方可以只取其中几根（先验来源 = 别的管子时，本管的那一条不能给）。
+CROSS_TUBE_HEAD = ("工作比窗口（来自别的管子的归档统计，本管没有归档）：工作比 = Va ÷ π 模 Buneman-Hartree 阈值，"
+                   "阈值按设计自己的频率、阴极半径、磁场、阳极内半径算（没起振的按目标频率算）。按工作比分档的 起振率 / 起振者效率中位：")
+CROSS_TUBE_STATS = {
+    "c12": "12 腔 C 波段（500 点）：0.9–1.0 81% / 56%，1.0–1.1 78% / 53%，1.1–1.2 69% / 45%，1.2–1.3 58% / 33%，1.3 以上 3 个点全死",
+    "c10": "10 腔 C 波段（1,035 点）：0.9–1.0 57% / 37%，1.0–1.1 82% / 41%，1.1–1.2 80% / 34%，1.2–1.3 78% / 22%，1.3 以上 49% / 10%",
+    "aco_fr": "6 腔 S 波段 ACO FR（159 点）：0.9–1.0 76% / 29%，1.0–1.1 100% / 48%，1.1–1.2 96% / 14%，1.2–1.3 82% / 10%，1.3 以上 31% / 6%",
+}
+CROSS_TUBE_TAIL = ("这些管子一致：低于 0.9 不起振或很弱，效率峰值在 0.9–1.1，功率随工作比上升而起振率下降，1.3 以上大多不起振。"
+                   "给设计时按它自己的值算工作比，目标落在 1.0–1.1；边界附近的点是否起振还取决于几何，不要只凭工作比判死。")
+CROSS_TUBE_TEXT = CROSS_TUBE_HEAD + "；".join(CROSS_TUBE_STATS[k] for k in ("c12", "c10", "aco_fr")) + "。" + CROSS_TUBE_TAIL
 
 
-def working_ratio_window_text(policy, project_path, info):
-    """本管归档够多就按本管统计，否则给跨管统计。读不到归档时也返回跨管统计，不让任务死在这里。"""
+def cross_tube_window_text(tubes=None):
+    """跨管统计文本。tubes 是 CROSS_TUBE_STATS 的键列表，只取这几根管子；不给或为空则三根都给。
+    不读任何归档。"""
+    keys = [k for k in (tubes or list(CROSS_TUBE_STATS)) if k in CROSS_TUBE_STATS]
+    if not keys:
+        return ""
+    return CROSS_TUBE_HEAD + "；".join(CROSS_TUBE_STATS[k] for k in keys) + "。" + CROSS_TUBE_TAIL
+
+
+def working_ratio_window_text(policy, project_path, info, tubes=None):
+    """本管归档够多就按本管统计，否则给跨管统计。读不到归档时也返回跨管统计，不让任务死在这里。
+    tubes 给定时只返回这几根别的管子的跨管统计，完全不碰归档（先验来源 = 别的管子的试验用）。"""
+    if tubes:
+        return cross_tube_window_text(tubes)
     from .archived_slopes import matching_tasks
     try:
         pts = load_points(policy, [t for t, _ in matching_tasks(policy, project_path)], info)

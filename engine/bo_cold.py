@@ -244,6 +244,14 @@ class ColdBO:
             self._max_calls = len(self.initial) + self.search_calls + self.confirm_calls
         return self._max_calls
 
+    def rebuild_initial(self):
+        """按当前的 warm_points 重建初始点表并重算预算，返回 (重建前的点数, 重建后的点数)。
+        给“基准点先仿真、之后再请 LLM 给建议点”的流程用：第 1 个点（基准）已经评估过，重建后它仍在第 1 位，
+        建议点从第 2 位起；没有建议点时就是纯铺开开局。"""
+        before = len(self.initial)
+        self._initial, self._max_calls = None, None
+        return before, len(self.initial)
+
     def _parameter_grid(self, baseline):
         self.grid_scale = 10 ** self.parameter_decimals
 

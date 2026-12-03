@@ -145,8 +145,121 @@ def _start_failure(message):
     return any(s in text for s in ("could not be started", "already running", "未进入求解状态", "拒绝写入参数"))
 
 
-def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor=None, llm_cfg=None, reopen=None):
-    """Stop between attempts or at the CST interrupt, preserving a single row per attempt."""
+def prepare_warm_start(policy, work, warm_cfg, task_id):
+    """开局提示词里不依赖本次仿真的部分：归档轴向实验表、管型节（含工作比窗口）、方向表、基准点实测。
+    只改 warm_cfg，返回归档轴向实验表（没有则 None）。任何一步失败都只是少一块，不阻塞任务。
+
+    先验来源由 warm_cfg 声明（默认都可以用本管归档）：
+      archive: False          不碰本管归档：不给归档回归方向表，不查归档里的基准点实测
+      windowTubes: [键, ...]  工作比窗口只取这几根别的管子的跨管统计，不读归档；
+                              archive 为 False 又没给这个时不带工作比窗口
+      afterBaseline: True     基准点仿真之后再调 LLM，基准点实测取本次运行的第 1 个点（这里不查归档）
+    """
+    from . import archived_slopes, tube_archive
+    archive_off = warm_cfg.get("archive", True) is False
+    archived = None
+    if warm_cfg.get("sensitivitiesFrom"):
+        # 三件套之“耦合敏感度”：混合开局没有轴向扰动点，把同一根管子先前任务的轴向斜率交给策略对象，
+        # 核先验、方向候选、运行中的 LLM 提示词由此拿到敏感度（读不到就按没有处理）
+        try:
+            archived = archived_slopes.load_archived_slopes(warm_cfg["sensitivitiesFrom"], policy)
+            policy.archived_slopes = archived["slopes"]
+            logger.info("[%s] 归档轴向斜率来自 %s：%s%s", task_id, archived["task"],
+                        {m: len(t) for m, t in archived["slopes"].items()},
+                        f"（固定参数不同 {archived['fixed_diff']}）" if archived.get("fixed_diff") else "")
+        except Exception:  # noqa: BLE001 降级：读不到归档斜率不阻塞任务
+            logger.exception("[%s] 归档轴向斜率读取失败，跳过", task_id)
+    info = {}
+    try:
+        if warm_cfg.get("structure") == "geometry":
+            # 三件套之“知识”：几何级结构描述 + 部件作用 + B-H 阈值推导和 σ 范围
+            tube = tube_describe.tube_section(work, policy)
+            _text, _model, info = tube_describe.describe(work, policy)
+            try:
+                # 工作比窗口：按本管归档统计（不够 100 点给跨管统计）。三根管上都成立的规律，
+                # 不再经过按变量名匹配的规律库（阴极固定的管子载入不了 L008）
+                if archive_off and not warm_cfg.get("windowTubes"):
+                    window = None       # 先验来源 = 无、又没指定别的管子：不带
+                else:
+                    window = tube_archive.working_ratio_window_text(policy, work, info, tubes=warm_cfg.get("windowTubes"))
+            except Exception:  # noqa: BLE001
+                logger.exception("[%s] 工作比窗口生成失败，管型节不带它", task_id)
+                window = None
+            warm_cfg["tube"] = tube + (f"\n\n{window}" if window else "")
+        elif warm_cfg.get("modelHistory"):
+            # 把工程的建模历史树（参数说明加几何构造步骤）作为管型描述一并给 LLM；读不到就当没有
+            warm_cfg["tube"] = llm_hooks.model_history_text(work, policy)
+    except Exception:  # noqa: BLE001 读不了工程结构就不带管型，不能让任务死在第一次仿真之前
+        logger.exception("[%s] 管型描述生成失败，开局提示词不带管型", task_id)
+        warm_cfg.pop("tube", None)
+    if archived is not None:
+        # 三件套之“耦合敏感度”进提示词：只给方向和实测范围
+        try:
+            warm_cfg["directions"] = archived_slopes.direction_table_text(archived, policy)
+        except Exception:  # noqa: BLE001
+            logger.exception("[%s] 方向表生成失败，开局提示词不带方向", task_id)
+    elif warm_cfg.get("structure") == "geometry" and not archive_off:
+        # 敏感度来源的优先级：自己的轴向实验 > 本管归档在基线附近的局部回归 > 不带；别的管子移植的表不用。
+        # 回归表只进提示词，不进 GP 的核先验（观察性的，变量之间相关）
+        try:
+            regression = tube_archive.regression_slopes(policy, work, info)
+            if regression:
+                warm_cfg["directions"] = archived_slopes.direction_table_text(regression, policy, "本管归档点")
+                logger.info("[%s] 没有轴向实验，方向表来自归档局部回归（有效点 %s）", task_id, regression["n_axis"])
+        except Exception:  # noqa: BLE001
+            logger.exception("[%s] 归档回归方向表生成失败，开局提示词不带方向", task_id)
+    if not warm_cfg.get("context") and not archive_off and not warm_cfg.get("afterBaseline"):
+        # 基准点的完整实测：配置里没手写时，从同一根管子先前的任务里找各参数取基准值的记录
+        try:
+            found = archived_slopes.find_anchor_record(policy, work)
+            if found:
+                warm_cfg["context"] = llm_hooks.anchor_context_text(policy, found)
+        except Exception:  # noqa: BLE001
+            logger.exception("[%s] 基准点实测查找失败，开局提示词不带实测", task_id)
+    return archived
+
+
+def apply_warm_points(policy, state, warm_points):
+    """LLM 的开局建议点交给策略对象并写进 state（续跑沿用）。初始点表已经生成过时（基准点先仿真的流程）重建它。"""
+    policy.warm_points = [list(map(float, x)) for x in warm_points]
+    state["warm_points"] = [list(x) for x in policy.warm_points]
+    if policy._initial is not None:
+        before, after = policy.rebuild_initial()
+        logger.info("初始点表按 %d 个开局建议点重建：%d → %d 点", len(policy.warm_points), before, after)
+    state["warm_done"] = True
+
+
+def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
+    """afterBaseline 模式：基准点（本次运行的第 1 次仿真）落地后才请 LLM 给开局建议点。
+    实测只取这一个点、不查归档；建议点写入 state 并立刻存盘。LLM 任何失败都按纯铺开开局。"""
+    info = {}
+    cfg = dict(warm_cfg)
+    record = next((r for r in state["records"] if r.get("label") == "基准"), state["records"][0])
+    if not cfg.get("context"):
+        cfg["context"] = llm_hooks.baseline_context_text(policy, record)
+        cfg["contextTitle"] = "基准点实测（本次优化的第 1 次仿真，计在本臂预算里）"
+    try:
+        warm_points = llm_hooks.run_warm_start(policy, advisor, cfg, info)
+    except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
+        logger.exception("[%s] LLM warm start failed, degrading", task_id)
+        warm_points = []
+    apply_warm_points(policy, state, warm_points)
+    state["warm_start"] = {k: info.get(k) for k in ("model", "fell_back", "prompt_chars", "designs", "error")}
+    _persist_proposal(task_id, policy, state)
+    logger.info("[%s] 开局建议点 %d 个（模型 %s%s）", task_id, len(policy.warm_points), info.get("model"),
+                "，回退自备用模型" if info.get("fell_back") else "")
+    emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
+          "best_metrics": {}, "telemetry": {"阶段": "开局编译"},
+          "message": f"开局设计：{len(policy.warm_points)} 个 LLM 建议点（{info.get('model') or '无'}"
+                     f"{'，备用模型' if info.get('fell_back') else ''}），"
+                     f"{policy.hybrid_random - len(policy.warm_points)} 个铺开点，4 个联合扰动点",
+          "batch_logs": [], "waves_dict": {}})
+
+
+def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor=None, llm_cfg=None, reopen=None,
+                    deferred_warm=None):
+    """Stop between attempts or at the CST interrupt, preserving a single row per attempt.
+    deferred_warm：可调用，基准点落地后请 LLM 给开局建议点（afterBaseline 模式）；没有就跳过。"""
     initial_calls = len(policy.initial)
     pause_after_initial = policy.pause_after_sensitivity and len(state["records"]) < initial_calls
     llm_cfg = llm_cfg or {}
@@ -178,6 +291,14 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
 
         if pause_after_initial and len(state["records"]) == initial_calls:
             return "sensitivity_paused"
+        if deferred_warm is not None and state["records"] and not state.get("warm_done"):
+            # 基准点已经落地：现在才请 LLM 给开局建议点（afterBaseline 模式，实测取本次运行的第 1 个点）。
+            # 失败按纯铺开开局，不重试
+            try:
+                deferred_warm()
+            except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
+                logger.exception("[%s] deferred LLM warm start failed, degrading", task_id)
+            state["warm_done"] = True
         # LLM-2 候选注入：同步阻塞式——选点步骤内完成（或超时降级）才提交仿真，杜绝时序错位
         extra_candidates = []
         knowledge = None
@@ -354,94 +475,48 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                 holder["env"] = new_env
                 holder["project"] = new_env.open_project(str(work))
 
-            if advisor is not None and advisor.available:
-                # agent 语义绑定与配对提案（缓存在规律库；初始设计惰性求值会读到）
-                lawlib.agent_bind(policy.names, advisor, values=policy.physical(policy.anchor))
             warm_cfg = dict(llm_cfg.get("warmStart") or {})
-            # 三件套之“耦合敏感度”：混合开局没有轴向扰动点，把同一根管子先前任务的轴向斜率交给策略对象，
-            # 核先验、方向候选、运行中的 LLM 提示词由此拿到敏感度（读不到就按没有处理）
-            archived = None
-            if warm_cfg.get("sensitivitiesFrom"):
-                try:
-                    from . import archived_slopes
-                    archived = archived_slopes.load_archived_slopes(warm_cfg["sensitivitiesFrom"], policy)
-                    policy.archived_slopes = archived["slopes"]
-                    logger.info("[%s] 归档轴向斜率来自 %s：%s%s", task_id, archived["task"],
-                                {m: len(t) for m, t in archived["slopes"].items()},
-                                f"（固定参数不同 {archived['fixed_diff']}）" if archived.get("fixed_diff") else "")
-                except Exception:  # noqa: BLE001 降级：读不到归档斜率不阻塞任务
-                    logger.exception("[%s] 归档轴向斜率读取失败，跳过", task_id)
+            if advisor is not None and advisor.available and not warm_cfg.get("laws"):
+                # agent 语义绑定与配对提案（缓存在规律库；初始设计惰性求值会读到）。
+                # 规律由配置显式给出的试验不做绑定：那些规律不来自库，也不让库的 agent 改写它们
+                lawlib.agent_bind(policy.names, advisor, values=policy.physical(policy.anchor))
             # 续跑：开局建议点随检查点保存，直接沿用。不沿用时 initial 列表里 LLM 的位置会变成铺开点，
             # 还没仿真的建议点被静默顶掉（propose 按记录数取 initial[count]）。
             policy.warm_points = [list(x) for x in (state.get("warm_points") or [])]
-            if (advisor is not None and advisor.available and warm_cfg
-                    and not state["records"] and policy.init_design == "hybrid"):
-                # 混合开局：仿真开始前请 LLM 给出开局建议点，替换部分铺开点。任何失败都按纯铺开开局。
-                info = {}
-                try:
-                    if warm_cfg.get("structure") == "geometry":
-                        # 三件套之“知识”：几何级结构描述 + 部件作用 + B-H 阈值推导和 σ 范围
-                        tube = tube_describe.tube_section(work, policy)
-                        _text, _model, info = tube_describe.describe(work, policy)
-                        try:
-                            # 工作比窗口：按本管归档统计（不够 100 点给三根管的跨管统计）。三根管上都成立的规律，
-                            # 不再经过按变量名匹配的规律库（阴极固定的管子载入不了 L008）
-                            from . import tube_archive
-                            window = tube_archive.working_ratio_window_text(policy, work, info)
-                        except Exception:  # noqa: BLE001
-                            logger.exception("[%s] 工作比窗口生成失败，管型节不带它", task_id)
-                            window = None
-                        warm_cfg["tube"] = tube + (f"\n\n{window}" if window else "")
-                    elif warm_cfg.get("modelHistory"):
-                        # 把工程的建模历史树（参数说明加几何构造步骤）作为管型描述一并给 LLM；读不到就当没有
-                        warm_cfg["tube"] = llm_hooks.model_history_text(work, policy)
-                except Exception:  # noqa: BLE001 读不了工程结构就不带管型，不能让任务死在第一次仿真之前
-                    logger.exception("[%s] 管型描述生成失败，开局提示词不带管型", task_id)
-                    warm_cfg.pop("tube", None)
-                if archived is not None:
-                    # 三件套之“耦合敏感度”进提示词：只给方向和实测范围
+            wants_warm = bool(advisor is not None and advisor.available and warm_cfg
+                              and policy.init_design == "hybrid")
+            # 需要组装提示词的情形：全新任务；或 afterBaseline 模式下建议点还没定（含续跑时补做）
+            needs_warm = wants_warm and (not state["records"]
+                                         or (warm_cfg.get("afterBaseline") and not state.get("warm_done")))
+            deferred_warm = None
+            if needs_warm:
+                prepare_warm_start(policy, work, warm_cfg, task_id)
+                if warm_cfg.get("afterBaseline"):
+                    # 基准点仿真之后再问 LLM：真正的调用在 execute_cold_bo 的循环里，基准点落地后
+                    def deferred_warm():
+                        return run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit)
+                else:
+                    # 混合开局：仿真开始前请 LLM 给出开局建议点，替换部分铺开点。任何失败都按纯铺开开局。
+                    info = {}
                     try:
-                        warm_cfg["directions"] = archived_slopes.direction_table_text(archived, policy)
-                    except Exception:  # noqa: BLE001
-                        logger.exception("[%s] 方向表生成失败，开局提示词不带方向", task_id)
-                elif warm_cfg.get("structure") == "geometry":
-                    # 敏感度来源的优先级：自己的轴向实验 > 本管归档在基线附近的局部回归 > 不带；别的管子移植的表不用。
-                    # 回归表只进提示词，不进 GP 的核先验（观察性的，变量之间相关）
-                    try:
-                        from . import archived_slopes, tube_archive
-                        regression = tube_archive.regression_slopes(policy, work, info)
-                        if regression:
-                            warm_cfg["directions"] = archived_slopes.direction_table_text(regression, policy, "本管归档点")
-                            logger.info("[%s] 没有轴向实验，方向表来自归档局部回归（有效点 %s）", task_id, regression["n_axis"])
-                    except Exception:  # noqa: BLE001
-                        logger.exception("[%s] 归档回归方向表生成失败，开局提示词不带方向", task_id)
-                if not warm_cfg.get("context"):
-                    # 基准点的完整实测：配置里没手写时，从同一根管子先前的任务里找各参数取基准值的记录
-                    try:
-                        found = archived_slopes.find_anchor_record(policy, work)
-                        if found:
-                            warm_cfg["context"] = llm_hooks.anchor_context_text(policy, found)
-                    except Exception:  # noqa: BLE001
-                        logger.exception("[%s] 基准点实测查找失败，开局提示词不带实测", task_id)
-                info = {}
-                try:
-                    policy.warm_points = llm_hooks.run_warm_start(policy, advisor, warm_cfg, info)
-                except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
-                    logger.exception("[%s] LLM warm start failed, degrading", task_id)
-                    policy.warm_points = []
-                state["warm_points"] = [list(map(float, x)) for x in policy.warm_points]
-                # 留痕：实际使用的模型、是否回退到备用模型、LLM 原始设计（预期值和理由）
-                state["warm_start"] = {k: info.get(k) for k in ("model", "fell_back", "prompt_chars", "designs", "error")}
-                logger.info("[%s] 开局建议点 %d 个（模型 %s%s）", task_id, len(policy.warm_points), info.get("model"),
-                            "，回退自备用模型" if info.get("fell_back") else "")
-                emit({"type": "progress", "gen": 0, "total_gen": policy.max_calls,
-                      "best_metrics": {}, "telemetry": {"阶段": "开局编译"},
-                      "message": f"开局设计：{len(policy.warm_points)} 个 LLM 建议点（{info.get('model') or '无'}"
-                                 f"{'，备用模型' if info.get('fell_back') else ''}），"
-                                 f"{policy.hybrid_random - len(policy.warm_points)} 个铺开点，4 个联合扰动点",
-                      "batch_logs": [], "waves_dict": {}})
+                        warm_points = llm_hooks.run_warm_start(policy, advisor, warm_cfg, info)
+                    except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
+                        logger.exception("[%s] LLM warm start failed, degrading", task_id)
+                        warm_points = []
+                    apply_warm_points(policy, state, warm_points)
+                    # 留痕：实际使用的模型、是否回退到备用模型、LLM 原始设计（预期值和理由）
+                    state["warm_start"] = {k: info.get(k) for k in ("model", "fell_back", "prompt_chars", "designs", "error")}
+                    logger.info("[%s] 开局建议点 %d 个（模型 %s%s）", task_id, len(policy.warm_points), info.get("model"),
+                                "，回退自备用模型" if info.get("fell_back") else "")
+                    emit({"type": "progress", "gen": 0, "total_gen": policy.max_calls,
+                          "best_metrics": {}, "telemetry": {"阶段": "开局编译"},
+                          "message": f"开局设计：{len(policy.warm_points)} 个 LLM 建议点（{info.get('model') or '无'}"
+                                     f"{'，备用模型' if info.get('fell_back') else ''}），"
+                                     f"{policy.hybrid_random - len(policy.warm_points)} 个铺开点，4 个联合扰动点",
+                          "batch_logs": [], "waves_dict": {}})
             status = execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping,
-                                     advisor=advisor, llm_cfg=llm_cfg, reopen=reopen_project)
+                                     advisor=advisor, llm_cfg=llm_cfg, reopen=reopen_project,
+                                     deferred_warm=deferred_warm)
             best = policy.best(state["records"])
             if status == "sensitivity_paused":
                 audit_note = ""
@@ -512,8 +587,9 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             except Exception:
                 logger.exception("[%s] BO summary could not be written", task_id)
                 message += "。summary.json 写入失败，实算记录仍在任务库中"
-        if policy is not None and state is not None:
-            # 规律库收尾回写：配对探针交互项 + 单调律符号一致性（内部全降级，不影响任务）
+        if policy is not None and state is not None and llm_cfg.get("lawWriteback", True):
+            # 规律库收尾回写：配对探针交互项 + 单调律符号一致性（内部全降级，不影响任务）。
+            # llmAssist.lawWriteback 为 False 时不写：对照试验期间不让某一臂的结果改写规律库
             lawlib.writeback_task_outcomes(task_id, policy, _load_state(task_id, policy)["records"])
         with SessionLocal.begin() as db:
             db.query(Task).filter(Task.id == task_id).update({"status": status})
