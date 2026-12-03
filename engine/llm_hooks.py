@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .bo_cold import number
+
 logger = logging.getLogger(__name__)
 
 # 建模历史里与管型和仿真设置有关的条目；参数改值、视图、拾取、监视器、网格切换这些不带
@@ -388,6 +390,7 @@ def inrun_prompt(policy, state, cfg):
     cfg: {count, tube, directions, bh: {r_a, n, b, eff}}。"""
     records = state["records"]
     count = int((cfg or {}).get("count", 3))
+    quota = (cfg or {}).get("quota") or None
     lines = ["## 任务：贝叶斯优化进行中，为下一步仿真提出设计", "",
              f"主目标: {'最大化' if policy.sign > 0 else '最小化'} {policy.objective}", "约束:"]
     for b in policy.limits:
@@ -414,23 +417,35 @@ def inrun_prompt(policy, state, cfg):
         obj = None if r["objective"] is None else round(r["objective"], 4)
         ratio, alive = working_ratio(policy, r, bh)
         ratio_text = "" if ratio is None else f"，工作比 {ratio:.2f}{'' if alive else '（按目标频率算）'}"
-        lines.append(f"  - #{r['index']} [{r['status']}] 主目标 {obj}；{values}{ratio_text}；"
+        mark = proposal_mark(r)
+        lines.append(f"  - #{r['index']} [{r['status']}] 主目标 {obj}；{values}{ratio_text}{mark}；"
                      + "，".join(_fmt_phys(k, physical[k]) for k in policy.names))
     best = policy.best(records)
     if best:
         lines.append("\n当前最优可行点: " + f"#{best['index']} 主目标 {round(best['objective'], 4)}")
     else:
         lines.append("\n当前还没有满足全部约束的可行点。")
+    transcript = quota_transcript_text(policy, state) if quota else ""
+    if transcript:
+        lines += ["", "## 你之前的提议：预期对实测（成绩单）", transcript]
     lines += ["", "## 要求",
               f"1. 给出 {count} 个完整设计（全部变量的物理数值），角色分别是：改进（在当前最优可行点附近提高主目标，改动小）；"
               "修正（从最接近可行的点或最优可行点出发，针对它最主要的不满足或不稳定因素改）；"
               "探索（不同的腔 / 缝 / 挡板区域，但仍在规律和管型允许的范围内）。没有可行点时，三个都以找到可行点为目标、分布在不同区域。",
               "2. 频率先用已评估点做局部差分估计（相邻点的频率差 ÷ 参数差），再用方向表核对；给出预期频率。已评估点里实测和预期有偏差时，以实测为准。",
-              "3. 工作比按你自己的预期频率和阴极半径算，给出数值；窗口约 0.9–1.3，1.0–1.1 效率最高。管型给了阴-阳极直径比范围的，阴极不要出范围。",
+              "3. 工作比按你自己的预期频率和阴极半径算，给出数值；窗口以管型节给的为准。管型给了阴-阳极直径比范围的，阴极不要出范围。",
               "4. 每个设计报：预期频率（GHz）、预期效率（%）、预期功率（GW）、会不会起振（yes / likely / unlikely）、"
               "满足全部约束的把握（yes / likely / no）、confidence（low / medium / high）和理由。把握要如实：离已评估点越远越低。",
-              "5. 不要和已评估点重复；实测里没有的量不要默认等于基准值。", "",
-              "输出 JSON: {\"diagnosis\": \"对当前状态的一句判断\", \"candidates\": [{\"role\": \"improve|repair|explore\", "
+              "5. 不要和已评估点重复；实测里没有的量不要默认等于基准值。"]
+    if quota:
+        # 名额制：三个候选只有一个会被直接仿真，告诉它执行的是哪个角色，最想验证的设计要放在这个角色里
+        role = quota["role"]
+        lines += [f"6. 这一次是你的名额（第 {quota['ordinal']} 个，共 {quota['count']} 个）：三个候选里只有一个会被直接仿真，不经过 GP 筛选。"
+                  + ("现在还没有可行点，执行的是“修正”那个候选。" if role == "repair"
+                     else f"执行的是“{ROLE_CN.get(role, role)}”那个候选。")
+                  + "把你最愿意花一次仿真去验证的设计放在这个角色里，其余两个角色照常给出。",
+                  "7. 名额点不经过工作比窗口和阴极下限的过滤，给出前自己核对：工作比在管型节的窗口内、阴极不低于管型节的下限。"]
+    lines += ["", "输出 JSON: {\"diagnosis\": \"对当前状态的一句判断\", \"candidates\": [{\"role\": \"improve|repair|explore\", "
               "\"params\": {\"变量名\": 数值}, \"expected_freq\": 数值, \"expected_eff\": 数值, \"expected_power\": 数值, "
               "\"oscillate\": \"yes|likely|unlikely\", \"feasible\": \"yes|likely|no\", \"confidence\": \"low|medium|high\", "
               "\"working_ratio\": 数值, \"reason\": \"...\"}]}"]
@@ -468,6 +483,131 @@ def run_inrun_proposals(policy, state, advisor, cfg, info=None):
     if not result:
         return []
     return parse_inrun_candidates(policy, result["json"])
+
+
+ROLE_CN = {"improve": "改进", "repair": "修正", "explore": "探索"}
+ROLE_ORDER = ("improve", "repair", "explore")
+
+
+def proposal_mark(record):
+    """已评估表里的标记：这个点是 LLM 自己的开局设计还是它的名额点（成绩单的入口）。"""
+    quota = record.get("quota") or {}
+    if quota.get("proposer") == "llm":
+        return f"（你的名额·{ROLE_CN.get(quota.get('role'), quota.get('role'))}）"
+    return "（你的开局设计）" if record.get("label") == "开局建议" else ""
+
+
+def _efficiency_name(policy):
+    return next((t["name"] for t in policy.targets.values() if "效率" in t["name"] or "eff" in t["name"].lower()), None)
+
+
+def _power_name(policy):
+    """主目标是功率时就是主目标；主目标是效率的配置里取名字带“功率”的输出，没有就不给功率的预期对实测。"""
+    if "功率" in policy.objective or "power" in policy.objective.lower():
+        return policy.objective
+    return next((t["name"] for t in policy.targets.values() if "功率" in t["name"] or "power" in t["name"].lower()), None)
+
+
+def quota_target_role(policy, state, step):
+    """名额的取舍规则：还没有可行点时执行“修正”那个候选；有可行点时偶数序号的名额执行“探索”、奇数序号执行“改进”。"""
+    if policy.best(state["records"]) is None:
+        return "repair"
+    return "explore" if step % 2 == 0 else "improve"
+
+
+def quota_transcript_text(policy, state):
+    """成绩单：LLM 之前每个被采纳的提议（开局设计、名额点）的预期对实测，末尾一行偏差汇总（实测 − 预期）。
+    没起振的点只记“没起振”：它的频率读数是噪声峰，不进偏差统计。没有可对的提议时返回空串。"""
+    eff_name, power_name = _efficiency_name(policy), _power_name(policy)
+    proposals = []
+    for design in (state.get("warm_start") or {}).get("designs") or []:
+        x = _landing(policy, design.get("params") if isinstance(design, dict) else None)
+        key = policy._point_key(x) if x is not None else None
+        record = next((r for r in state["records"] if key and policy._point_key(r["x"]) == key), None)
+        if record is not None:
+            proposals.append((record, design, "开局设计"))
+    for record in state["records"]:
+        quota = record.get("quota") or {}
+        if quota.get("proposer") == "llm" and quota.get("item"):
+            proposals.append((record, quota["item"], f"名额·{ROLE_CN.get(quota.get('role'), quota.get('role'))}"))
+    if not proposals:
+        return ""
+    lines, gaps, eff_ratios, power_ratios = [], [], [], []
+    for record, item, source in proposals:
+        metrics = record.get("metrics") or {}
+        eff = number(metrics.get(eff_name)) if eff_name else None
+        alive = (eff is not None and eff >= 2) if eff_name else record["objective"] is not None
+        expected = [number(item.get(k)) for k in ("expected_freq", "expected_eff", "expected_power")]
+        measured = [number(metrics.get(policy.frequency)) if alive else None,
+                    eff if alive else None,
+                    number(metrics.get(power_name)) if alive and power_name and power_name in metrics else None]
+        expect_text = " / ".join("—" if v is None else f"{v:.4g}" for v in expected)
+        if alive:
+            actual_text = " / ".join("—" if v is None else f"{v:.4g}" for v in measured)
+            notes = []
+            if measured[0] is not None and expected[0] is not None:
+                gaps.append(measured[0] - expected[0])
+                notes.append(f"频率差 {measured[0] - expected[0]:+.3f} GHz")
+            if measured[1] is not None and expected[1]:
+                eff_ratios.append(measured[1] / expected[1])
+                notes.append(f"效率差 {measured[1] - expected[1]:+.1f} 点")
+            if measured[2] is not None and expected[2]:
+                power_ratios.append(measured[2] / expected[2])
+            lines.append(f"  - #{record['index']} {source}：预期 {expect_text} → 实测 {actual_text}"
+                         f"（{'可行' if record.get('feasible') else '不可行'}）{'，' + '，'.join(notes) if notes else ''}")
+        else:
+            lines.append(f"  - #{record['index']} {source}：预期 {expect_text} → 没起振")
+    summary = []
+    if gaps:
+        summary.append(f"频率偏差（实测 − 预期）：{len(gaps)} 个起振的点平均 {np.mean(gaps):+.3f} GHz"
+                       f"（{min(gaps):+.3f} 到 {max(gaps):+.3f}）")
+    if eff_ratios:
+        summary.append(f"效率：实测平均是预期的 {np.mean(eff_ratios):.2f} 倍")
+    if power_ratios:
+        summary.append(f"功率：{np.mean(power_ratios):.2f} 倍")
+    if summary:
+        lines.append("  " + "；".join(summary) + "。给出新预期时先把这个偏差修正掉。")
+    return "\n".join(lines)
+
+
+def run_quota_proposal(policy, state, advisor, cfg, step, info=None):
+    """名额制的 LLM 提议入口。返回 {"x", "label", "role", "item", "target_role"}；LLM 不可用、回答解析失败、
+    候选全部落不了地或与已评估点重复时返回 None（这一步退回采集函数选点）。
+    取舍：执行 quota_target_role 指定角色的候选；该角色缺失时按 改进 → 修正 → 探索 取第一个有的。
+    info 是 dict 时写入模型、是否回退、提示词长度、LLM 的全部候选和诊断，供运行记录留痕。"""
+    if advisor is None:
+        return None
+    cfg = dict(cfg or {})
+    role = quota_target_role(policy, state, step)
+    cfg["quota"] = {"ordinal": step, "count": (policy.quota or {}).get("count"), "role": role}
+    prompt = inrun_prompt(policy, state, cfg)
+    result = advisor.ask(INRUN_SYSTEM, prompt, thinking=cfg.get("thinking", "enabled"), effort=cfg.get("effort", "high"),
+                         max_tokens=int(cfg.get("maxTokens", 65536)), timeout=int(cfg.get("timeout", 900)),
+                         retries=1, tag="quota", want_json=True)
+    payload = (result or {}).get("json") or {}
+    if info is not None:
+        meta = (result or {}).get("meta") or {}
+        info.update({"model": meta.get("model"), "fell_back": bool(meta.get("fell_back")), "prompt_chars": len(prompt),
+                     "candidates": payload.get("candidates"), "diagnosis": payload.get("diagnosis"),
+                     "error": (result or {}).get("error")})
+    if not result:
+        return None
+    seen = {policy._point_key(r["x"]) for r in state["records"]}
+    pairs = [(x, item) for x, item in parse_inrun_candidates(policy, payload) if policy._point_key(x) not in seen]
+    if not pairs:
+        if info is not None:
+            info["fallback"] = "候选全部落不了地或与已评估点重复，这一步退回采集函数选点"
+        return None
+    order = [role] + [r for r in ROLE_ORDER if r != role]
+
+    def rank(pair):
+        r = str((pair[1] or {}).get("role"))
+        return order.index(r) if r in order else len(order)
+
+    x, item = min(pairs, key=rank)
+    picked = str(item.get("role")) if item.get("role") in ROLE_CN else role
+    return {"x": [float(v) for v in x], "label": f"名额·LLM·{ROLE_CN[picked]}", "role": picked, "item": item,
+            "target_role": role}
 
 
 def run_space_audit(policy, state, advisor):

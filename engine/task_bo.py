@@ -97,6 +97,8 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
     }}
     if "selection_audit" in observed:
         metrics["_bo"]["selection_audit"] = observed["selection_audit"]
+    if observed.get("quota"):
+        metrics["_bo"]["quota"] = observed["quota"]
     with SessionLocal.begin() as db:
         individual = Individual(task_id=task_id, gen_index=index, ind_index=1, params_json=parameters,
                                 score=score, metrics_json=metrics, is_valid=observed["feasible"])
@@ -118,6 +120,18 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
         telemetry.update({"选点策略": proposal["strategy"], "选点模型": proposal["model"],
                           "候选来源": proposal["label"], "估计可行概率": round(proposal["feasibility"], 4),
                           "约束 EI": round(proposal["acquisition"], 6) if proposal["strategy"] == "cEI" else "—"})
+        if proposal["strategy"] == "名额":
+            # 名额点：不经采集函数裁决。裁判记录 = GP 当时对它的看法（可行概率、名次）和它本来会选谁
+            quota = proposal.get("quota") or {}
+            judge = (proposal.get("selection_audit") or {}).get("gp_judge") or {}
+            role = f" · {quota['role']}" if quota.get("role") else ""
+            telemetry.update({"名额": f"第 {quota.get('ordinal')} 个 · {quota.get('proposer')}{role}",
+                              "GP 裁判 可行概率": judge.get("feasible_prob"),
+                              "GP 裁判 名次/池": f"{judge.get('rank')}/{judge.get('pool')}" if judge.get("rank") else None,
+                              "GP 本来会选": judge.get("selected_label")})
+            if proposal["label"].startswith("名额·LLM") and quota.get("item"):
+                item = quota["item"]
+                telemetry["LLM 预期 频率/效率/功率"] = (item.get("expected_freq"), item.get("expected_eff"), item.get("expected_power"))
         if proposal.get("ensemble_weight") is not None:
             errors = state.get("predictor_errors") or []
             telemetry["混合权重(ANN+GP)"] = proposal["ensemble_weight"]
@@ -186,6 +200,13 @@ def prepare_warm_start(policy, work, warm_cfg, task_id):
                 logger.exception("[%s] 工作比窗口生成失败，管型节不带它", task_id)
                 window = None
             warm_cfg["tube"] = tube + (f"\n\n{window}" if window else "")
+            if info.get("r_tip") and info.get("n"):
+                # 优化过程中的提示词（名额制）要给每个点算工作比：阈值公式的输入放这里，不另读工程
+                warm_cfg["bh"] = {"r_a": info["r_tip"],
+                                  "r_a_var": info.get("r_tip_expr") if info.get("r_tip_expr") in policy.names else None,
+                                  "n": info["n"], "b": float(policy.fixed.get("Bz") or policy.physical(policy.anchor).get("Bz") or 0),
+                                  "eff": next((t["name"] for t in policy.targets.values()
+                                               if "效率" in t["name"] or "eff" in t["name"].lower()), None)}
         elif warm_cfg.get("modelHistory"):
             # 把工程的建模历史树（参数说明加几何构造步骤）作为管型描述一并给 LLM；读不到就当没有
             warm_cfg["tube"] = llm_hooks.model_history_text(work, policy)
@@ -256,10 +277,41 @@ def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
           "batch_logs": [], "waves_dict": {}})
 
 
+def quota_proposal(policy, state, advisor, inrun_cfg):
+    """搜索阶段的名额（每 every 个搜索步 1 个）：这一步不经采集函数裁决，直接仿真 proposer 给的点。
+    physics 提议者：候选池里物理可行区中离已评估点最远的点；llm 提议者：LLM 读完已评估表和成绩单后的三个候选里按规则取一个。
+    返回 (forced, 名额记录)；不是名额步时都是 None。提议者给不出点（候选池里没有物理可行区的点、LLM 失败）时 forced 为 None，
+    这一步退回采集函数选点，名额记录里写明原因。"""
+    step = policy.quota_step(state)
+    if step is None:
+        return None, None
+    proposer = policy.quota["proposer"]
+    entry = {"ordinal": step, "proposer": proposer, "index": len(state["records"]) + 1}
+    if proposer == "physics":
+        x = policy.physics_quota_point(state)
+        if x is not None:
+            return (x, "名额·物理", entry), entry
+        entry["fallback"] = "候选池里没有物理可行区的点，这一步退回采集函数选点"
+    elif advisor is not None and advisor.available:
+        try:
+            pick = llm_hooks.run_quota_proposal(policy, state, advisor, inrun_cfg, step, entry)
+        except Exception:  # noqa: BLE001 红线：LLM 失败绝不阻塞选点
+            logger.exception("[%s] LLM quota proposal failed, degrading", entry["index"])
+            pick = None
+        if pick:
+            entry.update(role=pick["role"], target_role=pick["target_role"], item=pick["item"])
+            return (pick["x"], pick["label"], {k: entry[k] for k in ("ordinal", "proposer", "role", "target_role", "item")}), entry
+        entry.setdefault("fallback", "LLM 没有给出可用的候选，这一步退回采集函数选点")
+    else:
+        entry["fallback"] = "LLM 不可用，这一步退回采集函数选点"
+    return None, entry
+
+
 def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor=None, llm_cfg=None, reopen=None,
-                    deferred_warm=None):
+                    deferred_warm=None, inrun_cfg=None):
     """Stop between attempts or at the CST interrupt, preserving a single row per attempt.
-    deferred_warm：可调用，基准点落地后请 LLM 给开局建议点（afterBaseline 模式）；没有就跳过。"""
+    deferred_warm：可调用，基准点落地后请 LLM 给开局建议点（afterBaseline 模式）；没有就跳过。
+    inrun_cfg：名额的 LLM 提议者用的提示词上下文（管型节、规律、B-H 输入、思考预算）。"""
     initial_calls = len(policy.initial)
     pause_after_initial = policy.pause_after_sensitivity and len(state["records"]) < initial_calls
     llm_cfg = llm_cfg or {}
@@ -313,7 +365,13 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
             if extra_candidates:
                 logger.info("[%s] LLM 注入 %d 个候选（%s）", task_id, len(extra_candidates),
                             str(llm_diagnosis)[:80])
-        proposal = policy.propose(state, extra_candidates)
+        forced, quota_entry = quota_proposal(policy, state, advisor, inrun_cfg)
+        if quota_entry is not None:
+            state.setdefault("quota_log", []).append(quota_entry)
+            logger.info("[%s] 名额 %s：%s", task_id, quota_entry["ordinal"],
+                        "退回采集函数（" + quota_entry["fallback"] + "）" if "fallback" in quota_entry
+                        else forced[1])
+        proposal = policy.propose(state, extra_candidates, forced=forced)
         if proposal is None:
             return "completed"
         # 知识块随 proposal 进入 observe -> selection_audit，事后可查这次 LLM 看到了什么、用了什么
@@ -385,6 +443,7 @@ def _write_summary(folder, policy, state, status):
         "sensitivity_per_normalized_range": policy.sensitivity_report(records),
         "variable_names": policy.names, "parameters_by_point": parameters, "records": records,
         "online_training": state.get("last_training"),
+        "warm_start": state.get("warm_start"), "quota_log": state.get("quota_log"),
     })
     if state["network"]:
         _write_json(folder / "online_model.json", {
@@ -485,12 +544,18 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             policy.warm_points = [list(x) for x in (state.get("warm_points") or [])]
             wants_warm = bool(advisor is not None and advisor.available and warm_cfg
                               and policy.init_design == "hybrid")
-            # 需要组装提示词的情形：全新任务；或 afterBaseline 模式下建议点还没定（含续跑时补做）
+            # 需要组装提示词的情形：全新任务；afterBaseline 模式下建议点还没定（含续跑时补做）；
+            # 或者名额的提议者是 LLM 而提示词上下文还没组装（续跑时 warm_cfg 是空的）
+            quota_llm = bool(policy.quota and policy.quota["proposer"] == "llm" and advisor is not None and advisor.available)
             needs_warm = wants_warm and (not state["records"]
                                          or (warm_cfg.get("afterBaseline") and not state.get("warm_done")))
-            deferred_warm = None
-            if needs_warm:
+            needs_inrun = quota_llm and warm_cfg.get("structure") == "geometry" and not warm_cfg.get("tube")
+            if needs_warm or needs_inrun:
                 prepare_warm_start(policy, work, warm_cfg, task_id)
+            deferred_warm = None
+            # 名额的 LLM 提议者复用开局的提示词上下文（管型节、规律、B-H 输入）；固定要三个角色的候选，思考预算由 llmAssist.quota 给
+            inrun_cfg = ({**warm_cfg, "count": 3, **(llm_cfg.get("quota") or {})} if quota_llm else None)
+            if needs_warm:
                 if warm_cfg.get("afterBaseline"):
                     # 基准点仿真之后再问 LLM：真正的调用在 execute_cold_bo 的循环里，基准点落地后
                     def deferred_warm():
@@ -516,7 +581,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                           "batch_logs": [], "waves_dict": {}})
             status = execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping,
                                      advisor=advisor, llm_cfg=llm_cfg, reopen=reopen_project,
-                                     deferred_warm=deferred_warm)
+                                     deferred_warm=deferred_warm, inrun_cfg=inrun_cfg)
             best = policy.best(state["records"])
             if status == "sensitivity_paused":
                 audit_note = ""

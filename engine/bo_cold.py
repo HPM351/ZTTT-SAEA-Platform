@@ -211,6 +211,15 @@ class ColdBO:
             if name not in self.names or not 0 <= below <= 1 or not 0 < multiplier <= 1:
                 raise ValueError("可行前先验的变量名、下限或乘子无效")
             self.stage_a_priors.append({"index": self.names.index(name), "below": below, "multiplier": multiplier})
+        # 物理先验（无 LLM 的混合策略，12-03）：BO 能直接消费的知识，数字只来自公式和手册、不含归档。
+        #   workingRatio  候选的工作比 = Va ÷ π 模 Buneman-Hartree 阈值，阈值按目标中心频率和候选自己的阴极半径算；
+        #                 窗口 [low, high] 之外的候选预测目标乘 multiplier。默认只在首个可行点之前生效，throughout 为 True 时全程
+        #   cathodeBelow  阴极半径下限（物理单位），首个可行点之前生效
+        #   initPoints    混合开局里用物理可行区（工作比窗口内且阴极不低于下限）的铺开点顶替的铺开点数
+        #   quota         搜索阶段的名额 {count, every, proposer}：每 every 个搜索步留 1 个、共 count 个给 proposer，
+        #                 不经采集函数裁决、不计信赖域。physics：物理可行区里离已评估点最远的候选点；llm：由任务运行器请 LLM 提议
+        self.physics = self._physics_options(options.get("physics"))
+        self.quota = self.physics.get("quota")
         # 带内靠近偏好：逼近定值型目标（如频率）进了带以后，再按"预测值离带中心的距离"加分，越近分越高，
         # 到带边为止（带外由区间概率负责）。默认关闭；开启时给 {"weight": (0,1], "scale": >0}，scale 是半带宽的倍数。
         self.target_pull_weight = 0.0
@@ -231,6 +240,69 @@ class ColdBO:
         self.archived_slopes = {}
         self._initial = None   # 惰性求值：初始设计在首次访问时生成，
         self._max_calls = None  # 让任务启动时的 agent 语义绑定（配对提案缓存）能赶上
+
+    def _physics_options(self, raw):
+        if not raw:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError("物理先验须是一个对象")
+        opts = {}
+        wr = raw.get("workingRatio")
+        if wr is not None:
+            if not isinstance(wr, dict):
+                raise ValueError("工作比先验须是一个对象")
+            values = {key: required_number(wr.get(key), "工作比先验的 " + key) for key in ("rA", "b", "n", "low", "high", "multiplier")}
+            values["n"] = int(values["n"])
+            if not (values["rA"] > 0 and values["b"] > 0 and values["n"] >= 2 and values["n"] % 2 == 0
+                    and 0 < values["low"] < values["high"] and 0 < values["multiplier"] <= 1):
+                raise ValueError("工作比先验的阳极半径、磁场、腔数、窗口或乘子无效")
+            f0 = number(wr.get("f0"))
+            if f0 is None:
+                f0 = self.target_centers.get(self.frequency)
+            if f0 is None or f0 <= 0:
+                raise ValueError("工作比先验需要目标频率的中心值 f0")
+            anchor = self.physical(self.anchor)
+            if "Va" not in anchor or "cathode_r" not in anchor:
+                raise ValueError("工作比先验需要 Va 和 cathode_r 是优化变量或固定参数")
+            opts["workingRatio"] = {**values, "f0": f0, "throughout": bool(wr.get("throughout"))}
+        below = raw.get("cathodeBelow")
+        if below is not None:
+            multiplier = required_number(raw.get("cathodeMultiplier", 0.1), "先验乘子")
+            if not 0 < multiplier <= 1:
+                raise ValueError("先验乘子无效")
+            if "cathode_r" not in self.physical(self.anchor):
+                raise ValueError("阴极下限需要 cathode_r 是优化变量或固定参数")
+            opts["cathodeBelow"] = {"value": required_number(below, "阴极半径下限"), "multiplier": multiplier}
+        init_points = int(raw.get("initPoints", 0) or 0)
+        if init_points < 0 or (init_points and self.init_design != "hybrid"):
+            raise ValueError("物理开局点数不能为负，且只用于混合开局")
+        opts["initPoints"] = init_points
+        quota = raw.get("quota")
+        if quota is not None:
+            if not isinstance(quota, dict):
+                raise ValueError("名额须是一个对象")
+            count, every = int(quota.get("count", 5)), int(quota.get("every", 5))
+            proposer = str(quota.get("proposer", "physics")).lower()
+            if count < 1 or every < 1 or proposer not in {"physics", "llm"}:
+                raise ValueError("名额的 count 和 every 须为正，proposer 只能是 physics 或 llm")
+            opts["quota"] = {"count": count, "every": every, "proposer": proposer}
+        return opts
+
+    def working_ratio_at(self, x):
+        """候选点的工作比：Va ÷ π 模 Buneman-Hartree 阈值，阈值按目标中心频率和它自己的阴极半径算。"""
+        from .tube_describe import v_bh
+        wr = self.physics["workingRatio"]
+        physical = self.physical(x)
+        return physical["Va"] / 1e3 / v_bh(wr["f0"], wr["rA"], physical["cathode_r"], wr["b"], wr["n"] // 2)
+
+    def in_physics_region(self, x):
+        """候选是否在物理可行区：工作比在窗口内（配置了工作比先验时）且阴极不低于下限（配置了下限时）。"""
+        physical = self.physical(x)
+        wr = self.physics.get("workingRatio")
+        if wr is not None and not wr["low"] <= self.working_ratio_at(x) <= wr["high"]:
+            return False
+        below = self.physics.get("cathodeBelow")
+        return below is None or physical["cathode_r"] >= below["value"]
 
     @property
     def initial(self):
@@ -404,18 +476,24 @@ class ColdBO:
     def _initial_points(self):
         points = [self._point(self.anchor, "baseline", "基准")]
         axis = {}
+        physics_slots = []      # 物理开局点的槽位：等联合点也算出来之后再选，好离其余所有开局点都远
         if self.init_design == "hybrid":
-            # 铺开点（拉丁超立方），其中前几个换成任务运行器给的开局建议点；没有轴向点，
-            # 所以搜索阶段没有核先验和梯度方向，只有下面联合扰动给出的方向。
+            # 铺开点（拉丁超立方），其中前几个换成任务运行器给的开局建议点，再往后 n 个换成物理可行区里的铺开点；
+            # 没有轴向点，所以搜索阶段没有核先验和梯度方向，只有下面联合扰动给出的方向。
             design = qmc.LatinHypercube(len(self.names), scramble=True, seed=self.seed).random(self.hybrid_random)
             seen = {self._point_key(self.anchor)}
+            n_warm = len(self.warm_points)
+            n_physics = min(self.physics.get("initPoints", 0), self.hybrid_random - n_warm)
             for k in range(self.hybrid_random):
-                if k < len(self.warm_points):
+                if k < n_warm:
                     x = self._snap(np.clip(np.asarray(self.warm_points[k], dtype=float), 0.0, 1.0))
                     label = "开局建议"
                     if self._point_key(x) in seen:
                         x = self._snap(design[k])
                         label = "铺开"
+                elif k < n_warm + n_physics:
+                    physics_slots.append((len(points), design[k]))
+                    continue
                 else:
                     x = self._snap(design[k])
                     label = "铺开"
@@ -463,7 +541,27 @@ class ColdBO:
                 else:
                     continue
                 points.append(self._point(x, "sensitivity", f"联合扰动 {self.names[i]} / {self.names[j]}", pair=[i, j]))
+        if physics_slots:
+            chosen = self._physics_points(len(physics_slots), seen)
+            for position, fallback in reversed(physics_slots):
+                # 物理可行区里取不够时，这一槽位退回它原来的拉丁超立方点
+                physics = bool(chosen)
+                x = chosen.pop() if physics else self._snap(fallback)
+                if self._point_key(x) in seen:
+                    continue
+                seen.add(self._point_key(x))
+                points.insert(position, self._point(x, "sensitivity", "物理开局" if physics else "铺开"))
         return points
+
+    def _physics_points(self, count, seen):
+        """物理可行区里的铺开点（无 LLM 的混合策略里对应 LLM 开局设计的那 4 个）：sobol 序列里落在物理可行区、
+        且不与已有点重复的前 count 个——拟随机铺开，对物理可行区有代表性。不用极大极干选点：那会把 4 个点全推到角落
+        （电压贴上限）。物理可行区里没有新点时返回空列表，槽位退回拉丁超立方点。"""
+        cloud = qmc.Sobol(len(self.names), scramble=True, seed=(self.seed + 7919) % 2**32).random_base2(11)
+        if self.grid_steps is not None:
+            cloud = np.rint(cloud * self.grid_steps) / self.grid_steps
+        keep = [np.asarray(x) for x in cloud if self._point_key(x) not in seen and self.in_physics_region(x)]
+        return keep[:count]
 
     @staticmethod
     def new_state():
@@ -706,14 +804,11 @@ class ColdBO:
         # 灵敏度高 → 长度尺度小（0.1）；灵敏度低 → 长度尺度大（0.5）
         return np.clip(0.5 - 0.4 * np.abs(rel), 0.1, 0.5)
 
-    def _search(self, state, extra_candidates=(), judge=None):
-        """搜索阶段选点。judge 是 list 时，按 extra_candidates 的顺序为每个外部候选追加一条“当时的裁判记录”
-        （GP 预测、可行概率、采集值、在全部候选里的名次），用于影子评估：事后区分是 LLM 错还是 GP 错。"""
+    def _candidate_pool(self, state):
+        """搜索阶段的候选池：覆盖点（信赖域内，重启后全域）加敏感方向点，去掉已评估的。返回 (pool, labels, 已评估的键)。"""
         records = state["records"]
         center = self._center(records)
         radius = state["radius"]
-        ls_prior = self._kernel_prior(records)
-        obj_prior, freq_prior = self._fit_physics_prior(records)
         lo, hi = (np.zeros(len(self.names)), np.ones(len(self.names))) if state["restart"] else (
             np.maximum(0, center - radius), np.minimum(1, center + radius)
         )
@@ -730,23 +825,33 @@ class ColdBO:
             upper_ticks = np.floor(np.nextafter(hi * self.grid_steps, np.inf))
             ticks = np.rint(np.asarray(candidates) * self.grid_steps)
             candidates = np.clip(ticks, lower_ticks, upper_ticks) / self.grid_steps
-        seen = {self._point_key(r["x"]) for r in records}
+        evaluated = {self._point_key(r["x"]) for r in records}
         pool, labels = [], []
         for x, label in zip(candidates, sources):
             key = self._point_key(x)
-            if key not in seen:
+            if key not in evaluated:
                 pool.append(x)
                 labels.append(label)
-                seen.add(key)
-        # LLM 建议候选：落点已在 land 阶段完成 clip/量化，这里只做与池的撞车去重
+        return pool, labels, evaluated
+
+    def _search(self, state, extra_candidates=(), judge=None, extra_labels=None):
+        """搜索阶段选点。judge 是 list 时，按 extra_candidates 的顺序为每个外部候选追加一条“当时的裁判记录”
+        （GP 预测、可行概率、采集值、在全部候选里的名次），用于影子评估：事后区分是 LLM 错还是 GP 错。
+        extra_labels 给外部候选的标签（不给时一律“LLM建议”）。"""
+        records = state["records"]
+        radius = state["radius"]
+        ls_prior = self._kernel_prior(records)
+        obj_prior, freq_prior = self._fit_physics_prior(records)
+        pool, labels, seen = self._candidate_pool(state)
+        # 外部候选（LLM 建议、名额点）：落点已在 land 阶段完成 clip/量化，这里只做与池的撞车去重
         llm_added = 0
         extra_at = []                       # judge 用：每个外部候选在池里的位置（与已有点撞车的记 None）
-        for x in extra_candidates:
+        for n, x in enumerate(extra_candidates):
             key = self._point_key(x)
             if key not in seen:
                 extra_at.append(len(pool))
                 pool.append(np.asarray(x))
-                labels.append("LLM建议")
+                labels.append(extra_labels[n] if extra_labels and n < len(extra_labels) else "LLM建议")
                 seen.add(key)
                 llm_added += 1
             else:
@@ -754,7 +859,7 @@ class ColdBO:
         if not pool:
             if self.grid_steps is not None and not state["restart"]:
                 state["restart"] = True
-                return self._search(state, extra_candidates, judge)
+                return self._search(state, extra_candidates, judge, extra_labels)
             raise RuntimeError("当前搜索域内没有可用的新候选点")
         pool = np.asarray(pool)
         seeking_band = self.seeking_band(records)
@@ -881,8 +986,17 @@ class ColdBO:
         return -self.target_pull_weight * np.minimum(((mu - center) / half) ** 2, 1.0)
 
     def _stage_a_adjustment(self, pool, has_feasible):
-        """还没有可行点时，可行前先验给每个候选的分数增量（有界乘子的对数）；已有可行点则全零。"""
+        """先验给每个候选的分数增量（有界乘子的对数）。可行前先验只在还没有可行点时生效，已有可行点则全零；
+        物理先验的阴极下限同样只在可行前，工作比窗口按候选自己的阴极半径算、throughout 时全程生效。"""
         adjustment = np.zeros(len(pool))
+        wr = self.physics.get("workingRatio")
+        if wr is not None and (wr["throughout"] or not has_feasible):
+            adjustment = adjustment + np.array([0.0 if wr["low"] <= self.working_ratio_at(x) <= wr["high"]
+                                                else np.log(wr["multiplier"]) for x in pool])
+        below = self.physics.get("cathodeBelow")
+        if below is not None and not has_feasible:
+            cathodes = np.array([self.physical(x)["cathode_r"] for x in pool])
+            adjustment = adjustment + np.where(cathodes < below["value"], np.log(below["multiplier"]), 0.0)
         if has_feasible:
             return adjustment
         for prior in self.stage_a_priors:
@@ -940,13 +1054,54 @@ class ColdBO:
              "hybrid": float(abs(hybrid[0] - target["objective"]))})
         del state["predictor_errors"][:-self.ERROR_WINDOW]
 
-    def propose(self, state, extra_candidates=(), judge=None):
+    def quota_step(self, state):
+        """下一个搜索步的名额序号（1 起）；不在搜索阶段、不是名额步或名额已用完时返回 None。"""
+        if not self.quota:
+            return None
+        step = len(state["records"]) - len(self.initial) + 1
+        if not 1 <= step <= self.search_calls or step % self.quota["every"]:
+            return None
+        ordinal = step // self.quota["every"]
+        return ordinal if ordinal <= self.quota["count"] else None
+
+    def physics_quota_point(self, state):
+        """物理提议者的名额点：候选池里物理可行区中离已评估点最远的一个；没有这样的候选返回 None（退回采集函数选点）。"""
+        pool, _labels, _seen = self._candidate_pool(state)
+        region = [x for x in pool if self.in_physics_region(x)]
+        if not region:
+            return None
+        done = np.array([r["x"] for r in state["records"]])
+        distance = [float(np.min(np.max(np.abs(done - x), axis=1))) for x in region]
+        return region[int(np.argmax(distance))]
+
+    def forced_point(self, state, x, label, quota):
+        """名额点：直接送去仿真，不经采集函数裁决。顺手让 GP 给它打一份裁判记录（当时的预测、可行概率、在候选池里的名次、
+        GP 本来会选谁），事后用来区分是提议者错还是 GP 错。"""
+        judge = []
+        try:
+            self._search(state, [np.asarray(x, dtype=float)], judge, extra_labels=[label])
+        except RuntimeError:
+            judge = []
+        record = judge[0] if judge else None
+        scored = bool(record) and not record.get("duplicate")
+        return self._point(x, "search", label, strategy="名额", model="GP" if scored else "—",
+                           radius=state["radius"], restart=state["restart"],
+                           acquisition=float(np.exp(record["log_score"])) if scored else 0.0,
+                           feasibility=record["feasible_prob"] if scored else 0.0,
+                           prediction=record["predicted_objective"] if scored else None,
+                           uncertainty=record["objective_sd"] if scored else None,
+                           quota=quota, selection_audit={"quota": quota, "gp_judge": record, "selected_source": label})
+
+    def propose(self, state, extra_candidates=(), judge=None, forced=None):
+        """forced 是 (x, 标签, 名额信息) 时，这一步直接返回名额点（见 forced_point）。"""
         records = state["records"]
         count = len(records)
         if count < len(self.initial):
             return self.initial[count]
         confirmation = count - len(self.initial) - self.search_calls
         if confirmation < 0:
+            if forced is not None:
+                return self.forced_point(state, forced[0], forced[1], forced[2])
             return self._search(state, extra_candidates, judge)
         best = self.best(records[:len(self.initial) + self.search_calls])
         if best is None or confirmation >= self.confirm_calls:
@@ -983,6 +1138,8 @@ class ColdBO:
         state["pending"] = None
         if proposal["phase"] == "search":
             state["restart"] = False
+            if proposal.get("quota"):
+                return observation       # 名额点不由信赖域产生，也不计入它的成败计数（半径不变）
             improved = observation["feasible"] and (before is None or
                 self.sign * (observation["objective"] - before["objective"]) > 1e-8 * max(1, abs(before["objective"])))
             if before is None and not observation["feasible"]:

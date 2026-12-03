@@ -1,17 +1,19 @@
 """三臂对比（12 腔宽框，seed 21，每臂 46 = 开局 15 + 搜索 28 + 复核 3），先验来源 = 无：三臂都不碰本管归档。
 
-  A 纯 BO    混合开局 15 点（基准 + 10 拉丁超立方 + 4 联合扰动），无先验，无 LLM
-  B 物理 BO  A + 可行前先验：Va 不低于 0.9 × π 模 Buneman-Hartree 阈值（476 kV × 0.9 = 429 kV，归一化 0.175），
-             阴极不低于手册 σ 下限（10.5 mm，归一化 0.417）。两者都来自公式和手册，不含归档
-  C 混合     B + LLM 开局（4 个设计顶替前 4 个铺开点）。防火墙：只给管型节、三条手册规律、另外两根管的工作比统计、
-             本次运行的基准点实测；不给本管归档回归方向表、不给归档基准点。需要 v0.3.2 的引擎
-三臂同种子，拉丁超立方点相同；R1、R2 只作参照。设计与审计见 reports/THREE_ARM_AUDIT_20261203.md。
+  A  纯 BO     混合开局 15 点（基准 + 10 拉丁超立方 + 4 联合扰动），无先验，无 LLM
+  B  物理 BO   A + 可行前先验（常数门槛：Va ≥ 428 kV、阴极 ≥ 10.5 mm）。第一轮设计，降为参照行
+  BP 物理混合  A + BO 能直接消费的知识：耦合工作比约束（按候选自己的阴极算，0.9–1.3，全程软惩罚）+ σ 下界（可行前）
+               + 物理引导开局点 4 个 + 知识引导探索名额 5 个（每 5 个搜索步 1 个）。无 LLM
+  C  完全体    BP 把后两项换成 LLM：LLM 开局 4 个设计 + LLM 名额 5 个（成绩单反馈，3 个候选取 1，不经 GP 裁决）。
+               防火墙：只给管型节、三条手册规律、另外两根管的工作比统计、本次运行的基准点实测；不碰本管归档
+三臂同种子，拉丁超立方的后 6 个点相同；R1、R2 只作参照。设计与审计见 reports/THREE_ARM_AUDIT_20261203.md、
+B′ 的离线验证见 reports/BPRIME_OFFLINE_20261203.md。需要 v0.4.0 的引擎。
 
 用法:
-    .venv/Scripts/python.exe tools/launch_r3.py plan A|B|C        # 打印配置和开局设计，不碰数据库
-    .venv/Scripts/python.exe tools/launch_r3.py prepare A|B|C     # 建任务（stopped）和空断点，备份任务库
-    .venv/Scripts/python.exe tools/launch_r3.py relay A|B|C       # 后台服务就绪后 resume，等 46 点跑完
-    .venv/Scripts/python.exe tools/launch_r3.py status A|B|C
+    .venv/Scripts/python.exe tools/launch_r3.py plan A|B|BP|C        # 打印配置和开局设计，不碰数据库
+    .venv/Scripts/python.exe tools/launch_r3.py prepare A|B|BP|C     # 建任务（stopped）和空断点，备份任务库
+    .venv/Scripts/python.exe tools/launch_r3.py relay A|B|BP|C       # 后台服务就绪后 resume，等 46 点跑完
+    .venv/Scripts/python.exe tools/launch_r3.py status A|B|BP|C
 """
 import io
 import json
@@ -35,14 +37,23 @@ SEED = 21
 BUDGET, N_INIT = 46, 15
 ARCHIVE = ROOT / "backups" / "bo_runs"
 FREQ = "频率 (GHz)"
-ARMS = ("A", "B", "C")
+ARMS = ("A", "B", "BP", "C")
+N_CAVITIES = 12
 
-# 可行前先验的阈值：按公式和手册算，不用归档
+# B 臂的可行前先验：常数门槛，按公式和手册算，不用归档
 V_BH_PI = v_bh(5.8, 21.0, 11.0, 0.54, 6)                 # kV，π 模（n = 6），基准阴极 11 mm、磁场 0.54 T、目标 5.8 GHz
 VA_BELOW = round((0.9 * V_BH_PI * 1e3 - 390e3) / (610e3 - 390e3), 3)   # 宽框 Va [390, 610] kV
 CATHODE_BELOW = round((0.50 * 21.0 - 8.0) / (14.0 - 8.0), 3)           # 手册 σ 下限 0.50 × 阳极内半径 21 mm；宽框阴极 [8, 14]
 PRIORS = [{"name": "Va", "below": VA_BELOW, "multiplier": 0.1},
           {"name": "cathode_r", "below": CATHODE_BELOW, "multiplier": 0.1}]
+
+# B′、C 的物理先验：工作比窗口 0.9–1.3 来自 10 腔和 ACO FR 的统计，阴极下限 10.5 mm 来自手册表 3.2（σ = 0.50 × 21 mm），
+# 阈值公式的输入是固定参数（阳极内半径、磁场）和腔数。数字不按本管归档或今天的轨迹调
+WORKING_RATIO = {"rA": 21.0, "b": 0.54, "n": N_CAVITIES, "low": 0.9, "high": 1.3, "multiplier": 0.1, "throughout": True}
+PHYSICS = {"BP": {"workingRatio": WORKING_RATIO, "cathodeBelow": 0.50 * 21.0, "initPoints": 4,
+                  "quota": {"count": 5, "every": 5, "proposer": "physics"}},
+           "C": {"workingRatio": WORKING_RATIO, "cathodeBelow": 0.50 * 21.0, "initPoints": 0,
+                 "quota": {"count": 5, "every": 5, "proposer": "llm"}}}
 
 # C 臂的规律：只有手册的方向，不带任何实测数（本管归档的 L001–L008 一条都不给）
 FIREWALL_LAWS = [
@@ -50,6 +61,14 @@ FIREWALL_LAWS = [
     ["H2", "阳极谐振腔尺寸加大（腔容增大）→ 谐振频率下降【磁控管设计手册 p.88】。小腔的每毫米斜率大、大腔的小，只能用方向。"],
     ["H3", "耦合缝几何决定隙缝模位置与模式间隔【磁控管设计手册第十二章 p455/p487】：缝参数不当引发模式竞争/边带；频谱 side_ratio 可作观测量。没有定量验证。"],
 ]
+LLM_C = {"enabled": True, "thinking": "enabled", "precheck": False, "spaceAudit": False,
+         "candidates": False, "useKb": False, "policyInterval": None, "report": False, "lawWriteback": False,
+         "quota": {"effort": "high", "maxTokens": 65536, "timeout": 900},
+         "warmStart": {"count": 4, "structure": "geometry", "archive": False, "afterBaseline": True,
+                       "windowTubes": ["c10", "aco_fr"], "laws": json.loads(json.dumps(FIREWALL_LAWS))}}
+NAMES = {"A": "三臂A 纯BO(混合开局,无先验,无LLM)", "B": "三臂B 物理BO(常数门槛先验,无LLM)",
+         "BP": "三臂B′ 物理混合BO(工作比窗口+σ下限+物理开局点+知识名额,无LLM)",
+         "C": "三臂C 完全体(B′+LLM开局+LLM名额,防火墙)"}
 
 
 def log(msg):
@@ -71,18 +90,15 @@ def build_config(arm):
     bo["initDesign"], bo["hybridRandom"] = "hybrid", N_INIT - 5
     bo.pop("lawAssist", None)
     bo.pop("stageAPriors", None)
+    bo.pop("physics", None)
     bo["llmAssist"] = {"enabled": False, "lawWriteback": False}     # 对照试验期间不让任何一臂改写规律库
-    names = {"A": "三臂A 纯BO(混合开局,无先验,无LLM)", "B": "三臂B 物理BO(混合开局,公式与手册先验,无LLM)",
-             "C": "三臂C 混合BO(混合开局,公式与手册先验,LLM开局防火墙)"}
-    if arm in ("B", "C"):
+    if arm == "B":
         bo["stageAPriors"] = json.loads(json.dumps(PRIORS))
+    if arm in PHYSICS:
+        bo["physics"] = json.loads(json.dumps(PHYSICS[arm]))
     if arm == "C":
-        bo["llmAssist"] = {"enabled": True, "thinking": "enabled", "precheck": False, "spaceAudit": False,
-                           "candidates": False, "useKb": False, "policyInterval": None, "report": False,
-                           "warmStart": {"count": 4, "structure": "geometry", "archive": False,
-                                         "afterBaseline": True, "windowTubes": ["c10", "aco_fr"],
-                                         "laws": json.loads(json.dumps(FIREWALL_LAWS))}}
-    cfg["taskName"] = f"{names[arm]} 宽框 seed{SEED} 46次"
+        bo["llmAssist"] = json.loads(json.dumps(LLM_C))
+    cfg["taskName"] = f"{NAMES[arm]} 宽框 seed{SEED} 46次"
     return cfg
 
 
@@ -96,16 +112,26 @@ def policy_of(cfg):
 def plan(arm):
     cfg = build_config(arm)
     policy = policy_of(cfg)
+    physics, quota = policy.physics, policy.quota
     print(f"臂 {arm} | 任务名: {cfg['taskName']}")
     print(f"算法: {cfg['algo']['type']} | 开局 {len(policy.initial)} 点 | 搜索 {cfg['algo']['nGen']} | 复核 3 | 总预算 {policy.max_calls} | seed {SEED}")
     print(f"CST: {cfg['cstPath']}")
-    print("可行前先验:", cfg["algo"]["bo"].get("stageAPriors"), f"（Va 归一化 {VA_BELOW} = {390e3 + VA_BELOW * 220e3:.0f} V；阴极归一化 {CATHODE_BELOW} = {8 + CATHODE_BELOW * 6:.2f} mm）")
+    if physics:
+        wr = physics.get("workingRatio")
+        print("工作比约束:", wr and {k: wr[k] for k in ("rA", "b", "n", "f0", "low", "high", "multiplier", "throughout")},
+              "| σ 下界:", physics.get("cathodeBelow"), "| 物理开局点:", physics.get("initPoints"), "| 名额:", quota)
+    print("可行前先验:", cfg["algo"]["bo"].get("stageAPriors"))
     print("LLM:", {k: v for k, v in cfg["algo"]["bo"]["llmAssist"].items() if k != "warmStart"},
           "| warmStart:", {k: (v if k != "laws" else [l[0] for l in v]) for k, v in cfg["algo"]["bo"]["llmAssist"].get("warmStart", {}).items()})
+    if quota:
+        print("名额步（搜索步序号 / 总序号）:", [f"{k * quota['every']}/{len(policy.initial) + k * quota['every']}" for k in range(1, quota["count"] + 1)])
     print("开局设计（C 臂的前 4 个铺开点运行时会被 LLM 设计顶替）:")
     for k, p in enumerate(policy.initial):
         physical = policy.physical(p["x"])
-        print(f"  {k + 1:2d} {p['label']:14s} " + " ".join(f"{n}={physical[n]:.4g}" for n in policy.names))
+        mark = ""
+        if physics.get("workingRatio"):
+            mark = f"工作比 {policy.working_ratio_at(p['x']):.2f}{'，物理可行区' if policy.in_physics_region(p['x']) else ''}"
+        print(f"  {k + 1:2d} {p['label']:14s} " + " ".join(f"{n}={physical[n]:.4g}" for n in policy.names) + (f" | {mark}" if mark else ""))
 
 
 def ids_file(arm):
@@ -158,9 +184,10 @@ def describe(state):
         if r.get("feasible"):
             best = r["objective"] if best is None else max(best, r["objective"])
         power = "" if r.get("objective") is None else "%.3f GW" % r["objective"]
-        rows.append("  %2d %-12s %-14s %-10s 功率 %s 频率 %s 最佳 %s %.0fs" % (
+        quota = " 名额" if r.get("quota") else ""
+        rows.append("  %2d %-12s %-14s %-10s 功率 %s 频率 %s 最佳 %s %.0fs%s" % (
             r["index"], r.get("phase", ""), str(r.get("label")), r.get("status", ""), power, c.get(FREQ),
-            "" if best is None else "%.3f" % best, r.get("seconds") or 0))
+            "" if best is None else "%.3f" % best, r.get("seconds") or 0, quota))
     return chr(10).join(rows)
 
 

@@ -41,6 +41,7 @@ class LlmAssistConfig(BaseModel):
     candidates: bool = False               # LLM-2 候选注入（默认关，等重放数据结论）
     useKb: bool = False                    # 候选注入时检索知识库（C 臂实验用，默认关）
     policyInterval: Optional[int] = Field(default=None, ge=2, le=24)  # LLM-3 每 N 点元策略建议
+    quota: Optional[Dict[str, Any]] = None            # 名额的 LLM 提议者的调用设置（effort、maxTokens、timeout）
     report: bool = True                    # LLM-5 结束复盘与机制报告
     warmStart: Optional[Dict[str, Any]] = None   # 混合开局：仿真开始前请 LLM 给出开局建议点（count、context、thinking）
 
@@ -63,6 +64,7 @@ class BoConfig(BaseModel):
     initDesign: Literal["axial", "hybrid"] = "axial"   # hybrid：铺开点加基准点附近的联合扰动，没有轴向点
     hybridRandom: int = Field(default=10, ge=1)        # hybrid 开局里铺开点（含开局建议点）的个数
     stageAPriors: Optional[List[Dict[str, Any]]] = None  # 还没有可行点时的有界先验：name、below、multiplier
+    physics: Optional[Dict[str, Any]] = None             # 无 LLM 的混合策略：workingRatio（按候选阴极算的工作比窗口）、cathodeBelow、initPoints、quota
     targetPull: Optional[Dict[str, Any]] = None         # 带内靠近偏好：weight (0,1]；scale 为半带宽的倍数，默认 1
     centeredSlot: bool = False
     parameterDecimals: Optional[Literal[2]] = None

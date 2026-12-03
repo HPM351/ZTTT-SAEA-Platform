@@ -1061,5 +1061,222 @@ class FirewallTests(unittest.TestCase):
         self.assertEqual(len(state["records"]), len(policy.initial) + policy.search_calls)  # 没有可行点 → 没有复核点
 
 
+PHYSICS = {"workingRatio": {"rA": 21.0, "b": 0.54, "n": 12, "low": 0.9, "high": 1.3, "multiplier": 0.1, "throughout": True},
+           "cathodeBelow": 10.5, "initPoints": 4, "quota": {"count": 5, "every": 5, "proposer": "physics"}}
+
+
+class PhysicsAndQuotaTests(unittest.TestCase):
+    """无 LLM 的混合策略（B′ 臂）：按候选阴极算的工作比窗口、物理开局点、搜索阶段的名额（物理 / LLM 提议者）和成绩单。"""
+
+    @staticmethod
+    def variables():
+        return [params("anode_cavity_r", 25.5, 29.3, 32.5), params("anode_cavity_angle", 12, 15, 22),
+                params("cathode_r", 8, 11, 14), params("slot_angle", 6, 8.5, 14),
+                params("slot_z2", 27, 33, 39), params("plug_angle", 13, 17, 22),
+                params("Va", 390000, 450000, 610000), params("slot_z1", 15, 15, 15, False),
+                params("anode_h", 48, 48, 48, False)]
+
+    def _policy(self, **overrides):
+        """overrides 合并进 PHYSICS；要完全不带物理先验时传 physics=None。"""
+        cfg = config(parameters=self.variables(), search=28)
+        cfg["algo"]["bo"].update(initDesign="hybrid", hybridRandom=10, centeredSlot=True, parameterDecimals=2, seed=21)
+        physics = overrides.pop("physics", PHYSICS)
+        if physics is not None:
+            cfg["algo"]["bo"]["physics"] = {**physics, **overrides}
+        return ColdBO(cfg)
+
+    def _state(self, policy, search_done=4):
+        """评估完全部开局点和 search_done 个搜索点（都可行）；下一个搜索步是第 search_done + 1 步。"""
+        state = policy.new_state()
+        while len(state["records"]) < len(policy.initial) + search_done:
+            policy.observe(state, policy.propose(state), {"Eff": 50.0, "Freq": 5.8, "Eff_fluc_rel": 0.1}, 1.0)
+        return state
+
+    def test_working_ratio_window_is_evaluated_with_each_candidate_own_cathode(self):
+        policy = self._policy()
+
+        def point(cathode_mm, va_v):
+            full = np.array([0.3] * 7)
+            full[2], full[6] = (cathode_mm - 8) / 6, (va_v - 390000) / 220000
+            return policy._snap(full)
+
+        pool = np.array([point(13.0, 410000), point(10.6, 410000), point(12.0, 600000)])
+        self.assertTrue(0.9 <= policy.working_ratio_at(pool[0]) <= 1.3)                         # 大阴极配低电压仍在窗口内
+        self.assertLess(policy.working_ratio_at(pool[1]), 0.9)                                 # 同样电压、小阴极就在窗口外
+        self.assertGreater(policy.working_ratio_at(pool[2]), 1.3)                              # 上界也管
+        np.testing.assert_allclose(policy._stage_a_adjustment(pool, False), [0.0, np.log(0.1), np.log(0.1)])
+        np.testing.assert_allclose(policy._stage_a_adjustment(pool, True), [0.0, np.log(0.1), np.log(0.1)])   # throughout：有可行点也生效
+        floor = np.array([point(9.0, 500000)])
+        np.testing.assert_allclose(policy._stage_a_adjustment(floor, False), [np.log(0.1)])       # 阴极低于下限
+        np.testing.assert_allclose(policy._stage_a_adjustment(floor, True), [0.0])                # 阴极下限只在可行前
+        policy = self._policy(workingRatio={**PHYSICS["workingRatio"], "throughout": False})
+        np.testing.assert_allclose(policy._stage_a_adjustment(pool, True), [0.0, 0.0, 0.0])
+        self.assertEqual(ColdBO(config()).physics, {})
+        with self.assertRaisesRegex(ValueError, "proposer"):
+            self._policy(quota={"proposer": "llm", "every": 0})
+        with self.assertRaisesRegex(ValueError, "混合开局"):
+            ColdBO({**config(), "algo": {**config()["algo"], "bo": {"physics": {"initPoints": 2}}}})
+        with self.assertRaisesRegex(ValueError, "cathode_r"):                   # 单变量管子算不了工作比
+            ColdBO({**config(), "algo": {**config()["algo"], "bo": {"physics": {"workingRatio": {
+                "rA": 21, "b": 0.54, "n": 12, "low": 0.9, "high": 1.3, "multiplier": 0.1}}}}})
+
+    def test_physics_opening_points_fill_four_spread_slots_and_keep_the_other_design(self):
+        policy, plain = self._policy(), self._policy(physics=None)
+        initial, reference = policy.initial, plain.initial
+        self.assertEqual(len(initial), 15)
+        physics = [p for p in initial if p["label"] == "物理开局"]
+        self.assertEqual(len(physics), 4)
+        self.assertEqual([p["label"] for p in initial[:5]], ["基准", "物理开局", "物理开局", "物理开局", "物理开局"])
+        for p in physics:
+            self.assertTrue(policy.in_physics_region(p["x"]))
+            self.assertEqual(sum(policy.physical(p["x"])[k] for k in ("slot_z1", "slot_z2")), 48)
+        # 其余 6 个铺开点和不带物理先验时共用同一批拉丁超立方的后 6 个
+        self.assertEqual([p["x"] for p in initial if p["label"] == "铺开"], [p["x"] for p in reference if p["label"] == "铺开"][4:])
+        self.assertEqual([p["x"] for p in initial], [p["x"] for p in self._policy().initial])
+        with patch.object(policy, "in_physics_region", lambda x: False):
+            self.assertEqual(policy._physics_points(4, set()), [])
+        self.assertEqual([x.tolist() for x in policy._physics_points(4, set())], [p["x"] for p in physics])   # 只由种子决定
+
+    def test_quota_steps_and_physics_point_bypass_the_acquisition_and_the_trust_region(self):
+        policy = self._policy()
+        state = self._state(policy)
+        self.assertEqual(policy.quota_step(state), 1)                     # 第 5 个搜索步
+        before = (state["radius"], state["successes"], state["failures"])
+        x = policy.physics_quota_point(state)
+        self.assertIsNotNone(x)
+        self.assertTrue(policy.in_physics_region(x))
+        self.assertNotIn(policy._point_key(x), {policy._point_key(r["x"]) for r in state["records"]})
+        point = policy.propose(state, forced=(x, "名额·物理", {"ordinal": 1, "proposer": "physics"}))
+        self.assertEqual((point["phase"], point["strategy"], point["label"]), ("search", "名额", "名额·物理"))
+        judge = point["selection_audit"]["gp_judge"]
+        self.assertTrue(1 <= judge["rank"] <= judge["pool"])              # GP 当时的看法留在裁判记录里
+        self.assertEqual(point["selection_audit"]["selected_source"], "名额·物理")
+        policy.observe(state, point, {"Eff": 1.0, "Freq": 4.4, "Eff_fluc_rel": 0.5}, 1.0)
+        self.assertEqual((state["radius"], state["successes"], state["failures"]), before)
+        self.assertEqual(state["records"][-1]["quota"]["proposer"], "physics")
+        self.assertEqual(policy.quota_step(state), None)                  # 第 6 步不是名额步
+        self.assertEqual(policy.quota_step(self._state(policy, search_done=24)), 5)      # 第 25 步是最后一个名额
+        self.assertIsNone(policy.quota_step(self._state(policy, search_done=25)))       # 第 26 步：名额用完
+        policy = self._policy(quota={"count": 2, "every": 5, "proposer": "physics"})
+        self.assertEqual(policy.quota_step(self._state(policy, search_done=9)), 2)      # 名额 2 个：第 5、10 步
+        self.assertIsNone(policy.quota_step(self._state(policy, search_done=14)))       # 第 15 步：名额用完
+        with patch.object(policy, "in_physics_region", lambda x: False):
+            self.assertIsNone(policy.physics_quota_point(self._state(policy)))
+
+    def test_quota_falls_back_to_the_acquisition_when_the_proposer_has_nothing(self):
+        policy = self._policy()
+        state = self._state(policy)
+        with patch.object(policy, "physics_quota_point", lambda s: None):
+            forced, entry = task_bo.quota_proposal(policy, state, None, None)
+        self.assertIsNone(forced)
+        self.assertIn("退回采集函数", entry["fallback"])
+        picked = policy.propose(state, forced=forced)
+        self.assertEqual(picked["strategy"], "cEI")                       # 名额点缺位时这一步仍是普通选点
+
+    def _llm(self, roles=("improve", "repair", "explore"), same=False):
+        """假的 LLM：按 roles 给候选，腔半径各不相同；same 为 True 时三个候选都等于基准点（用来造重复点）。"""
+        seen = {}
+        template = self._policy().physical(self._policy().anchor)
+
+        def ask(system, prompt, **kwargs):
+            seen["prompt"], seen["kwargs"] = prompt, kwargs
+            return {"json": {"diagnosis": "D", "candidates": [
+                {"role": role, "params": dict(template) if same else {**template, "anode_cavity_r": 27.0 + 0.5 * k},
+                 "expected_freq": 5.75 + 0.02 * k, "expected_eff": 40, "expected_power": 1.2, "reason": "r"}
+                for k, role in enumerate(roles)]}}
+        return SimpleNamespace(available=True, ask=ask), seen
+
+    def test_llm_quota_takes_the_role_the_rule_calls_for_and_logs_the_rest(self):
+        policy = self._policy(quota={"proposer": "llm"})
+        advisor, seen = self._llm()
+        state = self._state(policy)                                        # 有可行点，第 1 个名额 → 改进
+        forced, entry = task_bo.quota_proposal(policy, state, advisor, {"tube": "TUBE"})
+        self.assertEqual(forced[1], "名额·LLM·改进")
+        self.assertEqual(entry["role"], "improve")
+        self.assertEqual(len(entry["candidates"]), 3)                     # 三个候选都留痕
+        self.assertIn("执行的是“改进”那个候选", seen["prompt"])
+        self.assertIn("## 管型\nTUBE", seen["prompt"])
+        self.assertEqual(seen["kwargs"]["effort"], "high")
+        self.assertEqual(seen["kwargs"]["max_tokens"], 65536)
+        # 偶数序号的名额 → 探索
+        forced, _ = task_bo.quota_proposal(policy, self._state(policy, search_done=9), *self._llm())
+        self.assertEqual(forced[1], "名额·LLM·探索")
+        # 没有可行点 → 修正
+        state = policy.new_state()
+        for point in policy.initial:
+            policy.observe(state, point, {"Eff": 1.0, "Freq": 4.4}, 1.0)
+        for _ in range(4):
+            policy.observe(state, policy.propose(state), {"Eff": 1.0, "Freq": 4.4}, 1.0)
+        self.assertTrue(all(not r["feasible"] for r in state["records"]))
+        forced, _ = task_bo.quota_proposal(policy, state, *self._llm())
+        self.assertEqual(forced[1], "名额·LLM·修正")
+        # 规则要的角色缺失时按 改进 → 修正 → 探索 取第一个有的
+        forced, _ = task_bo.quota_proposal(policy, self._state(policy), *self._llm(roles=("repair", "explore")))
+        self.assertEqual(forced[1], "名额·LLM·修正")
+
+    def test_llm_quota_falls_back_on_duplicates_failures_and_unavailable_advisors(self):
+        policy = self._policy(quota={"proposer": "llm"})
+        advisor, _ = self._llm()
+        forced, entry = task_bo.quota_proposal(policy, self._state(policy), *self._llm(same=True))   # 全部与基准点重复
+        self.assertIsNone(forced)
+        self.assertIn("重复", entry["fallback"])
+
+        def boom(*a, **k):
+            raise RuntimeError("429")
+        forced, entry = task_bo.quota_proposal(policy, self._state(policy), SimpleNamespace(available=True, ask=boom), {})
+        self.assertIsNone(forced)
+        self.assertIn("没有给出可用的候选", entry["fallback"])
+        forced, entry = task_bo.quota_proposal(policy, self._state(policy), SimpleNamespace(available=False), {})
+        self.assertIsNone(forced)
+        self.assertIn("LLM 不可用", entry["fallback"])
+        self.assertEqual(task_bo.quota_proposal(self._policy(physics=None), self._state(self._policy(physics=None)), advisor, {}),
+                         (None, None))                                # 没配名额的任务：不是名额步
+
+    def test_transcript_pairs_expectations_with_measurements_and_summarises_the_bias(self):
+        from engine import llm_hooks
+        policy = self._policy(quota={"proposer": "llm"})
+        state = self._state(policy, search_done=0)
+        opening = policy.physical(state["records"][1]["x"])               # 第 2 个点是开局建议
+        state["records"][1].update(label="开局建议", metrics={"Eff": 30.0, "Freq": 5.72, "Eff_fluc_rel": 0.1}, feasible=True, status="feasible")
+        state["warm_start"] = {"designs": [{"params": opening, "expected_freq": 5.80, "expected_eff": 45, "expected_power": 2.0}]}
+        item = {"role": "explore", "params": {}, "expected_freq": 5.95, "expected_eff": 50}
+        state["records"][2].update(quota={"proposer": "llm", "role": "explore", "item": item},
+                                   metrics={"Eff": 0.5, "Freq": 6.7}, feasible=False)
+        text = llm_hooks.quota_transcript_text(policy, state)
+        self.assertIn("#2 开局设计：预期 5.8 / 45 / 2 → 实测 5.72 / 30 / —（可行），频率差 -0.080 GHz，效率差 -15.0 点", text)
+        self.assertIn("#3 名额·探索：预期 5.95 / 50 / — → 没起振", text)
+        self.assertIn("频率偏差（实测 − 预期）：1 个起振的点平均 -0.080 GHz（-0.080 到 -0.080）", text)   # 没起振的频率不进统计
+        prompt = llm_hooks.inrun_prompt(policy, state, {"quota": {"ordinal": 2, "count": 5, "role": "explore"}})
+        self.assertIn("## 你之前的提议：预期对实测（成绩单）", prompt)
+        self.assertIn("（你的开局设计）", prompt)
+        self.assertIn("（你的名额·探索）", prompt)
+        self.assertIn("执行的是“探索”那个候选", prompt)
+        self.assertEqual(llm_hooks.quota_transcript_text(policy, policy.new_state()), "")
+        self.assertEqual(llm_hooks.proposal_mark({"label": "铺开"}), "")
+
+    def test_execute_cold_bo_uses_the_quota_on_the_right_steps_and_keeps_a_log(self):
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine)
+        with session.begin() as db:
+            db.add(Task(id="t", name="Cold BO", cst_path="dummy.cst", config_json="{}", status="running"))
+        policy = self._policy()
+        state = policy.new_state()
+        payloads = []
+        with patch.object(task_bo, "SessionLocal", session):
+            status = task_bo.execute_cold_bo("t", policy, state, lambda physical: {"Eff": 50.0, "Freq": 5.8, "Eff_fluc_rel": 0.1},
+                                             payloads.append, lambda: False)
+        self.assertEqual(status, "completed")
+        quota = [r for r in state["records"] if r.get("quota")]
+        self.assertEqual([r["index"] for r in quota], [20, 25, 30, 35, 40])   # 第 5、10、15、20、25 个搜索步
+        self.assertTrue(all(r["label"] == "名额·物理" and policy.in_physics_region(r["x"]) for r in quota))
+        self.assertEqual(len(state["quota_log"]), 5)
+        self.assertNotIn("fallback", state["quota_log"][0])
+        telemetry = next(p["telemetry"] for p in payloads if p.get("telemetry", {}).get("名额"))
+        self.assertEqual(telemetry["名额"], "第 1 个 · physics")
+        self.assertIn("GP 本来会选", telemetry)
+
+
 if __name__ == "__main__":
     unittest.main()
