@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+import copy
 from pathlib import Path
 import json
 from tempfile import TemporaryDirectory
@@ -14,10 +15,11 @@ from sqlalchemy.pool import StaticPool
 
 import main
 from database import Base, Checkpoint, Individual, Task, Waveform
-from engine.bo_cold import ColdBO, log_interval_probability
+from engine.bo_cold import ColdBO, gp, log_interval_probability
 from engine.cst_wrapper import run_single_simulation
 from engine.evaluator import analyze_time_spectrum
 from engine import task_bo
+from engine.tube_describe import v_bh
 
 
 def params(name, low, base, high, opt=True):
@@ -851,7 +853,7 @@ class InrunProposalTests(unittest.TestCase):
         self.assertIn("#1 [feasible] 主目标 1.4；", prompt)
         self.assertIn("工作比 1.00；", prompt)
         self.assertNotIn("波动 3.0", prompt)                                       # 绝对波动不进表，只给相对波动
-        self.assertIn("improve|repair|explore", prompt)
+        self.assertIn("improve|unblock|repair|explore", prompt)       # 角色枚举（拉进带只在开着挑战者、搜索停滞时才会被执行）
         self.assertIn("\"expected_freq\"", prompt)
         self.assertIn("当前最优可行点: #1", prompt)
 
@@ -1276,6 +1278,472 @@ class PhysicsAndQuotaTests(unittest.TestCase):
         telemetry = next(p["telemetry"] for p in payloads if p.get("telemetry", {}).get("名额"))
         self.assertEqual(telemetry["名额"], "第 1 个 · physics")
         self.assertIn("GP 本来会选", telemetry)
+
+
+class TrustCenterTests(unittest.TestCase):
+    """信赖域中心的两条修法（12-04）：死点不当中心；被挡住的高价值点当挑战者；LLM 名额的“拉进带”角色。"""
+
+    @staticmethod
+    def variables():
+        return [params("anode_cavity_r", 25.5, 29.3, 32.5), params("cathode_r", 8, 11, 14),
+                params("slot_angle", 6, 8.5, 14), params("Va", 390000, 450000, 610000)]
+
+    def _config(self, **bo):
+        cfg = config(parameters=self.variables(), search=12)
+        # 三条约束：频率带、效率相对波动 ≤ 20%、频率杂模比 ≤ 80%
+        cfg["targetsList"][0]["constraints"] = {"enable": True, "max_fluc": 20}
+        cfg["targetsList"][1]["constraints"] = {"enable": True, "max_side_ratio": 80}
+        cfg["algo"]["bo"].update(initDesign="hybrid", hybridRandom=4, parameterDecimals=2, seed=21, **bo)
+        return cfg
+
+    def _policy(self, **trust):
+        return ColdBO(self._config(trust=trust) if trust else self._config())
+
+    def _record(self, policy, index, x, power, freq, feasible=False, eff_fluc=0.05, side=0.2, **extra):
+        metrics = {"Eff": max(power * 40.0, 0.0), "Freq": freq, "Eff_fluc_rel": eff_fluc, "Freq_side_ratio": side}
+        return {**policy._point(x, "search", "t"), "index": index, "status": "feasible" if feasible else "infeasible",
+                "objective": metrics["Eff"] if eff_fluc <= 0.2 else None, "feasible": feasible,
+                "constraints": {"Eff_fluc_rel": eff_fluc, "Freq": freq, "Freq_side_ratio": side},
+                "metrics": metrics, **extra}
+
+    def _pad(self, policy, state):
+        """用不起眼的点把记录数补到搜索阶段（开局点数够多时 propose 才会选点）。"""
+        while len(state["records"]) < len(policy.initial):
+            k = len(state["records"])
+            state["records"].append(self._record(policy, 100 + k, list(policy._snap(np.array([0.05 * (k % 6) + 0.02] * 4))), 0.3, 5.1))
+
+    def test_dead_points_are_never_the_center_when_the_flag_is_on(self):
+        policy = self._policy(deadCenters=True)
+        x = lambda *v: list(policy._snap(np.array(v)))
+        dead_in_band = self._record(policy, 1, x(0.9, 0.3, 0.8, 0.9), 0.001, 5.80)       # 死点，噪声频率恰好落在带内
+        alive_off_band = self._record(policy, 2, x(0.5, 0.5, 0.3, 0.3), 1.6, 5.32)       # 活点，偏带 0.4 GHz
+        alive_near = self._record(policy, 3, x(0.5, 0.45, 0.3, 0.27), 0.2, 5.58)
+        plain = self._policy()
+        self.assertIs(plain._nearest_constraints([dead_in_band, alive_off_band, alive_near]), dead_in_band)      # B′ 的陷阱
+        self.assertIs(policy._nearest_constraints([dead_in_band, alive_off_band, alive_near]), alive_near)
+        self.assertEqual([r["index"] for r in policy._alive([dead_in_band, alive_off_band, alive_near])], [2, 3])
+        with self.assertRaisesRegex(ValueError, "deadCenters"):
+            self._policy(challengers=True, other=True)
+
+    def test_challenger_session_moves_the_center_to_a_blocked_high_value_point(self):
+        policy = self._policy(challengers=True)
+        x = lambda *v: list(policy._snap(np.array(v)))
+        state = policy.new_state()
+        state["records"] = [self._record(policy, 1, x(0.5, 0.5, 0.3, 0.3), 1.0, 5.80, feasible=True),
+                            self._record(policy, 2, x(0.8, 0.8, 0.6, 0.6), 2.0, 5.50),       # 读数高一倍，只被频率挡住
+                            self._record(policy, 3, x(0.9, 0.9, 0.9, 0.9), 1.3, 5.60),       # 高 30%，被频率挡住
+                            self._record(policy, 5, x(0.2, 0.2, 0.2, 0.2), 0.5, 5.60),
+                            self._record(policy, 6, x(0.3, 0.1, 0.4, 0.1), 0.4, 5.30),
+                            self._record(policy, 7, x(0.1, 0.3, 0.1, 0.3), 0.3, 6.2)]        # 开局点数够了才进搜索阶段
+        self._pad(policy, state)
+        state["radius"] = 0.35
+        self.assertEqual([r["index"] for r, _ in policy.blocked_high_value(state["records"])], [2, 3])
+        state["records"].append(self._record(policy, 4, x(0.85, 0.85, 0.85, 0.85), 1.2, 6.0, eff_fluc=0.5, side=0.9))  # 三条约束挡住 → 不算
+        self.assertEqual([r["index"] for r, _ in policy.blocked_high_value(state["records"])], [2, 3])
+        self.assertEqual(policy._challenger(state), None)                                      # 半径还没缩，不开会话
+        state["radius"] = 0.175
+        point = policy.propose(state)
+        session = state["challenger"]
+        self.assertEqual((session["index"], session["left"]), (2, 3))
+        self.assertLessEqual(float(np.max(np.abs(np.array(point["x"]) - state["records"][1]["x"]))), policy.CHALLENGER["radius"] + 1e-9)
+        self.assertEqual(point["challenger"]["index"], 2)
+        self.assertEqual(point["radius"], policy.CHALLENGER["radius"])
+        for k in range(3):                                                                      # 会话里的点不动成败计数
+            policy.observe(state, {**point, "x": x(0.75 + 0.01 * k, 0.75, 0.75, 0.75)}, {"Eff": 30.0, "Freq": 5.4, "Eff_fluc_rel": 0.1}, 1.0)
+        self.assertNotIn("challenger", state)                                                   # 3 步用完，会话结束
+        self.assertEqual((state["radius"], state["challenger_cooldown"]), (0.175, 2))            # 没刷出更好的点：半径照旧
+        self.assertIsNone(policy._challenger(state))                                            # 冷却期里不开下一个
+        state["challenger_cooldown"] = 0
+        self.assertEqual(policy._challenger(state)["index"], 3)                                # 下一个被挡点
+        state.pop("challenger")
+        improved = self._record(policy, 9, x(0.8, 0.8, 0.6, 0.6), 2.0, 5.80, feasible=True)
+        state["records"].append(improved)
+        policy._close_challenger(state, {"best_before": 1.0, "radius_before": 0.087, "successes_before": 0, "failures_before": 3})
+        self.assertEqual((state["radius"], state["successes"], state["failures"]), (0.35, 0, 0))  # 刷新了最佳：从头开始
+        # 开关关着：一切照旧
+        plain = self._policy()
+        plain_state = {**plain.new_state(), "records": list(state["records"]), "radius": 0.175}
+        self.assertNotIn("challenger", plain.propose(plain_state))
+
+    def test_llm_quota_switches_to_unblock_when_stalled_with_blocked_points(self):
+        from engine import llm_hooks
+        policy = ColdBO(self._config(trust={"challengers": True, "llmUnblock": True}, physics={"quota": {"proposer": "llm"}}))
+        x = lambda *v: list(policy._snap(np.array(v)))
+        state = policy.new_state()
+        state["records"] = [self._record(policy, 1, x(0.5, 0.5, 0.3, 0.3), 1.0, 5.80, feasible=True),
+                            self._record(policy, 2, x(0.8, 0.8, 0.6, 0.6), 2.0, 5.50)]
+        self._pad(policy, state)
+        for k in range(4):                                                                       # 走到第 5 个搜索步（名额步）
+            state["records"].append(self._record(policy, 200 + k, x(0.1 + 0.1 * k, 0.15, 0.85, 0.2), 0.3, 5.1))
+        self.assertEqual(policy.quota_step(state), 1)
+        state["radius"] = 0.175
+        self.assertEqual(llm_hooks.quota_target_role(policy, state, 1), "unblock")
+        state["radius"] = 0.35
+        self.assertEqual(llm_hooks.quota_target_role(policy, state, 1), "improve")               # 没停滞：照旧
+        # 只开引擎的挑战者、不开 llmUnblock（默认）：名额照旧轮换，不被强制成拉进带
+        plain = ColdBO(self._config(trust={"challengers": True}, physics={"quota": {"proposer": "llm"}}))
+        state["radius"] = 0.175
+        self.assertEqual(llm_hooks.quota_target_role(plain, state, 1), "improve")
+        text = llm_hooks.blocked_points_text(policy, state["records"])
+        self.assertIn("#2 主目标读数 80；", text)                                                 # 主目标是效率：读数 80 对最佳可行点的 40
+        self.assertIn("卡在：Freq 5.5（要求 5.7–5.9，差 0.2）", text)
+        prompt = llm_hooks.inrun_prompt(policy, state, {"quota": {"ordinal": 1, "count": 5, "role": "unblock"}})
+        self.assertIn("## 被挡住的高功率点", prompt)
+        self.assertIn("执行的是“拉进带”那个候选", prompt)
+        self.assertIn("8. 进带优先", prompt)
+        self.assertNotIn("一次只改一两个变量", prompt)                                           # 旧的第 8 条把它带偏了
+        self.assertIn("拉进带的候选不用自己做差分", prompt)
+        self.assertIn("频率怎么动", prompt)
+        self.assertIn("improve|unblock|repair|explore", prompt)
+
+        def ask(system, prompt, **kwargs):
+            return {"json": {"candidates": [
+                {"role": "explore", "params": policy.physical(policy.anchor)},
+                {"role": "unblock", "params": policy.physical(x(0.7, 0.7, 0.5, 0.5)), "expected_freq": 5.8}]}}
+
+        state["radius"] = 0.175
+        forced, entry = task_bo.quota_proposal(policy, state, SimpleNamespace(available=True, ask=ask), {})
+        self.assertEqual(forced[1], "名额·LLM·拉进带")                                            # 不看奇偶，执行拉进带
+        self.assertEqual(llm_hooks.proposal_mark({"quota": {"proposer": "llm", "role": "unblock"}}), "（你的名额·拉进带）")
+
+    def test_frequency_moves_follow_a_linear_frequency(self):
+        """把数直接给 LLM：斜率（物理单位）、方向稳定度、单独动一个变量改到哪里进带，都由引擎的频率 GP 重采样后取中位数算，
+        只用传进去的记录。"""
+        from engine import llm_hooks
+        policy = self._policy()
+        rng = np.random.default_rng(3)
+        records = []
+        for k in range(16):
+            x = list(policy._snap(rng.random(4)))
+            records.append(self._record(policy, k + 1, x, 0.5, 5.6 + 0.6 * x[0] - 0.3 * x[2]))
+        x = lambda *v: list(policy._snap(np.array(v)))
+        below = self._record(policy, 90, x(0.1, 0.5, 0.9, 0.5), 1.6, 5.39)            # 带下缘之外，要抬频
+        records.append(below)
+        at = below["constraints"]["Freq"]
+        info = policy.frequency_moves(records, below["x"], at=at)
+        self.assertEqual((info["points"], policy.archived_slopes, info["predicted"]), (17, {}, at))
+        self.assertAlmostEqual(info["slopes"]["anode_cavity_r"], 0.6 / 7, delta=0.015)     # 每 mm 多少 GHz（真值 0.0857）
+        self.assertAlmostEqual(info["slopes"]["slot_angle"], -0.3 / 8, delta=0.008)      # 每 ° 多少 GHz（真值 −0.0375）
+        self.assertLess(info["effect"]["cathode_r"], policy.DISCERNIBLE)
+        self.assertLess(info["effect"]["Va"], policy.DISCERNIBLE)
+        self.assertEqual(sorted(info["moves"]), ["anode_cavity_r", "slot_angle"])
+        cavity = info["moves"]["anode_cavity_r"]
+        self.assertTrue(cavity["up"])
+        self.assertEqual([round(level, 6) for _, level in cavity["reach"]], [5.7, 5.8, 5.9])
+        for (position, _), target, delta in zip(cavity["reach"], (29.82, 30.98, 32.15), (0.05, 0.12, 0.35)):   # 单独改腔半径：带下缘 / 中心 / 上缘
+            self.assertAlmostEqual(position, target, delta=delta)                        # 越靠近框边数据越少，量级参考
+        slot = info["moves"]["slot_angle"]
+        self.assertFalse(slot["up"])
+        self.assertEqual(slot["reach"], [])                                             # 缝角降到头（6°）也只到 5.64
+        self.assertAlmostEqual(slot["edge"][1], 5.65, delta=0.03)
+        self.assertEqual((info["stability"]["anode_cavity_r"], info["stability"]["slot_angle"]), (1.0, 1.0))
+        above = self._record(policy, 91, x(0.95, 0.5, 0.05, 0.5), 1.6, 6.155)          # 带上缘之外，要降频
+        info = policy.frequency_moves(records + [above], above["x"], at=above["constraints"]["Freq"])
+        self.assertFalse(info["moves"]["anode_cavity_r"]["up"])
+        self.assertTrue(info["moves"]["slot_angle"]["up"])
+        self.assertEqual([round(level, 6) for _, level in info["moves"]["anode_cavity_r"]["reach"]], [5.9, 5.8, 5.7])
+        inside = self._record(policy, 92, x(0.3, 0.5, 0.3, 0.5), 1.6, 5.75)
+        self.assertEqual(policy.frequency_moves(records + [inside], inside["x"], at=5.75)["moves"], {})    # 在带内：不给位移
+
+        text = "\n".join(llm_hooks.frequency_moves_text(policy, records, below))        # 文本：被挡点在带下缘之外
+        self.assertIn("用本次运行 17 个有频率读数的点拟合，对已评估点重采样 24 次取中位数", text)
+        self.assertIn("位移只是量级参考", text)
+        self.assertIn("anode_cavity_r 现在 26.2 mm，局部斜率 +0.0754 GHz/mm，方向稳定（24 次里 24 次同号）", text)
+        self.assertIn("单独改它：" + "，".join(f"升到 {llm_hooks._fmt_move('anode_cavity_r', v)} 频率到 {round(level, 6):g}"
+                                            for v, level in cavity["reach"]), text)
+        self.assertIn("slot_angle 现在 13.2 °，局部斜率 -0.0326 GHz/°", text)
+        self.assertIn("在参数范围内到不了带（降到 6 时预测 5.64）", text)
+        faint = next(line for line in text.splitlines() if "对频率没有可辨的影响" in line)
+        self.assertIn("cathode_r", faint)
+        self.assertIn("Va", faint)
+        inband = [r for r in records if 5.7 <= r["constraints"]["Freq"] <= 5.9]
+        self.assertEqual(llm_hooks.inband_spectrum_note(policy, records),
+                         f"本次运行带内的已评估点 {len(inband)} 个，其中杂模比达标的 {len(inband)} 个。")
+        fouled = [dict(r, constraints={**r["constraints"], "Freq_side_ratio": 1.0}) if r in inband else r for r in records]
+        self.assertIn(f"带内的已评估点 {len(inband)} 个，其中杂模比达标的 0 个", llm_hooks.inband_spectrum_note(policy, fouled))
+
+
+class BandModuleTests(unittest.TestCase):
+    """12-04 用户定的两个模块和两个构想，各是一个默认关的独立开关：进带（拉进带 + 救活）、锚定预测、锁频投影、温和倾斜。
+    测试里的频率规律是 f = 5.6 + 0.6·腔半径 − 0.3·缝角（归一化坐标），带 5.7–5.9；阴极和电压对频率没有影响。"""
+
+    @staticmethod
+    def variables(drop=()):
+        return [p for p in [params("anode_cavity_r", 25.5, 29.3, 32.5), params("cathode_r", 8, 11, 14),
+                            params("slot_angle", 6, 8.5, 14), params("Va", 390000, 450000, 610000),
+                            params("anode_inner_r", 22, 22, 22, False), params("Bz", 0.5, 0.5, 0.5, False)]
+                if p["name"] not in drop]
+
+    def _config(self, variables=None, search=12, **bo):
+        cfg = config(parameters=variables or self.variables(), search=search)
+        # 三条约束：频率带、效率相对波动 ≤ 20%、频率杂模比 ≤ 80%
+        cfg["targetsList"][0]["constraints"] = {"enable": True, "max_fluc": 20}
+        cfg["targetsList"][1]["constraints"] = {"enable": True, "max_side_ratio": 80}
+        cfg["algo"]["bo"].update(initDesign="hybrid", hybridRandom=4, parameterDecimals=2, seed=21, **bo)
+        return cfg
+
+    def _record(self, policy, index, x, power, freq, feasible=False, eff_fluc=0.05, side=0.2):
+        metrics = {"Eff": max(power * 40.0, 0.0), "Freq": freq, "Eff_fluc_rel": eff_fluc, "Freq_side_ratio": side}
+        return {**policy._point(x, "search", "t"), "index": index, "status": "feasible" if feasible else "infeasible",
+                "objective": metrics["Eff"] if eff_fluc <= 0.2 else None, "feasible": feasible,
+                "constraints": {"Eff_fluc_rel": eff_fluc, "Freq": freq, "Freq_side_ratio": side}, "metrics": metrics}
+
+    @staticmethod
+    def _law(x):
+        return 5.6 + 0.6 * x[0] - 0.3 * x[2]
+
+    def _law_records(self, policy, count=16, seed=3, power=0.5, off_band=False, **extra):
+        """频率服从规律的记录；off_band 时只留带外的点。"""
+        rng = np.random.default_rng(seed)
+        rows = []
+        while len(rows) < count:
+            x = list(policy._snap(rng.random(4)))
+            if off_band and 5.7 <= self._law(x) <= 5.9:
+                continue
+            rows.append(self._record(policy, len(rows) + 1, x, power, self._law(x), **extra))
+        return rows
+
+    def _pad(self, policy, state):
+        """用离带很远的点把记录数补到搜索阶段（开局点数够多时 propose 才会选点）。"""
+        while len(state["records"]) < len(policy.initial):
+            k = len(state["records"])
+            state["records"].append(self._record(policy, 100 + k, list(policy._snap(np.array([0.05 * (k % 6) + 0.02] * 4))), 0.3, 5.1))
+
+    def test_switches_are_independent_default_off_and_validated(self):
+        plain = ColdBO(self._config())
+        self.assertEqual((plain.band, plain.anchor_radius, plain.lock_margin, plain.tilt_wrong),
+                         ({"pullIn": False, "rescue": False, "reach": 0.15, "cavities": None, "ratio": 1.05}, None, None, None))
+        on = ColdBO(self._config(band={"pullIn": True, "rescue": True, "reach": 0.1, "cavities": 12, "ratio": 1.1},
+                                  anchor={"radius": 0.25}, lock={"margin": 0.02}, tilt={"wrongShare": 0.3}))
+        self.assertEqual(on.band, {"pullIn": True, "rescue": True, "reach": 0.1, "cavities": 12, "ratio": 1.1})
+        self.assertEqual((on.anchor_radius, on.lock_margin, on.tilt_wrong), (0.25, 0.02, 0.3))
+        no_frequency = self._config()
+        no_frequency["targetsList"][1] = {"name": "Freq", "path": "sig", "mode": "maximize"}     # 没有频率带约束
+        for bo, message in [({"band": {"other": 1}}, "只能是 pullIn"),
+                            ({"band": {"reach": 0}}, "离带距离"),
+                            ({"band": {"ratio": 0}}, "电压倍数"),
+                            ({"band": {"rescue": True}}, "偶数腔数"),
+                            ({"band": {"rescue": True, "cavities": 11}}, "偶数腔数"),
+                            ({"anchor": {"radius": 0}}, "锚定半径须为正"),
+                            ({"anchor": {"r": 0.2}}, "只能是 radius"),
+                            ({"lock": {"margin": -0.1}}, "锁频余量不能为负"),
+                            ({"lock": {"m": 0.1}}, "只能是 margin"),
+                            ({"tilt": {"wrongShare": 0.6}}, "反方向一侧的比例须在"),
+                            ({"tilt": {"wrongShare": 0}}, "反方向一侧的比例须在"),
+                            ({"tilt": {"share": 0.3}}, "只能是 wrongShare")]:
+            with self.assertRaisesRegex(ValueError, message):
+                ColdBO(self._config(**bo))
+        with self.assertRaisesRegex(ValueError, "救活死点缺少参数：Bz"):
+            ColdBO(self._config(variables=self.variables(drop=("Bz",)), band={"rescue": True, "cavities": 12}))
+        for bo, message in [({"band": {"pullIn": True}}, "进带模块需要频率带约束"),
+                            ({"anchor": {"radius": 0.2}}, "锚定预测和锁频投影需要频率带约束"),
+                            ({"lock": {"margin": 0.02}}, "锚定预测和锁频投影需要频率带约束")]:
+            with self.assertRaisesRegex(ValueError, message):
+                ColdBO({**no_frequency, "algo": {**no_frequency["algo"], "bo": {**no_frequency["algo"]["bo"], **bo}}})
+
+    def test_pull_in_moves_one_frequency_knob_of_the_nearest_alive_point_to_the_band_center(self):
+        policy = ColdBO(self._config(band={"pullIn": True}))
+        x = lambda *v: list(policy._snap(np.array(v)))
+        below = self._record(policy, 90, x(0.4, 0.5, 0.9, 0.5), 1.6, 5.57)                # 活着，带下缘之外 0.13
+        farther = self._record(policy, 91, x(0.3, 0.5, 0.9, 0.5), 1.6, 5.51)              # 活着，偏 0.19：超出 reach
+        state = {**policy.new_state(), "records": self._law_records(policy, power=0.02) + [farther, below]}   # 规律点都是死的
+        self._pad(policy, state)
+        self.assertEqual(sorted(r["index"] for r in policy._living(state["records"]))[:2], [90, 91])
+        self.assertEqual(policy._band_target(state), ("pullIn", below))
+        step = policy.propose(state)
+        self.assertEqual((step["phase"], step["label"], step["strategy"], step["band"]["kind"], step["band"]["from"]),
+                         ("search", "拉进带", "进带", "pullIn", 90))
+        self.assertEqual(step["band"]["variable"], "anode_cavity_r")                      # 两个旋钮都够得着带中心：取影响大的
+        self.assertAlmostEqual(step["band"]["position"], 30.98, delta=0.12)               # 5.57 + 0.6·Δx = 5.8 → 腔半径 30.98 mm
+        self.assertAlmostEqual(self._law(step["x"]), 5.8, delta=0.012)
+        for i in (1, 2, 3):                                                               # 只动了腔半径：阴极、缝角、电压照旧
+            self.assertAlmostEqual(step["x"][i], below["x"][i])
+        self.assertEqual(state["band_tried"], [90])
+        self.assertIsNone(policy._band_step(state))                                      # 同一个出发点不拉第二次；另一个活点太远
+        plain = ColdBO(self._config())
+        self.assertNotIn("band", plain.propose(copy.deepcopy(state)))                     # 开关关着：照常选点
+        narrow = ColdBO(self._config(band={"pullIn": True, "reach": 0.1}))
+        self.assertIsNone(narrow._band_step(copy.deepcopy(state)))                        # 离带 0.13 超出 reach 0.1：不拉
+        # 离带不远、但每个旋钮单独改到头也到不了带边：不拉，照常选点（B′ 的窗口上遇到过）
+        weak = lambda x: 5.5 + 0.1 * x[0] + 0.1 * x[2]
+        far = ColdBO(self._config(band={"pullIn": True, "reach": 0.2}))
+        rng = np.random.default_rng(5)
+        rows = []
+        for k in range(18):
+            p = list(far._snap(rng.random(4)))
+            rows.append(self._record(far, k + 1, p, 0.02, weak(p)))
+        stuck = {**far.new_state(), "records": rows + [self._record(far, 90, list(far._snap(np.array([0.1, 0.5, 0.1, 0.5]))), 1.6, 5.52)]}
+        self.assertEqual(far._band_target(stuck)[0], "pullIn")                            # 离带 0.18，在 reach 之内
+        self.assertEqual(far._pull_in(stuck["records"], stuck["records"][-1], next(b for b in far.limits if b.metric == "Freq")), (None, {}))
+        self.assertIsNone(far._band_step(stuck))
+        self.assertEqual((stuck["band_tried"], far._band_target(stuck)), ([90], (None, None)))
+
+    def test_rescue_only_touches_cathode_and_voltage_of_a_dead_point_near_the_band(self):
+        policy = ColdBO(self._config(band={"rescue": True, "cavities": 12, "ratio": 1.05}))
+        x = lambda *v: list(policy._snap(np.array(v)))
+        dead = self._record(policy, 91, x(0.6, 0.2, 0.4, 0.6), 0.001, 5.80)               # 死在带内
+        state = {**policy.new_state(), "records": self._law_records(policy, off_band=True) + [dead]}
+        step = policy._band_step(state)
+        self.assertEqual((step["label"], step["band"]["kind"], step["band"]["from"]), ("救活", "rescue", 91))
+        physical = policy.physical(step["x"])
+        handbook = (0.85 - 3.83 / 12) * 22                                                 # 手册 σ = 0.85 − 3.83/N，N = 12
+        self.assertAlmostEqual(physical["cathode_r"], handbook, delta=0.005)
+        self.assertAlmostEqual(physical["Va"] / 1e3, 1.05 * v_bh(5.8, 22, handbook, 0.5, 6), delta=0.01)   # π 模门槛的 1.05 倍
+        for name in ("anode_cavity_r", "slot_angle"):                                      # 几何不动
+            self.assertEqual(physical[name], policy.physical(dead["x"])[name])
+        self.assertEqual(state["band_tried"], [91])
+        self.assertIsNone(policy._band_target(state)[1])                                   # 没有别的死点在带边：不救第二次
+        both = ColdBO(self._config(band={"pullIn": True, "rescue": True, "cavities": 12}))
+        alive = self._record(both, 92, x(0.4, 0.5, 0.9, 0.5), 1.6, 5.57)
+        chained = {**both.new_state(), "records": self._law_records(both, power=0.02, off_band=True) + [dead, alive]}
+        step = both._band_step(chained)
+        self.assertEqual((step["band"]["kind"], step["band"]["from"]), ("pullIn", 92))    # 有活点先拉活点，不死点
+        for k in range(both.BAND_RUN):                                                    # 连走 3 步后让常规搜索走一步
+            chained["records"].append({**alive, "index": 200 + k, "band": {"kind": "pullIn", "from": 92 + k}})
+        self.assertIsNone(both._band_step(chained))
+        chained["records"].append({**alive, "index": 300})                                 # 常规步落地后又能走
+        self.assertEqual(both._band_step(chained)["band"]["from"], 200)
+
+    def test_band_steps_leave_the_trust_region_alone(self):
+        policy = ColdBO(self._config())
+        state = policy.new_state()
+        state["records"] = self._law_records(policy, power=0.02)[:1]
+        state.update(failures=2, restart=True)
+        quiet = {"Eff": 0.0, "Freq": 5.8, "Eff_fluc_rel": 0.0, "Freq_side_ratio": 0.2}
+        proposal = {**policy._point([0.5] * 4, "search", "救活", strategy="进带", model="—"), "band": {"kind": "rescue", "from": 1}}
+        observation = policy.observe(state, proposal, quiet, 1.0)
+        self.assertEqual((observation["band"]["from"], state["radius"], state["failures"], state["successes"], state["restart"]),
+                         (1, 0.35, 2, 0, True))
+        policy.observe(state, policy._point([0.6] * 4, "search", "覆盖", strategy="寻找可行点", model="GP"),
+                       {**quiet, "Freq": 5.0}, 1.0)                                        # 普通步：计一次失败、取消排队的重启
+        self.assertEqual((state["radius"], state["failures"], state["restart"]), (0.35, 3, False))
+
+    def test_anchored_frequency_borrows_the_measurement_of_a_nearby_clean_alive_point(self):
+        policy = ColdBO(self._config(anchor={"radius": 0.2}))
+        x = lambda *v: list(policy._snap(np.array(v)))
+        rows = self._law_records(policy, side=0.9)                                          # 谱不干净：能进 GP，当不了锚
+        anchor = self._record(policy, 80, x(0.5, 0.5, 0.5, 0.5), 1.0, 5.80)                # 实测比规律（5.75）高 0.05
+        models = policy._resampled_frequency_models(rows, policy._kernel_prior(rows), policy._fit_physics_prior(rows)[1])
+        self.assertEqual((len(models), policy._resampled_frequency_models(rows[:5], None, None)), (policy.BOOTSTRAP, []))
+        points = np.array([x(0.55, 0.5, 0.5, 0.5), x(0.05, 0.5, 0.5, 0.5)])               # 离锚点 0.05 和 0.45
+        fallback = np.asarray(models[0].predict(points))
+        anchored = policy._anchored_frequency(rows + [anchor], points, fallback, models)
+        self.assertAlmostEqual(fallback[0], 5.78, delta=0.05)                               # GP 只知道规律
+        self.assertAlmostEqual(anchored[0], 5.83, delta=0.015)                              # 锚点实测 5.80 + 规律上的差 0.03
+        self.assertEqual(anchored[1], fallback[1])                                         # 离锚点 0.45：照旧
+        fouled = {**anchor, "constraints": {**anchor["constraints"], "Freq_side_ratio": 1.0}}
+        self.assertIs(policy._anchored_frequency(rows + [fouled], points, fallback, models), fallback)      # 杂模比超限的不当锚
+        lifeless = {**anchor, "metrics": {**anchor["metrics"], "Eff": 0.0}}
+        self.assertIs(policy._anchored_frequency(rows + [lifeless], points, fallback, models), fallback)    # 死点不当锚
+        # 接进选点：只换频率均值，别的照常
+        good = self._record(policy, 70, x(0.5, 0.5, 0.3, 0.3), 1.0, 5.81, feasible=True)
+        state = {**policy.new_state(), "records": rows + [anchor, good]}
+        self._pad(policy, state)
+        point = policy.propose(copy.deepcopy(state))
+        self.assertEqual((point["strategy"], np.isfinite(point["selection_audit"]["selected_choice"]["predicted_frequency"])), ("cEI", True))
+        audit = point["selection_audit"]
+        self.assertGreater(audit["anchored_candidates"], 0)                                # 审计里看得出这一步用了锚定预测
+        self.assertIsInstance(audit["selected_choice"]["anchored"], bool)
+        self.assertNotIn("anchored_candidates", ColdBO(self._config()).propose(copy.deepcopy(state))["selection_audit"])
+
+    def test_lock_projection_keeps_in_band_candidates_and_projects_the_rest_back(self):
+        policy = ColdBO(self._config())
+        x = lambda *v: list(policy._snap(np.array(v)))
+        good = self._record(policy, 70, x(0.5, 0.5, 0.3, 0.3), 1.0, 5.81, feasible=True)
+        state = {**policy.new_state(), "records": self._law_records(policy) + [good]}
+        pool, labels, seen = policy._candidate_pool(copy.deepcopy(state))
+        on = ColdBO(self._config(lock={"margin": 0.02}))
+        records = state["records"]
+        priors = (on._kernel_prior(records), on._fit_physics_prior(records)[1])
+        model = gp([r["x"] for r in records], [r["constraints"]["Freq"] for r in records],
+                   length_scale_prior=priors[0], physics_prior=priors[1])
+        self.assertTrue(0 < (np.abs(model.predict(np.array(pool)) - 5.8) > 0.08).sum() < len(pool))   # 原池里有带外的，也有带内的
+        locked, locked_labels, resampled = on._lock_pool(state, list(pool), list(labels), *priors, seen, [])
+        self.assertEqual(len(resampled), on.BOOTSTRAP)
+        self.assertGreater(locked_labels.count("锁频投影"), 0)
+        self.assertLessEqual(len(locked), len(pool))
+        self.assertTrue(np.all(np.abs(model.predict(np.array(locked)) - 5.8) <= 0.08 + 1e-6))   # 留下的、投影回来的，预测都在 5.72–5.88
+        untouched = {(round(float(p[1]), 9), round(float(p[3]), 9)) for p in pool}
+        for p, label in zip(locked, locked_labels):
+            if label == "锁频投影":                                                        # 只动相关变量（腔半径、缝角）
+                self.assertIn((round(float(p[1]), 9), round(float(p[3]), 9)), untouched)
+        chosen = on._search(copy.deepcopy(state))
+        self.assertTrue(5.72 - 1e-9 <= chosen["selection_audit"]["selected_choice"]["predicted_frequency"] <= 5.88 + 1e-9)
+        early = {**policy.new_state(), "records": self._law_records(policy)}               # 没有可行点：不生效
+        self.assertEqual(on._search(copy.deepcopy(early))["x"], policy._search(copy.deepcopy(early))["x"])
+        judge = []
+        on._search(copy.deepcopy(state), [np.array(x(0.05, 0.5, 0.95, 0.5))], judge, extra_labels=["t"])
+        self.assertEqual(("duplicate" in judge[0], judge[0]["predicted_frequency"] < 5.72), (False, True))   # 外部候选不投影
+
+    def test_tilt_mirrors_part_of_the_wrong_side_in_relevant_coordinates_only(self):
+        policy = ColdBO(self._config())
+        x = lambda *v: list(policy._snap(np.array(v)))
+        center = self._record(policy, 80, x(0.4, 0.5, 0.6, 0.5), 1.6, 5.66)                # 中心：活着，带下缘之外 0.04，要抬频
+        rows = self._law_records(policy, eff_fluc=0.5)                                     # 别的点波动超限：离可行更远
+        state = {**policy.new_state(), "records": rows + [center]}
+        self.assertTrue(np.allclose(policy._center(state["records"]), center["x"]))
+        pool, labels, _ = policy._candidate_pool(copy.deepcopy(state))
+        on = ColdBO(self._config(tilt={"wrongShare": 0.3}))
+        tilted, tilted_labels, _ = on._candidate_pool(copy.deepcopy(state))
+        c, slope = np.array(center["x"]), np.array([0.6, 0.0, -0.3, 0.0])
+        wrong = lambda pts: float(np.mean(((np.array(pts) - c) @ slope) < 0))
+        before = [p for p, label in zip(pool, labels) if label == "覆盖"]
+        after = [p for p, label in zip(tilted, tilted_labels) if label == "覆盖"]
+        self.assertEqual(len(after), len(before))
+        self.assertAlmostEqual(wrong(before), 0.5, delta=0.1)
+        self.assertAlmostEqual(wrong(after), 0.3, delta=0.06)                              # 反方向一侧从对半降到三七开
+        tilt = on.propose(copy.deepcopy(state))["selection_audit"]["tilt"]                # 审计里看得出这一步倾斜了多少
+        self.assertEqual((tilt["flipped"] > 0, tilt["wrong_after"] < tilt["wrong_before"], tilt["relevant"], tilt["side"]),
+                         (True, True, ["anode_cavity_r", "slot_angle"], "抬频"))
+        self.assertNotIn("tilt", policy.propose(copy.deepcopy(state))["selection_audit"])
+        originals = {(round(float(p[1]), 9), round(float(p[3]), 9)): np.array(p) for p in before}
+        mirrored = lambda p, original: all(
+            abs(policy.physical(p)[name] - (2 * policy.physical(c)[name] - policy.physical(original)[name])) < 0.015
+            for name in ("anode_cavity_r", "slot_angle"))
+        for p in after:                                                                   # 阴极、电压不动；腔半径、缝角照旧或照中心镜像
+            original = originals[(round(float(p[1]), 9), round(float(p[3]), 9))]
+            self.assertTrue(np.allclose(p[1], original[1]) and np.allclose(p[3], original[3]))
+            self.assertTrue((np.allclose(p[0], original[0]) and np.allclose(p[2], original[2])) or mirrored(p, original))
+        quiet = [{"restart": True},                                                       # 重启的全域覆盖不倾斜
+                 {"records": [self._record(policy, 81, x(0.5, 0.5, 0.3, 0.3), 1.0, 5.81, feasible=True), *copy.deepcopy(rows), center]},
+                 {"records": [*(r for r in state["records"] if r is not center),           # 中心是死点：不知道往哪边抬频
+                              {**center, "metrics": {**center["metrics"], "Eff": 0.0}}]}]
+        for changed in quiet:
+            changed = {**copy.deepcopy(state), **changed}
+            self.assertTrue(np.allclose(np.array(on._candidate_pool(changed)[0]), np.array(policy._candidate_pool(changed)[0])))
+
+    def test_run_survives_a_dead_opening_with_the_rescue_step(self):
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine)
+        with session.begin() as db:
+            db.add(Task(id="t", name="Cold BO", cst_path="dummy.cst", config_json="{}", status="running"))
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        policy = ColdBO(self._config(band={"rescue": True, "cavities": 12}, search=2))
+        state = policy.new_state()
+        cathode = (0.85 - 3.83 / 12) * 22
+        voltage = 1.05 * v_bh(5.8, 22, cathode, 0.5, 6) * 1e3
+
+        def evaluate(physical):                        # 开局全死（带内的峰是噪声）；阴极、电压落在救活值上的才起振
+            if abs(physical["cathode_r"] - cathode) < 0.02 and abs(physical["Va"] - voltage) < 2:
+                return {"Eff": 30.0, "Freq": 5.8, "Eff_fluc_rel": 0.1, "Freq_side_ratio": 0.2}
+            return {"Eff": 0.0, "Freq": 5.8, "Eff_fluc_rel": 0.5, "Freq_side_ratio": 0.2}   # 死点：波动超限，不可行
+        payloads = []
+        with patch.object(task_bo, "SessionLocal", session), patch.object(task_bo, "ARCHIVE_ROOT", Path(temp.name)):
+            status = task_bo.execute_cold_bo("t", policy, state, evaluate, payloads.append, lambda: False)
+        self.assertEqual(status, "completed")
+        steps = [r for r in state["records"] if r.get("band")]
+        self.assertEqual([(r["index"], r["label"], r["band"]["kind"], r["band"]["from"], r["feasible"]) for r in steps],
+                         [(len(policy.initial) + 1, "救活", "rescue", 1, True)])           # 第一个搜索步救活基准点，起振且可行
+        telemetry = next(p["telemetry"] for p in payloads if p.get("telemetry", {}).get("进带"))
+        self.assertEqual((telemetry["选点策略"], telemetry["估计可行概率"]),
+                         ("进带", None))
+        self.assertEqual(telemetry["进带"], f"从 #1 出发，阴极 {cathode:g} mm、电压 {voltage / 1e3:g} kV")
+        with session() as db:
+            saved = db.query(Individual).filter(Individual.gen_index == steps[0]["index"]).one()
+        self.assertEqual(saved.metrics_json["_bo"]["band"], {"kind": "rescue", "from": 1, "cathode_r": cathode, "Va": voltage})
 
 
 if __name__ == "__main__":

@@ -428,11 +428,25 @@ def inrun_prompt(policy, state, cfg):
     transcript = quota_transcript_text(policy, state) if quota else ""
     if transcript:
         lines += ["", "## 你之前的提议：预期对实测（成绩单）", transcript]
+    unblock = bool(quota) and quota.get("role") == "unblock"
+    if unblock:
+        # 拉进带：引擎记下的“被挡住的高功率点”（功率比当前最佳可行点高、差一点才可行），这是跳出当前局部最优最直接的入口
+        lines += ["", "## 被挡住的高功率点（主目标比当前最佳可行点高，但差一点才可行；按主目标从高到低）",
+                  inband_spectrum_note(policy, records), blocked_points_text(policy, records) or "（没有）"]
+    roles = ("改进（在当前最优可行点附近提高主目标，改动小）；"
+             "拉进带（从功率最高的被挡点出发，按上面算好的频率位移把它挪进带，目标是进带的同时保住它的功率；"
+             "改哪几个变量、怎么保住功率由你判断）；"
+             "探索（不同的腔 / 缝 / 挡板区域，但仍在规律和管型允许的范围内）" if unblock else
+            "改进（在当前最优可行点附近提高主目标，改动小）；"
+            "修正（从最接近可行的点或最优可行点出发，针对它最主要的不满足或不稳定因素改）；"
+            "探索（不同的腔 / 缝 / 挡板区域，但仍在规律和管型允许的范围内）。没有可行点时，三个都以找到可行点为目标、分布在不同区域。")
     lines += ["", "## 要求",
-              f"1. 给出 {count} 个完整设计（全部变量的物理数值），角色分别是：改进（在当前最优可行点附近提高主目标，改动小）；"
-              "修正（从最接近可行的点或最优可行点出发，针对它最主要的不满足或不稳定因素改）；"
-              "探索（不同的腔 / 缝 / 挡板区域，但仍在规律和管型允许的范围内）。没有可行点时，三个都以找到可行点为目标、分布在不同区域。",
-              "2. 频率先用已评估点做局部差分估计（相邻点的频率差 ÷ 参数差），再用方向表核对；给出预期频率。已评估点里实测和预期有偏差时，以实测为准。",
+              f"1. 给出 {count} 个完整设计（全部变量的物理数值），角色分别是：{roles}",
+              ("2. 拉进带的候选不用自己做差分：改哪个变量、改多少，用“频率怎么动”里算好的位移；改进和探索的候选照旧，"
+               "频率先用已评估点做局部差分估计（相邻点的频率差 ÷ 参数差），再用方向表核对。给出预期频率。"
+               if unblock else
+               "2. 频率先用已评估点做局部差分估计（相邻点的频率差 ÷ 参数差），再用方向表核对；给出预期频率。")
+              + "已评估点里实测和预期有偏差时，以实测为准。",
               "3. 工作比按你自己的预期频率和阴极半径算，给出数值；窗口以管型节给的为准。管型给了阴-阳极直径比范围的，阴极不要出范围。",
               "4. 每个设计报：预期频率（GHz）、预期效率（%）、预期功率（GW）、会不会起振（yes / likely / unlikely）、"
               "满足全部约束的把握（yes / likely / no）、confidence（low / medium / high）和理由。把握要如实：离已评估点越远越低。",
@@ -445,7 +459,11 @@ def inrun_prompt(policy, state, cfg):
                      else f"执行的是“{ROLE_CN.get(role, role)}”那个候选。")
                   + "把你最愿意花一次仿真去验证的设计放在这个角色里，其余两个角色照常给出。",
                   "7. 名额点不经过工作比窗口和阴极下限的过滤，给出前自己核对：工作比在管型节的窗口内、阴极不低于管型节的下限。"]
-    lines += ["", "输出 JSON: {\"diagnosis\": \"对当前状态的一句判断\", \"candidates\": [{\"role\": \"improve|repair|explore\", "
+    if unblock:
+        lines += ["8. 进带优先：被挡点先解决频率，进带之后再看杂模比。方向用上面给的稳定度，位移只是量级参考（器件的耦合不是线性的）："
+                  "按它估一个量级，目标放在带的中部，不要只贴着带边；要改几个变量不限。"
+                  "功率靠什么保住（阴极、电压这类）由你判断：对频率没有可辨影响的变量，动它不改频率。"]
+    lines += ["", "输出 JSON: {\"diagnosis\": \"对当前状态的一句判断\", \"candidates\": [{\"role\": \"improve|unblock|repair|explore\", "
               "\"params\": {\"变量名\": 数值}, \"expected_freq\": 数值, \"expected_eff\": 数值, \"expected_power\": 数值, "
               "\"oscillate\": \"yes|likely|unlikely\", \"feasible\": \"yes|likely|no\", \"confidence\": \"low|medium|high\", "
               "\"working_ratio\": 数值, \"reason\": \"...\"}]}"]
@@ -485,8 +503,79 @@ def run_inrun_proposals(policy, state, advisor, cfg, info=None):
     return parse_inrun_candidates(policy, result["json"])
 
 
-ROLE_CN = {"improve": "改进", "repair": "修正", "explore": "探索"}
-ROLE_ORDER = ("improve", "repair", "explore")
+ROLE_CN = {"improve": "改进", "unblock": "拉进带", "repair": "修正", "explore": "探索"}
+ROLE_ORDER = ("improve", "unblock", "repair", "explore")
+
+
+def _limit_text(bound):
+    if isfinite(bound.low) and isfinite(bound.high):
+        return f"要求 {bound.low:g}–{bound.high:g}"
+    return f"要求 ≤ {bound.high:g}" if isfinite(bound.high) else f"要求 ≥ {bound.low:g}"
+
+
+def _unit(name):
+    return "kV" if name == "Va" else ("°" if "angle" in name else "mm")
+
+
+def _fmt_move(name, value):
+    return f"{value / 1e3:.0f}" if name == "Va" else f"{value:.3g}"
+
+
+def frequency_moves_text(policy, records, record):
+    """一个被挡点的“频率怎么动”：ColdBO.frequency_moves 算好的数——各变量在该点的局部斜率（物理单位）和方向稳定度、
+    单独动某个方向稳定的变量按 GP 要改到哪里频率到带边 / 带中心、哪些变量对频率没有可辨的影响。算不了时说明原因。"""
+    info = (policy.frequency_moves(records, record["x"], at=(record.get("constraints") or {}).get(policy.frequency))
+             if hasattr(policy, "frequency_moves") else None)
+    if info is None:
+        return ["     频率怎么动：有频率读数的已评估点不足 6 个，算不了"]
+    order = sorted(policy.names, key=lambda n: -info["effect"][n])
+    clear = [n for n in order if info["effect"][n] >= policy.DISCERNIBLE]
+    faint = [n for n in order if info["effect"][n] < policy.DISCERNIBLE]
+    lines = [f"     频率怎么动（引擎的频率 GP，用本次运行 {info['points']} 个有频率读数的点拟合，对已评估点重采样 {policy.BOOTSTRAP} 次取中位数；"
+             "稳定度是斜率方向在重采样里不变的比例；位移只是量级参考，器件的耦合不是线性的；不用自己再做差分）："]
+    now = policy.physical(record["x"])
+    for n in clear:
+        line = f"       {n} 现在 {_fmt_move(n, now[n])} {_unit(n)}，局部斜率 {info['slopes'][n]:+.3g} GHz/{_unit(n)}"
+        same = round(info["stability"].get(n, 1.0) * policy.BOOTSTRAP)
+        move = info["moves"].get(n)
+        if move:
+            verb = "升到" if move["up"] else "降到"
+            line += (f"，方向稳定（{policy.BOOTSTRAP} 次里 {same} 次同号）；单独改它："
+                     + ("，".join(f"{verb} {_fmt_move(n, v)} 频率到 {level:g}" for v, level in move["reach"])
+                        if move["reach"] else f"在参数范围内到不了带（{verb} {_fmt_move(n, move['edge'][0])} 时预测 {move['edge'][1]:.2f}）"))
+        elif info["moves"]:
+            line += f"，方向不稳（{policy.BOOTSTRAP} 次里 {same} 次同号），没有算位移"
+        lines.append(line)
+    if faint:
+        lines.append("       " + "、".join(faint) + f"：对频率没有可辨的影响（整个参数范围内变化不到 {policy.DISCERNIBLE:g} GHz）")
+    return lines
+
+
+def inband_spectrum_note(policy, records):
+    """本次运行里带内的已评估点有几个、其中杂模比达标的有几个——给“进带优先”一个数据依据，而不是一条断言。"""
+    band = next((b for b in policy.limits if b.metric == policy.frequency), None) if policy.frequency else None
+    side = next((b for b in policy.limits if b.metric == f"{policy.frequency}_side_ratio"), None)
+    if band is None or side is None:
+        return ""
+    inband = [r for r in records if (v := (r.get("constraints") or {}).get(policy.frequency)) is not None and band.violation(v) == 0]
+    if not inband:
+        return "本次运行还没有带内的已评估点。"
+    clean = sum(1 for r in inband if (s := (r.get("constraints") or {}).get(side.metric)) is not None and side.violation(s) == 0)
+    return f"本次运行带内的已评估点 {len(inband)} 个，其中杂模比达标的 {clean} 个。"
+
+
+def blocked_points_text(policy, records):
+    """提示词里的“被挡住的高功率点”，和引擎的挑战者用同一条规则（ColdBO.blocked_high_value）：每个点给出全部参数、
+    主目标读数、卡在哪几条约束、各差多少，以及这个点“频率怎么动”（本地算好的数，不让 LLM 自己做差分）。"""
+    lines = []
+    for r, blocked in policy.blocked_high_value(records):
+        physical, c = policy.physical(r["x"]), r.get("constraints") or {}
+        why = "；".join(f"{_short_metric(b.metric)} {c[b.metric]:.4g}（{_limit_text(b)}，差 {b.violation(c[b.metric]):.3g}）"
+                       for b in blocked if c.get(b.metric) is not None)
+        lines.append(f"  - #{r['index']} 主目标读数 {policy._value(r):.4g}；"
+                     + "，".join(_fmt_phys(k, physical[k]) for k in policy.names) + f"；卡在：{why}")
+        lines += frequency_moves_text(policy, records, r)
+    return "\n".join(lines)
 
 
 def proposal_mark(record):
@@ -509,9 +598,13 @@ def _power_name(policy):
 
 
 def quota_target_role(policy, state, step):
-    """名额的取舍规则：还没有可行点时执行“修正”那个候选；有可行点时偶数序号的名额执行“探索”、奇数序号执行“改进”。"""
+    """名额的取舍规则：还没有可行点时执行“修正”那个候选；trust.llmUnblock 开着、信赖域已缩到停滞、又有被挡住的高功率点时
+    执行“拉进带”（默认关：真机上 LLM 拉进带 0/5）；其余时候偶数序号的名额执行“探索”、奇数序号执行“改进”。"""
     if policy.best(state["records"]) is None:
         return "repair"
+    if policy.trust.get("llmUnblock") and state["radius"] <= policy.CHALLENGER["stallRadius"] \
+            and policy.blocked_high_value(state["records"]):
+        return "unblock"
     return "explore" if step % 2 == 0 else "improve"
 
 

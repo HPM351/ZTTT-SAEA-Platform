@@ -5,14 +5,18 @@
   + 相对论磁控管论文集 F:\\本地文献知识库 + HPM2 教材第7章 + Andreev 综述）
 - 向量模型: Qwen3-Embedding-0.6B（1024 维，中英跨语言），文档侧 passage / 查询侧 query 提示
 - 旧 6333 服务（bge-large-zh）与库向量空间不兼容，已停用
+- 2026-12-04 起向量库放在项目内 knowledge/kb_data（原件留在 C:\\Users\\11363\\.zcode\\openclaw-workspace\\kb_data 当第二份；
+  手册文本只有这个库是载体，勿清库），路径随项目走
 """
 
 import json
 from pathlib import Path
 
-KB_DIR = Path(r"C:\Users\11363\.openclaw\workspace\kb_data")
+KB_DIR = Path(__file__).resolve().parents[1] / "knowledge" / "kb_data"
 COLLECTION = "magnetron_handbook"
-MODEL = "Qwen/Qwen3-Embedding-0.6B"
+# 2026-12-04: 模型正本落盘项目内（原 HF repo ID 依赖 ~/.cache，缓存曾被误删），不再依赖 HF 缓存；
+# 用项目相对路径，文件夹整体拷走也能用
+MODEL = str(Path(__file__).resolve().parents[1] / "models" / "embedding" / "Qwen3-Embedding-0.6B")
 
 _MODEL = None
 

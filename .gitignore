@@ -18,6 +18,9 @@ dist/
 *.db-shm
 *.db-wal
 
+# 本地向量知识库（48 MB，手册文本的唯一载体；项目外另有一份原件）
+knowledge/kb_data/
+
 # 本地安全备份
 backups/
 hpm-frontend/backups/

@@ -99,6 +99,9 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
         metrics["_bo"]["selection_audit"] = observed["selection_audit"]
     if observed.get("quota"):
         metrics["_bo"]["quota"] = observed["quota"]
+    if observed.get("band"):
+        # 进带模块的步（拉进带 / 救活）：记下从哪个点出发、改了什么，事后对账用
+        metrics["_bo"]["band"] = observed["band"]
     with SessionLocal.begin() as db:
         individual = Individual(task_id=task_id, gen_index=index, ind_index=1, params_json=parameters,
                                 score=score, metrics_json=metrics, is_valid=observed["feasible"])
@@ -118,8 +121,24 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
                  "仿真耗时 (s)": round(seconds, 1), "信赖域半径": state["radius"]}
     if proposal["phase"] == "search":
         telemetry.update({"选点策略": proposal["strategy"], "选点模型": proposal["model"],
-                          "候选来源": proposal["label"], "估计可行概率": round(proposal["feasibility"], 4),
-                          "约束 EI": round(proposal["acquisition"], 6) if proposal["strategy"] == "cEI" else "—"})
+                          "候选来源": proposal["label"],
+                          "估计可行概率": None if proposal.get("feasibility") is None else round(proposal["feasibility"], 4),
+                          "约束 EI": round(proposal["acquisition"], 6) if proposal.get("strategy") == "cEI" else "—"})
+        if proposal.get("band"):
+            # 进带模块的步：不经采集函数裁决，也不计信赖域。记下从谁出发、改了什么
+            step = proposal["band"]
+            what = (f"把 {step['variable']} 改到 {step['position']:g}" if step["kind"] == "pullIn"
+                    else f"阴极 {step['cathode_r']:g} mm、电压 {step['Va'] / 1e3:g} kV")
+            telemetry["进带"] = f"从 #{step['from']} 出发，{what}"
+        audit = observed.get("selection_audit") or {}
+        if audit.get("tilt"):
+            tilt = audit["tilt"]
+            telemetry["温和倾斜"] = (f"{tilt['side']}：翻了 {tilt['flipped']} 个覆盖点，反方向一侧 {tilt['wrong_before']} → "
+                                     f"{tilt['wrong_after']}（相关：{'、'.join(tilt['relevant'])}）")
+        if "anchored_candidates" in audit:
+            used = (audit.get("selected_choice") or {}).get("anchored")
+            telemetry["锚定预测"] = (f"池内 {audit['anchored_candidates']} 个候选有锚；"
+                                     f"选中的点{'用了' if used else '没用'}锚定预测")
         if proposal["strategy"] == "名额":
             # 名额点：不经采集函数裁决。裁判记录 = GP 当时对它的看法（可行概率、名次）和它本来会选谁
             quota = proposal.get("quota") or {}
@@ -132,6 +151,11 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
             if proposal["label"].startswith("名额·LLM") and quota.get("item"):
                 item = quota["item"]
                 telemetry["LLM 预期 频率/效率/功率"] = (item.get("expected_freq"), item.get("expected_eff"), item.get("expected_power"))
+        if proposal.get("challenger"):
+            # 挑战者会话：以被挡的高功率点为中心，找可行且主目标不低于它的点
+            session = proposal["challenger"]
+            telemetry["挑战者"] = (f"以 #{session['index']}（主目标读数 {session['objective']:.4g}）为中心，"
+                                 f"第 {policy.CHALLENGER['steps'] - session['left'] + 1}/{policy.CHALLENGER['steps']} 步")
         if proposal.get("ensemble_weight") is not None:
             errors = state.get("predictor_errors") or []
             telemetry["混合权重(ANN+GP)"] = proposal["ensemble_weight"]
