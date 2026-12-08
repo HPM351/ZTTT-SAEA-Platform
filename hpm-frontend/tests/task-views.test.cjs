@@ -123,6 +123,9 @@ test("stored BO switches load into the page's shape whatever their age", () => {
   assert.equal(fresh.band.enabled && fresh.lock.enabled && fresh.trust.challengers, true);
   assert.equal(fresh.physics.workingRatio.enabled, true);
   assert.equal(fresh.llmAssist.enabled, false);
+  // 纯铺开的开关默认开着（引擎的默认值）；敏感度来源默认不带
+  assert.equal(fresh.jointPerturbation, true);
+  assert.equal(fresh.llmAssist.warmStart.sensitivitiesFrom, null);
   // a run from before the cleaning: sub-switches written separately, backend-fixed keys still present
   const old = page.normalizeBo({
     perturbation: 0.1, confirmationCount: 3, pauseAfterSensitivity: true,
@@ -149,6 +152,12 @@ test("stored BO switches load into the page's shape whatever their age", () => {
   assert.equal(plain.parameterDecimals, 2);
   assert.equal(page.normalizeBo({ parameterDecimals: null }).parameterDecimals, null);
   assert.equal(page.normalizeBo({ parameterDecimals: 2 }).parameterDecimals, 2);
+  // an older stored config has no joint-probe switch: that is "on"; a spread-only run keeps its "off"
+  assert.equal(page.normalizeBo({}).jointPerturbation, true);
+  assert.equal(page.normalizeBo({ jointPerturbation: false }).jointPerturbation, false);
+  // the sensitivity source chosen for a run comes back with its stored config
+  const sourced = page.normalizeBo({ llmAssist: { enabled: true, warmStart: { count: 4, sensitivitiesFrom: "sim_ax" } } });
+  assert.equal(sourced.llmAssist.warmStart.sensitivitiesFrom, "sim_ax");
   // a GA or PSO run stores an empty BO section: that is "no settings", not an error
   assert.deepEqual(snapshot(page.normalizeBo(null)), snapshot(fresh));
   assert.deepEqual(snapshot(page.normalizeBo(undefined)), snapshot(fresh));
@@ -182,6 +191,7 @@ test("the page sends the engine only the keys it reads", () => {
   assert.deepEqual(snapshot(bo.physics), { workingRatio: { enabled: true, low: 0.9, high: 1.3, throughout: true } });
   assert.deepEqual(snapshot(bo.llmAssist), { enabled: false });
   assert.equal(bo.parameterDecimals, 2);
+  assert.equal("jointPerturbation" in bo, false);   // joint probes on = the engine's default: not sent
   // LLM on with quota and the control-trial firewall; two modules off; a variable renamed on another tube
   Object.assign(config.algo.bo, { band: { enabled: false }, lock: { enabled: false }, anchor: { radius: null } });
   config.algo.bo.roles.voltage = "v_anode";
@@ -197,6 +207,16 @@ test("the page sends the engine only the keys it reads", () => {
   assert.equal("quota" in sent.llmAssist, false);   // the quota call's effort and model are still the defaults
   assert.deepEqual(snapshot(sent.llmAssist.warmStart), { count: 4, structure: "geometry", archive: false,
     laws: snapshot(page.CONTROL_LAWS), windowTubes: ["c10", "aco_fr"] });
+  // a sensitivity source picked from the earlier tasks goes out; none picked, the key stays out
+  config.algo.bo.llmAssist.warmStart.sensitivitiesFrom = "sim_ax";
+  assert.equal(page.buildConfigPayload().algo.bo.llmAssist.warmStart.sensitivitiesFrom, "sim_ax");
+  config.algo.bo.llmAssist.warmStart.sensitivitiesFrom = null;
+  assert.equal("sensitivitiesFrom" in page.buildConfigPayload().algo.bo.llmAssist.warmStart, false);
+  // joint probes switched off: a spread-only opening; back on: not sent
+  config.algo.bo.jointPerturbation = false;
+  assert.equal(page.buildConfigPayload().algo.bo.jointPerturbation, false);
+  config.algo.bo.jointPerturbation = true;
+  assert.equal("jointPerturbation" in page.buildConfigPayload().algo.bo, false);
   // the optional numbers are sent only when filled in; a role left at the engine default is not sent
   Object.assign(config.algo.bo, { band: { enabled: true, reach: 0.15 }, lock: { enabled: true, margin: 0.02 },
     anchor: { radius: 0.2 } });
@@ -210,7 +230,7 @@ test("the page sends the engine only the keys it reads", () => {
   const other = loadHandlers("CstOpt", ["defaultBo", "sanitizeBo", "buildConfigPayload"], { config, isColdBo: ref(false) });
   config.algo.bo = { ...other.defaultBo(), perturbation: 0.1 };
   const gaBo = other.buildConfigPayload().algo.bo;
-  for (const key of ["band", "lock", "trust", "anchor", "roles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "perturbation"]) {
+  for (const key of ["band", "lock", "trust", "anchor", "roles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "jointPerturbation", "perturbation"]) {
     assert.equal(key in gaBo, false, key);
   }
 });
@@ -325,6 +345,10 @@ test("the simulation budget shown on the page follows the engine's opening layou
   // the 12-cavity tube: both role pairs present, so 1 baseline + 10 spread + 2 pairs x 2
   config.paramsList = ["anode_cavity_r", "slot_angle", "cathode_r", "Va", "slot_z2", "plug_angle", "anode_cavity_angle"].map(variable);
   assert.deepEqual(snapshot([page.coldBoInitialBudget.value, page.coldBoBudget.value]), [15, 42]);
+  // joint probes switched off: a spread-only opening, baseline + spread points, and the budget follows
+  config.algo.bo.jointPerturbation = false;
+  assert.deepEqual(snapshot([page.coldBoInitialBudget.value, page.coldBoBudget.value]), [11, 38]);
+  config.algo.bo.jointPerturbation = true;
   // a tube without the cavity/slot pair: one pair left
   config.paramsList = ["cathode_r", "Va", "d1", "d2"].map(variable);
   assert.equal(page.coldBoInitialBudget.value, 13);
@@ -357,6 +381,25 @@ test("the simulation budget shown on the page follows the engine's opening layou
   // pinned on opposite sides: neither direction can move both variables
   config.paramsList[1].val = 390000;
   assert.equal(page.coldBoInitialBudget.value, 11);
+});
+
+test("the sensitivity source list offers earlier tasks with this project's first", () => {
+  const config = { cstPath: "p/tube.cst" };
+  const historyTasks = ref([
+    { id: "sim_other", name: "别的管 敏感度", status: "completed", cst_path: "p/other.cst" },
+    { id: "sim_copy", name: "本管 敏感度（粗网格）", status: "stopped", cst_path: "q/backups/tube.cst" },
+    { id: "sim_mine", name: "本管的普通运行", status: "completed", cst_path: "p/tube.cst" },
+    { id: "sim_busy", name: "在跑的任务", status: "running", cst_path: "p/tube.cst" },
+  ]);
+  const page = loadHandlers("CstOpt", ["sensitivitySourceOptions"], { config, historyTasks, computed: computedLike });
+  // a running task is no source; the same project is told by its file name (an early sensitivity run was made on a copy
+  // of the project), comes first and says so; among them the sensitivity runs come before an ordinary run
+  assert.deepEqual(snapshot(page.sensitivitySourceOptions.value), [
+    { value: "sim_copy", label: "本工程 · 本管 敏感度（粗网格）（sim_copy）" },
+    { value: "sim_mine", label: "本工程 · 本管的普通运行（sim_mine）" },
+    { value: "sim_other", label: "别的工程 · 别的管 敏感度（sim_other）" }]);
+  config.cstPath = "";
+  assert.equal(page.sensitivitySourceOptions.value.every(o => o.label.startsWith("别的工程")), true);
 });
 
 test("the phase label counts recorded points, so relay runs that keep numbering stay right", () => {

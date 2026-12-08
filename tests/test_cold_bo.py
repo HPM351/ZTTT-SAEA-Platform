@@ -311,13 +311,16 @@ class ColdBOPolicyTests(unittest.TestCase):
 
 class ColdBOApiTests(unittest.TestCase):
     def setUp(self):
-        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        # 临时文件库，每个会话各用各的连接，和正式环境一样。不用内存库：那种建法所有线程共用一个连接，
+        # 测试线程轮询读库和引擎线程写点会撞在同一个连接上（事务被对方回滚），时过时不过
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)            # 最后执行：连接池关掉以后才轮到删文件
+        self.folder = Path(temp.name)
+        engine = create_engine(f"sqlite:///{(self.folder / 'test.db').as_posix()}",
+                               connect_args={"check_same_thread": False})
         self.addCleanup(engine.dispose)
         Base.metadata.create_all(engine)
         self.session = sessionmaker(bind=engine)
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.folder = Path(temp.name)
         self.source = self.folder / "original.cst"
         self.source.write_bytes(b"archive")
         self.client = TestClient(main.app)
@@ -332,6 +335,25 @@ class ColdBOApiTests(unittest.TestCase):
         self.cst = Mock()
         stack.enter_context(patch.dict("sys.modules", {"cst.interface": SimpleNamespace(DesignEnvironment=self.cst)}))
         self.run = stack.enter_context(patch.object(task_bo, "run_single_simulation"))
+        self.worker = None
+        self.go_on = None
+        # 最先执行的清理：断言半路失败时先把引擎放行、发终止、等它退出，再轮到撤替身
+        self.addCleanup(self.quiesce)
+
+    def quiesce(self):
+        """反过来的话（先撤替身），还活着的引擎线程会拿着真的仿真入口和真库接着往下跑：
+        对着假工程等满 120 秒，再把错误包和检查点写进项目里。"""
+        if self.go_on is not None:
+            self.go_on.set()
+        worker = self.worker
+        if worker is None or not worker.is_alive():
+            return
+        deadline = time.monotonic() + 20
+        while worker.is_alive() and time.monotonic() < deadline:
+            running = self.client.get("/api/get_running_task").json()
+            if running.get("task_id"):
+                self.client.post(f"/api/stop_optimization/{running['task_id']}")
+            worker.join(0.5)
 
     def launch(self, kind, precision=None):
         payload = config(kind=kind, search=1, confirmations=0, hybridRandom=2)      # 3 个开局点 + 1 个搜索步
@@ -424,6 +446,7 @@ class ColdBOApiTests(unittest.TestCase):
         runs = self.folder / "runs"
         calls = []
         reached, go_on = Event(), Event()
+        self.go_on = go_on
 
         def simulated(*args, **kwargs):
             calls.append(1)
@@ -439,6 +462,7 @@ class ColdBOApiTests(unittest.TestCase):
         launched = {}
         with patch.object(main, "ARCHIVE_ROOT", runs), patch("time.sleep", lambda seconds: None):   # 点间隙的等待改成空转
             worker = Thread(target=lambda: launched.update(id=self.launch("BO-COLD")))
+            self.worker = worker
             worker.start()
             self.assertTrue(reached.wait(10))
             running = self.client.get("/api/get_running_task").json()
@@ -491,6 +515,27 @@ class HybridStartTests(unittest.TestCase):
             self.assertEqual(actual["slot_z1"] + actual["slot_z2"], 48)
             self.assertTrue(all(0 <= v <= 1 for v in p["x"]))
         self.assertEqual([p["x"] for p in initial], [p["x"] for p in ColdBO(payload).initial])
+
+    def test_spread_only_opening_when_joint_probes_are_switched_off(self):
+        """纯铺开（对照试验里普通 BO 的开局）：关了联合扰动，开局只剩基准点和铺开点，预算跟着少。"""
+        payload = config(parameters=self.variables(), search=28)
+        payload["algo"]["bo"].update(hybridRandom=10, jointPerturbation=False)
+        policy = ColdBO(payload)
+        self.assertEqual(len(policy.initial), 11)
+        self.assertEqual([p["label"] for p in policy.initial], ["基准"] + ["铺开"] * 10)
+        self.assertEqual(policy.max_calls, 42)
+        # 铺开的点和带着联合扰动时一样，只是少了那 4 个
+        payload["algo"]["bo"].pop("jointPerturbation")
+        self.assertEqual([p["x"] for p in policy.initial], [p["x"] for p in ColdBO(payload).initial][:11])
+        # 开局建议点照样顶替铺开点
+        policy.warm_points = [[0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]]
+        policy.rebuild_initial()
+        self.assertEqual(len(policy.initial), 11)
+        self.assertEqual(policy.initial[1]["label"], "开局建议")
+        payload["algo"]["bo"]["jointPerturbation"] = "no"
+        with self.assertRaisesRegex(ValueError, "联合扰动开关"):
+            ColdBO(payload)
+
     def test_warm_points_replace_spread_points_and_ignore_duplicates(self):
         payload = config(parameters=self.variables(), search=28)
         payload["algo"]["bo"].update(hybridRandom=10, parameterDecimals=2)
@@ -1932,6 +1977,16 @@ class IdleModuleNoticeTests(unittest.TestCase):
         self.assertIsNone(task_bo.startup_reminder(policy, None))
         self.assertEqual(task_bo.startup_reminder(policy, SimpleNamespace(available=False)),
                          "提醒：以下功能开着、这次不生效，照常按没有它们来跑：大模型（后端没有配置：开局设计、体检、名额、复盘都会跳过）")
+
+    def test_a_sensitivity_source_that_cannot_be_read_is_announced(self):
+        policy = ColdBO(config(parameters=[params("x", 0, 0.5, 1)], search=6, physics={"workingRatio": False}))
+        # 配置里指了敏感度来源，这次却没读进来（选错了任务、归档记录不在）：说一声，不然提示词里悄悄少了方向表
+        self.assertEqual(task_bo.startup_reminder(policy, None, {"sensitivitiesFrom": "sim_none"}),
+                         "提醒：以下功能开着、这次不生效，照常按没有它们来跑："
+                         "敏感度来源 sim_none（读不进它的轴向实验记录，方向表不带）")
+        policy.archived_slopes = {"Freq": {"x": 1.0}}
+        self.assertIsNone(task_bo.startup_reminder(policy, None, {"sensitivitiesFrom": "sim_none"}))
+        self.assertIsNone(task_bo.startup_reminder(policy, None, {}))      # 没指来源的不提
 
     def test_a_quota_step_that_fell_back_says_so(self):
         engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)

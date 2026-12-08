@@ -20,7 +20,7 @@ class ConfigSchemaTests(unittest.TestCase):
     def test_dump_keeps_the_pass_through_switches_for_cold_bo(self):
         switches = {"band": {"enabled": False}, "lock": {"margin": 0.03, "soft": True, "restartFree": True},
                     "anchor": {"radius": 0.1}, "trust": {"challengers": False, "margin": 0.1, "steps": 2},
-                    "roles": {"voltage": "Va"}, "discernible": 0.12}
+                    "roles": {"voltage": "Va"}, "discernible": 0.12, "jointPerturbation": False}
         bo = self.config(dict(switches, physics={"workingRatio": {"low": 0.9}, "quota": {"count": 5, "every": 5}})).model_dump()["algo"]["bo"]
         for key, value in dict(switches, physics={"workingRatio": {"low": 0.9}, "quota": {"count": 5, "every": 5}}).items():
             self.assertEqual(bo[key], value, key)
@@ -31,6 +31,7 @@ class ConfigSchemaTests(unittest.TestCase):
         self.assertIsNone(bo["band"])          # 不传就是引擎的默认值（模块 1、模块 2、挑战者开着）
         self.assertIsNone(bo["trust"])
         self.assertIsNone(bo["discernible"])   # 不传 = 带宽的 1/3（引擎的默认值）
+        self.assertIsNone(bo["jointPerturbation"])   # 不传 = 开局带联合扰动点
         self.assertTrue(bo["useAutoAcq"])
 
     def test_deleted_keys_are_tolerated_and_dropped(self):

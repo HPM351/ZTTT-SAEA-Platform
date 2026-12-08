@@ -53,6 +53,7 @@ class BoConfig(BaseModel):
     perturbation: float = Field(default=0.10, gt=0, le=0.50)
     confirmationCount: int = Field(default=3, ge=0, le=3)
     hybridRandom: int = Field(default=10, ge=1)        # 混合开局里铺开点（含开局建议点）的个数
+    jointPerturbation: Optional[bool] = None           # 开局带不带基准点附近的联合扰动点；不传 = 带，false 是纯铺开
     physics: Optional[Dict[str, Any]] = None             # workingRatio（工作比约束，默认开）、quota（搜索阶段的 LLM 名额）
     # 下面几个原样交给 ColdBO，键的合法性由引擎校验；不传就是引擎的默认值
     band: Optional[Dict[str, Any]] = None               # 模块 1 = 拉进带 + 救活（默认开）：enabled / pullIn / rescue / reach / cavities / ratio / sigma

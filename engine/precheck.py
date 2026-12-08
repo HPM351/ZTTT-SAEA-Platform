@@ -446,11 +446,14 @@ def run(config_dict, advisor=None, run_root=None):
         findings.append({"kind": "role", "severity": "info", "text": text})
     for note in policy.idle_modules():
         findings.append({"kind": "idle", "severity": "info", "text": f"这次不生效：{note}"})
-    pairs = sum(1 for a, b in JOINT_PAIRS if policy.variable(a) and policy.variable(b))
-    if pairs < len(JOINT_PAIRS):
-        findings.append({"kind": "pair", "severity": "info",
-                         "text": f"开局的联合扰动只有 {pairs} 对" + ("" if pairs else "，改成同时扰动前两个变量")
-                                 + "（腔半径、缝隙张角、阴极半径、电压都是优化变量时是两对）"})
+    if not policy.joint_perturbation:
+        findings.append({"kind": "pair", "severity": "info", "text": "开局不带联合扰动点（纯铺开）"})
+    else:
+        pairs = sum(1 for a, b in JOINT_PAIRS if policy.variable(a) and policy.variable(b))
+        if pairs < len(JOINT_PAIRS):
+            findings.append({"kind": "pair", "severity": "info",
+                             "text": f"开局的联合扰动只有 {pairs} 对" + ("" if pairs else "，改成同时扰动前两个变量")
+                                     + "（腔半径、缝隙张角、阴极半径、电压都是优化变量时是两对）"})
     findings.extend(order_checks(policy, roles, info))
     try:
         coverage = working_ratio_coverage(policy, roles, info)

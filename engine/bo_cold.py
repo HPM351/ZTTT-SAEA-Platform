@@ -175,6 +175,14 @@ class ColdBO:
         self.hybrid_random = int(options.get("hybridRandom", 10))
         if self.hybrid_random < 1:
             raise ValueError("混合初始设计的铺开点数须为正")
+        # 开局带不带基准点附近的联合扰动点（腔尺寸配缝角、阴极配电压，各正负一次）。默认带。
+        # 关了是纯铺开：基准点 + 铺开点，搜索阶段也就没有联合扰动给的“敏感方向”候选。对照试验里普通 BO 的开局用它。
+        # 不给、或后端请求模型补的 null，都按默认带
+        self.joint_perturbation = options.get("jointPerturbation")
+        if self.joint_perturbation is None:
+            self.joint_perturbation = True
+        if not isinstance(self.joint_perturbation, bool):
+            raise ValueError("联合扰动开关须为布尔值")
         self.warm_points = []   # 归一化坐标的开局建议点，由任务运行器在首次读取 initial 之前设置
         # 物理约束（12-03 起，数字只来自公式和归档统计，不含本管的经验值）：
         #   workingRatio  候选的工作比 = 电压 ÷ π 模 Buneman-Hartree 阈值，阈值按目标中心频率和候选自己的阴极半径算；
@@ -594,8 +602,8 @@ class ColdBO:
         return {"x": np.asarray(x).tolist(), "phase": phase, "label": label, **metadata}
 
     def _initial_points(self):
-        """混合开局：基准点 1 个、铺开点（拉丁超立方，前几个换成 LLM 的开局建议点）、基准点附近的联合扰动 4 个。
-        没有轴向扰动点，搜索阶段的敏感方向只来自联合扰动和归档的轴向斜率。"""
+        """混合开局：基准点 1 个、铺开点（拉丁超立方，前几个换成 LLM 的开局建议点）、基准点附近的联合扰动 4 个
+        （jointPerturbation 关了就不加，是纯铺开）。没有轴向扰动点，搜索阶段的敏感方向只来自联合扰动和归档的轴向斜率。"""
         points = [self._point(self.anchor, "baseline", "基准")]
         design = qmc.LatinHypercube(len(self.names), scramble=True, seed=self.seed).random(self.hybrid_random)
         seen = {self._point_key(self.anchor)}
@@ -613,12 +621,14 @@ class ColdBO:
                 continue
             seen.add(self._point_key(x))
             points.append(self._point(x, "sensitivity", label))
-        # 联合扰动默认两对：腔尺寸配缝角、阴极配电压（按物理角色取名，不写死参数名）
-        pairs = [(self.names.index(a), self.names.index(b))
-                 for role_a, role_b in (("cavity_radius", "slot_angle"), ("cathode_radius", "voltage"))
-                 if (a := self.variable(role_a)) and (b := self.variable(role_b))]
-        if not pairs and len(self.names) > 1:
-            pairs = [(0, 1)]
+        # 联合扰动默认两对：腔尺寸配缝角、阴极配电压（按物理角色取名，不写死参数名）；jointPerturbation 关了不加
+        pairs = []
+        if self.joint_perturbation:
+            pairs = [(self.names.index(a), self.names.index(b))
+                     for role_a, role_b in (("cavity_radius", "slot_angle"), ("cathode_radius", "voltage"))
+                     if (a := self.variable(role_a)) and (b := self.variable(role_b))]
+            if not pairs and len(self.names) > 1:
+                pairs = [(0, 1)]
         for i, j in pairs:
             for d in (-1, 1):
                 x = self.anchor.copy()

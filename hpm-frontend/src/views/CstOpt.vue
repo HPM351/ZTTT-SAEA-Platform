@@ -978,10 +978,21 @@
                           <n-input-number v-model:value="config.algo.bo.seed" :min="0" :max="99999999" :precision="0" />
                         </n-form-item>
                       </n-gi>
+                      <n-gi>
+                        <n-form-item label="开局加联合扰动点">
+                          <n-switch v-model:value="config.algo.bo.jointPerturbation" />
+                        </n-form-item>
+                      </n-gi>
                       <n-gi v-if="config.algo.bo.llmAssist.enabled">
                         <n-form-item label="LLM 开局设计数">
                           <n-input-number v-model:value="config.algo.bo.llmAssist.warmStart.count" :min="1"
                             :max="config.algo.bo.hybridRandom" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.llmAssist.enabled">
+                        <n-form-item label="敏感度来源（先前的敏感度分析任务）">
+                          <n-select v-model:value="config.algo.bo.llmAssist.warmStart.sensitivitiesFrom" clearable filterable
+                            :options="sensitivitySourceOptions" placeholder="不带；从历史任务里选" />
                         </n-form-item>
                       </n-gi>
                       <n-gi>
@@ -2085,6 +2096,7 @@ const defaultBo = () => ({
   seed: 7,
   parameterDecimals: 2,
   discernible: null, // 留空 = 带宽的 1/3
+  jointPerturbation: true, // 开局带不带基准点附近的联合扰动点；关了是纯铺开（基准 + 铺开点）
   // 前端·基本：模块开关（默认值按清洗清单）
   band: { enabled: true, reach: null, ratio: 1.05, sigma: [0.85, 3.83] }, // reach 留空 = 按带宽
   // margin 留空 = 带宽的 1/8；softOn 关 = 硬砍，开着时 soft 留空 = 半个带宽；restartFree 关 = 重启步照常锁频
@@ -2118,6 +2130,8 @@ const normalizeBo = (saved) => {
   // 存档里没写小数位按清单的默认值（2 位）；写了 null 是那次运行确实没取值
   bo.parameterDecimals = "parameterDecimals" in stored ? (stored.parameterDecimals === 2 ? 2 : null) : 2;
   if (Number.isFinite(stored.discernible)) bo.discernible = stored.discernible;
+  // 旧存档里没有这一项 = 带联合扰动点（引擎的默认值）
+  if (typeof stored.jointPerturbation === "boolean") bo.jointPerturbation = stored.jointPerturbation;
   const asObject = (value) => (typeof value === "object" && value !== null ? value : null);
   const band = asObject(stored.band);
   if (band) Object.assign(bo.band, band, { enabled: band.enabled ?? true });
@@ -2215,7 +2229,7 @@ const buildConfigPayload = () => {
   const bo = payload.algo.bo;
   for (const key of ["perturbation", "confirmationCount", "pauseAfterSensitivity"]) delete bo[key];
   if (!isColdBo.value) {
-    for (const key of ["band", "lock", "trust", "anchor", "roles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible"]) {
+    for (const key of ["band", "lock", "trust", "anchor", "roles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "jointPerturbation"]) {
       delete bo[key];
     }
     return payload;
@@ -2266,6 +2280,9 @@ const buildConfigPayload = () => {
       optional("steps", src.trust.steps));
   }
   if (src.discernible == null) delete bo.discernible;
+  // 联合扰动：开着（引擎的默认值）不带，关了才带 false
+  if (src.jointPerturbation === false) bo.jointPerturbation = false;
+  else delete bo.jointPerturbation;
   if (src.anchor.radius == null) delete bo.anchor;
   else bo.anchor = { radius: src.anchor.radius };
   // 角色：和引擎默认一样的就不用带
@@ -2507,6 +2524,18 @@ const quotaModelOptions = computed(() => [
   { value: "", label: llmOptions.value.model ? `默认模型（${llmOptions.value.model}）` : "默认模型" },
   ...llmOptions.value.fallback.map((value) => ({ value, label: value })),
 ]);
+// 敏感度来源的下拉：从历史任务里选一个做过轴向扰动实验的（任务名里通常带“敏感度”）。同一个工程的排前面（按工程文件名比：
+// 早先的敏感度任务有的是用工程副本建的，完整路径和源工程不一样），同类里名字带“敏感度”的排前面。
+// 选错了引擎读不到方向表，启动时会在日志里提醒，照常按没有它来跑
+const sensitivitySourceOptions = computed(() => {
+  const projectOf = (path) => (path || "").split(/[\\/]/).pop();
+  const rank = (t) => [Number(Boolean(projectOf(t.cst_path)) && projectOf(t.cst_path) === projectOf(config.cstPath)),
+    Number((t.name || "").includes("敏感度"))];
+  return [...historyTasks.value]
+    .filter((t) => t.status !== "running")
+    .sort((a, b) => rank(b)[0] - rank(a)[0] || rank(b)[1] - rank(a)[1])
+    .map((t) => ({ value: t.id, label: `${rank(t)[0] ? "本工程 · " : "别的工程 · "}${t.name || t.id}（${t.id}）` }));
+});
 // 联合扰动的一个点引擎留不留：往 step 的方向挪，哪个变量挪不动（基准值就贴着那一侧的上下限）这个点就跳过
 // （同 engine/bo_cold.py 的 _initial_points）。按 2 位小数取值时，引擎先把上下限和基准值收到网格上再比
 // （下限向上取、上限向下取、基准值取最近的，同 _parameter_grid）
@@ -2531,8 +2560,9 @@ const coldBoInitialBudget = computed(() => {
   const pairs = [["cavity_radius", "slot_angle"], ["cathode_radius", "voltage"]]
     .filter(([a, b]) => optimized(a) && optimized(b))
     .map(([a, b]) => [param(boRoleValue(a)), param(boRoleValue(b))]);
-  const joint = (pairs.length ? pairs : (names.length > 1 ? [[param(names[0]), param(names[1])]] : []))
-    .reduce((sum, [a, b]) => sum + [-1, 1].filter((direction) => boJointKept(a, b, direction)).length, 0);
+  const joint = config.algo.bo?.jointPerturbation === false ? 0
+    : (pairs.length ? pairs : (names.length > 1 ? [[param(names[0]), param(names[1])]] : []))
+      .reduce((sum, [a, b]) => sum + [-1, 1].filter((direction) => boJointKept(a, b, direction)).length, 0);
   return 1 + (config.algo.bo?.hybridRandom ?? 10) + joint;
 });
 const coldBoBudget = computed(() => coldBoInitialBudget.value +

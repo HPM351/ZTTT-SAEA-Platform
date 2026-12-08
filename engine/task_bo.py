@@ -228,12 +228,16 @@ def prepare_warm_start(policy, work, warm_cfg, task_id):
     return archived
 
 
-def startup_reminder(policy, advisor):
+def startup_reminder(policy, advisor, warm_cfg=None):
     """开跑前的提醒（只提醒，不改任何行为，12-07）：配置里开着、这次却不生效的功能，和大模型没配置。没有可说的返回 None。
-    引擎里本来就是静默跳过；难做稳的功能不硬做，把话说清楚，由用户自己判断要不要停下来改配置。"""
+    引擎里本来就是静默跳过；难做稳的功能不硬做，把话说清楚，由用户自己判断要不要停下来改配置。
+    warm_cfg 给了敏感度来源却没读进来时也说一声（选错了任务、归档记录不在），否则提示词里悄悄少了方向表。"""
     reminders = policy.idle_modules()
     if advisor is not None and not advisor.available:
         reminders.append("大模型（后端没有配置：开局设计、体检、名额、复盘都会跳过）")
+    source = (warm_cfg or {}).get("sensitivitiesFrom")
+    if source and not policy.archived_slopes:
+        reminders.append(f"敏感度来源 {source}（读不进它的轴向实验记录，方向表不带）")
     if not reminders:
         return None
     return "提醒：以下功能开着、这次不生效，照常按没有它们来跑：" + "；".join(reminders)
@@ -267,11 +271,12 @@ def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
     _persist_proposal(task_id, policy, state)
     logger.info("[%s] 开局建议点 %d 个（模型 %s%s）", task_id, len(policy.warm_points), info.get("model"),
                 "，回退自备用模型" if info.get("fell_back") else "")
+    joint = sum(1 for p in policy.initial if p.get("pair"))       # 联合扰动关了是 0 个
     emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
           "best_metrics": {}, "telemetry": {"阶段": "开局编译"},
           "message": f"开局设计：{len(policy.warm_points)} 个 LLM 建议点（{info.get('model') or '无'}"
                      f"{'，备用模型' if info.get('fell_back') else ''}），"
-                     f"{policy.hybrid_random - len(policy.warm_points)} 个铺开点，4 个联合扰动点",
+                     f"{policy.hybrid_random - len(policy.warm_points)} 个铺开点，{joint} 个联合扰动点",
           "batch_logs": [], "waves_dict": {}})
 
 
@@ -495,7 +500,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             needs_inrun = quota_llm and warm_cfg.get("structure") == "geometry" and not warm_cfg.get("tube")
             if needs_warm or needs_inrun or policy.needs_tube_parameters():
                 prepare_warm_start(policy, work, warm_cfg, task_id)
-            reminder = startup_reminder(policy, advisor)
+            reminder = startup_reminder(policy, advisor, warm_cfg)
             if reminder:
                 emit({"type": "progress", "gen": 0, "total_gen": policy.max_calls, "best_metrics": {},
                       "message": reminder, "batch_logs": [], "waves_dict": {}})
