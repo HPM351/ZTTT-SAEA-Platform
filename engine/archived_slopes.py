@@ -1,7 +1,7 @@
 """归档的轴向灵敏度：从同一根管子先前任务的 19 点轴向实验里取各变量的斜率（物理单位），给三件套的“耦合敏感度”件用。
 
-混合开局（initDesign=hybrid）里没有轴向扰动点，ColdBO._sensitivities 只认带 axis 标记的记录，
-所以核先验、方向候选和运行中的 LLM 提示词在 R2 那类运行里实际上拿不到敏感度（12-02 核对）。
+混合开局里没有轴向扰动点，ColdBO._sensitivities 只认带 axis 标记的记录，
+所以方向候选和运行中的 LLM 提示词在 R2 那类运行里实际上拿不到敏感度（12-02 核对）。
 这里把先前任务的轴向斜率读出来：任务运行器把它放到 policy.archived_slopes，_sensitivities 在当前运行
 没有轴向记录时回退到它；同一份数据也整理成方向表放进开局提示词。
 
@@ -96,30 +96,6 @@ def matching_tasks(policy, project_path):
         except Exception:  # noqa: BLE001
             continue
     return out
-
-
-def find_anchor_record(policy, project_path):
-    """在归档里找当前任务基准点（优化变量全取基准值）的实测记录，给开局提示词当“已知能工作的点”。
-    只认同一根管子先前用现在引擎跑过的任务（有 summary.json）；按任务从新到旧找，返回
-    {"task", "metrics", "physical", "status"} 或 None。任何一条读不了就跳过。"""
-    from .bo_cold import ColdBO
-    target = policy.physical(policy.anchor)
-    for task_id, cfg in matching_tasks(policy, project_path):
-        try:
-            source = ColdBO(cfg)
-            path = ROOT / "backups" / "bo_runs" / task_id / "summary.json"
-            if not path.exists():
-                continue
-            for r in json.loads(path.read_text(encoding="utf-8")).get("records") or []:
-                metrics = r.get("metrics") or {}
-                if not metrics or r.get("error"):
-                    continue
-                physical = source.physical(r["x"])
-                if all(abs(float(physical[k]) - float(target[k])) <= 1e-3 * float(policy.width[i]) for i, k in enumerate(policy.names)):
-                    return {"task": task_id, "metrics": metrics, "physical": physical, "status": r.get("status")}
-        except Exception:  # noqa: BLE001
-            continue
-    return None
 
 
 def _fmt_range(bounds):

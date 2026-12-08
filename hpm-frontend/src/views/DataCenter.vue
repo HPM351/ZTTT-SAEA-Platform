@@ -29,7 +29,7 @@
           >
             <n-thing class="task-thing" :title="task.name" :description="task.id">
               <div class="task-meta">
-                <n-text depth="3" style="font-size: 12px">{{
+                <n-text depth="3" style="font-size: 13px">{{
                   formatDate(task.created_at)
                 }}</n-text>
               </div>
@@ -93,7 +93,7 @@
           </n-space>
         </div>
 
-        <n-grid v-if="!isLogArchive" :x-gap="16" :y-gap="16" :cols="isSweepTask ? 3 : 4" class="stats-grid">
+        <n-grid v-if="!isLogArchive" :x-gap="24" :y-gap="24" :cols="isSweepTask ? 3 : 4" class="stats-grid">
           <n-gi>
             <n-card size="small" title="总迭代代数" class="stat-card">
               <span class="stat-value">{{ selectedTaskStats.totalGens }}</span>
@@ -111,7 +111,7 @@
                   class="stat-value text-neon-white"
                   style="font-size: 22px"
                 >
-                  {{ selectedTaskStats.topScore == null ? "—" : selectedTaskStats.topScore.toExponential(2) }}
+                  {{ formatScore(selectedTaskStats.topScore) }}
                 </span>
                 <div class="best-metrics">
                   <span
@@ -158,7 +158,7 @@
               :data="individualData"
               :pagination="pagination"
               :bordered="false"
-              style="padding: 0 16px 16px 16px"
+              style="padding: 0 16px 16px; box-sizing: border-box"
             />
           </n-tab-pane>
           <n-tab-pane v-if="!isLogArchive" name="config" tab="原始配置快照 (JSON)">
@@ -166,7 +166,7 @@
               <pre>{{ JSON.stringify(selectedTask.config_json, null, 2) }}</pre>
             </div>
           </n-tab-pane>
-          <n-tab-pane v-if="isNnTask" name="monitor" tab="📈 神经网络微调监控" display-directive="show">
+          <n-tab-pane v-if="isNnTask" name="monitor" tab="神经网络微调监控" display-directive="show">
             <div ref="nnLogChartRef" style="height: 400px; width: 100%; padding: 16px; box-sizing: border-box;"></div>
           </n-tab-pane>
         </n-tabs>
@@ -207,7 +207,7 @@
               </div>
             </n-card>
 
-            <n-card size="small" title="📈 时频域联合分析">
+            <n-card size="small" title="时频域联合分析">
               <n-tabs
                 v-if="Object.keys(fetchedWaves).length > 0"
                 v-model:value="activeWaveTab"
@@ -238,7 +238,7 @@
             </n-card>
 
             <template #footer>
-              <n-text depth="3" style="font-size: 12px"
+              <n-text depth="3" style="font-size: 13px"
                 >数据库 ID: {{ currentViewingInd?.id }} | 提取自 waveforms
                 表</n-text
               >
@@ -271,17 +271,19 @@ import {
 } from "lucide-vue-next";
 import axios from "axios";
 import * as echarts from "echarts";
+import { CHART_THEME } from "../chartTheme";
+import { formatScore } from "../format";
 
 const message = useMessage();
 const isDarkMode = inject("globalTheme", ref(true));
 const API_BASE = "/api";
 const tooltipFrostedGlass = {
-  backgroundColor: "rgba(15, 23, 42, 0.65)",
-  borderColor: "rgba(255, 255, 255, 0.15)",
+  backgroundColor: "rgba(27, 30, 40, 0.94)",
+  borderColor: "rgba(236, 238, 242, 0.14)",
   borderWidth: 1,
-  textStyle: { color: "#e2e8f0" },
+  textStyle: { color: "#eceef2", fontSize: 13 },
   extraCssText:
-    "backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); box-shadow: 0 8px 16px rgba(0, 0, 0, 0.5); border-radius: 8px;",
+    "box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28); border-radius: 10px;",
 };
 const pagination = ref({ pageSize: 15 });
 const tasks = ref([]);
@@ -347,7 +349,7 @@ const fetchAndRenderNnLogs = async (taskId, signal) => {
       nextTick(() => {
         if (signal.aborted || !nnLogChartRef.value) return;
         if (nnLogChart) nnLogChart.dispose();
-        nnLogChart = echarts.init(nnLogChartRef.value);
+        nnLogChart = echarts.init(nnLogChartRef.value, CHART_THEME);
 
         const gens = res.data.map(d => `G${d.gen_index}`);
         const losses = res.data.map(d => d.loss);
@@ -389,7 +391,7 @@ const fetchAndShowWaveform = async (row) => {
     );
 
     if (!signal.aborted && res.data.status === "success") {
-      fetchedWaves.value = res.data.waveforms || {}; // ✨ 直接收纳后端的全量动态字典
+      fetchedWaves.value = res.data.waveforms || {}; // 收纳后端全量动态波形字典
       const availableKeys = Object.keys(fetchedWaves.value);
       if (availableKeys.length > 0) activeWaveTab.value = availableKeys[0];
 
@@ -398,7 +400,7 @@ const fetchAndShowWaveform = async (row) => {
       nextTick(() => {
         if (!signal.aborted && waveformChartRef.value) {
           if (waveformChart != null) waveformChart.dispose();
-          waveformChart = echarts.init(waveformChartRef.value);
+          waveformChart = echarts.init(waveformChartRef.value, CHART_THEME);
           if (availableKeys.length > 0) renderSelectedWave(activeWaveTab.value);
         }
       });
@@ -547,11 +549,11 @@ const selectTask = async (task) => {
 
 
     const baseCols = [
-      { title: "代数", key: "gen_index", width: 80, sorter: "default" },
+      { title: "代数", key: "gen_index", width: 72, sorter: "default" },
       { 
         title: "追踪标识", 
         key: "id", 
-        width: 110, 
+        width: 96, 
         render: (row) => {
           const safeId = String(row.id || '--');
           const displayId = safeId.length > 8 ? safeId.substring(0, 8) : safeId;
@@ -595,8 +597,8 @@ const selectTask = async (task) => {
       {
         title: "综合得分",
         key: "score",
-        width: 110,
-        render: (row) => row.score == null ? "--" : Number(row.score).toExponential(2),
+        width: 100,
+        render: (row) => row.score == null ? "--" : formatScore(row.score),
         sorter: (row1, row2) => (row1.score ?? -1e12) - (row2.score ?? -1e12),
       },
     ];
@@ -621,7 +623,7 @@ const selectTask = async (task) => {
       dynamicCols = displayKeys.map((k) => ({
         title: k,
         key: `metrics_json.${k}`,
-        width: 100,
+        width: 86,
         render: (row) => {
           const val = row.metrics_json?.[k];
           return val !== undefined
@@ -639,8 +641,11 @@ const selectTask = async (task) => {
         !prev || current.score > prev.score ? current : prev, null,
       );
       selectedTaskStats.topScore = bestInd?.score ?? (metricKeys.has("_bo") ? null : 0);
-      selectedTaskStats.bestMetrics = Object.fromEntries(Object.entries(bestInd?.metrics_json || {})
-        .filter(([key]) => key !== "_bo"));
+      selectedTaskStats.bestMetrics = Object.fromEntries(
+        Object.entries(bestInd?.metrics_json || {}).filter(
+          ([key]) => key !== "_bo" && !key.includes("_fluc") && !key.includes("_side_ratio"),
+        ),
+      );
     } else {
       selectedTaskStats.topScore = 0;
       selectedTaskStats.bestMetrics = {};
@@ -649,7 +654,7 @@ const selectTask = async (task) => {
     const actionCol = {
       title: "操作",
       key: "actions",
-      width: 90,
+      width: 80,
       fixed: "right",
       render(row) {
         return h(
@@ -716,166 +721,40 @@ onMounted(() => {
 </script>
 
 <style scoped>
+/* ==========================================================================
+   DataCenter — Unified Borderless Elevated Card Layout (Tokens-Driven)
+   ========================================================================== */
 .data-center-container {
   display: flex;
+  gap: var(--gap-card);
   height: calc(100vh - var(--app-header-height));
-  background-color: var(--n-body-color);
-  color: var(--n-text-color);
-}
-
-.sidebar {
-  width: 320px;
-  flex-shrink: 0;
-  border-right: 1px solid var(--n-border-color);
-  background-color: var(--n-color);
-  display: flex;
-  flex-direction: column;
-}
-.sider-header {
-  padding: 20px;
-  border-bottom: 1px solid var(--n-border-color);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-.task-list {
-  padding: 12px;
-  background: transparent;
-}
-.active-task {
-  background-color: rgba(255, 255, 255, 0.02) !important;
-  box-shadow: inset 3px 0 0 #3b82f6 !important;
-  border-radius: 0 6px 6px 0 !important;
-}
-.task-meta {
-  margin-top: 6px;
-}
-
-.main-content {
-  flex: 1;
-  padding: 32px;
-  overflow-y: auto;
-  min-width: 0;
-}
-
-.detail-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 24px;
-}
-.stat-card {
-  border-radius: 8px;
-  text-align: center;
-  background-color: var(--n-card-color);
-  border: 1px solid rgba(255, 255, 255, 0.08) !important;
-  box-shadow:
-    0 4px 12px rgba(0, 0, 0, 0.15),
-    inset 0 1px 1px rgba(255, 255, 255, 0.06) !important;
-}
-.stat-value,
-.text-neon-white,
-.text-neon-green,
-.text-neon-orange,
-.text-neon-blue {
-  font-family:
-    "JetBrains Mono", "Fira Code", "Roboto Mono", Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.5px;
-}
-
-.stat-value {
-  font-size: 28px;
-  font-weight: 800;
-}
-.text-neon-green {
-  color: #22a87a;
-}
-
-.json-code {
-  background: var(--n-code-color);
-  padding: 16px;
-  border-radius: 0 0 8px 8px;
-  font-family:
-    "JetBrains Mono", "Fira Code", "Roboto Mono", Consolas, monospace;
-  color: var(--n-text-color);
-  overflow-x: auto;
-}
-.empty-placeholder {
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-/* 修复 n-tabs 底部圆角截断分页条 */
-.detail-container :deep(.n-tabs-pane-wrapper) {
-  overflow: visible !important;
-}
-.detail-container :deep(.n-tab-pane) {
-  padding-bottom: 12px;
-}
-.text-neon-white {
-  color: var(--n-text-color);
-  font-weight: 900;
-}
-.text-neon-orange {
-  color: #f59e0b;
-}
-.text-neon-blue {
-  color: #3b82f6;
-}
-
-/* ===== 数据中心视觉统一与布局收敛 ===== */
-.data-center-container {
-  gap: 20px;
-  height: calc(100vh - var(--app-header-height));
-  padding: 26px 30px 30px;
+  /* 这一页是宽表格页，左右留白比首页窄，主区才放得下详情表格 */
+  padding: var(--pad-page-y) 24px;
   box-sizing: border-box;
-  position: relative;
-  isolation: isolate;
   overflow: hidden;
-  background: transparent;
-}
-
-.data-center-container.light-mode {
-  background: var(--n-body-color);
-}
-
-.sidebar,
-.main-content {
-  position: relative;
-  z-index: 1;
+  background-color: var(--bg-page);
+  color: var(--text-primary);
 }
 
 .sidebar {
-  width: auto;
   flex: 0 0 340px;
   min-width: 0;
   height: 100%;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   box-sizing: border-box;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  border-radius: 20px;
-  background: rgba(255, 255, 255, 0.025);
-  box-shadow:
-    0 18px 48px rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  backdrop-filter: blur(18px) saturate(165%);
-  -webkit-backdrop-filter: blur(18px) saturate(165%);
-}
-
-.light-mode .sidebar {
-  background: rgba(255, 255, 255, 0.82);
-  box-shadow:
-    0 14px 38px rgba(15, 23, 42, 0.09),
-    inset 0 1px 0 rgba(255, 255, 255, 0.86);
+  border: none;
+  border-radius: var(--radius-card-lg);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-card);
 }
 
 .sider-header {
   display: grid;
-  gap: 15px;
-  padding: 18px 18px 16px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  gap: 14px;
+  padding: 22px 24px 18px;
+  border-bottom: 1px solid var(--table-divider);
 }
 
 .archive-title-row {
@@ -892,18 +771,10 @@ onMounted(() => {
   gap: 9px;
   min-width: 0;
   margin: 0;
-  font-size: 21px;
+  font-size: var(--fs-page);
+  font-weight: 600;
   line-height: 1.2;
-}
-
-.archive-title::after {
-  content: "DATA ARCHIVE";
-  margin-left: 3px;
-  color: #5cadff;
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: 1.4px;
-  opacity: 0.75;
+  color: var(--text-primary);
 }
 
 .task-filter {
@@ -921,10 +792,10 @@ onMounted(() => {
 :deep(.task-filter .n-radio-button__label) {
   display: block;
   min-width: 0;
-  padding: 0 7px !important;
+  padding: 0 6px !important;
   overflow: hidden;
-  font-size: 12px;
-  font-weight: 680;
+  font-size: 13px;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -936,25 +807,21 @@ onMounted(() => {
 
 .task-list {
   padding: 10px;
+  background: transparent;
 }
 
 .task-list :deep(.n-list-item) {
   min-width: 0;
-  margin-bottom: 7px;
-  padding: 13px 14px !important;
+  margin-bottom: 6px;
+  padding: 12px 14px !important;
   overflow: hidden;
-  border: 1px solid transparent !important;
-  border-radius: 14px !important;
-  transition:
-    background 0.2s ease,
-    border-color 0.2s ease,
-    transform 0.2s ease;
+  border: none !important;
+  border-radius: var(--radius-control) !important;
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
 .task-list :deep(.n-list-item:hover) {
-  border-color: rgba(148, 163, 184, 0.14) !important;
-  background: rgba(148, 163, 184, 0.055) !important;
-  transform: translateX(2px);
+  background-color: var(--surface-subtle) !important;
 }
 
 .task-list :deep(.n-list-item__main),
@@ -972,6 +839,10 @@ onMounted(() => {
   white-space: nowrap;
 }
 
+.task-meta {
+  margin-top: 6px;
+}
+
 .task-actions {
   display: flex;
   flex-wrap: wrap;
@@ -981,21 +852,18 @@ onMounted(() => {
 }
 
 .active-task {
-  border-color: rgba(92, 173, 255, 0.22) !important;
-  border-radius: 14px !important;
-  background:
-    linear-gradient(90deg, rgba(92, 173, 255, 0.11), transparent 82%) !important;
-  box-shadow:
-    inset 3px 0 0 #5cadff,
-    inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
+  background-color: var(--accent-primary-soft) !important;
+  border-radius: var(--radius-control) !important;
 }
 
+/* Main content */
 .main-content {
   flex: 1;
   min-width: 0;
   height: 100%;
-  padding: 2px 4px 18px 0;
+  padding: 0 4px 18px 0;
   overflow-x: hidden;
+  overflow-y: auto;
   background: transparent;
 }
 
@@ -1004,9 +872,11 @@ onMounted(() => {
 }
 
 .detail-header {
-  gap: 24px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 20px;
   margin-bottom: 18px;
-  padding: 2px 2px 0;
 }
 
 .detail-header > div:first-child {
@@ -1015,9 +885,10 @@ onMounted(() => {
 
 .detail-header :deep(.n-h1) {
   overflow: hidden;
-  font-size: clamp(26px, 2.4vw, 36px);
-  font-weight: 820;
-  letter-spacing: -0.7px;
+  font-size: clamp(24px, 2.2vw, 32px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1025,53 +896,45 @@ onMounted(() => {
 .detail-path {
   display: block;
   max-width: min(62vw, 820px);
-  margin-top: 5px;
+  margin-top: 4px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 13px;
 }
 
 .stats-grid {
-  margin: 18px 0;
+  margin: var(--gap-card) 0;
 }
 
-.stats-grid :deep(.n-grid-item) {
+.stats-grid > :deep(div) {
   display: flex;
   min-width: 0;
 }
 
 .stat-card {
   width: 100%;
+  height: 100%;
   min-width: 0;
-  min-height: 150px;
+  min-height: 136px;
   overflow: hidden;
-  border: 1px solid rgba(148, 163, 184, 0.16) !important;
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.025) !important;
-  box-shadow:
-    0 14px 38px rgba(0, 0, 0, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-}
-
-.light-mode .stat-card {
-  background: rgba(255, 255, 255, 0.9) !important;
-  box-shadow:
-    0 12px 32px rgba(15, 23, 42, 0.075),
-    inset 0 1px 0 rgba(255, 255, 255, 0.88) !important;
+  border: none !important;
+  border-radius: var(--radius-card) !important;
+  background-color: var(--surface-card) !important;
+  box-shadow: var(--shadow-card) !important;
+  text-align: center;
 }
 
 .stat-card :deep(.n-card-header) {
-  padding: 15px 16px 8px;
+  padding: 16px 16px 6px;
   border-bottom: 0;
   background: transparent !important;
 }
 
 .stat-card :deep(.n-card-header__main) {
-  color: var(--n-text-color-2);
+  color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 720;
+  font-weight: 500;
 }
 
 .stat-card :deep(.n-card__content) {
@@ -1080,12 +943,36 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   min-width: 0;
-  padding: 8px 15px 15px;
+  padding: 6px 16px 16px;
 }
 
 .stat-value {
   font-size: clamp(24px, 2.2vw, 32px);
-  font-weight: 850;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.text-neon-white {
+  color: var(--text-primary);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.text-neon-green {
+  color: var(--accent-success);
+  font-variant-numeric: tabular-nums;
+}
+
+.text-neon-orange {
+  color: var(--accent-amber);
+  font-variant-numeric: tabular-nums;
+}
+
+.text-neon-blue {
+  color: var(--accent-primary);
+  font-variant-numeric: tabular-nums;
 }
 
 .champion-content {
@@ -1095,26 +982,27 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   min-width: 0;
-  line-height: 1.25;
+  line-height: 1.3;
 }
 
 .best-metrics {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 10px;
   width: 100%;
-  max-height: 58px;
-  margin-top: 8px;
-  padding-right: 4px;
+  max-height: 46px;
+  margin-top: 6px;
   overflow-y: auto;
   font-family: var(--font-mono);
-  scrollbar-width: thin;
 }
 
 .metric-chip {
+  max-width: 100%;
   overflow: hidden;
-  font-size: 10px;
-  line-height: 1.3;
+  font-size: 13px;
+  line-height: 1.35;
   text-align: center;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1122,32 +1010,35 @@ onMounted(() => {
 
 .data-tabs {
   overflow: hidden;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.025);
-  box-shadow:
-    0 14px 38px rgba(0, 0, 0, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  border: none;
+  border-radius: var(--radius-card-lg);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-card);
 }
 
-.light-mode .data-tabs {
-  background: rgba(255, 255, 255, 0.9);
+.detail-container :deep(.n-tabs-pane-wrapper) {
+  overflow: visible !important;
+}
+
+.detail-container :deep(.n-tab-pane) {
+  padding-bottom: 12px;
 }
 
 .data-tabs :deep(.n-tabs-nav) {
-  padding: 10px 12px 0;
+  padding: 12px 16px 10px;
   background: transparent;
 }
 
+/* 选中的标签页沿用全站样式的黑底白字，这里不再改底色，否则会变成浅底白字 */
 .data-tabs :deep(.n-tabs-tab) {
-  border-radius: 10px 10px 0 0 !important;
+  border-radius: var(--radius-chip) !important;
   background: transparent !important;
+  border: none !important;
 }
 
 .data-tabs :deep(.n-tabs-tab--active) {
-  background: rgba(92, 173, 255, 0.09) !important;
+  background-color: var(--pill-active-bg) !important;
+  font-weight: 600;
 }
 
 .data-tabs :deep(.n-data-table),
@@ -1157,21 +1048,19 @@ onMounted(() => {
 }
 
 .data-tabs :deep(.n-data-table-th) {
-  border-bottom-color: rgba(148, 163, 184, 0.12) !important;
-  background: rgba(148, 163, 184, 0.075) !important;
+  border-bottom: 1px solid var(--table-divider) !important;
+  background-color: var(--surface-subtle) !important;
+  color: var(--text-secondary) !important;
 }
 
 .data-tabs :deep(.n-data-table-td) {
-  border-bottom: 1px solid rgba(148, 163, 184, 0.1) !important;
+  border-bottom: 1px solid var(--table-divider) !important;
   background: transparent !important;
-  transition:
-    background-color 0.18s ease,
-    box-shadow 0.18s ease;
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
 .data-tabs :deep(.n-data-table-tr:hover .n-data-table-td) {
-  background: rgba(92, 173, 255, 0.035) !important;
-  box-shadow: inset 0 1px 0 rgba(92, 173, 255, 0.035);
+  background-color: var(--surface-subtle) !important;
 }
 
 .data-tabs :deep(.n-data-table-tr:last-child .n-data-table-td) {
@@ -1180,14 +1069,14 @@ onMounted(() => {
 
 .data-tabs :deep(.archive-id-tag) {
   font-family: var(--font-mono);
-  font-weight: 760;
-  background: rgba(148, 163, 184, 0.1);
+  font-weight: 600;
+  background-color: var(--surface-subtle);
 }
 
 .data-tabs :deep(.archive-param-tag) {
   max-width: 100%;
-  color: #79bfff;
-  background: rgba(92, 173, 255, 0.09);
+  color: var(--accent-primary);
+  background-color: var(--accent-primary-soft);
 }
 
 .data-tabs :deep(.archive-param-tag .n-tag__content) {
@@ -1197,34 +1086,34 @@ onMounted(() => {
 }
 
 .json-code {
-  border-radius: 0 0 18px 18px;
-  background: rgba(0, 0, 0, 0.14);
+  padding: 16px 20px;
+  border-radius: 0 0 var(--radius-card-lg) var(--radius-card-lg);
+  background-color: var(--surface-code);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--text-primary);
+  overflow-x: auto;
 }
 
 .empty-placeholder {
+  height: 100%;
   min-height: 320px;
-  border: 1px dashed rgba(148, 163, 184, 0.16);
-  border-radius: 20px;
-  background: rgba(255, 255, 255, 0.015);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-card-lg);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-card);
 }
 
 @media (max-width: 1100px) {
   .data-center-container {
     gap: 14px;
-    padding: 18px;
+    padding: 16px;
   }
 
   .sidebar {
     flex-basis: 300px;
-  }
-
-  .sider-header {
-    padding-inline: 14px;
-  }
-
-  :deep(.task-filter .n-radio-button__label) {
-    padding-inline: 4px !important;
-    font-size: 11px;
   }
 
   .detail-header {
@@ -1234,38 +1123,26 @@ onMounted(() => {
 }
 </style>
 <style>
-/* 1. 抽屉主体 */
 .cyber-drawer.n-drawer {
-  background:
-    radial-gradient(circle at 18% 8%, rgba(59, 130, 246, 0.1), transparent 34%),
-    radial-gradient(circle at 92% 72%, rgba(34, 168, 122, 0.07), transparent 38%),
-    rgba(10, 12, 16, 0.9) !important;
-  border-left: 1px solid rgba(148, 163, 184, 0.16) !important;
-  box-shadow:
-    -18px 0 54px rgba(0, 0, 0, 0.45),
-    inset 1px 0 0 rgba(255, 255, 255, 0.025) !important;
-  backdrop-filter: blur(24px) saturate(170%);
-  -webkit-backdrop-filter: blur(24px) saturate(170%);
+  background-color: var(--bg-base) !important;
+  /* 抽屉和页面用同一块底面 */
+  background-image: var(--bg-canvas) !important;
+  box-shadow: var(--shadow-overlay) !important;
 }
 
-/* 2. 抽屉内容区去色 */
 .cyber-drawer .n-drawer-content {
   background: transparent !important;
 }
 
-/* 3. 头部去色与分割线弱化 */
 .cyber-drawer .n-drawer-header {
-  border-bottom: 1px solid rgba(148, 163, 184, 0.12) !important;
-  background: transparent !important;
+  border-bottom: 1px solid var(--table-divider) !important;
+  background-color: var(--surface-card) !important;
 }
 
-/* 4. 抽屉内部的卡片组件幽灵化 */
 .cyber-drawer .n-card {
-  background: rgba(255, 255, 255, 0.025) !important;
-  border: 1px solid rgba(148, 163, 184, 0.14) !important;
-  border-radius: 16px !important;
-  box-shadow:
-    0 14px 34px rgba(0, 0, 0, 0.16),
-    inset 0 1px 0 rgba(255, 255, 255, 0.035) !important;
+  background-color: var(--surface-card) !important;
+  border: none !important;
+  border-radius: var(--radius-card) !important;
+  box-shadow: var(--shadow-card) !important;
 }
 </style>

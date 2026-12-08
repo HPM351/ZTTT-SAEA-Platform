@@ -2,8 +2,11 @@
   <div class="cst-container" :class="isDarkMode ? 'dark-mode' : 'light-mode'">
     <div class="sidebar">
       <div class="sidebar-header">
-        <div class="sidebar-meta-row">
-          <span class="sidebar-eyebrow">NEURAL SURROGATE</span>
+        <div class="sidebar-title-row">
+          <h2>
+            <n-icon color="var(--accent-primary)"><BrainCircuit /></n-icon>
+            代理辅助平台
+          </h2>
           <n-tag
             :type="isRunning ? 'primary' : 'default'"
             round
@@ -12,12 +15,6 @@
           >
             {{ isRunning ? "AI 引擎运转中" : "系统空闲" }}
           </n-tag>
-        </div>
-        <div class="sidebar-title-row">
-          <h2>
-            <n-icon color="#22a87a"><BrainCircuit /></n-icon>
-            代理辅助平台
-          </h2>
         </div>
       </div>
 
@@ -42,7 +39,7 @@
             <div v-if="config.online.enable" class="inner-panel">
               <div
                 style="
-                  font-size: 12px;
+                  font-size: 13px;
                   color: var(--n-text-color-3);
                   margin-bottom: 12px;
                 "
@@ -50,7 +47,7 @@
                 <b>在线微调引擎</b>:
                 代理初筛 + CST 真实物理校验，结合经验回放机制微调网络权重。
               </div>
-              <n-form-item label="📂 CST 项目路径 (用于真机校验)">
+              <n-form-item label="CST 项目路径 (用于真机校验)">
                 <n-input
                   v-model:value="config.online.cstPath"
                   placeholder="请输入完整的 .cst 路径"
@@ -115,13 +112,12 @@
             <n-form-item>
               <template #label
                 >自适应变异机制
-                <n-tooltip trigger="hover"
-                  ><template #trigger
-                    ><span style="cursor: help; margin-left: 4px"
-                      >❔</span
-                    ></template
-                  >均匀(探索) -> 布雷德(局部) -> 降低变异率(微调)</n-tooltip
-                ></template
+                <n-tooltip trigger="hover">
+                  <template #trigger>
+                    <n-icon size="14" class="help-tip-icon"><HelpCircle /></n-icon>
+                  </template>
+                  均匀(探索) -> 布雷德(局部) -> 降低变异率(微调)
+                </n-tooltip></template
               >
               <n-switch v-model:value="config.algo.useAdaptiveMut">
                 <template #checked>自适应阶段切换: 开</template>
@@ -136,15 +132,15 @@
                 style="
                   display: flex;
                   justify-content: space-between;
-                  font-size: 12px;
+                  font-size: 13px;
                   margin-bottom: 8px;
                 "
               >
-                <div style="color: #3b82f6; font-weight: bold">
+                <div style="color: var(--accent-primary); font-weight: bold">
                   探索 ({{ Math.round(config.algo.mutPhases[0] * 100) }}%)
                 </div>
-                <div style="color: #22a87a; font-weight: bold">收敛</div>
-                <div style="color: #f59e0b; font-weight: bold">
+                <div style="color: var(--accent-success); font-weight: bold">收敛</div>
+                <div style="color: var(--accent-amber); font-weight: bold">
                   微调 ({{ Math.round(100 - config.algo.mutPhases[1] * 100) }}%)
                 </div>
               </div>
@@ -237,8 +233,8 @@
                       currentModelConfig.meta.topology.split("-")[0]
                     }}维)
                   </n-tag>
-                  <span style="color: var(--n-text-color-3); font-weight: bold"
-                    >➔</span
+                  <span style="color: var(--text-muted); font-weight: 600"
+                    >→</span
                   >
                   <n-tag type="success" size="small" :bordered="false" strong>
                     主干:
@@ -353,6 +349,7 @@
           class="modern-card"
           size="small"
           style="margin-top: 16px"
+          data-focus-id="nn-sensitivity"
         >
           <template #header>
             <div
@@ -384,7 +381,7 @@
             class="echarts-container"
             style="width: 100%; height: 320px"
           >
-            <span style="color: gray; font-size: 12px"
+            <span style="color: gray; font-size: 13px"
               >图表占位区：等待 ECharts 渲染</span
             >
           </div>
@@ -413,7 +410,7 @@
               style="
                 font-size: 14px;
                 font-weight: bold;
-                color: #22a87a;
+                color: var(--accent-success);
                 margin-bottom: 8px;
                 display: flex;
                 justify-content: space-between;
@@ -439,7 +436,7 @@
               style="
                 display: flex;
                 justify-content: space-between;
-                font-size: 12px;
+                font-size: 13px;
                 margin-bottom: 4px;
               "
             >
@@ -458,10 +455,10 @@
                 :style="{
                   color:
                     index === 0
-                      ? '#22a87a'
+                      ? 'var(--accent-success)'
                       : index === 1
-                        ? '#3b82f6'
-                        : '#f59e0b',
+                        ? 'var(--accent-primary)'
+                        : 'var(--accent-amber)',
                   fontWeight: 'bold',
                 }"
               >
@@ -546,9 +543,10 @@
             placeholder="请选择预训练的神经网络模型"
             style="flex: 1"
           />
-          <n-button type="primary" secondary size="large" :disabled="isRunning" @click="loadModel"
-            >📂 加载 / 切换模型</n-button
-          >
+          <n-button type="primary" secondary size="large" :disabled="isRunning" @click="loadModel">
+            <template #icon><n-icon><FolderOpen /></n-icon></template>
+            加载 / 切换模型
+          </n-button>
         </div>
       </n-card>
 
@@ -601,7 +599,7 @@
                                 <span
                                   style="
                                     color: var(--n-text-color-3);
-                                    font-size: 12px;
+                                    font-size: 13px;
                                     margin-right: 4px;
                                   "
                                   >Min</span
@@ -619,7 +617,7 @@
                                 <span
                                   style="
                                     color: var(--n-text-color-3);
-                                    font-size: 12px;
+                                    font-size: 13px;
                                     margin-right: 4px;
                                   "
                                   >Max</span
@@ -742,7 +740,7 @@
                       >
                         <div
                           style="
-                            font-size: 12px;
+                            font-size: 13px;
                             color: var(--n-text-color-3);
                             margin-bottom: 8px;
                             font-weight: bold;
@@ -757,7 +755,7 @@
                             size="small"
                             type="primary"
                             :bordered="false"
-                            style="font-family: 'JetBrains Mono', 'Fira Code', Consolas, monospace"
+                            style="font-family: var(--font-mono)"
                           >
                             {{
                               currentParams.find((p) => p.cstName === key)
@@ -782,7 +780,7 @@
                   >
                     <div
                       style="
-                        font-size: 12px;
+                        font-size: 13px;
                         color: var(--n-text-color-3);
                         margin-bottom: 4px;
                         font-weight: bold;
@@ -806,9 +804,9 @@
                         v-for="(log, idx) in onlineLogs"
                         :key="idx"
                         style="
-                          font-size: 12px;
+                          font-size: 13px;
                           font-family: var(--font-mono);
-                          color: #22a87a;
+                          color: var(--accent-success);
                           line-height: 1.5;
                           white-space: nowrap;
                           overflow: hidden;
@@ -820,7 +818,7 @@
                       <div
                         v-if="onlineLogs.length === 0"
                         style="
-                          font-size: 12px;
+                          font-size: 13px;
                           color: var(--n-text-color-3);
                           font-family: var(--font-mono);
                         "
@@ -843,6 +841,7 @@
                   class="chart-card"
                   content-style="padding: 0; display: flex; flex-direction: column;"
                   style="height: 100%"
+                  data-focus-id="nn-parallel"
                 >
                   <div class="card-header" style="flex-wrap: wrap; gap: 8px">
                     <span class="card-title"
@@ -908,10 +907,11 @@
                   class="chart-card"
                   content-style="padding: 0; display: flex; flex-direction: column;"
                   style="height: 100%"
+                  data-focus-id="nn-heatmap"
                 >
                   <div class="card-header">
                     <span class="card-title"
-                      ><n-icon><Grid /></n-icon> 优胜个体相关性热力图
+                      ><n-icon><Grid /></n-icon> 当前代相关性热力图
                       (Pearson)</span
                     >
                     <n-button
@@ -949,7 +949,7 @@
                       <span
                         style="
                           color: gray;
-                          font-size: 12px;
+                          font-size: 13px;
                           display: inline-block;
                           padding: 12px;
                         "
@@ -967,6 +967,7 @@
                   class="chart-card"
                   content-style="padding: 0; display: flex; flex-direction: column;"
                   style="height: 100%"
+                  data-focus-id="nn-pareto"
                 >
                   <div class="card-header">
                     <span class="card-title"
@@ -1010,6 +1011,7 @@
                   class="chart-card"
                   content-style="padding: 0; display: flex; flex-direction: column;"
                   style="height: 100%"
+                  data-focus-id="nn-boxplot"
                 >
                   <div class="card-header">
                     <span class="card-title"
@@ -1042,11 +1044,12 @@
               v-if="config.online.enable"
               class="chart-card"
               size="small"
+              data-focus-id="nn-online"
               style="margin-top: 12px; height: 300px; flex-shrink: 0;"
               content-style="padding: 0; display: flex; flex-direction: column;"
             >
               <div class="card-header">
-                <span class="card-title" style="color: #f59e0b;">
+                <span class="card-title" style="color: var(--accent-amber);">
                   <n-icon><Activity /></n-icon> 在线微调动态监控 (Surrogate Fine-tuning)
                 </span>
                 <n-button quaternary circle size="small" @click="toggleFullscreen" title="全屏查看">
@@ -1138,7 +1141,7 @@
                     font-weight: bold;
                   "
                 >
-                  <n-icon size="18" color="#22a87a"><Activity /></n-icon>
+                  <n-icon size="18" color="var(--accent-success)"><Activity /></n-icon>
                   实时推演结果
                 </div>
 
@@ -1181,10 +1184,10 @@
                         :style="{
                           color:
                             index === 0
-                              ? '#22a87a'
+                              ? 'var(--accent-success)'
                               : index === 1
-                                ? '#f59e0b'
-                                : '#3b82f6',
+                                ? 'var(--accent-amber)'
+                                : 'var(--accent-primary)',
                         }"
                         style="
                           font-size: 32px;
@@ -1199,7 +1202,7 @@
                       <div
                         v-if="out.name === 'Frequency' && freqDeltaText"
                         :class="freqStatusClass"
-                        style="font-size: 12px; margin-top: 8px"
+                        style="font-size: 13px; margin-top: 8px"
                       >
                         {{ freqDeltaText }}
                       </div>
@@ -1212,6 +1215,7 @@
                 <n-card
                   class="chart-card"
                   size="small"
+                  data-focus-id="nn-local-shap"
                   style="
                     flex: 1;
                     display: flex;
@@ -1230,7 +1234,10 @@
                       flex-shrink: 0;
                     "
                   >
-                    <span style="font-weight: bold">📉 局部参数贡献解构</span>
+                    <span class="card-title card-title-inline">
+                      <n-icon size="16"><BarChart2 /></n-icon>
+                      <span>局部参数贡献解构</span>
+                    </span>
                     <n-space align="center" :size="6">
                       <n-select
                         v-model:value="localShapTarget"
@@ -1255,7 +1262,7 @@
                     class="echarts-container"
                     style="width: 100%; flex: 1"
                   >
-                    <span style="color: gray; font-size: 12px"
+                    <span style="color: gray; font-size: 13px"
                       >图表占位区：等待 ECharts 渲染</span
                     >
                   </div>
@@ -1264,6 +1271,7 @@
                 <n-card
                   class="chart-card"
                   size="small"
+                  data-focus-id="nn-3d"
                   style="
                     flex: 1;
                     display: flex;
@@ -1332,7 +1340,7 @@
 <n-modal
       v-model:show="showOnlineConfigModal"
       preset="card"
-      title="⚙️ 物理验证与微调控制台"
+      title="物理验证与微调控制台"
       :style="modalFrostedStyle"
       :mask-style="maskFrostedStyle"
       :bordered="false"
@@ -1340,7 +1348,7 @@
     >
       <div class="validation-intro-panel">
         <span style="font-size: 14px; color: var(--n-text-color); line-height: 1.6;">
-          <n-icon color="#22a87a" style="transform: translateY(2px); margin-right: 4px;"><Info /></n-icon>
+          <n-icon color="var(--accent-success)" style="transform: translateY(2px); margin-right: 4px;"><Info /></n-icon>
           <b>双轨验证机制</b>：在此配置 CST 真机校验时的提取路径与容忍底线。当代理模型的高分个体送入CST后，若触发以下红线（如时域起伏过大、频域模式不纯），将被视为无效解并执行强力惩罚，随后进入网络微调。
         </span>
       </div>
@@ -1377,13 +1385,13 @@
             class="validation-target-card"
           >
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
-            <div style="font-size: 14px; font-weight: bold; color: #22a87a; display: flex; align-items: center; gap: 6px;">
+            <div style="font-size: 14px; font-weight: bold; color: var(--accent-success); display: flex; align-items: center; gap: 6px;">
               <n-icon><Target /></n-icon> 提取目标: {{ target.display }}
             </div>
             <div style="display: flex; align-items: center; gap: 12px; width: 260px;">
-               <span style="font-size: 12px; color: var(--n-text-color-3); white-space: nowrap; flex-shrink: 0;">独立验证权重:</span>
+               <span style="font-size: 13px; color: var(--n-text-color-3); white-space: nowrap; flex-shrink: 0;">独立验证权重:</span>
                <n-slider v-model:value="target.weight" :step="5" :min="0" :max="100" style="flex: 1;" />
-               <span style="color: #22a87a; font-weight: bold; font-size: 14px; width: 45px; text-align: right; white-space: nowrap; flex-shrink: 0;">{{ target.weight }}%</span>
+               <span style="color: var(--accent-success); font-weight: bold; font-size: 14px; width: 45px; text-align: right; white-space: nowrap; flex-shrink: 0;">{{ target.weight }}%</span>
             </div>
           </div>
 
@@ -1426,7 +1434,7 @@
             <div
               class="validation-soft-panel"
             >
-              <div style="font-size: 14px; font-weight: bold; color: #22a87a; margin-bottom: 12px;">
+              <div style="font-size: 14px; font-weight: bold; color: var(--accent-success); margin-bottom: 12px;">
                 柔性归一化与基准设定
               </div>
               <n-grid :x-gap="20" :cols="2">
@@ -1473,7 +1481,7 @@
               class="validation-hard-panel"
             >
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-                <span style="font-size: 14px; font-weight: bold; color: #f59e0b;">刚性拦截 (触发即判为死区解)</span>
+                <span style="font-size: 14px; font-weight: bold; color: var(--accent-amber);">刚性拦截 (触发即判为死区解)</span>
                 <n-switch v-model:value="target.constraints.enable" />
               </div>
 
@@ -1566,10 +1574,13 @@ import {
   Repeat,
   Grid,
   Maximize,
-  Info
+  Info,
+  FolderOpen,
+  HelpCircle,
 } from "lucide-vue-next";
 import * as echarts from "echarts";
 import "echarts-gl";
+import { CHART_THEME } from "../chartTheme";
 const predictionResults = ref({});
 const message = useMessage();
 const dialog = useDialog();
@@ -2018,7 +2029,7 @@ const getGridColor = () =>
 const renderGlobalShap = (realData) => {
   if (!globalImportanceChartRef.value) return;
   if (!globalImportanceChart)
-    globalImportanceChart = echarts.init(globalImportanceChartRef.value);
+    globalImportanceChart = echarts.init(globalImportanceChartRef.value, CHART_THEME);
   const params = currentParams.value.map((p) => p.name).reverse();
 
   const data = realData ? [...realData].reverse() : [];
@@ -2072,11 +2083,11 @@ const renderGlobalShap = (realData) => {
   });
 };
 
-// 📉 2. 渲染局部参数贡献瀑布图 (Local SHAP)
+// 2. 渲染局部参数贡献瀑布图 (Local SHAP)
 const renderLocalShap = (realShap) => {
   if (!shapWaterfallChartRef.value) return;
   if (!shapWaterfallChart)
-    shapWaterfallChart = echarts.init(shapWaterfallChartRef.value);
+    shapWaterfallChart = echarts.init(shapWaterfallChartRef.value, CHART_THEME);
   const params = currentParams.value.map((p) => p.name).reverse();
 
   // 正常接收参数后，这里就不会报 undefined 错误了
@@ -2125,25 +2136,35 @@ const renderLocalShap = (realShap) => {
   });
 };
 
-// 🔲 3. 渲染相关性热力图 (Pearson)
-const renderCorrelationHeatmap = (realData) => {
+// 热力图的行列是“输入参数 + 模型的输出头”，顺序和后端 engine/nn_service.py 里 all_cols 相同。
+// 后端带了列名就用它的；老后端没带时按同样的顺序在前端拼一个，输出头换成界面上的显示名
+const heatmapColumns = (cols) => {
+  const params = currentParams.value.map((p) => p.name);
+  const heads = outputOptions.value.map((o) => o.value);
+  const names = Array.isArray(cols) && cols.length ? cols : [...params, ...heads];
+  const shown = new Map(outputOptions.value.map((o) => [o.value, o.label]));
+  return names.map((name) => shown.get(name) || name);
+};
+
+// 3. 渲染相关性热力图 (Pearson)
+const renderCorrelationHeatmap = (realData, cols) => {
   if (!correlationHeatmapRef.value) return;
   if (!correlationHeatmapChart)
-    correlationHeatmapChart = echarts.init(correlationHeatmapRef.value);
-  const params = currentParams.value.map((p) => p.name);
+    correlationHeatmapChart = echarts.init(correlationHeatmapRef.value, CHART_THEME);
+  const labels = heatmapColumns(cols);
 
   correlationHeatmapChart.setOption({
     backgroundColor: "transparent",
     tooltip: {
       position: "top",
       formatter: (p) =>
-        `${params[p.data[0]]} & ${params[p.data[1]]}<br/>相关性: ${p.data[2]}`,
+        `${labels[p.data[0]]} & ${labels[p.data[1]]}<br/>相关性: ${p.data[2]}`,
       ...getTooltipStyle(),
     },
-    grid: { top: 20, right: 30, bottom: 80, left: 80 },
+    grid: { top: 20, right: 30, bottom: 86, left: 104 },
     xAxis: {
       type: "category",
-      data: params,
+      data: labels,
       axisLabel: {
         color: getThemeColor(),
         interval: 0,
@@ -2154,7 +2175,7 @@ const renderCorrelationHeatmap = (realData) => {
     },
     yAxis: {
       type: "category",
-      data: params,
+      data: labels,
       axisLabel: { color: getThemeColor(), fontSize: 10 },
       splitArea: { show: true },
     },
@@ -2528,7 +2549,7 @@ const connectWebSocket = (taskId) => {
       return;
     }
     if (data.status === "complete") {
-      message.success("🧬 演化完成！");
+      message.success("演化完成！");
       resetNeuralRuntime();
       const previousModel = currentModelConfig.value;
       if (data.model_id) {
@@ -2557,7 +2578,7 @@ const connectWebSocket = (taskId) => {
     boxplotData.push(data.boxplot_data);
     if (boxplotChart) updateBoxplotChart();
 
-    if (data.heatmap_data) renderCorrelationHeatmap(data.heatmap_data);
+    if (data.heatmap_data) renderCorrelationHeatmap(data.heatmap_data, data.heatmap_cols);
 
     if (config.online.enable && data.online_metrics) {
       onlineLossData.gen.push(`G${data.gen}`);
@@ -2708,7 +2729,7 @@ const initAllCharts = () => {
 
   // 1. 平行坐标系 (动态生成坐标轴)
   if (parallelChartRef.value) {
-    parallelChart = echarts.init(parallelChartRef.value);
+    parallelChart = echarts.init(parallelChartRef.value, CHART_THEME);
 
     // 仅仅注入底层公共样式、全局边距和数据系列的占位符
     //这里故意不写 visualMap 和 parallelAxis，把它们交给动态函数生成
@@ -2747,7 +2768,7 @@ const initAllCharts = () => {
 
   // 2. 帕累托散点
   if (paretoChartRef.value) {
-    paretoChart = echarts.init(paretoChartRef.value);
+    paretoChart = echarts.init(paretoChartRef.value, CHART_THEME);
     paretoChart.setOption(
       {
         backgroundColor: "transparent",
@@ -2792,7 +2813,7 @@ const initAllCharts = () => {
 
   // 3. 箱线图
   if (boxplotChartRef.value) {
-    boxplotChart = echarts.init(boxplotChartRef.value);
+    boxplotChart = echarts.init(boxplotChartRef.value, CHART_THEME);
     boxplotChart.setOption(
       {
         backgroundColor: "transparent",
@@ -2850,7 +2871,7 @@ const initAllCharts = () => {
 
   // 4. 正向预测仪表盘 (动态渲染多表)
   if (gaugeChartRef.value) {
-    gaugeChart = echarts.init(gaugeChartRef.value);
+    gaugeChart = echarts.init(gaugeChartRef.value, CHART_THEME);
 
     const gaugeSeries = outputs.map((out, index) => {
       const total = outputs.length;
@@ -2899,7 +2920,7 @@ const initAllCharts = () => {
 
   // 6. 3D 曲面
   if (surfaceChartRef.value) {
-    surfaceChart = echarts.init(surfaceChartRef.value);
+    surfaceChart = echarts.init(surfaceChartRef.value, CHART_THEME);
     surfaceChart.setOption({
       title: {
         text: "点击渲染生成参数地形",
@@ -2911,7 +2932,7 @@ const initAllCharts = () => {
   }
 
   if (onlineLossChartRef.value) {
-    onlineLossChart = echarts.init(onlineLossChartRef.value);
+    onlineLossChart = echarts.init(onlineLossChartRef.value, CHART_THEME);
     onlineLossChart.setOption({
       backgroundColor: "transparent",
       tooltip: { trigger: 'axis', ...getTooltipStyle() },
@@ -2950,7 +2971,7 @@ const initOnlineLossChart = () => {
   const tc = getThemeColor();
   const gc = getGridColor();
   
-  onlineLossChart = echarts.init(onlineLossChartRef.value);
+  onlineLossChart = echarts.init(onlineLossChartRef.value, CHART_THEME);
   onlineLossChart.setOption({
     backgroundColor: "transparent",
     tooltip: { trigger: 'axis', ...getTooltipStyle() },
@@ -3044,10 +3065,10 @@ const predictSingle = async () => {
             const diff = Math.abs(val - target);
             if (diff <= 0.05) {
               freqStatusClass.value = "text-neon-green";
-              freqDeltaText.value = `✓ 偏离靶心 ${diff.toFixed(3)} GHz`;
+              freqDeltaText.value = `达标 · 偏离靶心 ${diff.toFixed(3)} GHz`;
             } else {
               freqStatusClass.value = "text-neon-orange";
-              freqDeltaText.value = `⚠️ 偏离靶心 ${diff.toFixed(3)} GHz`;
+              freqDeltaText.value = `偏离靶心 ${diff.toFixed(3)} GHz`;
             }
           }
         });
@@ -3531,287 +3552,52 @@ watch(isDarkMode, () => {
 </script>
 
 <style scoped>
+/* ==========================================================================
+   NeuralNet — Unified Borderless Elevated Card Workbench (Tokens-Driven)
+   ========================================================================== */
 .cst-container {
   display: flex;
-  min-height: 100vh;
-  background-color: var(--n-body-color);
-  color: var(--n-text-color);
-}
-.sidebar {
-  position: sticky;
-  top: 0;
-  height: 100vh;
-
-  box-sizing: border-box;
-  flex: 0 0 500px;
-  padding: 24px;
-  display: flex;
-  flex-direction: column;
-  border-right: 1px solid var(--n-border-color);
-  background-color: var(--n-color);
-  z-index: 10;
-}
-.sidebar-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 20px;
-}
-.modern-card,
-.chart-card {
-  border-radius: 8px;
-  background-color: var(--n-card-color);
-  overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.06) !important;
-  box-shadow:
-    0 2px 10px rgba(0, 0, 0, 0.08),
-    inset 0 1px 0 rgba(255, 255, 255, 0.03) !important;
-}
-.card-title {
-  font-weight: 600;
-  font-size: 14px;
-  color: var(--n-text-color);
-}
-.inner-panel {
-  padding: 12px;
-  background-color: rgba(0, 0, 0, 0.1);
-  border: 1px solid var(--n-border-color);
-  border-radius: 8px;
-  margin-top: 8px;
-}
-.action-area {
-  margin-top: auto;
-  padding-top: 20px;
-  border-top: 1px solid var(--n-border-color);
-  background: transparent;
-}
-.start-btn {
-  width: 100%;
-  font-size: 15px;
-  font-weight: bold;
-  letter-spacing: 1px;
-  border-radius: 8px;
-  height: 50px;
-}
-
-:deep(.n-form-item) {
-  margin-bottom: 12px;
-}
-:deep(.n-form-item .n-form-item-label) {
-  font-weight: 500;
-  font-size: 14px;
-  margin-bottom: 6px;
-}
-
-.main-content {
-  flex: 1;
-  padding: 20px;
-  display: flex;
-  flex-direction: column;
-  background-color: var(--n-body-color);
-  min-width: 0;
-}
-.empty-state {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: center;
-  border: 2px dashed var(--n-border-color);
-  border-radius: 12px;
-  color: var(--n-text-color-3);
-  font-size: 16px;
-  margin-top: 8px;
-}
-
-.param-bound-box {
-  padding: 8px 12px;
-  border: 1px solid var(--n-border-color);
-  border-radius: 8px;
-  background-color: var(--n-color);
-}
-.param-name {
-  font-size: 12px;
-  font-weight: bold;
-  margin-bottom: 6px;
-  color: var(--n-text-color-2);
-}
-
-.card-header {
-  padding: 8px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  background: rgba(255, 255, 255, 0.02);
-  border-radius: 8px 8px 0 0;
-}
-.echarts-container {
-  position: relative !important;
-  width: 100%;
-  height: 100%;
-  flex: 1;
-  min-height: 0 !important;
-  min-width: 0 !important;
-  border-radius: 0 0 8px 8px;
-  overflow: hidden;
-}
-
-.chart-card,
-.modern-card {
-  min-width: 0 !important;
-  min-height: 0 !important;
-}
-
-/* 穿透修改 Naive UI 卡片内置的内容层，强制允许无底线缩小 */
-:deep(.n-card__content) {
-  min-width: 0 !important;
-  min-height: 0 !important;
-}
-
-
-.modern-card.light-mode:fullscreen,
-.chart-card.light-mode:fullscreen {
-  background-color: rgba(255, 255, 255, 0.8) !important;
-}
-
-.modern-card.dark-mode:fullscreen,
-.chart-card.dark-mode:fullscreen {
-  background-color: rgba(24, 24, 28, 0.8) !important;
-}
-
-/*干掉浏览器原生的全屏纯黑幕布 */
-.modern-card:fullscreen::backdrop,
-.chart-card:fullscreen::backdrop {
-  background-color: transparent !important;
-}
-
-/* 原有的全屏基础布局属性 + 亚克力滤镜 */
-.modern-card:fullscreen,
-.chart-card:fullscreen {
-  width: 100vw;
-  height: 100vh !important;
-  margin: 0 !important;
-  border-radius: 0;
-  display: flex;
-  flex-direction: column;
-  z-index: 9999;
-  padding: 16px;
-  overflow: hidden;
-  backdrop-filter: blur(8px) !important;
-  -webkit-backdrop-filter: blur(8px) !important;
-}
-
-/* 确保全屏时 ECharts 容器能自动撑满剩余空间 */
-.modern-card:fullscreen .echarts-container,
-.chart-card:fullscreen .echarts-container {
-  flex: 1 !important;
-  height: 100% !important;
-  min-height: 0;
-}
-
-.text-sub {
-  color: var(--n-text-color-3);
-}
-.text-neon-white,
-.text-neon-green,
-.text-neon-orange,
-.text-neon-blue {
-  font-size: 28px;
-  font-weight: bold;
-  font-family:
-    "JetBrains Mono", "Fira Code", "Roboto Mono", Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.5px;
-}
-.text-neon-white {
-  color: var(--n-text-color);
-}
-.text-neon-green {
-  color: #22a87a;
-}
-.text-neon-orange {
-  color: #f59e0b;
-}
-.text-neon-blue {
-  color: #3b82f6;
-}
-
-/* ===== 神经网络工作台视觉统一 ===== */
-.cst-container {
-  gap: 20px;
+  gap: var(--gap-card);
   height: calc(100vh - var(--app-header-height));
-  min-height: 0;
-  padding: 26px 30px 30px;
+  /* 工作台页内容密集，打开 AI 面板后还要让出 360px，左右留白比首页窄 */
+  padding: var(--pad-page-y) 24px;
   box-sizing: border-box;
-  position: relative;
-  isolation: isolate;
   overflow: hidden;
-  background: transparent;
-}
-
-.cst-container.light-mode {
-  background: var(--n-body-color);
-}
-
-.cst-container > .sidebar,
-.cst-container > .main-content {
-  position: relative;
-  z-index: 1;
+  background-color: var(--bg-page);
+  color: var(--text-primary);
 }
 
 .sidebar {
-  position: relative;
-  top: auto;
-  flex: 0 0 400px;
-  min-width: 400px;
+  flex: 0 0 388px;
+  min-width: 340px;
   height: 100%;
-  padding: 18px;
+  padding: var(--pad-card);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  border-radius: 20px;
-  background: rgba(255, 255, 255, 0.025);
-  box-shadow:
-    0 18px 48px rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  backdrop-filter: blur(18px) saturate(165%);
-  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  border: none;
+  border-radius: var(--radius-card-lg);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-card);
 }
 
-.light-mode .sidebar {
-  background: rgba(255, 255, 255, 0.82);
-  box-shadow:
-    0 14px 38px rgba(15, 23, 42, 0.09),
-    inset 0 1px 0 rgba(255, 255, 255, 0.86);
+.sidebar a {
+  text-decoration: none;
 }
 
 .sidebar-header {
-  display: grid;
-  gap: 10px;
-  min-height: 78px;
   margin-bottom: 14px;
-  padding: 2px 2px 15px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--table-divider);
 }
 
-.sidebar-meta-row,
 .sidebar-title-row {
   display: flex;
   align-items: center;
-  min-width: 0;
-}
-
-.sidebar-meta-row {
   justify-content: space-between;
   gap: 12px;
-}
-
-.sidebar-eyebrow {
-  color: #b38fff;
-  font-size: 10px;
-  font-weight: 850;
-  letter-spacing: 2px;
-  white-space: nowrap;
+  min-width: 0;
 }
 
 .sidebar-title-row h2 {
@@ -3820,17 +3606,17 @@ watch(isDarkMode, () => {
   gap: 9px;
   min-width: 0;
   margin: 0;
-  font-size: 23px;
-  font-weight: 760;
-  line-height: 1.2;
-  letter-spacing: 0.8px;
+  font-size: var(--fs-page);
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text-primary);
 }
 
 .sidebar > :deep(.n-scrollbar) {
   flex: 1;
   min-height: 0;
   max-height: none !important;
-  padding-right: 5px !important;
+  padding-right: 6px !important;
 }
 
 .main-content {
@@ -3838,6 +3624,8 @@ watch(isDarkMode, () => {
   min-width: 0;
   height: 100%;
   padding: 0 4px 0 0;
+  display: flex;
+  flex-direction: column;
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-gutter: stable;
@@ -3849,44 +3637,50 @@ watch(isDarkMode, () => {
   min-width: 0 !important;
   min-height: 0 !important;
   overflow: hidden;
-  border: 1px solid rgba(148, 163, 184, 0.16) !important;
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.025) !important;
-  box-shadow:
-    0 14px 38px rgba(0, 0, 0, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
-  backdrop-filter: blur(14px) saturate(155%);
-  -webkit-backdrop-filter: blur(14px) saturate(155%);
+  border: none !important;
+  border-radius: var(--radius-card) !important;
+  background-color: var(--surface-card) !important;
+  box-shadow: var(--shadow-card) !important;
+  color: var(--text-primary);
 }
 
-.light-mode .modern-card,
-.light-mode .chart-card {
-  background: rgba(255, 255, 255, 0.9) !important;
-  box-shadow:
-    0 12px 32px rgba(15, 23, 42, 0.075),
-    inset 0 1px 0 rgba(255, 255, 255, 0.88) !important;
-}
-
-.modern-card {
+/* Nested cards in the sidebar are trays: one step darker than the sidebar, inset shadow */
+.sidebar .modern-card {
   margin-bottom: 14px;
+  background-color: var(--tray-bg) !important;
+  background-image: none !important;
+  box-shadow: var(--tray-shadow) !important;
 }
 
 .card-title {
-  font-size: 15px;
-  font-weight: 720;
-  letter-spacing: 0.15px;
+  font-size: var(--fs-title);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.card-title-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.help-tip-icon {
+  cursor: help;
+  margin-left: 4px;
+  vertical-align: -2px;
+  color: var(--text-muted);
 }
 
 .cst-container :deep(.n-card-header) {
   padding: 14px 16px 10px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0.032), transparent 74%) !important;
+  border-bottom: 1px solid var(--table-divider);
+  background: transparent !important;
 }
 
 .cst-container :deep(.n-card__content) {
   min-width: 0 !important;
   min-height: 0 !important;
-  padding: 13px 16px 15px;
+  padding: 14px 16px;
 }
 
 .chart-card :deep(.n-card__content) {
@@ -3894,66 +3688,113 @@ watch(isDarkMode, () => {
 }
 
 .inner-panel,
+/* Panels inside a nested card hold things the user operates (sliders, inputs), so they
+   stand up like a control instead of sitting in a second recess. .inner-panel and
+   .param-bound-box are trays by the site-wide rule; inside a nested card (itself a
+   tray) they stand up the same way. */
 .strategy-phase-panel,
 .topology-flow-panel,
-.frequency-target-panel,
-.param-bound-box {
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  border-radius: 13px;
-  background: rgba(148, 163, 184, 0.05) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+.frequency-target-panel {
+  border: 0;
+  border-radius: var(--radius-control);
+  background-color: var(--ctl-bg);
+  box-shadow: var(--ctl-shadow), 0 0 0 1px var(--ctl-ring);
+}
+
+.sidebar .modern-card .inner-panel,
+.sidebar .modern-card .param-bound-box {
+  background-color: var(--ctl-bg) !important;
+  box-shadow: var(--ctl-shadow), 0 0 0 1px var(--ctl-ring) !important;
 }
 
 .inner-panel,
 .strategy-phase-panel,
 .frequency-target-panel {
-  padding: 13px;
+  padding: 12px 14px;
+}
+
+.inner-panel {
+  margin-top: 8px;
 }
 
 .strategy-phase-panel {
-  margin-top: 2px;
-}
-
-.topology-flow-panel {
-  background:
-    linear-gradient(90deg, rgba(179, 143, 255, 0.07), rgba(63, 224, 163, 0.045)) !important;
+  margin-top: 4px;
 }
 
 .frequency-target-panel {
   margin-bottom: 16px;
-  border-color: rgba(63, 224, 163, 0.18);
-  background: rgba(63, 224, 163, 0.055) !important;
+}
+
+.param-bound-box {
+  padding: 10px 12px;
+  background-color: var(--surface-subtle);
+}
+
+.param-name {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+  color: var(--text-secondary);
 }
 
 .card-header {
-  padding: 13px 16px;
-  border-bottom-color: rgba(148, 163, 184, 0.1);
-  border-radius: 18px 18px 0 0;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--table-divider);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
   background: transparent;
 }
 
 .echarts-container {
-  border-radius: 0 0 18px 18px;
+  position: relative !important;
+  width: 100%;
+  height: 100%;
+  flex: 1;
+  min-height: 0 !important;
+  min-width: 0 !important;
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+  overflow: hidden;
 }
 
 .action-area {
   margin-top: 12px;
   padding-top: 14px;
-  border-top-color: rgba(148, 163, 184, 0.14);
+  border-top: 1px solid var(--table-divider);
+  background: transparent;
 }
 
 .start-btn {
-  height: 48px;
-  border-radius: 14px;
-  font-size: 15px;
-  letter-spacing: 1.2px;
+  width: 100%;
+  height: 44px;
+  border-radius: var(--radius-control);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+:deep(.n-form-item) {
+  margin-bottom: 12px;
+}
+
+:deep(.n-form-item .n-form-item-label) {
+  font-weight: 500;
+  font-size: 13px;
+  margin-bottom: 6px;
 }
 
 .empty-state {
-  margin-top: 0;
-  border: 1px dashed rgba(148, 163, 184, 0.18);
-  border-radius: 20px;
-  background: rgba(255, 255, 255, 0.014);
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  border-radius: var(--radius-card-lg);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-card);
+  color: var(--text-secondary);
+  font-size: 15px;
+  gap: 10px;
 }
 
 .main-content > :deep(.n-tabs) {
@@ -3962,77 +3803,108 @@ watch(isDarkMode, () => {
   overflow: visible;
 }
 
-.main-content > :deep(.n-tabs .n-tabs-nav) {
-  padding: 0 4px;
-}
-
-.main-content > :deep(.n-tabs .n-tabs-tab) {
-  border-radius: 10px 10px 0 0;
-}
-
 .main-content > :deep(.n-tabs .n-tabs-pane-wrapper) {
   flex: 0 0 auto !important;
   min-height: 0;
   overflow: visible !important;
 }
 
-.cst-container :deep(.n-input),
-.cst-container :deep(.n-input-number),
-.cst-container :deep(.n-base-selection) {
-  border-radius: 10px;
+.text-sub {
+  color: var(--text-secondary);
 }
 
-.cst-container :deep(.n-collapse-item__header-main) {
+.text-neon-white,
+.text-neon-green,
+.text-neon-orange,
+.text-neon-blue {
+  font-size: 28px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
 }
 
+.text-neon-white {
+  color: var(--text-primary);
+}
+
+.text-neon-green {
+  color: var(--accent-success);
+}
+
+.text-neon-orange {
+  color: var(--accent-amber);
+}
+
+.text-neon-blue {
+  color: var(--accent-primary);
+}
+
+/* Validation modal subpanels */
+/* Panels in the validation console are trays: no border line, inset shadow */
 .validation-intro-panel,
 .validation-target-card,
 .validation-soft-panel,
 .validation-hard-panel {
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  border-radius: 14px;
-  background: rgba(148, 163, 184, 0.045);
+  border-radius: var(--radius-card);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
 }
 
 .validation-intro-panel {
   margin-bottom: 16px;
   padding: 14px 16px;
-  border-color: rgba(63, 224, 163, 0.18);
-  background: rgba(63, 224, 163, 0.045);
 }
 
 .validation-target-card {
   margin-bottom: 16px;
-  padding: 20px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+  padding: 18px;
 }
 
 .validation-soft-panel,
 .validation-hard-panel {
-  padding: 13px;
+  padding: 14px;
 }
 
 .validation-soft-panel {
   margin-bottom: 16px;
-  border-color: rgba(63, 224, 163, 0.16);
-  background: rgba(63, 224, 163, 0.035);
 }
 
-.validation-hard-panel {
-  border-color: rgba(245, 158, 11, 0.17);
-  background: rgba(245, 158, 11, 0.035);
+/* Fullscreen support */
+.modern-card:fullscreen,
+.chart-card:fullscreen {
+  width: 100vw;
+  height: 100vh !important;
+  margin: 0 !important;
+  border-radius: 0 !important;
+  display: flex;
+  flex-direction: column;
+  z-index: 9999;
+  padding: 16px;
+  overflow: hidden;
+  background-color: var(--surface-card) !important;
+  color: var(--text-primary);
+}
+
+.modern-card:fullscreen .echarts-container,
+.chart-card:fullscreen .echarts-container {
+  flex: 1 !important;
+  height: 100% !important;
+  min-height: 0;
 }
 
 @media (max-width: 1100px) {
   .cst-container {
-    gap: 14px;
-    padding: 18px;
+    flex-direction: column;
+    height: auto;
+    overflow: visible;
+    padding: 16px;
   }
 
   .sidebar {
-    flex-basis: 340px;
-    min-width: 340px;
+    flex: none;
+    width: 100%;
+    min-width: 0;
+    height: auto;
   }
 }
 </style>

@@ -3,18 +3,18 @@
     <div class="sidebar">
       <div class="sidebar-header">
         <n-space align="center">
-          <h2 style="margin: 0; font-weight: 700; letter-spacing: 1px">
+          <h2 style="margin: 0">
             联合仿真配置
           </h2>
         </n-space>
         <n-space align="center">
           <n-tag
-            :type="isRunning ? 'primary' : 'default'"
+            :type="isRunning ? (pauseState === 'paused' ? 'warning' : 'primary') : 'default'"
             round
             :bordered="false"
             size="large"
           >
-            {{ isRunning ? "引擎运转中" : "系统空闲" }}
+            {{ isRunning ? (pauseState === 'paused' ? "引擎已暂停" : "引擎运转中") : "系统空闲" }}
           </n-tag>
         </n-space>
       </div>
@@ -23,59 +23,81 @@
         <n-form label-placement="top" :show-feedback="false">
 <!-- ================= 模块 1: 项目与任务配置 (历史记录/路径解析) ================= -->
           <n-card class="modern-card project-task-card" size="small">
-            <template #header
-              ><span class="card-title">📂 项目与任务</span></template
-            >
-            <n-form-item label="快速回顾历史优化">
+            <template #header>
+              <span class="card-title card-title-inline">
+                <n-icon size="16"><FolderOpen /></n-icon>
+                <span>项目与任务</span>
+              </span>
+            </template>
+            <!-- 字段组：字段名在上、输入框在下。字段组之间隔开，字段名只跟着自己下面的框 -->
+            <div class="field-group">
+              <div class="field-head">
+                <span class="field-label">快速回顾历史优化</span>
+                <!-- 选中一个停在半路的任务后出现：按那个任务当时的配置从断点接着算 -->
+                <n-button
+                  v-if="resumableTask"
+                  size="tiny"
+                  type="primary"
+                  secondary
+                  class="resume-btn"
+                  :loading="isResuming"
+                  :disabled="isRunning || isLoadingHistory"
+                  @click="resumeTask"
+                >从断点续跑</n-button>
+              </div>
               <n-select
                 v-model:value="config.selectedHistoryTask"
-                :disabled="isRunning"
+                :disabled="isRunning || isResuming"
                 :options="historyTaskOptions"
-                placeholder="选择一个已完成的任务..."
+                placeholder="选择一个历史任务..."
+                clearable
                 @update:value="loadHistoricalTask"
               />
-            </n-form-item>
-            <n-form-item label="CST 项目路径">
-              <div class="vertical-group">
+              <span v-if="resumableTask" class="field-hint">
+                这个任务没有跑完，续跑按它当时的配置从断点接着算。
+              </span>
+            </div>
+
+            <!-- 路径和任务名各带一个“从历史记录带入”的入口，放在字段名那一行的右端，不单独占一个输入框 -->
+            <div class="field-group">
+              <div class="field-head">
+                <span class="field-label">CST 项目路径</span>
                 <n-select
                   v-model:value="config.selectedHistoryPath"
                   :options="historyPathOptions"
-                  placeholder="从历史记录快速选择"
+                  placeholder="从历史记录选择"
+                  size="small"
+                  class="field-shortcut"
                   @update:value="syncPath"
                 />
-                <n-input-group>
-                  <n-input
-                    v-model:value="config.cstPath"
-                    placeholder="请输入完整 .cst 路径"
-                    clearable
-                    @blur="
-                      () => {
-                        fetchModelPreview();
-                        tryLoadConfig(config.cstPath);
-                      }
-                    "
-                  />
-                  <n-button type="primary" secondary @click="triggerFileInput">
-                    📁 本地浏览
-                  </n-button>
-                </n-input-group>
               </div>
-            </n-form-item>
-            <n-form-item label="当前优化任务名称" style="margin-top: 16px">
-              <div class="vertical-group">
-                <n-select
-                  v-model:value="config.selectedSyncTask"
-                  :options="historyTaskOptions"
-                  placeholder="覆盖历史任务"
-                  @update:value="syncTask"
-                />
+              <n-input-group>
                 <n-input
-                  v-model:value="config.taskName"
-                  placeholder="例如: Run_001"
+                  v-model:value="config.cstPath"
+                  placeholder="请输入完整 .cst 路径"
                   clearable
+                  @blur="
+                    () => {
+                      fetchModelPreview();
+                      tryLoadConfig(config.cstPath);
+                    }
+                  "
                 />
-              </div>
-            </n-form-item>
+                <n-button type="primary" secondary @click="triggerFileInput">
+                  <template #icon><n-icon><FolderOpen /></n-icon></template>
+                  本地浏览
+                </n-button>
+              </n-input-group>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">当前优化任务名称</span>
+              <n-input
+                v-model:value="config.taskName"
+                placeholder="例如: Run_001"
+                clearable
+              />
+            </div>
           </n-card>
 <!-- ================= 模块 2: 变量空间管理 (参数提取/极值设定/固定调节) ================= -->
           <div class="config-launch-stack">
@@ -86,14 +108,13 @@
             >
               <span class="config-launch-index">01</span>
               <span class="config-launch-copy">
-                <small>PARAMETER SPACE</small>
                 <b>变量管理</b>
                 <span>
                   {{ config.paramsList.length }} 个变量 ·
                   {{ config.paramsList.filter((item) => item.opt).length }} 个参与优化
                 </span>
               </span>
-              <span class="config-launch-action">打开设置 →</span>
+              <span class="config-launch-action">配置 →</span>
             </button>
 
             <button
@@ -103,11 +124,10 @@
             >
               <span class="config-launch-index">02</span>
               <span class="config-launch-copy">
-                <small>OPTIMIZATION TARGETS</small>
                 <b>演化寻优目标</b>
                 <span>{{ config.targetsList.length }} 个目标 · 评分、约束与提取规则</span>
               </span>
-              <span class="config-launch-action">打开设置 →</span>
+              <span class="config-launch-action">配置 →</span>
             </button>
 
             <button
@@ -117,11 +137,10 @@
             >
               <span class="config-launch-index">03</span>
               <span class="config-launch-copy">
-                <small>OPTIMIZER ENGINE</small>
                 <b>算法与超参数</b>
                 <span>{{ config.algo.type }} · {{ isColdBo ? `${config.algo.nGen} 次逐点选点` : `${config.algo.nPop} × ${config.algo.nGen}` }}</span>
               </span>
-              <span class="config-launch-action">打开设置 →</span>
+              <span class="config-launch-action">配置 →</span>
             </button>
           </div>
 
@@ -135,7 +154,7 @@
             <n-drawer-content
               title="联合优化配置工作台"
               closable
-              body-content-style="padding: 18px 24px 30px;"
+              body-content-style="padding: 20px 24px 32px;"
             >
               <div
                 class="config-workspace-surface"
@@ -143,13 +162,13 @@
               >
                 <div class="workspace-intro">
                   <div>
-                    <small>OPTIMIZATION CONFIGURATION</small>
-                    <b>在宽工作区内完成变量、目标与算法配置</b>
+                    <b>联合优化配置工作区</b>
+                    <span class="workspace-intro-sub">在此完成变量边界、目标函数与优化算法超参数设定</span>
                   </div>
-                  <n-tag round :bordered="false" type="info">{{ config.taskName }}</n-tag>
+                  <n-tag round :bordered="false" type="info" class="workspace-task-tag">{{ config.taskName }}</n-tag>
                 </div>
 
-                <n-tabs v-model:value="configWorkspaceTab" type="line" animated>
+                <n-tabs v-model:value="configWorkspaceTab" type="segment" animated class="workspace-tabs">
                   <n-tab-pane
                     name="variables"
                     tab="变量管理"
@@ -255,8 +274,10 @@
                       circle
                       size="small"
                       @click="removeVariable(item.id)"
-                      >🗑️</n-button
+                      title="删除变量"
                     >
+                      <template #icon><n-icon><Trash2 /></n-icon></template>
+                    </n-button>
                   </n-gi>
                 </n-grid>
 
@@ -288,44 +309,44 @@
 <!-- ================= 模块 3: 全局环境配置与多目标函数设定 ================= -->
           <n-collapse :default-expanded-names="['env', 'targets']">
             <n-collapse-item title="全局变量设置" name="env">
-              <div class="inner-panel">
-                <n-grid :x-gap="24" :cols="2">
-                  <n-gi>
-                    <n-form-item>
-                      <template #label>
-                        时域稳态起始时间 (ns)
-                        <n-tooltip trigger="hover">
-                          <template #trigger
-                            ><span style="cursor: help; margin-left: 4px"
-                              >❔</span
-                            ></template
-                          >
-                          非时域仿真(如频域天线)请关闭此项
-                        </n-tooltip>
+              <div class="inner-panel env-panel">
+                <!-- 只有一项设置：字段名放在左边，和输入框同一行 -->
+                <n-form-item
+                  label-placement="left"
+                  label-align="left"
+                  :label-width="236"
+                  class="env-item"
+                >
+                  <template #label>
+                    时域稳态起始时间 (ns)
+                    <n-tooltip trigger="hover">
+                      <template #trigger>
+                        <n-icon size="14" class="help-tip-icon"><HelpCircle /></n-icon>
                       </template>
-                      <n-input-group>
-                        <n-button
-                          :type="
-                            config.env.useStableTime ? 'primary' : 'default'
-                          "
-                          @click="
-                            config.env.useStableTime = !config.env.useStableTime
-                          "
-                        >
-                          {{
-                            config.env.useStableTime ? "提取: 开" : "提取: 关"
-                          }}
-                        </n-button>
-                        <n-input-number
-                          v-model:value="config.env.stableTime"
-                          :step="1.0"
-                          :disabled="!config.env.useStableTime"
-                          style="flex: 1"
-                        />
-                      </n-input-group>
-                    </n-form-item>
-                  </n-gi>
-                </n-grid>
+                      非时域仿真(如频域天线)请关闭此项
+                    </n-tooltip>
+                  </template>
+                  <n-input-group class="env-control">
+                    <n-button
+                      :type="
+                        config.env.useStableTime ? 'primary' : 'default'
+                      "
+                      @click="
+                        config.env.useStableTime = !config.env.useStableTime
+                      "
+                    >
+                      {{
+                        config.env.useStableTime ? "提取: 开" : "提取: 关"
+                      }}
+                    </n-button>
+                    <n-input-number
+                      v-model:value="config.env.stableTime"
+                      :step="1.0"
+                      :disabled="!config.env.useStableTime"
+                      style="flex: 1"
+                    />
+                  </n-input-group>
+                </n-form-item>
               </div>
             </n-collapse-item>
 
@@ -349,31 +370,16 @@
                 <div
                   v-for="(target, index) in config.targetsList"
                   :key="target.id"
-                  class="var-item"
-                  style="padding: 16px; border-color: var(--n-border-color)"
+                  class="var-item target-card"
                 >
-                  <div
-                    style="
-                      display: flex;
-                      justify-content: space-between;
-                      align-items: center;
-                      margin-bottom: 16px;
-                    "
-                  >
+                  <div class="target-head">
                     <n-input
                       v-model:value="target.name"
                       placeholder="目标名称 (如 VSWR, 效率)"
-                      style="width: 240px"
+                      class="target-name"
                     >
                       <template #prefix>
-                        <span
-                          style="
-                            font-weight: bold;
-                            color: var(--n-text-color-3);
-                          "
-                        >
-                          目标 {{ index + 1 }} :
-                        </span>
+                        <span class="target-index">目标 {{ index + 1 }}</span>
                       </template>
                     </n-input>
                     <n-button
@@ -381,8 +387,9 @@
                       quaternary
                       circle
                       @click="removeTarget(target.id)"
+                      title="删除目标"
                     >
-                      🗑️
+                      <template #icon><n-icon><Trash2 /></n-icon></template>
                     </n-button>
                   </div>
 
@@ -390,7 +397,7 @@
                     :x-gap="16"
                     :y-gap="14"
                     :cols="2"
-                    style="margin-bottom: 16px"
+                    class="target-fields"
                   >
                     <n-gi :span="2">
                       <n-input-group>
@@ -454,27 +461,15 @@
                     </n-gi>
                   </n-grid>
 
+                  <!-- 基准尺和权重只有遗传算法、粒子群的打分读；混合 BO 不读，选它时不显示这一格 -->
                   <div
-                    v-if="target.mode !== 'display_only'"
-                    style="
-                      background: rgba(34, 168, 122, 0.05);
-                      padding: 12px;
-                      border-radius: 8px;
-                      border: 1px dashed rgba(34, 168, 122, 0.3);
-                      margin-bottom: 16px;
-                    "
+                    v-if="target.mode !== 'display_only' && (!isColdBo || target.mode === 'target')"
+                    class="target-box target-box-soft"
                   >
-                    <div
-                      style="
-                        font-size: 14px;
-                        font-weight: bold;
-                        color: #22a87a;
-                        margin-bottom: 12px;
-                      "
-                    >
-                      柔性归一化与加权
+                    <div class="target-box-title">
+                      {{ isColdBo ? "目标值与容差" : "柔性归一化与加权" }}
                     </div>
-                    <n-grid :x-gap="20" :cols="2">
+                    <n-grid v-if="!isColdBo" :x-gap="20" :cols="2">
                       <n-gi>
                         <n-input-number
                           v-model:value="target.reference_scale"
@@ -505,7 +500,7 @@
                       v-if="target.mode === 'target'"
                       :x-gap="20"
                       :cols="2"
-                      style="margin-top: 12px"
+                      :class="{ 'target-box-row': !isColdBo }"
                     >
                       <n-gi>
                         <n-input-number v-model:value="target.target_val">
@@ -532,26 +527,8 @@
                   </div>
 
                   <!-- 带宽计算参数面板 -->
-                  <div
-                    v-if="target.extractMethod === 'bandwidth'"
-                    style="
-                      background: rgba(59, 130, 246, 0.05);
-                      padding: 12px;
-                      border-radius: 8px;
-                      border: 1px dashed rgba(59, 130, 246, 0.3);
-                      margin-bottom: 16px;
-                    "
-                  >
-                    <div
-                      style="
-                        font-size: 14px;
-                        font-weight: bold;
-                        color: #3b82f6;
-                        margin-bottom: 12px;
-                      "
-                    >
-                      带宽计算参数
-                    </div>
+                  <div v-if="target.extractMethod === 'bandwidth'" class="target-box target-box-info">
+                    <div class="target-box-title">带宽计算参数</div>
                     <n-grid :x-gap="20" :cols="2">
                       <n-gi>
                         <n-input-number v-model:value="target.bw_threshold" :step="1">
@@ -578,26 +555,8 @@
                   </div>
 
                   <!-- 指定频率读取参数面板 -->
-                  <div
-                    v-if="target.extractMethod === 'freq_point'"
-                    style="
-                      background: rgba(245, 158, 11, 0.05);
-                      padding: 12px;
-                      border-radius: 8px;
-                      border: 1px dashed rgba(245, 158, 11, 0.3);
-                      margin-bottom: 16px;
-                    "
-                  >
-                    <div
-                      style="
-                        font-size: 14px;
-                        font-weight: bold;
-                        color: #f59e0b;
-                        margin-bottom: 12px;
-                      "
-                    >
-                      指定频率读取参数
-                    </div>
+                  <div v-if="target.extractMethod === 'freq_point'" class="target-box target-box-warn">
+                    <div class="target-box-title">指定频率读取参数</div>
                     <n-grid :x-gap="20" :cols="2">
                       <n-gi>
                         <n-input-number v-model:value="target.target_freq" :step="0.01">
@@ -617,7 +576,7 @@
                     </n-grid>
 
                     <!-- 极值约束选项 -->
-                    <n-grid :x-gap="20" :cols="2" style="margin-top: 12px">
+                    <n-grid :x-gap="20" :cols="2" class="target-box-row">
                       <n-gi>
                         <div style="display: flex; align-items: center; gap: 8px">
                           <n-switch v-model:value="target.require_extremum" size="small" />
@@ -639,31 +598,9 @@
                     </n-grid>
                   </div>
 
-                  <div
-                    v-if="target.mode !== 'display_only'"
-                    style="
-                      background: rgba(245, 158, 11, 0.05);
-                      padding: 12px;
-                      border-radius: 8px;
-                      border: 1px dashed rgba(245, 158, 11, 0.3);
-                    "
-                  >
-                    <div
-                      style="
-                        display: flex;
-                        justify-content: space-between;
-                        align-items: center;
-                        margin-bottom: 12px;
-                      "
-                    >
-                      <span
-                        style="
-                          font-size: 14px;
-                          font-weight: bold;
-                          color: #f59e0b;
-                        "
-                        >刚性拦截</span
-                      >
+                  <div v-if="target.mode !== 'display_only'" class="target-box target-box-hard" :class="{ 'is-off': !target.constraints.enable }">
+                    <div class="target-box-head">
+                      <span class="target-box-title">刚性拦截</span>
                       <n-switch v-model:value="target.constraints.enable" />
                     </div>
 
@@ -711,17 +648,8 @@
                         </template>
 
                         <n-gi v-if="target.extractMethod === 'time_mean'">
-                          <div
-                            style="
-                              display: flex;
-                              align-items: center;
-                              justify-content: space-between;
-                              margin-bottom: 4px;
-                            "
-                          >
-                            <span class="text-sub" style="font-size: 14px"
-                              >波动容差模式</span
-                            >
+                          <div class="target-inline">
+                            <span class="text-sub" style="font-size: 14px">波动容差模式</span>
                             <n-switch
                               v-model:value="target.constraints.fluc_type"
                               checked-value="relative"
@@ -750,7 +678,7 @@
                         <n-gi v-if="['freq_peak', 'time_fft'].includes(target.extractMethod)">
                           <n-input-number
                             v-model:value="target.constraints.max_side_ratio"
-                            placeholder="无(默认10%)"
+                            :placeholder="isColdBo ? '无(不限)' : '无(默认10%)'"
                           >
                             <template #prefix
                               ><span class="text-sub" style="font-size: 14px"
@@ -790,8 +718,7 @@
                         label: '贝叶斯优化 (BO) · 原批次引擎',
                         value: 'BO',
                       },
-                      { label: '直接 BO · GP 代理 · 敏感度、信赖域与约束 EI', value: 'BO-COLD' },
-                      { label: '混合代理 BO · GP+神经网络 · 边仿真边学习', value: 'BO-ONLINE' },
+                      { label: '混合 BO · GP 代理 · 开局设计、信赖域与约束 EI', value: 'BO-COLD' },
                     ]"
                   />
                 </n-form-item>
@@ -805,13 +732,12 @@
                             ? "单次评估批次 (Batch)"
                             : "种群/粒子规模 (Pop)"
                         }}
-                        <n-tooltip trigger="hover"
-                          ><template #trigger
-                            ><span style="cursor: help; margin-left: 4px"
-                              >❔</span
-                            ></template
-                          >每一代/批包含的仿真个体数</n-tooltip
-                        >
+                        <n-tooltip trigger="hover">
+                          <template #trigger>
+                            <n-icon size="14" class="help-tip-icon"><HelpCircle /></n-icon>
+                          </template>
+                          每一代/批包含的仿真个体数
+                        </n-tooltip>
                       </template>
                       <n-input-number
                         v-model:value="config.algo.nPop"
@@ -825,16 +751,16 @@
                     <n-form-item>
                       <template #label>
                         {{
-                          isColdBo ? "约束 EI 选点次数" :
+                          isColdBo ? "逐点选点次数" :
                             config.algo.type === "BO" ? "优化总轮次 (Rounds)" : "迭代代数 (Gen)"
                         }}
-                        <n-tooltip trigger="hover"
-                          ><template #trigger
-                            ><span style="cursor: help; margin-left: 4px"
-                              >❔</span
-                            ></template
-                          >{{ isColdBo ? "基准和敏感度之后逐点提交的仿真次数" : "总共进行的代数/轮次" }}</n-tooltip
-                        >
+                        <n-tooltip trigger="hover">
+                          <template #trigger>
+                            <n-icon size="14" class="help-tip-icon"><HelpCircle /></n-icon>
+                          </template>
+                          {{ isColdBo ? "开局设计之后，按采集函数和各模块逐步选点的次数（进带、名额、挑战者的步都算在里面）" : "总共进行的代数/轮次" }}
+                        </n-tooltip>
+                        <a v-if="isColdBo" class="switch-guide" :href="guideLink('trust')" target="_blank" rel="noopener">图解</a>
                       </template>
                       <n-input-number
                         v-model:value="config.algo.nGen"
@@ -846,31 +772,27 @@
                   </n-gi>
                 </n-grid>
 
-                <div
-                  style="
-                    font-size: 12px;
-                    color: #22a87a;
-                    margin-top: -8px;
-                    margin-bottom: 12px;
-                    text-align: right;
-                    font-weight: bold;
-                  "
-                >
-                  <template v-if="isColdBo && config.algo.bo.pauseAfterSensitivity">
-                    本阶段最多 {{ coldBoInitialBudget }} 次 · 全程最多 {{ coldBoBudget }} 次
+                <!-- 仿真次数跟着排版的正常流向走，不再往上顶住输入框 -->
+                <div class="budget-hint">
+                  <template v-if="isColdBo">
+                    <span>真实 CST 仿真上限</span>
+                    <b class="tabular-nums">{{ coldBoBudget }}</b>
+                    <span>次</span>
+                    <span class="budget-breakdown">（开局 {{ coldBoInitialBudget }} · 逐点选点 {{ config.algo.nGen }} · 末尾复算 {{ BO_CONFIRM_COUNT }}）</span>
                   </template>
                   <template v-else>
-                    {{ isColdBo ? '真实 CST 仿真上限' : '预计总共将调用 CST 仿真' }}
-                    {{ isColdBo ? coldBoBudget : config.algo.nPop * config.algo.nGen }} 次
+                    <span>预计总共将调用 CST 仿真</span>
+                    <b class="tabular-nums">{{ config.algo.nPop * config.algo.nGen }}</b>
+                    <span>次</span>
                   </template>
                 </div>
 
                 <template v-if="isColdBo">
-                  <n-alert type="info" :bordered="false" style="margin-bottom: 12px">
-                    基准和敏感度实算后，按信赖域和约束 EI 每轮选一个点。
-                    {{ config.algo.type === 'BO-ONLINE' ? '新代理只用当前任务的有效实算样本，验证通过后参与选点。' : '' }}
+                  <n-alert type="info" :bordered="false">
+                    先仿真基准点和开局设计，之后每一步按信赖域和约束 EI 选一个点仿真，最后复算最佳候选。
                     <div v-if="boParameterDecimals != null">优化参数按 {{ boParameterDecimals }} 位小数取值。</div>
                   </n-alert>
+
                   <n-grid :x-gap="24" :cols="2">
                     <n-gi>
                       <n-form-item label="BO 主目标">
@@ -884,26 +806,264 @@
                           clearable placeholder="选择已配置的数值判据" />
                       </n-form-item>
                     </n-gi>
-                    <n-gi>
-                      <n-form-item label="初始扰动占参数范围的比例">
-                        <n-input-number v-model:value="config.algo.bo.perturbation" :min="0.01" :max="0.5" :step="0.01" />
-                      </n-form-item>
-                    </n-gi>
-                    <n-gi>
-                      <n-form-item label="候选复核次数">
-                        <n-input-number v-model:value="config.algo.bo.confirmationCount" :min="0" :max="3" :step="1" />
-                      </n-form-item>
-                    </n-gi>
                   </n-grid>
-                  <n-form-item label="敏感度完成后暂停">
-                    <n-space align="center">
-                      <n-switch v-model:value="config.algo.bo.pauseAfterSensitivity" />
-                      <span class="text-sub">保存基准和敏感度样本，稍后在数据中心恢复任务并进入 BO 选点。</span>
-                    </n-space>
-                  </n-form-item>
+
+                  <!-- 模块开关：左边是名字和一句话说明，右边是开关 -->
+                  <div class="switch-list">
+                    <div class="switch-row">
+                      <span class="switch-copy">
+                      <b>LLM 助手<a class="switch-guide" :href="guideLink('llm')" target="_blank" rel="noopener">图解</a></b>
+                      <span>请大模型给开局设计、在搜索中留名额提建议，开跑前体检、收尾写复盘</span>
+                      <span v-if="llmOptions.loaded && !llmOptions.available" class="switch-note">
+                        后端没有配置大模型：开着也不会调用，体检、名额、复盘都会跳过
+                      </span>
+                    </span>
+                    <n-switch v-model:value="config.algo.bo.llmAssist.enabled" />
+                  </div>
+                  <template v-if="config.algo.bo.llmAssist.enabled">
+                    <div class="switch-row is-sub">
+                      <span class="switch-copy">
+                        <b>开跑前体检<a class="switch-guide" :href="guideLink('llm.precheck')" target="_blank" rel="noopener">图解</a></b>
+                        <span>点“启动”之后先体检再建任务，不多花仿真：大模型读管型描述，认出每个参数的物理角色；脚本算上下界次序、电压范围够不够得着工作比窗口、基准值贴不贴边。有发现就弹窗，由你选跳过还是回去修改。只报告，不改配置</span>
+                      </span>
+                        <n-switch v-model:value="config.algo.bo.llmAssist.precheck" />
+                      </div>
+                      <div class="switch-row is-sub">
+                        <span class="switch-copy">
+                          <b>收尾复盘报告<a class="switch-guide" :href="guideLink('llm.report')" target="_blank" rel="noopener">图解</a></b>
+                          <span>任务结束后大模型写一份复盘，在“任务记录”里看</span>
+                        </span>
+                        <n-switch v-model:value="config.algo.bo.llmAssist.report" />
+                      </div>
+                      <div class="switch-row is-sub">
+                        <span class="switch-copy">
+                          <b>搜索阶段留名额<a class="switch-guide" :href="guideLink('llm.quota')" target="_blank" rel="noopener">图解</a></b>
+                          <span>每隔几个搜索步有一步不听采集函数，直接仿真大模型的建议</span>
+                        </span>
+                        <n-switch v-model:value="config.algo.bo.physics.quota.enabled" />
+                      </div>
+                      <div v-if="config.algo.bo.physics.quota.enabled" class="switch-row is-sub is-fields">
+                        <span class="switch-copy"><b>名额设置</b></span>
+                        <n-input-group>
+                          <n-input-group-label size="small">共</n-input-group-label>
+                          <n-input-number v-model:value="config.algo.bo.physics.quota.count" :min="1" :max="50"
+                            size="small" class="quota-input" :show-button="false" />
+                          <n-input-group-label size="small">个，每</n-input-group-label>
+                          <n-input-number v-model:value="config.algo.bo.physics.quota.every" :min="1" :max="50"
+                            size="small" class="quota-input" :show-button="false" />
+                          <n-input-group-label size="small">个搜索步留 1 个</n-input-group-label>
+                        </n-input-group>
+                      </div>
+                      <template v-if="config.algo.bo.physics.quota.enabled">
+                        <div class="switch-row is-sub">
+                          <span class="switch-copy">
+                            <b>名额的思考强度</b>
+                            <span>大模型给名额建议时想多久。默认高；别的档位这个项目里没验证过</span>
+                          </span>
+                          <n-select :value="config.algo.bo.llmAssist.quota.effort || 'high'" :options="quotaEffortOptions"
+                            size="small" class="quota-select"
+                            @update:value="(v) => (config.algo.bo.llmAssist.quota.effort = v === 'high' ? null : v)" />
+                        </div>
+                        <div class="switch-row is-sub">
+                          <span class="switch-copy">
+                            <b>名额用哪个模型</b>
+                            <span>只管名额这一次调用；开局设计、体检、复盘仍用默认模型</span>
+                          </span>
+                          <n-select :value="config.algo.bo.llmAssist.quota.model || ''" :options="quotaModelOptions"
+                            size="small" class="quota-select"
+                            @update:value="(v) => (config.algo.bo.llmAssist.quota.model = v || null)" />
+                        </div>
+                      </template>
+                    </template>
+                    <div class="switch-row">
+                      <span class="switch-copy">
+                        <b>模块 1 · 尽快进带<a class="switch-guide" :href="guideLink('band')" target="_blank" rel="noopener">图解</a></b>
+                        <span>还没有可行点时，把离带近的活点往带里拉，救活离带近的死点</span>
+                        <span v-if="boIdleReasons.band" class="switch-note">{{ boIdleReasons.band }}</span>
+                      </span>
+                      <n-switch v-model:value="config.algo.bo.band.enabled" />
+                    </div>
+                    <div class="switch-row">
+                      <span class="switch-copy">
+                        <b>模块 2 · 进带后锁频<a class="switch-guide" :href="guideLink('lock')" target="_blank" rel="noopener">图解</a></b>
+                        <span>有了可行点之后，预测会出带的候选不选，换成挪回带内的点</span>
+                        <span v-if="boIdleReasons.lock" class="switch-note">{{ boIdleReasons.lock }}</span>
+                      </span>
+                      <n-switch v-model:value="config.algo.bo.lock.enabled" />
+                    </div>
+                    <template v-if="config.algo.bo.lock.enabled">
+                      <div class="switch-row is-sub">
+                        <span class="switch-copy">
+                          <b>软限制</b>
+                          <span>预测只出带一点点的候选不砍、照常打分。离线回放里不如硬砍，默认关</span>
+                        </span>
+                        <n-switch v-model:value="config.algo.bo.lock.softOn" />
+                      </div>
+                      <div v-if="config.algo.bo.lock.softOn" class="switch-row is-sub is-fields">
+                        <span class="switch-copy">
+                          <b>出带多远以内不砍 (GHz)</b>
+                          <span>{{ boSoftHint }}</span>
+                        </span>
+                        <n-input-number v-model:value="config.algo.bo.lock.soft" clearable :min="0" :step="0.01"
+                          size="small" class="quota-input" :show-button="false" :placeholder="boSoftText" />
+                      </div>
+                      <div class="switch-row is-sub">
+                        <span class="switch-copy">
+                          <b>重启步不锁频</b>
+                          <span>信赖域缩到底、重新铺开全域的那一步不砍也不投影。归档 8 个重启步 0 可行，默认关</span>
+                        </span>
+                        <n-switch v-model:value="config.algo.bo.lock.restartFree" />
+                      </div>
+                    </template>
+                    <div class="switch-row">
+                      <span class="switch-copy">
+                        <b>挑战者<a class="switch-guide" :href="guideLink('challenger')" target="_blank" rel="noopener">图解</a></b>
+                        <span>搜索停滞时，以“读数更高但差一点就可行”的点为中心搜几步</span>
+                      </span>
+                      <n-switch v-model:value="config.algo.bo.trust.challengers" />
+                    </div>
+                    <div v-if="config.algo.bo.trust.challengers" class="switch-row is-sub is-fields">
+                      <span class="switch-copy">
+                        <b>当挑战者的门槛</b>
+                        <span>留空按 20%、3 步</span>
+                      </span>
+                      <n-input-group>
+                        <n-input-group-label size="small">读数高</n-input-group-label>
+                        <n-input-number v-model:value="config.algo.bo.trust.margin" clearable :min="0" :max="1000"
+                          size="small" class="quota-input" :show-button="false" placeholder="20" />
+                        <n-input-group-label size="small">% 以上，连搜</n-input-group-label>
+                        <n-input-number v-model:value="config.algo.bo.trust.steps" clearable :min="1" :max="50" :precision="0"
+                          size="small" class="quota-input" :show-button="false" placeholder="3" />
+                        <n-input-group-label size="small">步</n-input-group-label>
+                      </n-input-group>
+                    </div>
+                    <div class="switch-row">
+                      <span class="switch-copy">
+                        <b>工作比约束<a class="switch-guide" :href="guideLink('workingRatio')" target="_blank" rel="noopener">图解</a></b>
+                        <span>电压离 π 模门槛太远（工作比不在窗口内）的候选降分</span>
+                        <span v-if="boIdleReasons.workingRatio" class="switch-note">{{ boIdleReasons.workingRatio }}</span>
+                      </span>
+                      <n-switch v-model:value="config.algo.bo.physics.workingRatio.enabled" />
+                    </div>
+                  </div>
+
+                  <!-- 物理角色：进带、救活、工作比约束和开局设计都按角色认变量 -->
+                  <div class="role-block">
+                    <div class="block-head">
+                      <b>物理角色<a class="switch-guide" :href="guideLink('opening')" target="_blank" rel="noopener">图解</a></b>
+                      <span>引擎按角色认变量（哪个是阴极、哪个是电压）。换管子或改了变量名时核对一遍。</span>
+                    </div>
+                    <n-grid :x-gap="16" :cols="2">
+                      <n-gi v-for="role in PHYS_ROLES" :key="role.key">
+                        <n-form-item :label="role.label" label-placement="left" :label-width="92" :show-feedback="false">
+                          <n-select :value="boRoleValue(role.key)" :options="roleOptions" clearable placeholder="未指定"
+                            @update:value="(v) => setBoRole(role.key, v)" />
+                        </n-form-item>
+                      </n-gi>
+                    </n-grid>
+                  </div>
                 </template>
 
-                <n-collapse v-else style="margin-top: 8px">
+                <n-collapse v-if="isColdBo" class="algo-sub-collapse">
+                  <n-collapse-item title="高级设置" name="bo-advanced">
+                    <n-grid :x-gap="24" :cols="2">
+                      <n-gi>
+                        <n-form-item>
+                          <template #label>铺开点数（开局设计）<a class="switch-guide" :href="guideLink('opening')" target="_blank" rel="noopener">图解</a></template>
+                          <n-input-number v-model:value="config.algo.bo.hybridRandom" :min="1" :max="60" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi>
+                        <n-form-item label="随机种子">
+                          <n-input-number v-model:value="config.algo.bo.seed" :min="0" :max="99999999" :precision="0" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.llmAssist.enabled">
+                        <n-form-item label="LLM 开局设计数">
+                          <n-input-number v-model:value="config.algo.bo.llmAssist.warmStart.count" :min="1"
+                            :max="config.algo.bo.hybridRandom" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi>
+                        <n-form-item label="参数按 2 位小数取值">
+                          <n-switch :value="config.algo.bo.parameterDecimals === 2"
+                            @update:value="(v) => (config.algo.bo.parameterDecimals = v ? 2 : null)" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi>
+                        <n-form-item label="对频率的最小可辨影响 (GHz)，更小的当作无关">
+                          <n-input-number v-model:value="config.algo.bo.discernible" clearable :min="0" :step="0.01"
+                            :placeholder="boDiscernibleText" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.band.enabled">
+                        <n-form-item label="离带多远还算近 (GHz)">
+                          <n-input-number v-model:value="config.algo.bo.band.reach" clearable :min="0" :step="0.01"
+                            :placeholder="boBandText" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.lock.enabled">
+                        <n-form-item label="锁频余量 (GHz)">
+                          <n-input-number v-model:value="config.algo.bo.lock.margin" clearable :min="0" :step="0.01"
+                            :placeholder="boLockText" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.band.enabled">
+                        <n-form-item label="救活：门槛电压的倍数">
+                          <n-input-number v-model:value="config.algo.bo.band.ratio" :min="1" :max="2" :step="0.05" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.band.enabled">
+                        <n-form-item label="救活：σ 下限 σ = a − b / 腔数">
+                          <div class="inline-fields">
+                            <n-input-number v-model:value="config.algo.bo.band.sigma[0]" :min="0" :step="0.01" :show-button="false" />
+                            <span>−</span>
+                            <n-input-number v-model:value="config.algo.bo.band.sigma[1]" :min="0" :step="0.01" :show-button="false" />
+                            <span>/ N</span>
+                          </div>
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi>
+                        <n-form-item :feedback="boIdleReasons.anchor" validation-status="warning">
+                          <template #label>锚定预测：锚定半径（归一化）<a class="switch-guide" :href="guideLink('anchor')" target="_blank" rel="noopener">图解</a></template>
+                          <n-input-number v-model:value="config.algo.bo.anchor.radius" clearable :min="0.05" :max="1" :step="0.05"
+                            placeholder="留空为不锚定（常用 0.2）" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.physics.workingRatio.enabled">
+                        <n-form-item label="工作比窗口">
+                          <div class="inline-fields">
+                            <n-input-number v-model:value="config.algo.bo.physics.workingRatio.low" :min="0.1" :max="3" :step="0.05" :show-button="false" />
+                            <span>至</span>
+                            <n-input-number v-model:value="config.algo.bo.physics.workingRatio.high" :min="0.1" :max="3" :step="0.05" :show-button="false" />
+                          </div>
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.llmAssist.enabled">
+                        <n-form-item label="对照试验（做方法对比时才开）">
+                          <n-switch v-model:value="config.algo.bo.llmAssist.warmStart.control" />
+                        </n-form-item>
+                      </n-gi>
+                      <!-- 紧跟在对照试验开关的右边或正下方 -->
+                      <n-gi v-if="config.algo.bo.llmAssist.enabled && config.algo.bo.llmAssist.warmStart.control">
+                        <n-form-item label="对照时工作比窗口取哪几根管">
+                          <n-select v-model:value="config.algo.bo.llmAssist.warmStart.windowTubes" multiple filterable tag
+                            :options="TUBE_OPTIONS" placeholder="填库里有的管子编号" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.physics.workingRatio.enabled">
+                        <n-form-item label="工作比约束生效范围">
+                          <n-radio-group v-model:value="config.algo.bo.physics.workingRatio.throughout">
+                            <n-radio-button :value="true">全程</n-radio-button>
+                            <n-radio-button :value="false">只在有可行点之前</n-radio-button>
+                          </n-radio-group>
+                        </n-form-item>
+                      </n-gi>
+                    </n-grid>
+                  </n-collapse-item>
+                </n-collapse>
+
+                <n-collapse v-else class="algo-sub-collapse">
                   <n-collapse-item title="算法超参数微调" name="algo-advanced">
                     <div v-if="config.algo.type === 'SAEA-GA'">
                       <n-grid :x-gap="24" :cols="2">
@@ -971,20 +1131,12 @@
                                   >固定</n-radio-button
                                 >
                               </n-radio-group>
-                              <div
-                                v-if="config.algo.ga.useAutoMut"
-                                style="
-                                  padding: 12px 14px 8px 14px;
-                                  background: rgba(0, 0, 0, 0.15);
-                                  border-radius: 8px;
-                                  border: 1px dashed var(--n-border-color);
-                                "
-                              >
+                              <div v-if="config.algo.ga.useAutoMut" class="mut-box">
                                 <div
                                   style="
                                     display: flex;
                                     justify-content: space-between;
-                                    font-size: 12px;
+                                    font-size: 13px;
                                     margin-bottom: 8px;
                                   "
                                 >
@@ -1079,13 +1231,12 @@
                           <n-form-item>
                             <template #label>
                               采集函数策略 (Acq Function)
-                              <n-tooltip trigger="hover"
-                                ><template #trigger
-                                  ><span style="cursor: help; margin-left: 4px"
-                                    >❔</span
-                                  ></template
-                                >决定探索与开发的侧重</n-tooltip
-                              >
+                              <n-tooltip trigger="hover">
+                                <template #trigger>
+                                  <n-icon size="14" class="help-tip-icon"><HelpCircle /></n-icon>
+                                </template>
+                                决定探索与开发的侧重
+                              </n-tooltip>
                             </template>
                             <div
                               style="
@@ -1107,17 +1258,7 @@
                                 >
                               </n-radio-group>
 
-                              <div
-                                v-if="config.algo.bo.useAutoAcq"
-                                style="
-                                  padding: 8px 12px;
-                                  background: rgba(34, 168, 122, 0.1);
-                                  border-radius: 8px;
-                                  border: 1px dashed #22a87a;
-                                  font-size: 12px;
-                                  color: var(--n-text-color-3);
-                                "
-                              >
+                              <div v-if="config.algo.bo.useAutoAcq" class="acq-hint">
                                 <b>智能两段式:</b> 前 50% 强制使用 LCB(高kappa)
                                 全图拓荒，后 50% 自动切换为 EI(低xi) 极限收敛。
                               </div>
@@ -1181,14 +1322,7 @@
                     title="初始优良基因注入 (先验知识)"
                     name="algo-inject"
                   >
-                    <div
-                      style="
-                        font-size: 14px;
-                        color: var(--n-text-color-3);
-                        margin-bottom: 12px;
-                        line-height: 1.5;
-                      "
-                    >
+                    <div class="inject-hint">
                       在此处粘贴已知较好的参数组
                       (JSON格式)，将强制作为第1代的一个个体，加速收敛。
                     </div>
@@ -1199,7 +1333,8 @@
                       style="margin-bottom: 16px"
                       @click="generateInjectTemplate"
                     >
-                      📄 生成当前变量模板
+                      <template #icon><n-icon><FileText /></n-icon></template>
+                      生成当前变量模板
                     </n-button>
                     <n-form-item label="粘贴参数 JSON">
                       <n-input
@@ -1207,7 +1342,7 @@
                         type="textarea"
                         placeholder='例如: {"radius_a": 50.0}'
                         :autosize="{ minRows: 4, maxRows: 8 }"
-                        style="font-family: 'JetBrains Mono', 'Fira Code', Consolas, monospace"
+                        style="font-family: var(--font-mono)"
                       />
                     </n-form-item>
                   </n-collapse-item>
@@ -1221,7 +1356,7 @@
             </n-drawer-content>
           </n-drawer>
         </n-form>
-        <div style="height: 40px"></div>
+        <div style="height: 24px"></div>
       </n-scrollbar>
 <!-- ================= 模块 5: 核心引擎动作触发区 (启动/急停) ================= -->
       <div class="action-area" style="display: flex; gap: 16px">
@@ -1231,236 +1366,134 @@
           size="large"
           class="start-btn"
           style="flex: 1"
+          :loading="prechecking"
           @click="startOptimization"
         >
-          启动联合优化
+          {{ prechecking ? "开跑前体检中" : "启动联合优化" }}
         </n-button>
-        <n-button
-          v-else
-          type="error"
-          size="large"
-          class="start-btn"
-          style="flex: 1"
-          @click="stopOptimization"
-          :disabled="!currentTaskId"
-        >
-          强制终止运转 (Kill)
-        </n-button>
+        <template v-else>
+          <!-- 软暂停：当前这个点算完后停下，CST 保持打开，点“继续运行”接着算 -->
+          <n-button
+            v-if="isColdBo"
+            size="large"
+            class="start-btn pause-btn"
+            :type="pauseState === 'paused' ? 'primary' : 'default'"
+            :loading="pauseState === 'pending'"
+            :disabled="!currentTaskId"
+            @click="togglePause"
+          >
+            {{ pauseState === 'paused' ? '继续运行' : '暂停' }}
+          </n-button>
+          <n-button
+            type="error"
+            size="large"
+            class="start-btn"
+            style="flex: 1"
+            @click="stopOptimization"
+            :disabled="!currentTaskId"
+          >
+            强制终止
+          </n-button>
+        </template>
         <n-button
           quaternary
           size="large"
+          data-focus-id="opt-ai-toggle"
           style="flex-shrink: 0; margin-left: 8px"
           @click="aiPanelVisible = !aiPanelVisible"
           :title="aiPanelVisible ? '收起 AI 助手' : '打开 AI 助手'"
         >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/>
-          </svg>
+          <template #icon><n-icon size="18"><MessageSquare /></n-icon></template>
         </n-button>
       </div>
     </div>
 
     <div class="main-content">
 <!-- ================= 模块 6: 顶部状态指示 (演化进度/全局最优解) ================= -->
-      <n-grid
-        :x-gap="16"
-        :cols="1 + config.targetsList.length"
-        style="margin-bottom: 16px"
-      >
-        <n-gi>
-          <n-card class="metric-card metric-accent-cyan" size="small">
-            <n-statistic :label="isColdBo ? '仿真进度' : '优化进度 (Gen)'">
-              <div style="display: flex; align-items: center; min-height: 45px">
-                <n-progress
-                  type="line"
-                  :percentage="
-                    totalGen ? Math.min(100, Math.round((currentGen / totalGen) * 100)) : 0
-                  "
-                  :height="12"
-                  status="info"
-                  style="width: 100%"
-                >
-                  <span
-                    class="metric-progress-value"
-                    style="
-                      font-weight: 800;
-                      font-size: 24px;
-                      white-space: nowrap;
-                      margin-left: 14px;
-                    "
-                  >
-                    {{ currentGen }}
-                    <span
-                      class="text-sub"
-                      style="font-size: 24px; font-weight: 600"
-                      >/ {{ totalGen }}</span
-                    >
-                  </span>
-                </n-progress>
-              </div>
-              <div v-if="isColdBo && boPhaseLabel" style="margin-top: 6px; font-size: 12px; color: #58a6ff;">
-                <n-tag size="tiny" :bordered="false" type="info" style="margin-right: 4px">{{ boPhaseLabel }}</n-tag>
-                <span class="text-sub" style="font-size: 11px">{{ boPhaseDetail }}</span>
-              </div>
-            </n-statistic>
-          </n-card>
-        </n-gi>
-
-        <n-gi v-for="(target, index) in config.targetsList" :key="target.id">
-          <n-card
-            class="metric-card"
-            :class="
-              [
-                'metric-accent-green',
-                'metric-accent-orange',
-                'metric-accent-blue',
-                'metric-accent-white',
-              ][index % 4]
-            "
-            size="small"
-          >
-            <n-statistic :label="`${isColdBo ? '最优达标点' : '最优个体'} ${target.name}`">
-              <span
-                :class="
-                  [
-                    'text-neon-green',
-                    'text-neon-orange',
-                    'text-neon-blue',
-                    'text-neon-white',
-                  ][index % 4]
-                "
-              >
-                {{
-                  bestMetrics[target.name] != null
-                    ? Number(bestMetrics[target.name]).toFixed(2)
-                    : "--"
-                }}
+      <!-- 状态条：跑到哪了、现在最好多少 -->
+      <n-card class="metric-card status-card" size="small">
+        <div class="status-strip">
+          <div class="status-item status-progress">
+            <div class="status-label">
+              <span>{{ isColdBo ? '仿真进度' : '优化进度 (Gen)' }}</span>
+              <span v-if="isColdBo && boPhaseLabel" class="status-phase">
+                <n-tag v-if="isRunning && pauseState !== 'none'" size="small" :bordered="false"
+                  :type="pauseState === 'paused' ? 'warning' : 'info'">
+                  {{ pauseState === 'paused' ? '已暂停' : '本点算完后暂停' }}
+                </n-tag>
+                <n-tag v-else size="small" :bordered="false" type="info">{{ boPhaseLabel }}</n-tag>
+                <span>{{ boPhaseDetail }}</span>
               </span>
-            </n-statistic>
-          </n-card>
-        </n-gi>
-      </n-grid>
-      <div class="middle-row">
-<!-- ================= 模块 7: 结构预览面板 (.dib 图像提取) ================= -->
-        <n-card
-          class="chart-card model-card"
-          style="flex: 25"
-          content-style="padding: 0; display: flex; flex-direction: column;"
-        >
-          <div class="card-header">
-            <span class="card-title">结构预览</span>
-            <n-button
-              size="tiny"
-              secondary
-              type="info"
-              @click="fetchModelPreview"
-              :loading="isFetchingImage"
-              >刷新</n-button
-            >
-          </div>
-          <div class="model-preview-container">
-            <div
-              class="hologram-scanner"
-              v-if="!modelImageUrl && !isFetchingImage"
-            >
-              <span class="placeholder-text">AWAITING .dib ...</span>
             </div>
-            <div class="hologram-scanner" v-else-if="isFetchingImage">
-              <div class="scanner-line"></div>
-              <span class="placeholder-text" style="color: #3b82f6"
-                >CONNECTING...</span
-              >
+            <div class="status-value-row">
+              <span class="status-value tabular-nums">{{ doneSteps }}</span>
+              <span class="status-total tabular-nums">/ {{ totalGen }}</span>
             </div>
-            <img v-else :src="modelImageUrl" class="model-image" />
+            <n-progress
+              type="line"
+              :percentage="totalGen ? Math.min(100, Math.round((doneSteps / totalGen) * 100)) : 0"
+              :height="8"
+              :show-indicator="false"
+              status="info"
+              class="status-bar"
+            />
           </div>
-        </n-card>
-<!-- ================= 模块 9: 算法运行终端与状态回传 (WebSocket) ================= -->
-        <n-card
-          class="chart-card wave-card"
-          style="flex: 50"
-          content-style="padding: 0; display: flex; flex-direction: column;"
-        >
           <div
-            class="card-header"
-            style="
-              flex-direction: column;
-              align-items: flex-start;
-              gap: 14px;
-              padding: 16px;
-            "
+            v-for="(target, index) in config.targetsList"
+            :key="target.id"
+            class="status-item"
           >
-            <div
-              style="
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                width: 100%;
-                flex-wrap: wrap;
-                gap: 12px;
-              "
+            <div class="status-label">
+              {{ isColdBo ? '最优达标点' : '最优个体' }} {{ target.name }}
+            </div>
+            <span
+              class="status-value tabular-nums"
+              :class="['status-accent-green', 'status-accent-orange', 'status-accent-blue', 'status-accent-white'][index % 4]"
             >
-              <n-space align="center" :size="16" wrap>
-                <span class="card-title" style="white-space: nowrap"
-                  >波形审查台
-                  <span
-                    style="font-weight: normal; font-size: 14px"
-                    class="text-sub"
-                    >| {{ isColdBo ? '第' + inspectGen + ' 点' : 'Gen: ' + inspectGen + ' - No.' + inspectInd }}</span
-                  ></span
+              {{ bestMetrics[target.name] != null ? Number(bestMetrics[target.name]).toFixed(2) : "--" }}
+            </span>
+          </div>
+          <!-- 这个任务里大模型的每次调用（开局设计、体检、名额建议、复盘） -->
+          <div class="status-actions">
+            <n-button
+              quaternary
+              size="small"
+              class="records-btn"
+              :disabled="!displayedTaskId"
+              @click="openTaskRecords"
+            >任务记录</n-button>
+          </div>
+        </div>
+      </n-card>
+
+      <!-- 左栏是整轮（在变好吗、搜索落在哪），右栏是单点（这个点长什么样） -->
+      <div class="work-area">
+        <div class="col-run">
+          <!-- ================= 模块 10: 演化收敛趋势图 (多 Y 轴折线) ================= -->
+          <n-card
+            class="chart-card trend-card"
+            data-focus-id="opt-trend"
+            content-style="padding: 0; display: flex; flex-direction: column;"
+          >
+            <div class="card-header">
+              <span class="card-title">
+                <span class="title-long">迭代最优收敛趋势</span>
+                <span class="title-short">收敛趋势</span>
+              </span>
+              <n-space align="center" :size="12">
+                <n-checkbox-group
+                  v-model:value="selectedTrendLines"
+                  @update:value="updateTrendVisibility"
                 >
-
-                <n-radio-group
-                  v-model:value="activeWaveTab"
-                  size="small"
-                  @update:value="updateInspectorChart"
-                >
-                  <n-radio-button
-                    v-for="target in config.targetsList"
-                    :key="target.id"
-                    :value="target.name"
-                  >
-                    {{ target.name }}
-                  </n-radio-button>
-                </n-radio-group>
-              </n-space>
-
-              <n-space align="center" :size="12" wrap style="margin-left: auto">
-                <n-switch
-                  v-model:value="autoTrackLatest"
-                  size="small"
-                  @update:value="handleAutoTrackChange"
-                >
-                  <template #checked>自动追踪</template>
-                  <template #unchecked>停留当前</template>
-                </n-switch>
-
-                <n-input-group style="width: auto">
-                  <n-input-group-label size="small" style="padding: 0 8px"
-                    >{{ isColdBo ? '点' : 'Gen' }}</n-input-group-label
-                  >
-                  <n-select
-                    v-model:value="inspectGen"
-                    :options="genOptions"
-                    size="small"
-                    style="width: 100px"
-                    @update:value="manualSelectWave"
-                    :disabled="autoTrackLatest"
-                  />
-                </n-input-group>
-
-                <n-input-group v-if="!isColdBo" style="width: auto">
-                  <n-input-group-label size="small" style="padding: 0 8px"
-                    >No.</n-input-group-label
-                  >
-                  <n-select
-                    v-model:value="inspectInd"
-                    :options="indOptions"
-                    size="small"
-                    style="width: 100px"
-                    @update:value="manualSelectWave"
-                    :disabled="autoTrackLatest"
-                  />
-                </n-input-group>
+                  <n-space :size="8">
+                    <n-checkbox
+                      v-for="t in config.targetsList"
+                      :key="t.name"
+                      :value="t.name"
+                      :label="t.name"
+                    />
+                  </n-space>
+                </n-checkbox-group>
                 <n-button
                   quaternary
                   circle
@@ -1471,170 +1504,19 @@
                 ></n-button>
               </n-space>
             </div>
-
-            <div
-              class="param-tags-container"
-              style="margin-top: 4px; align-items: center"
-            >
-              <span
-                style="font-size: 14px; margin-right: 12px; flex-shrink: 0"
-                class="text-sub"
-                >组合参数:</span
-              >
-              <n-tag v-if="inspectedBO" size="small" :type="['feasible', 'sampled'].includes(boDisplayStatus(inspectedBO)) ? 'success' : 'warning'">
-                {{ inspectedBO.label }} · {{ boStatusLabels[boDisplayStatus(inspectedBO)] }}
-              </n-tag>
-              <div
-                v-if="inspectedParams"
-                class="param-tags-wrapper"
-                style="gap: 8px"
-              >
-                <n-tag
-                  v-for="(v, k) in inspectedParams"
-                  :key="k"
-                  size="small"
-                  type="info"
-                  :bordered="false"
-                  style="
-                    font-family: var(--font-mono);
-                    font-size: 14px;
-                    padding: 0 8px;
-                  "
-                >
-                  {{ k }}:
-                  {{ formatParameter(v) }}
-                </n-tag>
-              </div>
-              <span v-else style="font-size: 14px" class="text-sub"
-                >等待数据传入...</span
-              >
+            <div class="chart-body">
+              <div ref="trendChartRef" class="chart-canvas"></div>
             </div>
-          </div>
-          <div style="flex: 1; position: relative; min-width: 0; min-height: 0">
-            <div
-              ref="inspectorChartRef"
-              style="
-                position: absolute;
-                top: 0;
-                left: 0;
-                right: 0;
-                bottom: 0;
-                width: 100%;
-                height: 100%;
-                border-radius: 0 0 8px 8px;
-                overflow: hidden;
-              "
-            ></div>
-          </div>
-        </n-card>
+          </n-card>
 
-        <n-card
-          class="chart-card terminal-card"
-          style="flex: 25; display: flex; flex-direction: column"
-          content-style="padding: 0; display: flex; flex-direction: column; flex: 1; min-height: 0;"
-        >
-          <div class="card-header">
-            <span class="card-title">Engine Log</span>
-            <transition name="fade">
-              <n-space
-                v-if="(isRunning || isColdBo) && Object.keys(telemetryData).length > 0"
-                size="small"
-                align="center"
-              >
-                <span
-                  class="text-sub"
-                  style="font-size: 12px; font-family: 'JetBrains Mono', 'Fira Code', Consolas, monospace"
-                  >[动态遥测]</span
-                >
-                <n-tag
-                  v-for="(val, key) in telemetryData"
-                  :key="key"
-                  type="info"
-                  size="small"
-                  :bordered="false"
-                  style="font-family: var(--font-mono); font-weight: bold"
-                >
-                  {{ key }}: {{ val }}
-                </n-tag>
-              </n-space>
-            </transition>
-          </div>
-          <div class="log-window" ref="logWindowRef">
-            <div v-for="(log, index) in logs" :key="index" class="log-item">
-              <span class="log-prefix">root@saea:~$</span>
-              <span v-html="log"></span>
-            </div>
-          </div>
-        </n-card>
-      </div>
-
-      <div class="bottom-row">
-<!-- ================= 模块 10: 演化收敛趋势图 (多 Y 轴折线) ================= -->
-        <n-card
-          class="chart-card trend-card"
-          style="flex: 55"
-          content-style="padding: 0; display: flex; flex-direction: column;"
-        >
-          <div class="card-header">
-            <span class="card-title">📈 迭代最优收敛趋势</span>
-            <n-space align="center" :size="12">
-              <n-checkbox-group
-                v-model:value="selectedTrendLines"
-                @update:value="updateTrendVisibility"
-              >
-                <n-space :size="8">
-                  <n-checkbox
-                    v-for="t in config.targetsList"
-                    :key="t.name"
-                    :value="t.name"
-                    :label="t.name"
-                  />
-                </n-space>
-              </n-checkbox-group>
-              <n-button
-                quaternary
-                circle
-                size="small"
-                @click="toggleFullscreen"
-                title="全屏查看"
-                ><n-icon><Maximize /></n-icon
-              ></n-button>
-            </n-space>
-          </div>
-          <div style="flex: 1; position: relative; min-width: 0; min-height: 0">
-            <div
-              ref="trendChartRef"
-              style="
-                position: absolute;
-                top: 0;
-                left: 0;
-                right: 0;
-                bottom: 0;
-                width: 100%;
-                height: 100%;
-                border-radius: 0 0 8px 8px;
-                overflow: hidden;
-              "
-            ></div>
-          </div>
-        </n-card>
-<!-- ================= 模块 11: 帕累托高维散点云图 (过滤/降维) ================= -->
-        <n-card
-          class="chart-card scatter-card"
-          style="flex: 45"
-          content-style="padding: 0; display: flex; flex-direction: column;"
-        >
-          <div
-            class="card-header"
-            style="
-              display: flex;
-              justify-content: space-between;
-              align-items: flex-start;
-              padding: 16px 24px 16px 16px;
-            "
+          <!-- ================= 模块 11: 帕累托高维散点云图 (过滤/降维) ================= -->
+          <n-card
+            class="chart-card scatter-card"
+            data-focus-id="opt-scatter"
+            content-style="padding: 0; display: flex; flex-direction: column;"
           >
-            <div style="display: flex; flex-direction: column; gap: 16px">
-              <n-space align="center">
+            <div class="card-header scatter-header">
+              <div class="scatter-header-main">
                 <span class="card-title">多维结果分布 (散点映射)</span>
                 <n-button
                   quaternary
@@ -1645,106 +1527,271 @@
                 >
                   <n-icon><Maximize /></n-icon>
                 </n-button>
-              </n-space>
-
-              <n-space align="center" :size="12">
-                <span class="text-sub" style="font-size: 12px">过滤底线:</span>
-                <n-slider
-                  v-model:value="scatterFilterScore"
-                  :min="scatterSliderMin"
-                  :max="scatterSliderMax"
-                  :step="1"
-                  style="width: 120px"
-                  @update:value="refreshScatterFilter"
-                />
-                <span
-                  style="
-                    font-size: 14px;
-                    font-weight: bold;
-                    width: 65px;
-                    display: inline-block;
-                    text-align: left;
-                  "
-                  class="text-neon-green"
-                  >{{ scatterFilterScore }}</span
-                >
-              </n-space>
+                <div class="scatter-filter">
+                  <span class="text-sub">过滤底线</span>
+                  <n-slider
+                    v-model:value="scatterFilterScore"
+                    :min="scatterSliderMin"
+                    :max="scatterSliderMax"
+                    :step="1"
+                    style="width: 76px"
+                    title="粗调：得分范围很大时滑块不好对准，可以直接在右边填数"
+                    @update:value="refreshScatterFilter"
+                  />
+                  <n-input-number
+                    v-model:value="scatterFilterScore"
+                    class="scatter-filter-input"
+                    size="small"
+                    :show-button="false"
+                    update-value-on-input
+                    clearable
+                    placeholder="不过滤"
+                    :input-props="{ 'aria-label': '得分过滤底线' }"
+                    @update:value="refreshScatterFilter"
+                  />
+                </div>
+              </div>
+              <div class="scatter-axes">
+                <n-input-group style="display: flex; width: 100%">
+                  <n-input-group-label size="small" style="width: 48px; justify-content: center">X轴</n-input-group-label>
+                  <n-select
+                    v-model:value="scatterConfig.xAxis"
+                    :options="axisOptions"
+                    size="small"
+                    style="flex: 1"
+                    @update:value="refreshScatterFilter"
+                  />
+                </n-input-group>
+                <n-input-group style="display: flex; width: 100%">
+                  <n-input-group-label size="small" style="width: 48px; justify-content: center">Y轴</n-input-group-label>
+                  <n-select
+                    v-model:value="scatterConfig.yAxis"
+                    :options="axisOptions"
+                    size="small"
+                    style="flex: 1"
+                    @update:value="refreshScatterFilter"
+                  />
+                </n-input-group>
+                <n-input-group style="display: flex; width: 100%">
+                  <n-input-group-label size="small" style="width: 48px; justify-content: center">颜色</n-input-group-label>
+                  <n-select
+                    v-model:value="scatterConfig.color"
+                    :options="colorOptions"
+                    size="small"
+                    style="flex: 1"
+                    @update:value="refreshScatterFilter"
+                  />
+                </n-input-group>
+              </div>
             </div>
+            <div class="chart-body">
+              <div ref="scatterChartRef" class="chart-canvas"></div>
+            </div>
+          </n-card>
+        </div>
 
-            <div
-              style="
-                display: flex;
-                flex-direction: column;
-                gap: 8px;
-                width: 185px;
-              "
+      <!-- 个体检查台：这个点长什么样（上面波形，下面参数或结构；整列在图表旁边） -->
+      <n-card
+        class="chart-card inspector-card"
+        data-focus-id="opt-inspector"
+        style="display: flex; flex-direction: column"
+        content-style="padding: 0; display: flex; flex-direction: column; flex: 1; min-height: 0;"
+      >
+        <div class="card-header inspector-header">
+          <span class="card-title">
+            个体检查台
+            <span class="card-subtitle">
+              {{ isColdBo ? '第 ' + inspectGen + ' 点' : 'Gen ' + inspectGen + ' - No.' + inspectInd }}
+              <!-- 这个点是哪一步给的：铺开、LLM 开局设计、锁频投影、名额…… -->
+              <template v-if="isColdBo && inspectedSource"> · {{ inspectedSource }}</template>
+            </span>
+          </span>
+          <n-button
+            quaternary
+            circle
+            size="small"
+            @click="toggleFullscreen"
+            title="全屏查看"
+            ><n-icon><Maximize /></n-icon
+          ></n-button>
+        </div>
+
+          <!-- 波形自己的控件：右栏只有四成宽，控件单独占一行 -->
+          <div class="inspector-toolbar">
+            <n-radio-group
+              v-model:value="activeWaveTab"
+              size="small"
+              @update:value="updateInspectorChart"
             >
-              <n-input-group style="display: flex; width: 100%">
-                <n-input-group-label
-                  size="small"
-                  style="width: 48px; justify-content: center"
-                  >X轴</n-input-group-label
-                >
-                <n-select
-                  v-model:value="scatterConfig.xAxis"
-                  :options="axisOptions"
-                  size="small"
-                  style="flex: 1"
-                  @update:value="refreshScatterFilter"
-                />
-              </n-input-group>
+              <n-radio-button
+                v-for="target in config.targetsList"
+                :key="target.id"
+                :value="target.name"
+              >
+                {{ target.name }}
+              </n-radio-button>
+            </n-radio-group>
+            <n-switch
+              v-model:value="autoTrackLatest"
+              size="small"
+              @update:value="handleAutoTrackChange"
+            >
+              <template #checked>自动追踪</template>
+              <template #unchecked>停留当前</template>
+            </n-switch>
+            <n-input-group style="width: auto">
+              <n-input-group-label size="small" style="padding: 0 8px">{{ isColdBo ? '点' : 'Gen' }}</n-input-group-label>
+              <n-select
+                v-model:value="inspectGen"
+                :options="genOptions"
+                size="small"
+                :style="{ width: isColdBo ? '156px' : '100px' }"
+                @update:value="manualSelectWave"
+                :disabled="autoTrackLatest"
+              />
+            </n-input-group>
+            <!-- 这一个点存下来的全部信息（来历、选点时的预测、约束实测、大模型的预期）：检查台上只留来历和状态，其余进详情 -->
+            <n-button
+              v-if="isColdBo"
+              quaternary
+              size="small"
+              :disabled="!inspectedBO"
+              @click="pointDetailVisible = true"
+            >详情</n-button>
+            <n-input-group v-if="!isColdBo" style="width: auto">
+              <n-input-group-label size="small" style="padding: 0 8px">No.</n-input-group-label>
+              <n-select
+                v-model:value="inspectInd"
+                :options="indOptions"
+                size="small"
+                style="width: 100px"
+                @update:value="manualSelectWave"
+                :disabled="autoTrackLatest"
+              />
+            </n-input-group>
+          </div>
 
-              <n-input-group style="display: flex; width: 100%">
-                <n-input-group-label
-                  size="small"
-                  style="width: 48px; justify-content: center"
-                  >Y轴</n-input-group-label
-                >
-                <n-select
-                  v-model:value="scatterConfig.yAxis"
-                  :options="axisOptions"
-                  size="small"
-                  style="flex: 1"
-                  @update:value="refreshScatterFilter"
-                />
-              </n-input-group>
-
-              <n-input-group style="display: flex; width: 100%">
-                <n-input-group-label
-                  size="small"
-                  style="width: 48px; justify-content: center"
-                  >颜色</n-input-group-label
-                >
-                <n-select
-                  v-model:value="scatterConfig.color"
-                  :options="axisOptions"
-                  size="small"
-                  style="flex: 1"
-                  @update:value="refreshScatterFilter"
-                />
-              </n-input-group>
+        <div class="inspector-body">
+          <!-- 波形：常驻 -->
+          <div class="inspector-pane inspector-wave">
+            <div class="chart-body">
+              <div ref="inspectorChartRef" class="chart-canvas"></div>
             </div>
           </div>
-          <div style="flex: 1; position: relative; min-width: 0; min-height: 0">
-            <div
-              ref="scatterChartRef"
-              style="
-                position: absolute;
-                top: 0;
-                left: 0;
-                right: 0;
-                bottom: 0;
-                width: 100%;
-                height: 100%;
-                border-radius: 0 0 8px 8px;
-                overflow: hidden;
-              "
-            ></div>
-          </div>
-        </n-card>
-      </div>
-    </div>
 
+          <!-- 下面一条：这个点的参数或结构 -->
+          <div class="inspector-side">
+            <div class="inspector-side-head">
+              <!-- 右侧一栏显示参数还是结构 -->
+              <n-radio-group v-model:value="inspectorSide" size="small">
+                <n-radio-button value="params">参数</n-radio-button>
+                <n-radio-button value="model">结构</n-radio-button>
+              </n-radio-group>
+            </div>
+            <!-- 参数 -->
+            <div v-show="inspectorSide === 'params'" class="inspector-pane inspector-params">
+              <div class="param-tags-container">
+                <n-tag
+                  v-if="inspectedBO"
+                  size="small"
+                  :type="['feasible', 'sampled'].includes(boDisplayStatus(inspectedBO)) ? 'success' : 'warning'"
+                >
+                  {{ inspectedBO.label }} · {{ boStatusLabels[boDisplayStatus(inspectedBO)] }}
+                </n-tag>
+                <!-- 这个点的来历里值得单独标出来的两种 -->
+                <n-tag v-if="inspectedBO?.restart" size="small" type="warning" :bordered="false">重启步</n-tag>
+                <n-tag v-if="inspectedBO?.challenger" size="small" type="warning" :bordered="false">
+                  挑战者 · 以第 {{ inspectedBO.challenger.index }} 点为中心
+                </n-tag>
+                <n-tag
+                  v-for="(v, k) in inspectedParams"
+                  :key="k"
+                  size="small"
+                  type="info"
+                  :bordered="false"
+                  class="param-tag"
+                >
+                  {{ k }}: {{ formatParameter(v) }}
+                </n-tag>
+                <span v-if="!inspectedParams" class="text-sub">等待数据传入...</span>
+              </div>
+            </div>
+
+            <!-- 结构 -->
+            <div v-show="inspectorSide === 'model'" class="inspector-pane">
+              <div class="model-preview-container">
+                <div class="hologram-scanner" v-if="!modelImageUrl && !isFetchingImage">
+                  <span class="placeholder-text">等待模型预览 (.dib)</span>
+                </div>
+                <div class="hologram-scanner" v-else-if="isFetchingImage">
+                  <span class="placeholder-text" style="color: var(--accent-primary)">正在加载预览...</span>
+                </div>
+                <img v-else :src="modelImageUrl" class="model-image" alt="CST 模型预览" />
+              </div>
+            <n-button
+              class="model-refresh-btn"
+              size="small"
+              secondary
+              type="info"
+              @click="fetchModelPreview"
+              :loading="isFetchingImage"
+              >刷新</n-button
+            >
+            </div>
+          </div>
+        </div>
+      </n-card>
+      </div>
+
+      <!-- 日志条：有没有报错（只露最新一行，点开才展开，展开时盖在上方不挤图表） -->
+      <n-card
+        class="chart-card log-card"
+        data-focus-id="opt-log"
+        :class="{ 'is-open': logOpen }"
+        content-style="padding: 0;"
+      >
+        <div
+          class="log-head"
+          role="button"
+          tabindex="0"
+          :aria-expanded="logOpen"
+          @click="logOpen = !logOpen"
+          @keydown.enter.prevent="logOpen = !logOpen"
+          @keydown.space.prevent="logOpen = !logOpen"
+        >
+          <span class="log-title">Engine Log</span>
+          <span v-if="!logOpen" class="log-latest">{{ latestLogText }}</span>
+          <transition name="fade">
+            <n-space
+              v-if="(isRunning || isColdBo) && Object.keys(telemetryData).length > 0"
+              size="small"
+              align="center"
+              :wrap-item="false"
+              class="log-telemetry"
+            >
+              <span class="text-sub" style="font-size: 13px; font-family: var(--font-mono)">[动态遥测]</span>
+              <n-tag
+                v-for="(val, key) in telemetryData"
+                :key="key"
+                type="info"
+                size="small"
+                :bordered="false"
+                style="font-family: var(--font-mono); font-weight: bold"
+              >
+                {{ key }}: {{ val }}
+              </n-tag>
+            </n-space>
+          </transition>
+          <n-icon class="log-chevron" size="16"><ChevronUp /></n-icon>
+        </div>
+        <div v-show="logOpen" class="log-window" ref="logWindowRef">
+          <div v-for="(log, index) in logs" :key="index" class="log-item">
+            <span class="log-prefix">root@saea:~$</span>
+            <span v-html="log"></span>
+          </div>
+        </div>
+      </n-card>
+    </div>
     <!-- AI 助手侧栏 -->
     <AIPanel
       :visible="aiPanelVisible"
@@ -1753,6 +1800,110 @@
       @open="aiPanelVisible = true"
       @close="aiPanelVisible = false"
     />
+    <!-- 任务记录：这个任务里大模型每次调用的输入和输出（开局设计、体检、名额建议、复盘）。
+         内容全部按纯文本显示，不把大模型的回复当网页渲染 -->
+    <n-drawer
+      v-model:show="recordsVisible"
+      :width="1040"
+      placement="right"
+      class="config-workspace-drawer"
+      :class="isDarkMode ? 'workspace-drawer-dark' : 'workspace-drawer-light'"
+    >
+      <n-drawer-content title="任务记录" closable body-content-style="padding: 0; overflow: hidden;">
+        <div
+          class="config-workspace-surface records-surface"
+          :class="isDarkMode ? 'workspace-dark' : 'workspace-light'"
+        >
+          <div class="records-layout">
+            <div class="records-list" ref="recordsListRef">
+              <div class="records-list-head">
+                <span class="records-task-id">{{ displayedTaskId }}</span>
+                <n-button quaternary size="tiny" :loading="recordsLoading" @click="loadTaskRecords">刷新</n-button>
+              </div>
+              <button
+                v-for="rec in taskRecords"
+                :key="rec.id"
+                type="button"
+                class="record-item"
+                :class="{ 'is-active': rec.id === activeRecordId }"
+                @click="activeRecordId = rec.id"
+              >
+                <b>{{ recordStageLabel(rec) }}</b>
+                <span>{{ recordMetaText(rec) }}</span>
+                <span class="record-preview">{{ rec.preview || "（没有文字内容）" }}</span>
+              </button>
+              <span v-if="!recordsLoading && taskRecords.length === 0" class="text-sub records-empty">
+                这个任务没有大模型调用记录。
+              </span>
+            </div>
+            <div class="records-body">
+              <template v-if="activeRecord">
+                <div class="record-toolbar">
+                  <n-radio-group v-model:value="recordPart" size="small">
+                    <n-radio-button value="response">回复</n-radio-button>
+                    <n-radio-button v-if="activeRecord.reasoning" value="reasoning">推理过程</n-radio-button>
+                    <n-radio-button v-if="activeRecord.prompt" value="prompt">提示词</n-radio-button>
+                  </n-radio-group>
+                  <n-tag v-if="activeRecord.fell_back" size="small" type="warning" :bordered="false">限流后换了备用模型</n-tag>
+                </div>
+                <div class="record-scroll">
+                  <div v-if="recordPart === 'response' && activeRecordBlocks" class="record-body">
+                    <template v-for="(row, i) in activeRecordBlocks" :key="i">
+                      <div v-if="row.heading" class="record-heading" :style="{ paddingLeft: row.depth * 16 + 'px' }">
+                        {{ row.heading }}
+                      </div>
+                      <div v-else class="record-row" :style="{ paddingLeft: row.depth * 16 + 'px' }">
+                        <span class="record-key">{{ row.label }}</span>
+                        <span class="record-text">{{ row.text }}</span>
+                      </div>
+                    </template>
+                  </div>
+                  <pre v-else class="record-plain">{{ recordPartText }}</pre>
+                </div>
+              </template>
+              <span v-else class="text-sub records-empty">{{ recordsLoading ? "正在读取..." : "左边选一条记录" }}</span>
+            </div>
+          </div>
+        </div>
+      </n-drawer-content>
+    </n-drawer>
+    <!-- 点详情：检查台当前选中的那一个点存下来的全部信息。渲染方式和任务记录一样：小标题加“字段名 内容” -->
+    <n-drawer
+      v-model:show="pointDetailVisible"
+      :width="640"
+      placement="right"
+      class="config-workspace-drawer"
+      :class="isDarkMode ? 'workspace-drawer-dark' : 'workspace-drawer-light'"
+    >
+      <n-drawer-content :title="pointDetailTitle" closable body-content-style="padding: 0; overflow: hidden;">
+        <div
+          class="config-workspace-surface records-surface"
+          :class="isDarkMode ? 'workspace-dark' : 'workspace-light'"
+        >
+          <div class="point-detail-body">
+            <div v-if="inspectedBO" class="point-detail-tags">
+              <n-tag size="small" :bordered="false" type="info">{{ inspectedBO.label }} · {{ boStatusLabels[boDisplayStatus(inspectedBO)] }}</n-tag>
+              <n-tag v-if="inspectedBO.restart" size="small" type="warning" :bordered="false">重启步</n-tag>
+              <n-tag v-if="inspectedBO.challenger" size="small" type="warning" :bordered="false">
+                挑战者 · 以第 {{ inspectedBO.challenger.index }} 点为中心
+              </n-tag>
+            </div>
+            <div v-if="pointDetailRows.length" class="record-body">
+              <template v-for="(row, i) in pointDetailRows" :key="i">
+                <div v-if="row.heading" class="record-heading" :style="{ paddingLeft: row.depth * 16 + 'px' }">
+                  {{ row.heading }}
+                </div>
+                <div v-else class="record-row" :style="{ paddingLeft: row.depth * 16 + 'px' }">
+                  <span class="record-key">{{ row.label }}</span>
+                  <span class="record-text">{{ row.text }}</span>
+                </div>
+              </template>
+            </div>
+            <span v-else class="text-sub records-empty">这个点没有存下细节。</span>
+          </div>
+        </div>
+      </n-drawer-content>
+    </n-drawer>
   </div>
 </template>
 
@@ -1771,34 +1922,76 @@ import {
   computed,
   watch,
   inject,
+  h,
 } from "vue";
-import { Maximize } from "lucide-vue-next";
-import { useRoute } from "vue-router";
+import {
+  FileText,
+  FolderOpen,
+  HelpCircle,
+  Maximize,
+  MessageSquare,
+  Trash2,
+  ChevronUp,
+} from "lucide-vue-next";
+import { useRoute, useRouter } from "vue-router";
 import * as echarts from "echarts";
+import { CHART_THEME } from "../chartTheme";
+import { formatScore } from "../format";
 import axios from "axios";
 import AIPanel from "@/components/AIPanel.vue";
 
 const aiPanelVisible = ref(false);
 const displayedTaskId = ref("");
+// 个体检查台右侧一栏显示参数还是结构（波形常驻左侧）
+const inspectorSide = ref("params");
 
 const getThemeColor = () =>
-  isDarkMode.value ? "rgba(255, 255, 255, 0.65)" : "rgba(0, 0, 0, 0.65)";
+  isDarkMode.value ? "#a7adba" : "#4b5568";
 const getGridColor = () =>
-  isDarkMode.value ? "rgba(255, 255, 255, 0.04)" : "rgba(0, 0, 0, 0.08)";
+  isDarkMode.value ? "rgba(236, 238, 242, 0.08)" : "rgba(31, 36, 58, 0.08)";
 
 const getTooltipStyle = () => ({
   backgroundColor: isDarkMode.value
-    ? "rgba(18, 19, 23, 0.72)"
-    : "rgba(255, 255, 255, 0.60)",
+    ? "rgba(27, 30, 40, 0.94)"
+    : "rgba(255, 255, 255, 0.96)",
   borderColor: isDarkMode.value
-    ? "rgba(255, 255, 255, 0.2)"
-    : "rgba(0, 0, 0, 0.1)",
+    ? "rgba(236, 238, 242, 0.14)"
+    : "rgba(31, 36, 58, 0.12)",
   borderWidth: 1,
   padding: 12,
-  textStyle: { color: isDarkMode.value ? "#e2e8f0" : "#333333", fontSize: 13 },
+  textStyle: { color: isDarkMode.value ? "#eceef2" : "#1a1c22", fontSize: 13 },
   extraCssText:
-    "backdrop-filter: blur(14px) !important; -webkit-backdrop-filter: blur(14px) !important; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15) !important; border-radius: 10px !important;",
+    "box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16); border-radius: 10px;",
 });
+
+// 散点图悬浮框放哪：默认在鼠标右下；按浏览器窗口算，右边或下面放不下就翻到另一侧，最后夹进窗口里，
+// 不受图表容器限制。坐标都相对图表的左上角，所以窗口的左沿、上沿在这里是负数
+const scatterTooltipPosition = (point, params, dom, rect, size) => {
+  const [tipWidth, tipHeight] = size.contentSize;
+  const box = scatterChartRef.value?.getBoundingClientRect();
+  const edge = 8;
+  const gap = 14;
+  const minX = edge - (box?.left ?? 0);
+  const minY = edge - (box?.top ?? 0);
+  const maxX = window.innerWidth - edge - (box?.left ?? 0) - tipWidth;
+  const maxY = window.innerHeight - edge - (box?.top ?? 0) - tipHeight;
+  let x = point[0] + gap;
+  if (x > maxX) x = point[0] - tipWidth - gap;
+  let y = point[1] + gap;
+  if (y > maxY) y = point[1] - tipHeight - gap;
+  return [
+    Math.min(Math.max(x, minX), Math.max(minX, maxX)),
+    Math.min(Math.max(y, minY), Math.max(minY, maxY)),
+  ];
+};
+
+// 散点图的悬浮框挂在哪。平时挂在页面上：卡片有裁切，挂在里面靠边的点会被裁掉。
+// 卡片全屏时反过来：全屏的卡片在浏览器最上层，挂在页面上的会被它盖住，所以要挂回卡片里（这时卡片就是整个窗口）。
+// ECharts 只在建图表的时候定这件事，所以卡片进出全屏要重建一次（见 handleFullscreenChange）
+const scatterTooltipHost = () => {
+  const card = scatterChartRef.value?.closest(".chart-card");
+  return card && document.fullscreenElement === card ? card : "body";
+};
 
 const API_BASE = "/api"; // HTTP 走 Vite 代理
 const WS_PROTOCOL = window.location.protocol === "https:" ? "wss" : "ws";
@@ -1806,6 +1999,10 @@ const WS_BASE = `${WS_PROTOCOL}://${window.location.host}/ws`;
 const message = useMessage();
 const dialog = useDialog();
 const route = useRoute();
+const router = useRouter();
+
+// 开关和字段旁的「图解」：新标签页打开首页的图解并落到对应的页签，这一页填着的配置不会丢
+const guideLink = (guide) => router.resolve({ name: "Home", query: { guide } }).href;
 const currentTaskId = ref(null);
 const generateId = () => Math.random().toString(36).substr(2, 9);
 const stopOptimization = async () => {
@@ -1825,7 +2022,7 @@ const stopOptimization = async () => {
     );
 
     if (res.data.status === "success") {
-      message.success("🛑 终止指令已下发，将在当前个体算完后安全退出...");
+      message.success("终止指令已下发，将在当前个体算完后安全退出...");
     } else {
       message.error(res.data.message);
     }
@@ -1842,14 +2039,254 @@ const openConfigWorkspace = (tab) => {
   configWorkspaceTab.value = tab;
   configWorkspaceVisible.value = true;
 };
-const historyPathOptions = [];
+// ====== BO 的默认配置 ======
+// 复核次数后端写死是 3；联合扰动的步长写死在后端，界面不提供。
+// 挑战者的门槛和步数、名额的思考强度和模型、可辨影响门槛、锁频软限制和重启步豁免原来也写死在后端，12-07 起做成可选项：
+// 留空或不打开就是原来的数（见 defaultBo），只有改了才发给后端。
+// 清单里归“前端·基本”“前端·高级”的项都在 defaultBo 里；发往后端时只带后端读的键（见 buildConfigPayload）。
+const BO_CONFIRM_COUNT = 3;
+// 引擎按物理角色认变量：角色名，和它在这个项目里的默认变量名（同 engine/bo_cold.py 的 DEFAULT_ROLES）
+const DEFAULT_ROLES = {
+  cathode_radius: "cathode_r",
+  voltage: "Va",
+  anode_inner_radius: "anode_inner_r",
+  magnetic_field: "Bz",
+  cavity_radius: "anode_cavity_r",
+  slot_angle: "slot_angle",
+};
+const PHYS_ROLES = [
+  { key: "cathode_radius", label: "阴极半径" },
+  { key: "voltage", label: "电压" },
+  { key: "anode_inner_radius", label: "阳极内半径" },
+  { key: "magnetic_field", label: "轴向磁场" },
+  { key: "cavity_radius", label: "阳极腔半径" },
+  { key: "slot_angle", label: "缝隙张角" },
+];
+// 对照试验：只给大模型这三条手册规律，不读规律库、不看本管归档（和三臂对照试验的配置一致）
+const CONTROL_LAWS = [
+  ["H1", "耦合缝纵向长度增加 → 谐振频率下降【磁控管设计手册 p455】。幅度随腔体尺寸和工作点变，只能用方向，不能搬别处的幅度。"],
+  ["H2", "阳极谐振腔尺寸加大（腔容增大）→ 谐振频率下降【磁控管设计手册 p.88】。小腔的每毫米斜率大、大腔的小，只能用方向。"],
+  ["H3", "耦合缝几何决定隙缝模位置与模式间隔【磁控管设计手册第十二章 p455/p487】：缝参数不当引发模式竞争/边带；频谱 side_ratio 可作观测量。没有定量验证。"],
+];
+const TUBE_OPTIONS = [
+  { label: "c10（10 腔 C 波段）", value: "c10" },
+  { label: "aco_fr（ACO 型）", value: "aco_fr" },
+];
+const defaultBo = () => ({
+  acqFunc: "EI", // 采集函数
+  useAutoAcq: true,
+  kappa: 2.5, // 探索系数 (LCB)
+  xi: 0.01, // 期望提升阈值 (EI)
+  objective: null,
+  modeMetric: null,
+  centeredSlot: false,
+  // 前端·高级
+  hybridRandom: 10,
+  seed: 7,
+  parameterDecimals: 2,
+  discernible: null, // 留空 = 带宽的 1/3
+  // 前端·基本：模块开关（默认值按清洗清单）
+  band: { enabled: true, reach: null, ratio: 1.05, sigma: [0.85, 3.83] }, // reach 留空 = 按带宽
+  // margin 留空 = 带宽的 1/8；softOn 关 = 硬砍，开着时 soft 留空 = 半个带宽；restartFree 关 = 重启步照常锁频
+  lock: { enabled: true, margin: null, softOn: false, soft: null, restartFree: false },
+  // margin 在界面上是百分数（20 = 高 20%），留空 = 20%；steps 留空 = 3 步
+  trust: { challengers: true, margin: null, steps: null },
+  anchor: { radius: null }, // 留空 = 不做锚定预测
+  roles: {}, // 只存改过的；没写的按 DEFAULT_ROLES
+  physics: {
+    workingRatio: { enabled: true, low: 0.9, high: 1.3, throughout: true },
+    quota: { enabled: false, count: 5, every: 5 }, // 名额跟着 LLM 总开关显示
+  },
+  llmAssist: {
+    enabled: false,
+    precheck: true,
+    report: true,
+    quota: { effort: null, model: null }, // 名额那一次调用的思考强度和模型；留空 = 高、后端配置的默认模型
+    warmStart: { count: 4, structure: "geometry", control: false, windowTubes: ["c10", "aco_fr"], sensitivitiesFrom: null },
+  },
+});
+
+// 存档里的 bo 合并到默认值上：新加的几节逐项合并，旧存档没有的用默认值。
+// 旧存档里这些开关可能写成 true / false / 对象三种样子，这里统一成界面用的形状。
+const normalizeBo = (saved) => {
+  // 遗传算法、粒子群这类任务的存档里 bo 一节是空的（null）
+  const stored = saved ?? {};
+  const bo = defaultBo();
+  for (const key of ["acqFunc", "useAutoAcq", "kappa", "xi", "objective", "modeMetric", "centeredSlot", "hybridRandom", "seed"]) {
+    if (stored[key] !== undefined && stored[key] !== null) bo[key] = stored[key];
+  }
+  // 存档里没写小数位按清单的默认值（2 位）；写了 null 是那次运行确实没取值
+  bo.parameterDecimals = "parameterDecimals" in stored ? (stored.parameterDecimals === 2 ? 2 : null) : 2;
+  if (Number.isFinite(stored.discernible)) bo.discernible = stored.discernible;
+  const asObject = (value) => (typeof value === "object" && value !== null ? value : null);
+  const band = asObject(stored.band);
+  if (band) Object.assign(bo.band, band, { enabled: band.enabled ?? true });
+  else if (stored.band === false) bo.band.enabled = false;
+  const lock = asObject(stored.lock);
+  if (lock) {
+    // 后端的 soft 写法是 true（半个带宽）或一个数（GHz）；界面上拆成开关和数
+    const { soft, ...rest } = lock;
+    Object.assign(bo.lock, rest, { enabled: lock.enabled ?? true, softOn: soft === true || Number.isFinite(soft) });
+    bo.lock.soft = Number.isFinite(soft) ? soft : null;
+  } else if (stored.lock === false) bo.lock.enabled = false;
+  const trust = asObject(stored.trust);
+  if (trust) {
+    Object.assign(bo.trust, trust, { challengers: trust.challengers ?? true });
+    // 引擎存的是小数（0.2），界面上是百分数
+    bo.trust.margin = Number.isFinite(trust.margin) ? Math.round(trust.margin * 1000) / 10 : null;
+  }
+  bo.anchor.radius = asObject(stored.anchor)?.radius ?? null;
+  Object.assign(bo.roles, asObject(stored.roles) || {});
+  const physics = asObject(stored.physics) || {};
+  const workingRatio = asObject(physics.workingRatio);
+  if (workingRatio) Object.assign(bo.physics.workingRatio, workingRatio, { enabled: workingRatio.enabled ?? true });
+  else if (physics.workingRatio === false) bo.physics.workingRatio.enabled = false;
+  const quota = asObject(physics.quota);
+  if (quota && quota.count != null) bo.physics.quota = { enabled: true, count: quota.count, every: quota.every ?? 5 };
+  const llm = asObject(stored.llmAssist);
+  if (llm) {
+    bo.llmAssist.enabled = !!llm.enabled;
+    bo.llmAssist.precheck = llm.precheck ?? true;
+    bo.llmAssist.report = llm.report ?? true;
+    const warm = asObject(llm.warmStart) || {};
+    Object.assign(bo.llmAssist.warmStart, {
+      count: warm.count ?? 4,
+      // 存档里关了归档或给了规律清单，就是按对照试验跑的
+      control: warm.archive === false || Array.isArray(warm.laws),
+      windowTubes: Array.isArray(warm.windowTubes) && warm.windowTubes.length ? [...warm.windowTubes] : ["c10", "aco_fr"],
+      sensitivitiesFrom: warm.sensitivitiesFrom ?? null,
+    });
+    const call = asObject(llm.quota);
+    bo.llmAssist.quota = { effort: call?.effort ?? null, model: call?.model ?? null };
+  }
+  return sanitizeBo(bo);
+};
+
+// 数字框被清空、或存档里的数不成样子时退回默认值：后端遇到空值或不合法的数会直接报错
+const sanitizeBo = (bo) => {
+  const base = defaultBo();
+  const num = (value, fallback) => (Number.isFinite(value) ? value : fallback);
+  const positive = (value, fallback) => (Number.isInteger(value) && value >= 1 ? value : fallback);
+  const optionalNumber = (value) => (num(value, null) > 0 ? num(value, null) : null); // 留空 = 后端的默认值
+  bo.hybridRandom = positive(bo.hybridRandom, base.hybridRandom);
+  bo.seed = Number.isInteger(bo.seed) && bo.seed >= 0 ? bo.seed : base.seed;
+  bo.band.ratio = num(bo.band.ratio, base.band.ratio);
+  bo.band.sigma = [num(bo.band.sigma?.[0], base.band.sigma[0]), num(bo.band.sigma?.[1], base.band.sigma[1])];
+  bo.band.reach = optionalNumber(bo.band.reach);
+  bo.lock.margin = optionalNumber(bo.lock.margin);
+  bo.lock.soft = optionalNumber(bo.lock.soft);
+  bo.trust.margin = optionalNumber(bo.trust.margin);
+  bo.trust.steps = positive(bo.trust.steps, null);
+  bo.discernible = optionalNumber(bo.discernible);
+  bo.anchor.radius = optionalNumber(bo.anchor.radius);
+  Object.assign(bo.physics.workingRatio, {
+    low: num(bo.physics.workingRatio.low, base.physics.workingRatio.low),
+    high: num(bo.physics.workingRatio.high, base.physics.workingRatio.high),
+  });
+  Object.assign(bo.physics.quota, {
+    count: positive(bo.physics.quota.count, base.physics.quota.count),
+    every: positive(bo.physics.quota.every, base.physics.quota.every),
+  });
+  // LLM 的开局设计顶替的是前几个铺开点，所以不能比铺开点还多
+  bo.llmAssist.warmStart.count = Math.min(
+    positive(bo.llmAssist.warmStart.count, base.llmAssist.warmStart.count), bo.hybridRandom);
+  return bo;
+};
+
+// 把存档里的 algo 合到当前配置上（读 CST 的专属配置、接管运行中的任务、回顾历史任务三处共用）
+const applySavedAlgo = (saved) => {
+  if (!saved || typeof saved !== "object") return;
+  const { bo: savedBo, ga, pso, type, ...rest } = saved;
+  Object.assign(config.algo, rest);
+  // BO-ONLINE 是清洗前的名字，现在和 BO-COLD 是同一套引擎
+  if (type) config.algo.type = type === "BO-ONLINE" ? "BO-COLD" : type;
+  if (ga) Object.assign(config.algo.ga, ga);
+  if (pso) Object.assign(config.algo.pso, pso);
+  config.algo.bo = normalizeBo(savedBo);
+};
+
+// 发给后端（启动、保存配置）用的配置：去掉界面自己用的键和后端已经不读的键；
+// BO 只带后端读的键，空值不带（后端遇到空值会报 422）
+const buildConfigPayload = () => {
+  if (isColdBo.value) sanitizeBo(config.algo.bo);
+  const payload = JSON.parse(JSON.stringify(config));
+  delete payload.selectedHistoryTask;
+  delete payload.selectedHistoryPath;
+  const bo = payload.algo.bo;
+  for (const key of ["perturbation", "confirmationCount", "pauseAfterSensitivity"]) delete bo[key];
+  if (!isColdBo.value) {
+    for (const key of ["band", "lock", "trust", "anchor", "roles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible"]) {
+      delete bo[key];
+    }
+    return payload;
+  }
+  // 物理：工作比约束关了就是 false；名额靠“有没有 quota”判断，LLM 总开关关了就不带
+  const { workingRatio, quota } = bo.physics;
+  bo.physics = {};
+  if (workingRatio.enabled) {
+    bo.physics.workingRatio = { enabled: true, low: workingRatio.low, high: workingRatio.high, throughout: workingRatio.throughout };
+  } else {
+    bo.physics.workingRatio = false;
+  }
+  const src = config.algo.bo;
+  const optional = (key, value) => (value == null ? {} : { [key]: value });
+  const llm = bo.llmAssist;
+  if (llm.enabled) {
+    const warm = llm.warmStart;
+    const warmPayload = { count: warm.count, structure: "geometry" };
+    if (warm.sensitivitiesFrom) warmPayload.sensitivitiesFrom = warm.sensitivitiesFrom;
+    if (warm.control) {
+      Object.assign(warmPayload, { archive: false, laws: CONTROL_LAWS, windowTubes: [...warm.windowTubes] });
+    }
+    bo.llmAssist = { enabled: true, precheck: llm.precheck, report: llm.report, warmStart: warmPayload };
+    if (quota.enabled) {
+      bo.physics.quota = { count: quota.count, every: quota.every };
+      // 名额那一次调用的思考强度和模型：和默认值（高、后端默认模型）一样就不带；接口不认的档位也不带
+      const call = src.llmAssist.quota;
+      const effort = llmOptions.value.efforts.includes(call.effort) && call.effort !== "high" ? call.effort : null;
+      if (effort || call.model) bo.llmAssist.quota = { ...optional("effort", effort), ...optional("model", call.model) };
+    }
+  } else {
+    bo.llmAssist = { enabled: false };
+  }
+  // 模块：关了只带 enabled:false；开着的留空项（按带宽给的那种）不带
+  bo.band = src.band.enabled
+    ? { enabled: true, ratio: src.band.ratio, sigma: [...src.band.sigma], ...optional("reach", src.band.reach) }
+    : { enabled: false };
+  // 软限制：开着时留空就是 true（后端按半个带宽给），写了数就发数
+  bo.lock = src.lock.enabled
+    ? { enabled: true, ...optional("margin", src.lock.margin),
+        ...(src.lock.softOn ? { soft: src.lock.soft ?? true } : {}),
+        ...(src.lock.restartFree ? { restartFree: true } : {}) }
+    : { enabled: false };
+  bo.trust = { challengers: src.trust.challengers };
+  if (src.trust.challengers) {
+    // 界面上的百分数换成小数发给引擎
+    Object.assign(bo.trust, optional("margin", src.trust.margin == null ? null : src.trust.margin / 100),
+      optional("steps", src.trust.steps));
+  }
+  if (src.discernible == null) delete bo.discernible;
+  if (src.anchor.radius == null) delete bo.anchor;
+  else bo.anchor = { radius: src.anchor.radius };
+  // 角色：和引擎默认一样的就不用带
+  const roles = {};
+  for (const [role, name] of Object.entries(src.roles)) {
+    if (name && name !== DEFAULT_ROLES[role]) roles[role] = name;
+  }
+  if (Object.keys(roles).length) bo.roles = roles;
+  else delete bo.roles;
+  if (bo.parameterDecimals !== 2) delete bo.parameterDecimals;
+  return payload;
+};
+
+const historyPathOptions = ref([]);
+const historyTasks = ref([]);
 const historyTaskOptions = ref([]);
 const config = reactive({
   configType: "optimization",
   selectedHistoryPath: null,
   cstPath: "",
   selectedHistoryTask: null,
-  selectedSyncTask: null,
   taskName: "Run_001",
   paramsList: [
     {
@@ -1971,19 +2408,8 @@ const config = reactive({
       c2: 1.5, // 社会认知
     },
 
-    // BO 专属参数
-    bo: {
-      acqFunc: "EI", // 采集函数
-      useAutoAcq: true, 
-      kappa: 2.5, // 探索系数 (LCB)
-      xi: 0.01, // 期望提升阈值 (EI)
-      objective: null,
-      modeMetric: null,
-      perturbation: 0.10,
-      confirmationCount: 3,
-      pauseAfterSensitivity: false,
-      centeredSlot: false,
-    },
+    // BO 专属参数（见 defaultBo）
+    bo: defaultBo(),
   },
 });
 const activeWaveTab = ref(
@@ -1997,29 +2423,136 @@ const formatParameter = (value) => {
   return boParameterDecimals.value == null ? value.toFixed(3) : Number(value.toFixed(boParameterDecimals.value));
 };
 const runtimeTotal = ref(0);
+// 某个角色现在对应的变量：用户改过就用改的，不然用默认名（默认名不在变量表里就算没指定）
+const boRoleValue = (role) => {
+  const chosen = config.algo.bo.roles[role];
+  if (chosen) return chosen;
+  const fallback = DEFAULT_ROLES[role];
+  return config.paramsList.some((p) => p.name === fallback) ? fallback : null;
+};
+const setBoRole = (role, name) => {
+  if (name) config.algo.bo.roles[role] = name;
+  else delete config.algo.bo.roles[role];
+};
+const roleOptions = computed(() => config.paramsList.map((p) => ({
+  label: p.opt ? p.name : `${p.name}（未参与优化）`,
+  value: p.name,
+})));
+// 频率带有多宽：取目标里第一个频率目标的两倍容差（约束里开了“最大偏离”就取两者较小的）
+const isBoFrequencyTarget = (t) => (t.path ?? "").trim()
+  && t.mode === "target" && ["freq_peak", "time_fft"].includes(t.extractMethod);
+const boBandWidth = computed(() => {
+  const target = config.targetsList.find(
+    (t) => isBoFrequencyTarget(t) && Number.isFinite(Number(t.tolerance)),
+  );
+  if (!target) return null;
+  let tolerance = Number(target.tolerance);
+  if (target.constraints?.enable && target.constraints.max_diff != null) {
+    tolerance = Math.min(tolerance, Number(target.constraints.max_diff));
+  }
+  return 2 * tolerance;
+});
+const ghz = (value) => (value == null ? "" : Number(value.toFixed(3)).toString());
+// 开关开着、引擎这次却用不上的原因（空串 = 没有问题）。
+// 进带、锁频、锚定都要有频率带，工作比约束的目标频率也从它取：没有“定值模式、频谱提取、带结果路径”的目标时都不生效
+// （同 engine/bo_cold.py 的 frequency、band_width、f0）；工作比约束还要认得出哪个变量是电压。
+// 开关照常能开：想先把配置填好、目标以后再补
+const boIdleReasons = computed(() => {
+  const bo = config.algo.bo;
+  const noBand = config.targetsList.some(isBoFrequencyTarget) ? "" : "没有定值模式的频率目标，本次不生效";
+  return {
+    band: bo.band.enabled ? noBand : "",
+    lock: bo.lock.enabled ? noBand : "",
+    anchor: bo.anchor.radius == null ? "" : noBand,
+    workingRatio: !bo.physics.workingRatio.enabled ? "" : (
+      noBand || (boRoleValue("voltage") ? "" : "电压角色没有对应到参数，本次不生效")),
+  };
+});
+const boBandText = computed(() => (boBandWidth.value == null
+  ? "先配置频率目标" : `按带宽 ${ghz(boBandWidth.value)}`));
+const boLockText = computed(() => (boBandWidth.value == null
+  ? "先配置频率目标" : `带宽的 1/8，即 ${ghz(boBandWidth.value / 8)}`));
+const boSoftText = "半个带宽";   // 框只有 110 像素宽，带宽数字写在下面那行说明里
+const boSoftHint = computed(() => (boBandWidth.value == null
+  ? "留空按半个带宽（先配置频率目标）" : `留空按半个带宽（${ghz(boBandWidth.value / 2)} GHz）`));
+const boDiscernibleText = computed(() => (boBandWidth.value == null
+  ? "先配置频率目标" : `带宽的 1/3，即 ${ghz(boBandWidth.value / 3)}`));
+// 名额的思考强度和模型下拉框的选项：后端配置的模型名字、接口认的档位（/api/llm/options，不带密钥）。
+// 没取到时档位按 z.ai 文档的三档（GLM-5.4、GLM-5.3 系列只支持 low / high / max），模型只剩“默认”。
+// loaded：后端答过一次。没答过（后端没开）时分不清“没配置大模型”和“连不上”，不提示
+const QUOTA_EFFORT_LABELS = { low: "低", medium: "中", high: "高", max: "最大" };
+const llmOptions = ref({ available: false, loaded: false, model: null, fallback: [], efforts: ["low", "high", "max"] });
+const fetchLlmOptions = async () => {
+  try {
+    const { data } = await axios.get(`${API_BASE}/llm/options`);
+    if (data && Array.isArray(data.efforts) && data.efforts.length) {
+      llmOptions.value = {
+        available: !!data.available,
+        loaded: true,
+        model: typeof data.model === "string" ? data.model : null,
+        fallback: Array.isArray(data.fallback) ? data.fallback.filter((m) => typeof m === "string") : [],
+        efforts: data.efforts,
+      };
+    }
+  } catch (err) {
+    console.warn("读取大模型选项失败，按默认的三档显示:", err?.message || err);
+  }
+};
+const quotaEffortOptions = computed(() => llmOptions.value.efforts.map((value) => ({
+  value,
+  label: `${QUOTA_EFFORT_LABELS[value] || value}${value === "high" ? "（默认）" : ""}`,
+})));
+// 模型下拉的第一项是“默认模型”（值用空串：后端不认 null，界面上也不和“没选”混在一起）
+const quotaModelOptions = computed(() => [
+  { value: "", label: llmOptions.value.model ? `默认模型（${llmOptions.value.model}）` : "默认模型" },
+  ...llmOptions.value.fallback.map((value) => ({ value, label: value })),
+]);
+// 联合扰动的一个点引擎留不留：往 step 的方向挪，哪个变量挪不动（基准值就贴着那一侧的上下限）这个点就跳过
+// （同 engine/bo_cold.py 的 _initial_points）。按 2 位小数取值时，引擎先把上下限和基准值收到网格上再比
+// （下限向上取、上限向下取、基准值取最近的，同 _parameter_grid）
+const boJointKept = (first, second, direction) => [first, second].every((p) => {
+  if (![p.min, p.max, p.val].every(Number.isFinite)) return true;
+  if (config.algo.bo?.parameterDecimals !== 2) {
+    return direction > 0 ? p.val < p.max : p.val > p.min;
+  }
+  const scaled = (value) => Math.round(value * 100 * 1e6) / 1e6;   // 去掉二进制小数的尾数（0.07 × 100 = 7.000000000000001）
+  const low = Math.ceil(scaled(p.min)) / 100;
+  const high = Math.floor(scaled(p.max)) / 100;
+  const val = Math.round(scaled(p.val)) / 100;
+  return direction > 0 ? val < high : val > low;
+});
+// 开局要仿真的点数，和引擎一致：基准 1 个 + 铺开点 + 联合扰动（每对 2 个）。
+// 联合扰动按物理角色配对：腔尺寸配缝角、阴极配电压；一对都配不上而优化变量多于 1 个时，引擎取前两个变量配一对。
+// 重复的铺开点引擎会跳过，所以铺开点那部分是上限。
 const coldBoInitialBudget = computed(() => {
   const names = config.paramsList.filter((p) => p.opt).map((p) => p.name);
-  const pairs = [["anode_cavity_r", "slot_angle"], ["cathode_r", "Va"]]
-    .filter((pair) => pair.every((name) => names.includes(name))).length;
-  return 1 + 2 * names.length + 2 * (pairs || Number(names.length > 1));
+  const param = (name) => config.paramsList.find((p) => p.name === name);
+  const optimized = (role) => names.includes(boRoleValue(role));
+  const pairs = [["cavity_radius", "slot_angle"], ["cathode_radius", "voltage"]]
+    .filter(([a, b]) => optimized(a) && optimized(b))
+    .map(([a, b]) => [param(boRoleValue(a)), param(boRoleValue(b))]);
+  const joint = (pairs.length ? pairs : (names.length > 1 ? [[param(names[0]), param(names[1])]] : []))
+    .reduce((sum, [a, b]) => sum + [-1, 1].filter((direction) => boJointKept(a, b, direction)).length, 0);
+  return 1 + (config.algo.bo?.hybridRandom ?? 10) + joint;
 });
 const coldBoBudget = computed(() => coldBoInitialBudget.value +
-  (config.algo.nGen || 0) + (config.algo.bo?.confirmationCount ?? 3));
+  (config.algo.nGen || 0) + BO_CONFIRM_COUNT);
 const totalGen = computed(() => isColdBo.value ? (runtimeTotal.value || coldBoBudget.value) : config.algo.nGen);
+// 状态条上显示的步数。接力任务的点号接着上一次往下编（例如 31 到 43），而总预算是本次的步数，
+// 直接拿点号去除会显示成 43 / 13，所以按“本次走了几步”算；普通任务等于点号本身。
+const doneSteps = computed(() => {
+  if (!isColdBo.value || trendAxisData.length === 0) return currentGen.value;
+  return Math.max(1, currentGen.value - trendAxisData[0] + 1);
+});
 const boMetricOptions = computed(() => config.targetsList.filter((t) => t.path?.trim())
   .map((t) => ({ label: t.name, value: t.name })));
 const boObjectiveOptions = computed(() => boMetricOptions.value.filter((option) => config.targetsList.some(
   (t) => t.name === option.value && ["maximize", "minimize"].includes(t.mode),
 )));
 const chooseOptimizer = (type) => {
-  if (coldBoTypes.includes(type) && !isColdBo.value) {
-    config.algo.nGen = 24;
-    config.algo.bo = {
-      acqFunc: "EI", useAutoAcq: true, kappa: 2.5, xi: 0.01, objective: null,
-      modeMetric: null, perturbation: 0.10, confirmationCount: 3, centeredSlot: false,
-      pauseAfterSensitivity: false, ...config.algo.bo,
-    };
-  }
+  // BO-ONLINE 是清洗前的名字，现在和 BO-COLD 是同一套引擎
+  if (type === "BO-ONLINE") type = "BO-COLD";
+  if (type === "BO-COLD" && !isColdBo.value) config.algo.nGen = 24;
   if (config.algo.type !== type) runtimeTotal.value = 0;
   config.algo.type = type;
 };
@@ -2071,7 +2604,7 @@ const generateInjectTemplate = () => {
   });
   // 格式化为 JSON 字符串并写入输入框
   config.algo.injectJson = JSON.stringify(template, null, 2);
-  message.success("✅ 变量模板已生成，请在此基础上修改数值");
+  message.success("变量模板已生成，请在此基础上修改数值");
 };
 
 const tryLoadConfig = async (path) => {
@@ -2117,19 +2650,13 @@ const tryLoadConfig = async (path) => {
       }
 
       if (saved.algo) {
-        const requestedType = route.query.bo === "online" && !isRunning.value ? config.algo.type : null;
-        config.algo = {
-          ...config.algo, ...saved.algo,
-          bo: {
-            ...config.algo.bo, ...saved.algo.bo,
-            parameterDecimals: saved.algo.bo?.parameterDecimals ?? null,
-            pauseAfterSensitivity: saved.algo.bo?.pauseAfterSensitivity ?? false,
-          },
-        };
-        if (requestedType === "BO-ONLINE") chooseOptimizer(requestedType);
+        // 从“BO”入口进来的页面，读完专属配置后仍留在 BO 上
+        const keepBo = route.query.bo === "online" && !isRunning.value && isColdBo.value;
+        applySavedAlgo(saved.algo);
+        if (keepBo) chooseOptimizer("BO-COLD");
       }
 
-      message.success(`📂 已自动加载专属配置`);
+      message.success(`已自动加载专属配置`);
       sortVariables();
     }
   } catch (err) {
@@ -2144,9 +2671,6 @@ const syncPath = (val) => {
     tryLoadConfig(val); 
     fetchModelPreview();
   }
-};
-const syncTask = (val) => {
-  if (val) config.taskName = val;
 };
 const addVariable = () => {
   config.paramsList.push({
@@ -2169,6 +2693,12 @@ const sortVariables = () => {
   });
 };
 
+// 从 CST 导入变量：原有的变量（按名字认）保留填好的范围、基准值和是否参与优化；
+// CST 里新出现的按 ±50% 猜一个范围加在后面；CST 里已经没有的去掉，并在提示里说明
+const guessRange = (value) => {
+  if (value === 0) return [-10.0, 10.0];
+  return value > 0 ? [value * 0.5, value * 1.5] : [value * 1.5, value * 0.5];
+};
 const readFromCST = async () => {
   if (!config.cstPath) return message.warning("请先填写 CST 项目路径！");
   message.loading("正在扫描 CST 变量...");
@@ -2177,24 +2707,30 @@ const readFromCST = async () => {
       cstPath: config.cstPath,
     });
     if (res.data.status === "success") {
-      config.paramsList = []; // 清空旧列表
-      let count = 0;
-      for (const [p_name, p_val] of Object.entries(res.data.params)) {
-        // 自动推算一个合理的 min max 范围
-        let p_min = p_val === 0 ? -10.0 : p_val > 0 ? p_val * 0.5 : p_val * 1.5;
-        let p_max = p_val === 0 ? 10.0 : p_val > 0 ? p_val * 1.5 : p_val * 0.5;
-
-        config.paramsList.push({
-          id: Math.random().toString(36).substr(2, 9),
-          name: p_name,
-          min: Number(p_min.toFixed(2)),
-          max: Number(p_max.toFixed(2)),
-          val: p_val,
+      const params = Object.entries(res.data.params);
+      const names = new Set(params.map(([name]) => name));
+      // 原有的按原顺序排在前面，新导入的在后面
+      const kept = config.paramsList.filter((p) => names.has(p.name));
+      const dropped = config.paramsList.filter((p) => !names.has(p.name)).map((p) => p.name);
+      const keptNames = new Set(kept.map((p) => p.name));
+      const added = [];
+      for (const [name, value] of params) {
+        if (keptNames.has(name)) continue;
+        const [min, max] = guessRange(value);
+        added.push({
+          id: generateId(),
+          name,
+          min: Number(min.toFixed(2)),
+          max: Number(max.toFixed(2)),
+          val: value,
           opt: false, // 默认不优化，由用户手动勾选
         });
-        count++;
       }
-      message.success(`✅ 成功导入 ${count} 个变量！`);
+      config.paramsList.splice(0, config.paramsList.length, ...kept, ...added);
+      const note = dropped.length
+        ? `；CST 里已经没有的 ${dropped.length} 个去掉了（${dropped.join("、")}）`
+        : "";
+      message.success(`CST 里共 ${params.length} 个变量：保留 ${kept.length} 个原有设置，新增 ${added.length} 个${note}`);
     } else {
       message.warning(res.data.message);
     }
@@ -2210,7 +2746,7 @@ const saveConfig = async () => {
     return;
   }
   try {
-    const res = await axios.post(`${API_BASE}/save_config`, config);
+    const res = await axios.post(`${API_BASE}/save_config`, buildConfigPayload());
     if (res.data.status === "success") {
       message.success("该配置已保存！");
     }
@@ -2231,7 +2767,7 @@ const triggerFileInput = async () => {
       // 触发后续联动（尝试加载该路径的历史配置，并刷新模型图）
       tryLoadConfig(config.cstPath);
       fetchModelPreview();
-      message.success("✅ 已成功获取路径！");
+      message.success("已成功获取路径！");
     } else if (res.data.status === "cancelled") {
       message.info("已取消选择");
     } else {
@@ -2246,28 +2782,53 @@ const triggerFileInput = async () => {
 const isRunning = ref(false);
 const currentGen = ref(0);
 
-// BO 阶段指示器：根据当前进度推断所处阶段
+// BO 阶段指示器：按当前这个点记录的阶段（基准、开局设计、选点、复核）。
+// 点号在接力任务里是接着上一次往下编的，所以“第几个”按记录里数，不用点号减。
+const BO_PHASE_LABELS = { baseline: "基准点", sensitivity: "开局设计", search: "逐点选点", confirmation: "复核验证" };
+const pointBo = (gen) => scatterDataArrayRaw.find(
+  (item) => Number(item.gen) === Number(gen),
+)?.metrics?._bo;
+const countPhaseUpTo = (phase, gen) => {
+  const seen = new Set();
+  let count = 0;
+  for (const item of scatterDataArrayRaw) {
+    const g = Number(item.gen);
+    if (g <= gen && item.metrics?._bo?.phase === phase && !seen.has(g)) {
+      seen.add(g);
+      count++;
+    }
+  }
+  return count;
+};
 const boPhaseLabel = computed(() => {
   if (!isColdBo.value || !currentGen.value) return "";
-  const n = currentGen.value;
-  const initial = coldBoInitialBudget.value;
-  const total = coldBoBudget.value;
-  const confirmStart = total - (config.algo.bo?.confirmationCount ?? 3);
-  if (n <= 1) return "基准点";
-  if (n <= initial) return "敏感度分析";
-  if (n <= confirmStart) return "BO 选点";
-  return "复核验证";
+  return BO_PHASE_LABELS[pointBo(currentGen.value)?.phase] || "";
 });
 const boPhaseDetail = computed(() => {
-  if (!boPhaseLabel.value) return "";
-  const n = currentGen.value;
+  const phase = pointBo(currentGen.value)?.phase;
+  if (!boPhaseLabel.value || !phase) return "";
   const initial = coldBoInitialBudget.value;
-  if (n <= initial) return `第 ${n}/${initial} 点（基准 + 扰动）`;
-  return `第 ${n - initial}/${coldBoBudget.value - initial} 个选点`;
+  if (phase === "sensitivity") return `第 ${countPhaseUpTo("sensitivity", currentGen.value)}/${Math.max(0, initial - 1)} 个`;
+  if (phase === "search") {
+    // 选点步一共有几个：跑完的任务直接数记录（接力任务的配置里写的是原任务的步数，对不上）；
+    // 还在跑的按配置算，已经跑过的步数比它多时以记录为准
+    const done = countPhaseUpTo("search", Infinity);
+    const planned = Math.max(config.algo.nGen || 0, runtimeTotal.value - initial - BO_CONFIRM_COUNT);
+    const total = historyTasks.value.find((t) => t.id === displayedTaskId.value)?.status === "completed"
+      ? done
+      : Math.max(done, planned);
+    return `第 ${countPhaseUpTo("search", currentGen.value)}/${total} 步`;
+  }
+  return "";
 });
 const bestMetrics = reactive({});
 const logs = ref(["[SYSTEM] WAITING FOR SAEA TASKS."]);
 const logWindowRef = ref(null);
+const logOpen = ref(false);
+// 日志条收起时只露最新一行；日志内容带颜色标签，这里去掉标签只留文字
+const latestLogText = computed(() =>
+  (logs.value[logs.value.length - 1] || "").replace(/<[^>]+>/g, "").trim(),
+);
 const telemetryData = reactive({});
 const boStatusLabels = { sampled: "已采样", feasible: "达标", infeasible: "未达标", unavailable: "指标缺失",
   solve_error: "求解失败", interrupted: "中断" };
@@ -2287,11 +2848,24 @@ const inspectInd = ref(1);
 const waveformRequests = new Map();
 let inspectorRequestToken = 0;
 
+// 点的来历缩成几个字：联合扰动带着两个变量名，名额带着提议者和角色，都太长
+const BO_SOURCE_SHORT = { "基准结构 / 候选电压": "复算·换结构", "候选结构 / 基准电压": "复算·换电压" };
+const boSourceShort = (label) => {
+  if (!label) return "";
+  if (BO_SOURCE_SHORT[label]) return BO_SOURCE_SHORT[label];
+  if (label.startsWith("联合扰动")) return "联合扰动";
+  if (label.startsWith("名额·")) return label.slice(3) || "名额";
+  return label;
+};
+// 点号下拉里带上每个点的来历（只对逐点选点的 BO）
 const genOptions = computed(() =>
-  Object.keys(allDataPool).map((g) => ({
-    label: `Gen ${g}`,
-    value: parseInt(g),
-  })),
+  Object.keys(allDataPool).map((g) => {
+    const source = boSourceShort(pointBo(g)?.label);
+    return {
+      label: isColdBo.value ? `${g}${source ? ` · ${source}` : ""}` : `Gen ${g}`,
+      value: parseInt(g),
+    };
+  }),
 );
 const indOptions = computed(() => {
   if (!allDataPool[inspectGen.value]) return [];
@@ -2324,6 +2898,7 @@ const selectLatestColdBoPoint = () => {
 const inspectedBO = computed(() => scatterDataArrayRaw.find(
   (item) => Number(item.gen) === Number(inspectGen.value) && Number(item.ind) === Number(inspectInd.value),
 )?.metrics?._bo);
+const inspectedSource = computed(() => boSourceShort(inspectedBO.value?.label));
 const inspectedParams = computed(() => {
   if (
     allDataPool[inspectGen.value] &&
@@ -2343,10 +2918,167 @@ const trendChartRef = ref(null);
 
 let inspectorChart = null;
 let scatterChart = null;
+let scatterCardFullscreen = false; // 散点卡是不是在全屏里；变了就要重建图表，给悬浮框换挂载位置
 let trendChart = null;
 let inspectorResizeObserver = null;
 let scatterResizeObserver = null;
 let trendResizeObserver = null;
+// 色标的 “Max / Min” 和顶部两枚图标高度是固定的，色条太长就会叠上去，所以色条长度按画布高度算
+const scatterBarHeight = () => {
+  const h = scatterChart ? scatterChart.getHeight() : 0;
+  return Math.max(16, Math.min(84, h - 124));
+};
+// 散点图改完尺寸后，色条长度要跟着重算
+const resizeScatter = () => {
+  if (!scatterChart) return;
+  scatterChart.resize();
+  scatterChart.setOption({ visualMap: { itemHeight: scatterBarHeight() } });
+};
+
+// 散点图本体：建图表、放默认配置、挂点击事件。进页面和卡片进出全屏时都调它（悬浮框挂在哪里见 scatterTooltipHost）
+const createScatterChart = () => {
+  const textColor = getThemeColor();
+  const axisLineStyle = { lineStyle: { color: getGridColor(), type: "dashed" } };
+  const axisLabelStyle = { color: textColor, fontFamily: "monospace" };
+
+  if (scatterChart) {
+    echarts.dispose(scatterChartRef.value);
+  } 
+  scatterChart = echarts.init(scatterChartRef.value, CHART_THEME);
+  if (!scatterResizeObserver) {
+    scatterResizeObserver = new ResizeObserver(() => {
+      resizeScatter();
+    });
+    scatterResizeObserver.observe(scatterChartRef.value);
+  }
+
+  // 先放两个轴名占位，有数据后 refreshScatterFilter 会换成实际选的轴
+  const xName = isColdBo.value ? "仿真点序号" : "代数";
+  const yName = config.targetsList[0]?.name || "指标";
+
+  scatterChart.setOption(
+    {
+      backgroundColor: "transparent",
+      toolbox: {
+        feature: {
+          restore: {
+            title: "恢复默认视图",
+          },
+          saveAsImage: {
+            title: "导出图片",
+            pixelRatio: 2,
+            backgroundColor: "transparent",
+          },
+        },
+        right: 15,
+        top: 10,
+        iconStyle: { borderColor: textColor },
+      },
+      tooltip: {
+        trigger: "item",
+        ...getTooltipStyle(),
+        // 悬浮框不放在图表容器里：点靠上、靠右时不会被卡片裁掉。挂在哪由 scatterTooltipHost 定，放在哪由 scatterTooltipPosition 定
+        appendTo: scatterTooltipHost(),
+        position: scatterTooltipPosition,
+        formatter: function (params) {
+          const d = params.data; // [xVal, yVal, score, gen, ind, metricsDict, paramDict]
+
+          let metricsHtml = "";
+          for (let k in d[5]) {
+            if (k === "_bo") continue;
+            metricsHtml += `${k}: <span style="color:#22a87a; font-weight:bold">${valueNumber(d[5][k])}</span><br/>`;
+          }
+
+          let paramHtml = "";
+          if (d[6]) {
+            for (let k in d[6]) {
+              const val = d[6][k];
+              const pConfig = config.paramsList.find((p) => p.name === k);
+              const isOptInUI = pConfig && pConfig.opt;
+              if (isOptInUI) {
+                const displayVal = formatParameter(val);
+                paramHtml += `${k}: <span style="color:#3b82f6">${displayVal}</span><br/>`;
+              }
+            }
+          }
+
+          return `<div style="font-family: var(--font-mono);">
+                  <b>${isColdBo.value ? `第 ${d[3]} 点${boSourceShort(d[5]?._bo?.label) ? " · " + boSourceShort(d[5]._bo.label) : ""}` : `Gen ${d[3]} - No.${d[4]}`}</b><br/>
+                  ${d[5]._bo ? `CST · ${boStatusLabels[boDisplayStatus(d[5]._bo)] || "—"}<br/>` : ""}
+                  Score: <span style="color:#ef4444">${d[7] == null ? "—" : formatScore(d[7])}</span><br/>
+                  <hr style="margin:4px 0; border:0; border-top:1px dashed rgba(255,255,255,0.2)" />
+                  ${metricsHtml}
+                  <hr style="margin:4px 0; border:0; border-top:1px dashed rgba(255,255,255,0.2)" />
+                  <span style="font-size:13px; color:var(--n-text-color-3);">[Opt Params]</span><br/>
+                  ${paramHtml || "<span style='color: gray; font-size: 13px;'>暂无参数</span>"}
+                </div>`;
+        },
+      },
+      grid: { top: 36, right: 88, bottom: 44, left: 76 },
+      xAxis: {
+        type: "value",
+        name: xName,
+        nameLocation: "middle",
+        nameGap: 26,
+        splitLine: axisLineStyle,
+        axisLabel: axisLabelStyle,
+        scale: true,
+      },
+      yAxis: {
+        type: "value",
+        name: yName,
+        splitLine: axisLineStyle,
+        axisLabel: axisLabelStyle,
+        scale: true,
+      },
+      visualMap: {
+        dimension: 2, 
+        orient: "vertical",
+        itemHeight: scatterBarHeight(),
+        right: 12,
+        top: "middle",
+        text: ["Max", "Min"],
+        textStyle: { color: textColor },
+        calculable: true,
+        // 还没有数据时按数据算极值会得到 NaN，先给一对占位数字；有数据后 updateScatterChart 会换成真实极值
+        min: 0,
+        max: 1,
+        inRange: {
+          color: [
+            "#313695",
+            "#74add1",
+            "#e0f3f8",
+            "#fdae61",
+            "#f46d43",
+            "#a50026",
+          ],
+        },
+      },
+      series: [
+        {
+          name: "Individuals",
+          type: "scatter",
+          symbolSize: 10,
+          itemStyle: {
+            opacity: 0.8,
+            borderColor: "var(--n-card-color)",
+            borderWidth: 1,
+          },
+          data: [],
+        },
+      ],
+    },
+    true,
+  );
+
+  scatterChart.on("click", function (params) {
+    autoTrackLatest.value = false;
+    inspectGen.value = params.data[3];
+    inspectInd.value = params.data[4];
+    updateInspectorChart();
+  });
+};
+
 const initCharts = () => {
   const textColor = getThemeColor();
   const gridLineColor = getGridColor();
@@ -2359,7 +3091,7 @@ const initCharts = () => {
     if (inspectorChart) {
       echarts.dispose(inspectorChartRef.value);
     } 
-    inspectorChart = echarts.init(inspectorChartRef.value);
+    inspectorChart = echarts.init(inspectorChartRef.value, CHART_THEME);
     if (!inspectorResizeObserver) {
       inspectorResizeObserver = new ResizeObserver(() => {
         if (inspectorChart) inspectorChart.resize();
@@ -2368,138 +3100,7 @@ const initCharts = () => {
     }
   }
   // 2. 帕累托散点云图
-  if (scatterChartRef.value) {
-    if (scatterChart) {
-      echarts.dispose(scatterChartRef.value);
-    } 
-    scatterChart = echarts.init(scatterChartRef.value);
-    if (!scatterResizeObserver) {
-      scatterResizeObserver = new ResizeObserver(() => {
-        if (scatterChart) scatterChart.resize();
-      });
-      scatterResizeObserver.observe(scatterChartRef.value);
-    }
-
-    // 动态提取 X 和 Y 轴（如果只有一个目标，X轴退化为得分）
-    const xName = config.targetsList[0]?.name || "指标1";
-    const yName =
-      config.targetsList.length > 1 ? config.targetsList[1].name : "综合得分";
-
-    scatterChart.setOption(
-      {
-        backgroundColor: "transparent",
-        toolbox: {
-          feature: {
-            restore: {
-              title: "恢复默认视图",
-            },
-            saveAsImage: {
-              title: "导出图片",
-              pixelRatio: 2,
-              backgroundColor: "transparent",
-            },
-          },
-          right: 15,
-          top: 10,
-          iconStyle: { borderColor: textColor },
-        },
-        tooltip: {
-          trigger: "item",
-          ...getTooltipStyle(),
-          formatter: function (params) {
-            const d = params.data; // [xVal, yVal, score, gen, ind, metricsDict, paramDict]
-
-            let metricsHtml = "";
-            for (let k in d[5]) {
-              if (k === "_bo") continue;
-              metricsHtml += `${k}: <span style="color:#22a87a; font-weight:bold">${Number(d[5][k]).toFixed(3)}</span><br/>`;
-            }
-
-            let paramHtml = "";
-            if (d[6]) {
-              for (let k in d[6]) {
-                const val = d[6][k];
-                const pConfig = config.paramsList.find((p) => p.name === k);
-                const isOptInUI = pConfig && pConfig.opt;
-                if (isOptInUI) {
-                  const displayVal = formatParameter(val);
-                  paramHtml += `${k}: <span style="color:#3b82f6">${displayVal}</span><br/>`;
-                }
-              }
-            }
-
-            return `<div style="font-family: var(--font-mono);">
-                    <b>Gen ${d[3]} - No.${d[4]}</b><br/>
-                    ${d[5]._bo ? `CST · ${boStatusLabels[boDisplayStatus(d[5]._bo)] || "—"}<br/>` : ""}
-                    Score: <span style="color:#ef4444">${d[7] == null ? "—" : Number(d[7]).toFixed(2)}</span><br/>
-                    <hr style="margin:4px 0; border:0; border-top:1px dashed rgba(255,255,255,0.2)" />
-                    ${metricsHtml}
-                    <hr style="margin:4px 0; border:0; border-top:1px dashed rgba(255,255,255,0.2)" />
-                    <span style="font-size:12px; color:var(--n-text-color-3);">[Opt Params]</span><br/>
-                    ${paramHtml || "<span style='color: gray; font-size: 12px;'>暂无参数</span>"}
-                  </div>`;
-          },
-        },
-        grid: { top: 30, right: 80, bottom: 40, left: 50 },
-        xAxis: {
-          type: "value",
-          name: xName,
-          splitLine: axisLineStyle,
-          axisLabel: axisLabelStyle,
-          scale: true,
-        },
-        yAxis: {
-          type: "value",
-          name: yName,
-          splitLine: axisLineStyle,
-          axisLabel: axisLabelStyle,
-          scale: true,
-        },
-        visualMap: {
-          dimension: 2, 
-          orient: "vertical",
-          right: 15,
-          top: 60,
-          text: ["Max", "Min"],
-          textStyle: { color: textColor },
-          calculable: true,
-          min: "dataMin",
-          max: "dataMax",
-          inRange: {
-            color: [
-              "#313695",
-              "#74add1",
-              "#e0f3f8",
-              "#fdae61",
-              "#f46d43",
-              "#a50026",
-            ],
-          },
-        },
-        series: [
-          {
-            name: "Individuals",
-            type: "scatter",
-            symbolSize: 10,
-            itemStyle: {
-              opacity: 0.8,
-              borderColor: "var(--n-card-color)",
-              borderWidth: 1,
-            },
-            data: [],
-          },
-        ],
-      },
-      true,
-    );
-
-    scatterChart.on("click", function (params) {
-      autoTrackLatest.value = false;
-      inspectGen.value = params.data[3];
-      inspectInd.value = params.data[4];
-      updateInspectorChart();
-    });
-  }
+  if (scatterChartRef.value) createScatterChart();
 
   // ==========================================
   // 3. 代数最优收敛趋势图 (动态多Y轴)
@@ -2508,7 +3109,7 @@ const initCharts = () => {
     if (trendChart) {
       echarts.dispose(trendChartRef.value);
     } 
-    trendChart = echarts.init(trendChartRef.value);
+    trendChart = echarts.init(trendChartRef.value, CHART_THEME);
     if (!trendResizeObserver) {
       trendResizeObserver = new ResizeObserver(() => {
         if (trendChart) trendChart.resize();
@@ -2524,7 +3125,9 @@ const initCharts = () => {
     config.targetsList.forEach((t, idx) => {
       const c = colors[idx % colors.length];
       const isLeft = idx % 2 === 0;
-      const offset = Math.floor(idx / 2) * 50;
+      // 同一侧的第几根轴：第二根起向外错开 50px，轴名也上下错开，免得叠在一起
+      const level = Math.floor(idx / 2);
+      const offset = level * 50;
 
       yAxisArr.push({
         type: "value",
@@ -2534,6 +3137,7 @@ const initCharts = () => {
         splitLine: idx === 0 ? axisLineStyle : { show: false },
         axisLabel: axisLabelStyle,
         nameTextStyle: { color: c },
+        nameGap: 10 + level * 18,
         axisLine: { show: true, lineStyle: { color: c } },
       });
 
@@ -2551,6 +3155,12 @@ const initCharts = () => {
     // 动态计算 Grid 的左右边距防止坐标轴越界
     const maxLeftOffset = Math.floor((config.targetsList.length - 1) / 2) * 50;
     const maxRightOffset = Math.floor((config.targetsList.length - 2) / 2) * 50;
+    // 每多一层轴名，顶部多留 18px
+    const nameLevels = Math.max(
+      Math.floor((config.targetsList.length - 1) / 2),
+      Math.floor((config.targetsList.length - 2) / 2),
+      0,
+    );
 
     trendChart.setOption(
       {
@@ -2558,9 +3168,9 @@ const initCharts = () => {
         tooltip: { trigger: "axis", ...getTooltipStyle() },
         legend: { show: false }, // 由 UI Checkbox 控制
         grid: {
-          top: 40,
+          top: 36 + nameLevels * 18,
           right: 60 + Math.max(0, maxRightOffset),
-          bottom: 40,
+          bottom: 48,
           left: 60 + Math.max(0, maxLeftOffset),
         },
         xAxis: {
@@ -2568,7 +3178,8 @@ const initCharts = () => {
           data: [],
           splitLine: axisLineStyle,
           axisLabel: axisLabelStyle,
-          name: "Gen",
+          name: isColdBo.value ? "点" : "Gen",
+          nameGap: 28,
         },
         yAxis: yAxisArr,
         series: seriesArr,
@@ -2580,16 +3191,19 @@ const initCharts = () => {
 };
 const refreshScatterFilter = () => {
   if (!scatterChart) return;
+  // 还没定过轴（刚进页面）：先按当前算法定默认轴。定过之后不再在这里改，用户选的轴要留着
+  if (!scatterConfig.xAxis || !scatterConfig.yAxis) setDefaultScatterAxes();
 
-  // 1. 刚性底线过滤：无论怎么切换维度，Score 底线过滤绝不妥协
+  // 1. 得分底线：低于底线的不画；清空就是不过滤。混合 BO 没有分数的点（没达标的）照常画
+  const floor = scatterFilterScore.value;
   const filteredData = scatterDataArrayRaw.filter(
-    (d) => (isColdBo.value && d.score == null) || d.score >= scatterFilterScore.value,
+    (d) => floor == null || (isColdBo.value && d.score == null) || d.score >= floor,
   );
 
   // 2. 核心适配逻辑：从个体对象中根据 Key 提取数值 (兼容参数/指标/得分)
   const getVal = (d, key) => {
     if (key === "score") return d.score;
-    if (key === BO_ATTEMPT_AXIS) return d.gen;
+    if (key === BO_ATTEMPT_AXIS || key === GEN_AXIS) return d.gen;
     if (d.metrics && d.metrics[key] !== undefined) return d.metrics[key];
     if (d.params && d.params[key] !== undefined) return d.params[key];
     return isColdBo.value ? null : 0;
@@ -2597,7 +3211,7 @@ const refreshScatterFilter = () => {
 
   // 辅助函数：根据选项值获取中文 Label
   const getLabel = (val) =>
-    axisOptions.value.find((o) => o.value === val)?.label || val;
+    colorOptions.value.find((o) => o.value === val)?.label || val;
 
   let colorMin = Infinity,
     colorMax = -Infinity;
@@ -2637,11 +3251,22 @@ const refreshScatterFilter = () => {
   let yMin = Math.min(...yVals), yMax = Math.max(...yVals);
   const xPad = (xMax - xMin) * 0.05 || 1;
   const yPad = (yMax - yMin) * 0.05 || 1;
+  // 轴的范围按全量数据留白算出来（极端值不被裁切），两头再取整到好刻度
+  const isIndexAxis = (key) => key === BO_ATTEMPT_AXIS || key === GEN_AXIS;
+  const xRange = niceAxis(xMin - xPad, xMax + xPad, isIndexAxis(scatterConfig.xAxis), xMin >= 0);
+  const yRange = niceAxis(yMin - yPad, yMax + yPad, isIndexAxis(scatterConfig.yAxis), yMin >= 0);
+
+  // 刻度文字按大小取整
+  const axisLabel = {
+    color: getThemeColor(),
+    fontFamily: "monospace",
+    formatter: (value) => axisNumber(value),
+  };
 
   scatterChart.setOption({
-    xAxis: { name: getLabel(scatterConfig.xAxis), min: xMin - xPad, max: xMax + xPad },
-    yAxis: { name: getLabel(scatterConfig.yAxis), min: yMin - yPad, max: yMax + yPad },
-    visualMap: { min: colorMin, max: colorMax },
+    xAxis: { name: getLabel(scatterConfig.xAxis), ...xRange, axisLabel },
+    yAxis: { name: getLabel(scatterConfig.yAxis), ...yRange, axisLabel },
+    visualMap: { min: colorMin, max: colorMax, formatter: (value) => axisNumber(value) },
     series: [{ data: plotData }],
   });
 };
@@ -2725,7 +3350,7 @@ const updateInspectorChart = async () => {
       axisPointer: { type: "cross" },
       ...getTooltipStyle(),
     },
-    grid: { top: 40, right: 40, bottom: 40, left: 60 },
+    grid: { top: 44, right: 84, bottom: 44, left: 64 },
     xAxis: {
       type: "value",
       splitLine: axisLineStyle,
@@ -2821,7 +3446,7 @@ const handleAutoTrackChange = (val) => {
 
 const handleResize = () => {
   if (inspectorChart) inspectorChart.resize();
-  if (scatterChart) scatterChart.resize();
+  resizeScatter();
   if (trendChart) trendChart.resize();
 };
 const scrollToBottom = async () => {
@@ -2856,9 +3481,22 @@ const fetchModelPreview = async () => {
   }
 };
 
+// 进页面时后台跑着别的页面的任务（联合扫参、神经网络）：这一页接管不了，点启动也会被后端拒绝，先说清楚
+const foreignTaskKind = (taskId) => (taskId.startsWith("sweep_") ? "联合扫参"
+  : taskId.startsWith("nn_") ? "神经网络" : "其他页面");
+const noticeForeignTask = (taskId) => {
+  dialog.info({
+    title: "其他页面有任务在运行",
+    content: `后台正在运行${foreignTaskKind(taskId)}任务 [${taskId}]。这一页现在不能启动新任务，要先到对应页面停止它。`,
+    positiveText: "知道了",
+  });
+};
+
 onMounted(async () => {
-  if (route.query.bo === "online") chooseOptimizer("BO-ONLINE");
+  // 从“BO”入口进来：直接切到混合 BO
+  if (route.query.bo === "online") chooseOptimizer("BO-COLD");
   fetchHistoryTasks();
+  fetchLlmOptions();
   sortVariables();
   initCharts();
   document.addEventListener("fullscreenchange", handleFullscreenChange);
@@ -2882,18 +3520,20 @@ onMounted(async () => {
             currentTaskId.value = activeTaskId;
             displayedTaskId.value = activeTaskId;
             isRunning.value = true;
+            // 接手时任务可能正停在软暂停上
+            pauseState.value = resTask.data.paused ? "paused" : "none";
             connectWebSocket(activeTaskId);
 
-            // 接管任务时，同步通知外层 App.vue 唤醒灵动岛
+            // 接管任务时，同步通知外层 App.vue 唤醒灵动岛；任务名和工程路径用当前任务接口报的，拿不到才临时显示任务编号
             if (islandState) {
               islandState.CstOpt.isRunning = true;
               islandState.CstOpt.taskId = activeTaskId;
-              islandState.CstOpt.taskName = activeTaskId; // 临时显示 ID，等下面拿到详细数据后可覆盖
-              islandState.CstOpt.filePath = config.cstPath || "恢复中...";
+              islandState.CstOpt.taskName = resTask.data.task_name || activeTaskId;
+              islandState.CstOpt.filePath = resTask.data.cst_path || config.cstPath || "恢复中...";
               islandState.CstOpt.progress = 0;
             }
 
-            message.loading("🔄 正在从数据库恢复历史波形与图表...");
+            message.loading("正在从数据库恢复历史波形与图表...");
             const resData = await axios.get(
               `${API_BASE}/get_task_data/${currentTaskId.value}`,
             );
@@ -2916,7 +3556,7 @@ onMounted(async () => {
                     },
                   };
                 }
-                if (saved.algo) config.algo = { ...config.algo, ...saved.algo };
+                applySavedAlgo(saved.algo);
                 if (saved.targetsList && Array.isArray(saved.targetsList)) {
                   config.targetsList = saved.targetsList.map((t) => ({
                     ...t,
@@ -3006,7 +3646,7 @@ onMounted(async () => {
                   );
                 }
               }
-              message.success("✅ 历史数据已从数据库无损恢复！");
+              message.success("历史数据已从数据库无损恢复！");
               fetchModelPreview();
               updateInspectorChart();
             } else {
@@ -3018,14 +3658,17 @@ onMounted(async () => {
             message.loading("正在强制终止后台任务...");
             try {
               await axios.post(`${API_BASE}/stop_optimization/${activeTaskId}`);
-              message.success("✅ 任务已清理，您可以配置并开启全新任务了。");
+              message.success("任务已清理，您可以配置并开启全新任务了。");
             } catch (e) {
               message.error("清理任务失败，请检查后端状态。");
             }
             isRunning.value = false;
+            pauseState.value = "none";
             if (islandState) islandState.CstOpt.isRunning = false; // 释放页面状态
           },
         });
+      } else {
+        noticeForeignTask(activeTaskId);
       }
     }
   } catch (err) {
@@ -3035,6 +3678,7 @@ onMounted(async () => {
 onUnmounted(() => {
   isPageUnmounting = true;
   if (reconnectTimer) window.clearTimeout(reconnectTimer);
+  if (recordsTimer) window.clearInterval(recordsTimer);
   // 关闭 WebSocket 连接，防止组件销毁后 onmessage 继续执行
   if (ws) {
     ws.close();
@@ -3056,31 +3700,41 @@ onUnmounted(() => {
 const trendAxisData = reactive([]);
 const trendSeriesData = reactive({}); // 字典池，格式如: { "效率": [], "频率": [] }
 const selectedTrendLines = ref([]);
-const scatterFilterScore = ref(-500);
+// 得分过滤的底线：滑块粗调，数字框可以自己填；清空就是不过滤
+const scatterFilterScore = ref(null);
 const scatterSliderMin = ref(-50000);
 const scatterSliderMax = ref(500);
 
 const BO_ATTEMPT_AXIS = "__bo_attempt__";
+// 遗传算法、粒子群按代走，没有“仿真点序号”，横轴默认用代数
+const GEN_AXIS = "__gen__";
 const scatterConfig = reactive({
-  xAxis: "score",
-  yAxis: "score",
+  xAxis: "",
+  yAxis: "",
   color: "score",
 });
+
+// 图上各轴默认选什么：跟着这一页当前的算法走；用户把横轴改成别的之后就不再跟着变。
+// 横轴默认是步数（混合 BO 是仿真点序号，遗传算法和粒子群是代数），纵轴默认是主目标
 const setDefaultScatterAxes = () => {
-  const defaultAxes = scatterConfig.xAxis === "score" && scatterConfig.yAxis === "score";
-  if (!defaultAxes && scatterConfig.xAxis !== BO_ATTEMPT_AXIS) return;
-  const objective = isColdBo.value && (
-    config.targetsList.find((target) => target.name === config.algo.bo?.objective) ||
-    config.targetsList.find((target) => ["maximize", "minimize"].includes(target.mode))
-  );
-  scatterConfig.xAxis = objective ? BO_ATTEMPT_AXIS : "score";
-  scatterConfig.yAxis = scatterConfig.color = objective ? objective.name : "score";
+  const unset = !scatterConfig.xAxis || !scatterConfig.yAxis;
+  const follows = scatterConfig.xAxis === BO_ATTEMPT_AXIS || scatterConfig.xAxis === GEN_AXIS;
+  if (!unset && !follows) return;
+  const objective = config.targetsList.find((target) => target.name === config.algo.bo?.objective)
+    || config.targetsList.find((target) => ["maximize", "minimize"].includes(target.mode))
+    || config.targetsList[0];
+  scatterConfig.xAxis = isColdBo.value ? BO_ATTEMPT_AXIS : GEN_AXIS;
+  scatterConfig.yAxis = objective
+    ? objective.name
+    : (config.paramsList.find((p) => p.opt)?.name || "");
 };
 
-// 动态汇聚“参数、指标、得分”作为可选项
+// 横轴、纵轴能选的：步数、优化变量、目标指标。综合得分只做颜色，不当轴：遗传算法的得分里有负一千万的
+// 死点惩罚，放在轴上会把其余的点压成一条线
 const axisOptions = computed(() => {
-  const options = [{ label: "综合得分 (Score)", value: "score" }];
+  const options = [];
   if (isColdBo.value) options.push({ label: "仿真点序号", value: BO_ATTEMPT_AXIS });
+  else options.push({ label: "代数", value: GEN_AXIS });
   // 仅提取勾选了 opt 的优化变量，过滤掉无关紧要的固定参数
   config.paramsList.forEach((p) => {
     if (p.opt) options.push({ label: `[参数] ${p.name}`, value: p.name });
@@ -3091,6 +3745,47 @@ const axisOptions = computed(() => {
   });
   return options;
 });
+
+const colorOptions = computed(() => [{ label: "综合得分 (Score)", value: "score" }, ...axisOptions.value]);
+
+// 图上的数字写法。刻度和色条两端按数值大小取整：上千的加千分位，上百万的写成 1.0e+7；
+// 悬浮框里的指标保留 4 位有效数字
+const axisNumber = (value) => {
+  const num = Number(value);
+  const abs = Math.abs(num);
+  if (!Number.isFinite(num)) return String(value);
+  if (abs >= 1e6) return num.toExponential(1);
+  if (abs >= 1000) return num.toLocaleString("en-US", { maximumFractionDigits: 0 });
+  if (abs >= 100) return num.toLocaleString("en-US", { maximumFractionDigits: 1 });
+  if (abs >= 10) return String(Number(num.toFixed(1)));
+  if (Number.isInteger(num)) return String(num);
+  return String(Number(num.toFixed(3)));
+};
+
+const valueNumber = (value) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return String(value);
+  if (Math.abs(num) >= 1e6) return num.toExponential(1);
+  if (Math.abs(num) >= 1000) return num.toLocaleString("en-US", { maximumFractionDigits: 0 });
+  return String(Number(num.toPrecision(4)));
+};
+
+// 轴的两头取整到好刻度：步长在 1、2、5、10… 里挑一个，让刻度大约八个，两头都落在步长的整数倍上，
+// 两端不再出现 0.55、10.4 这种留白算出来的数。序号轴（代数、仿真点序号）的步长至少是 1；
+// 序号轴和数据都不小于 0 的轴不从负数起（效率是 0 到 80 时，轴是 0 到 100，不是 -20 到 100）。
+// 没有数据时返回空对象，轴的范围交给 ECharts
+const niceAxis = (low, high, isIndex, noNegative = isIndex) => {
+  if (!Number.isFinite(low) || !Number.isFinite(high) || high <= low) return {};
+  const target = (high - low) / 8;
+  const scale = 10 ** Math.floor(Math.log10(target));
+  let step = [1, 2, 5, 10].find((multiple) => multiple * scale >= target) * scale;
+  if (isIndex) step = Math.max(1, step);
+  let min = Math.floor(low / step) * step;
+  const max = Math.ceil(high / step) * step;
+  if (noNegative && low < 0) min = 0;
+  // 浮点乘法会带出 0.30000000000000004 这种尾数
+  return { min: Number(min.toPrecision(12)), max: Number(max.toPrecision(12)), interval: step };
+};
 
 // 动态计算并更新滑块边界的函数
 const updateScatterBounds = () => {
@@ -3106,34 +3801,43 @@ const updateScatterBounds = () => {
     scatterSliderMin.value = Math.floor(minS) - 100;
     scatterSliderMax.value = Math.ceil(maxS) + 100;
 
-    // 如果当前的过滤阈值已经超出了新数据的范围，自动把阈值拉到底线，确保至少能看到点
+    // 填的底线已经超出新数据的范围时自动拉到底线，保证至少能看到点；清空着的（不过滤）不管
     if (
-      scatterFilterScore.value < scatterSliderMin.value ||
-      scatterFilterScore.value > scatterSliderMax.value
+      scatterFilterScore.value != null &&
+      (scatterFilterScore.value < scatterSliderMin.value ||
+      scatterFilterScore.value > scatterSliderMax.value)
     ) {
       scatterFilterScore.value = scatterSliderMin.value;
     }
   }
 };
 
+const TASK_STATUS_LABELS = { running: "运行中", completed: "已完成", stopped: "已停止", error: "出错", archived_logs: "已归档" };
 const fetchHistoryTasks = async () => {
   try {
-    const res = await axios.get(`${API_BASE}/recent_tasks?task_type=opt`);
-    if (res.data.status === "success") {
-      historyTaskOptions.value = res.data.tasks.map((t) => ({
-        label: t.best_score
-          ? `${t.name} [得分: ${Number(t.best_score).toFixed(2)}]`
-          : t.name,
-        value: t.id,
-      }));
-    }
+    // 全部任务都取：下拉里要标出哪些停在半路可以续跑，路径小入口也要用到它们的项目路径
+    const res = await axios.get(`${API_BASE}/tasks`);
+    const list = Array.isArray(res.data) ? res.data : res.data.tasks || [];
+    historyTasks.value = list.filter(
+      (t) => t && typeof t.id === "string" && t.id.startsWith("sim_") && t.status !== "archived_logs",
+    );
+    historyTaskOptions.value = historyTasks.value.map((t) => {
+      // 状态放在最前面：任务名常常比下拉框长，放在后面会被省略号吃掉
+      const parts = [TASK_STATUS_LABELS[t.status] || t.status || "", t.name || t.id];
+      if (isResumable(t)) parts[0] = "可续跑";
+      return { value: t.id, label: parts.filter(Boolean).join(" · ") };
+    });
+    historyPathOptions.value = [...new Set(historyTasks.value.map((t) => t.cst_path).filter(Boolean))]
+      .map((p) => ({ value: p, label: p.split(/[\\/]/).pop() || p }));
   } catch (err) {
     console.error("获取历史任务失败", err);
   }
 };
 
 const loadHistoricalTask = async (taskId) => {
+  if (!taskId) return;
   displayedTaskId.value = "";
+  isLoadingHistory.value = true;
   message.loading(`正在还原任务 [${taskId}] 的完整视图...`);
   try {
     const resData = await axios.get(`${API_BASE}/get_task_data/${taskId}`, {
@@ -3156,7 +3860,8 @@ const loadHistoricalTask = async (taskId) => {
             ...saved.env,
           };
         }
-        if (saved.algo) config.algo = { ...config.algo, ...saved.algo };
+        applySavedAlgo(saved.algo);
+        if (saved.cstPath) config.cstPath = saved.cstPath;
         if (saved.targetsList && Array.isArray(saved.targetsList)) {
           config.targetsList = saved.targetsList.map((t) => ({
             ...t,
@@ -3229,7 +3934,7 @@ const loadHistoricalTask = async (taskId) => {
           data: trendSeriesData[t.name],
         }));
         trendChart.setOption({
-          xAxis: { data: trendAxisData },
+          xAxis: { data: trendAxisData, name: isColdBo.value ? "点" : "Gen" },
           series: dynamicSeries,
         });
       }
@@ -3268,13 +3973,339 @@ const loadHistoricalTask = async (taskId) => {
         inspectInd.value = Number(defaultIndividual.ind);
       }
       await updateInspectorChart();
+      // 回顾任务时，右侧一栏也能看到这个任务的结构
+      fetchModelPreview();
 
-      message.success("✅ 历史仿真界面已完整复原");
+      message.success("历史仿真界面已完整复原");
     }
   } catch (err) {
     message.error("恢复数据时发生错误");
+  } finally {
+    isLoadingHistory.value = false;
   }
 };
+
+// ====== 从断点续跑：左栏选中的任务停在半路、还留着断点时出现 ======
+// 跑完的任务断点已经删了；正在跑的（或在别处跑的）谈不上续跑
+const isResumable = (task) => !!task.has_checkpoint && !["running", "completed"].includes(task.status);
+const isResuming = ref(false);
+const isLoadingHistory = ref(false);
+const resumableTask = computed(() => historyTasks.value.find(
+  (t) => t.id === config.selectedHistoryTask && isResumable(t),
+) || null);
+const resumeTask = async () => {
+  const task = resumableTask.value;
+  if (!task || isRunning.value) return;
+  isResuming.value = true;
+  try {
+    const res = await axios.post(`${API_BASE}/resume_optimization/${task.id}`);
+    if (res.data.status !== "success") throw new Error(res.data.message || "续跑没有启动");
+    // 这个任务的数据在选中它时已经装进页面；接着往下跑，新点从数据通道进来
+    autoTrackLatest.value = true;
+    isRunning.value = true;
+    pauseState.value = "none";
+    currentTaskId.value = task.id;
+    displayedTaskId.value = task.id;
+    if (isColdBo.value) {
+      selectLatestColdBoPoint();
+      updateInspectorChart();
+    }
+    if (islandState) {
+      Object.assign(islandState.CstOpt, {
+        isRunning: true, taskId: task.id,
+        progress: Math.round((doneSteps.value / (totalGen.value || 1)) * 100),
+        taskName: config.taskName || task.name, filePath: config.cstPath,
+      });
+    }
+    logs.value.push(`<span style='color:#22a87a;'>[SYSTEM]</span> ${res.data.message || "已从断点续跑"}`);
+    scrollToBottom();
+    connectWebSocket(task.id);
+    fetchHistoryTasks();
+  } catch (e) {
+    const detail = typeof e.response?.data === "string"
+      ? e.response.data
+      : e.response?.data?.message || e.message;
+    message.error(`续跑失败: ${detail}`);
+  } finally {
+    isResuming.value = false;
+  }
+};
+
+// ====== 软暂停 / 继续 ======
+// none：没在暂停；pending：暂停请求已经发出，等当前这个点算完；paused：引擎已经停在点间隙
+const pauseState = ref("none");
+const togglePause = async () => {
+  const taskId = currentTaskId.value;
+  if (!taskId) return;
+  const releasing = pauseState.value === "paused";
+  try {
+    const res = await axios.post(`${API_BASE}/${releasing ? "resume_pause" : "pause_optimization"}/${taskId}`);
+    if (res.data.status === "success") {
+      pauseState.value = releasing ? "none" : "pending";
+      logs.value.push(`<span style='color:#3b82f6;'>[SYSTEM]</span> ${res.data.message}`);
+      scrollToBottom();
+    } else {
+      message.error(res.data.message);
+    }
+  } catch (e) {
+    message.error("暂停指令没有发出去，请检查后端是否连接正常");
+  }
+};
+
+// ====== 任务记录：这个任务里大模型的每次调用 ======
+const RECORD_STAGES = {
+  warm_start: "开局设计",
+  precheck: "开跑前体检",
+  quota: "搜索中的名额建议",
+  review: "收尾复盘",
+  review_file: "复盘报告（文件）",
+  candidates: "搜索建议（旧版）",
+  candidates_kb: "搜索建议（带知识库，旧版）",
+  law_binding: "规律绑定",
+};
+const RECORD_KEY_LABELS = {
+  diagnosis: "诊断", designs: "开局设计", findings: "体检发现", candidates: "候选建议",
+  summary: "总结", mechanism: "机理分析", failure_modes: "失败模式", next_run_advice: "下一轮建议",
+  citations: "引用出处", laws: "规律", tool_calls: "工具调用", tool: "工具", args: "参数", result: "结果",
+  risk_level: "风险等级", reason: "理由", advice: "建议", issue: "问题",
+  params: "参数", expected_freq: "预期频率 (GHz)", expected_eff: "预期效率 (%)", expected_power: "预期功率 (GW)",
+  confidence: "把握", role: "角色", working_ratio: "工作比", oscillate: "预期起振", feasible: "预期可行",
+  severity: "级别", directions: "方向（归一化）", magnitude: "幅度",
+};
+const recordsVisible = ref(false);
+const recordsLoading = ref(false);
+const recordsListRef = ref(null);
+const taskRecords = ref([]);
+const activeRecordId = ref(null);
+const activeRecord = ref(null);
+const recordPart = ref("response");
+const recordCache = new Map();
+let recordsTimer = null;
+const recordStageLabel = (rec) => RECORD_STAGES[rec.tag] || rec.tag || "调用";
+const recordTime = (ts) => {
+  const ms = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts);
+  return Number.isFinite(ms) ? new Date(ms).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+};
+const recordMetaText = (rec) => [
+  recordTime(rec.ts),
+  rec.model,
+  Number.isFinite(rec.latency_s) ? `${rec.latency_s.toFixed(0)} 秒` : "",
+  rec.tokens ? `${rec.tokens} token` : "",
+].filter(Boolean).join(" · ");
+
+const loadTaskRecords = async () => {
+  const taskId = displayedTaskId.value;
+  if (!taskId) return;
+  recordsLoading.value = true;
+  try {
+    const res = await axios.get(`${API_BASE}/llm/records/${taskId}`);
+    if (res.data.status !== "success") throw new Error(res.data.message);
+    if (displayedTaskId.value !== taskId) return;
+    taskRecords.value = res.data.records || [];
+    // 默认停在最新的一条（体检之后多半是想看复盘），目录跟着滚到底
+    if (!taskRecords.value.some((rec) => rec.id === activeRecordId.value)) {
+      activeRecordId.value = taskRecords.value.length
+        ? taskRecords.value[taskRecords.value.length - 1].id
+        : null;
+      await nextTick();
+      if (recordsListRef.value) recordsListRef.value.scrollTop = recordsListRef.value.scrollHeight;
+    }
+  } catch (e) {
+    message.error(typeof e.response?.data === "string" ? e.response.data : "任务记录读取失败");
+  } finally {
+    recordsLoading.value = false;
+  }
+};
+// 选中的那条：正文单独取一次，取过的不再取
+watch(activeRecordId, async (id) => {
+  recordPart.value = "response";
+  activeRecord.value = recordCache.get(id) || null;
+  if (!id || recordCache.has(id)) return;
+  try {
+    const res = await axios.get(`${API_BASE}/llm/records/${displayedTaskId.value}/${id}`);
+    if (res.data.status !== "success") throw new Error(res.data.message);
+    recordCache.set(id, res.data);
+    if (activeRecordId.value === id) activeRecord.value = res.data;
+  } catch (e) {
+    message.error("这一条记录的正文没有读到");
+  }
+});
+// 换了任务就清掉上一个任务的记录
+watch(displayedTaskId, () => {
+  recordCache.clear();
+  taskRecords.value = [];
+  activeRecordId.value = null;
+  activeRecord.value = null;
+});
+watch(recordsVisible, (open) => {
+  // 任务刚结束时复盘还在后台写：抽屉开着的时候隔一会儿刷新一次目录
+  if (open) {
+    recordsTimer = window.setInterval(loadTaskRecords, 8000);
+  } else if (recordsTimer) {
+    window.clearInterval(recordsTimer);
+    recordsTimer = null;
+  }
+});
+// ====== 点详情：检查台选中的那一个点存下来的全部信息 ======
+// 检查台上只留来历和状态，其余进这里。字段同 engine/task_bo.py 的 _record_attempt、
+// engine/bo_cold.py 的 _search / forced_point / _band_step。整理成“小标题 → 字段”的嵌套结构，渲染方式和任务记录一样
+const boConstraintLabel = (metric) => metric
+  .replace(/_fluc_rel$/, " 波动（相对，小数）")
+  .replace(/_fluc_abs$/, " 波动（绝对）")
+  .replace(/_side_ratio$/, " 杂模比（小数）")
+  .replace(/_is_extremum$/, " 是不是极值点（1 是）");
+const pointDetailModel = (bo, index, paramNames) => {
+  if (!bo) return null;
+  // 空值不列（后端没存这项）
+  const section = (entries) => Object.fromEntries(
+    entries.filter((entry) => entry && entry[1] !== undefined && entry[1] !== null));
+  const percent = (value) => (Number.isFinite(value) ? `${Number((value * 100).toPrecision(4))}%` : value);
+  const audit = bo.selection_audit || {};
+  const chosen = audit.selected_choice || {};
+  const byCoverage = audit.coverage_choice || {};
+  const judge = audit.gp_judge;
+  const quota = bo.quota || {};
+  const band = bo.band;
+  const model = {};
+  model["来历与状态"] = section([
+    ["阶段", BO_PHASE_LABELS[bo.phase] || bo.phase],
+    ["来历", bo.label],
+    ["状态", boStatusLabels[bo.status] || bo.status],
+    ["耗时 (s)", bo.seconds],
+    bo.restart && ["重启步", "是"],
+    bo.challenger && ["挑战者", `以第 ${bo.challenger.index} 点为中心（那个点的主目标读数 ${bo.challenger.objective}）`],
+    band && ["进带", band.kind === "pullIn"
+      ? `从第 ${band.from} 点出发，把 ${band.variable} 改到 ${band.position}`
+      : `从第 ${band.from} 点出发，阴极改成 ${band.cathode_radius} mm、电压改成 ${band.voltage / 1e3} kV`],
+    bo.band_skipped?.length && ["进带模块试过、没走动的出发点", bo.band_skipped.map((i) => `第 ${i} 点`).join("、")],
+    quota.ordinal && ["名额", `第 ${quota.ordinal} 个 · ${quota.proposer}${quota.role ? ` · ${quota.role}` : ""}`],
+    bo.pair && ["联合扰动的两个变量", bo.pair.map((i) => paramNames?.[i] ?? i).join(" / ")],
+    bo.candidate_index != null && ["复算的是", `第 ${bo.candidate_index} 点`],
+    bo.error && ["错误", bo.error],
+  ]);
+  if (["strategy", "model", "feasibility", "prediction", "uncertainty", "radius", "acquisition"].some((key) => bo[key] != null)) {
+    model["选点时引擎算的"] = section([
+      ["选点策略", bo.strategy],
+      ["选点模型", bo.model],
+      ["估计可行概率", percent(bo.feasibility)],
+      bo.strategy === "cEI" && ["约束 EI", bo.acquisition],
+      ["预测的主目标", bo.prediction],
+      ["主目标的不确定度", bo.uncertainty],
+      ["信赖域半径", bo.radius],
+      audit.scoring_constraints?.length && ["计分用到的约束", audit.scoring_constraints.map(boConstraintLabel).join("、")],
+      Object.keys(chosen).length && ["选中的候选：预测频率", chosen.predicted_frequency],
+      Object.keys(chosen).length && ["选中的候选：预测的主目标", chosen.predicted_objective],
+      Object.keys(chosen).length && ["选中的候选：对数得分", chosen.log_score],
+      chosen.anchored != null && ["选中的候选：用了锚定预测", chosen.anchored ? "是" : "否"],
+      Object.keys(byCoverage).length && ["只按覆盖会选的候选：预测频率", byCoverage.predicted_frequency],
+      Object.keys(byCoverage).length && ["只按覆盖会选的候选：预测的主目标", byCoverage.predicted_objective],
+      audit.changed_choice != null && ["最后选的不是只按覆盖的那一个", audit.changed_choice ? "是" : "否"],
+      audit.max_normalized_parameter_difference != null && ["两者最大的参数差（归一化）", audit.max_normalized_parameter_difference],
+      audit.anchored_candidates != null && ["候选池里有锚的候选数", audit.anchored_candidates],
+    ]);
+  }
+  if (judge) {
+    // 名额点：GP 当时对它的裁判记录（它不经 GP 裁决，这份记录留作事后对照）
+    model["GP 对这个名额点的看法"] = judge.duplicate
+      ? { "和已评估的点重复": "是" }
+      : section([
+        ["可行概率", percent(judge.feasible_prob)],
+        ["名次 / 候选池", `${judge.rank} / ${judge.pool}`],
+        ["预测频率", judge.predicted_frequency],
+        ["频率的不确定度", judge.frequency_sd],
+        ["预测的主目标", judge.predicted_objective],
+        ["主目标的不确定度", judge.objective_sd],
+        ["GP 本来会选", judge.selected_label],
+        judge.llm_selected != null && ["大模型给的点就是 GP 的首选", judge.llm_selected ? "是" : "否"],
+      ]);
+  }
+  if (bo.constraints && Object.keys(bo.constraints).length) {
+    model["各项约束的实测值"] = Object.fromEntries(Object.entries(bo.constraints)
+      .map(([metric, value]) => [boConstraintLabel(metric), value]));
+  }
+  if (quota.item) {
+    model["大模型这一步给出的"] = Object.fromEntries(Object.entries(quota.item)
+      .map(([key, value]) => [RECORD_KEY_LABELS[key] || key, value]));
+  }
+  return model;
+};
+const pointDetailVisible = ref(false);
+const pointDetailTitle = computed(() => (inspectedBO.value ? `第 ${inspectGen.value} 点的详情` : "点详情"));
+const pointDetailRows = computed(() => {
+  const rows = [];
+  const model = pointDetailModel(inspectedBO.value, inspectGen.value, Object.keys(inspectedParams.value || {}));
+  if (model) flattenRecord(model, null, 0, rows);
+  return rows;
+});
+const openTaskRecords = () => {
+  recordsVisible.value = true;
+  loadTaskRecords();
+};
+
+const recordValueText = (value) => {
+  if (typeof value === "boolean") return value ? "是" : "否";
+  if (typeof value === "number") return Number.isInteger(value) ? String(value) : String(Number(value.toPrecision(5)));
+  if (typeof value === "string") return value;
+  return JSON.stringify(value);
+};
+// 大模型的回复是一段 JSON：摊成一列“字段名：内容”，层级用缩进表示
+const flattenRecord = (value, key, depth, out) => {
+  if (value === null || value === undefined) return;
+  const label = RECORD_KEY_LABELS[key] || key;
+  if (typeof value !== "object") {
+    out.push({ depth, label: key === null ? "" : label, text: recordValueText(value) });
+    return;
+  }
+  if (Array.isArray(value)) {
+    const plainList = value.every((v) => typeof v !== "object" || v === null);
+    const pairedList = !plainList && value.every(
+      (v) => Array.isArray(v) && v.length === 2 && typeof v[0] !== "object" && typeof v[1] === "string");
+    if (plainList || pairedList) {
+      // 一串文字（或 [编号, 内容] 的对照表）：先给个小标题，再一条一行
+      if (key !== null) out.push({ depth, heading: label });
+      if (!value.length) out.push({ depth: depth + 1, label: "", text: "（空）" });
+      value.forEach((v) => out.push({
+        depth: key !== null ? depth + 1 : depth,
+        label: pairedList ? String(v[0]) : "",
+        text: recordValueText(pairedList ? v[1] : v),
+      }));
+      return;
+    }
+    // 一串对象：每个算一张小卡片，里面的小标题比外面深一级
+    value.forEach((item, i) => {
+      if (key !== null) out.push({ depth, heading: `${label} ${i + 1}` });
+      flattenRecord(item, null, depth + 1, out);
+    });
+    return;
+  }
+  if (key !== null) out.push({ depth, heading: label });
+  Object.entries(value).forEach(([k, v]) => flattenRecord(v, k, key !== null ? depth + 1 : depth, out));
+};
+const parseLlmJson = (text) => {
+  const stripped = String(text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "");
+  try {
+    return JSON.parse(stripped);
+  } catch (e) {
+    return null;
+  }
+};
+const activeRecordBlocks = computed(() => {
+  if (!activeRecord.value) return null;
+  const parsed = parseLlmJson(activeRecord.value.response);
+  if (!parsed || typeof parsed !== "object") return null;
+  const out = [];
+  flattenRecord(parsed, null, 0, out);
+  return out;
+});
+const recordPartText = computed(() => {
+  const rec = activeRecord.value;
+  if (!rec) return "";
+  if (recordPart.value === "reasoning") return rec.reasoning || "";
+  if (recordPart.value === "prompt") return rec.prompt || "";
+  // 回复是 JSON 对象时上面已经按字段摊开了；走到这里的是整段 JSON 或纯文字
+  const parsed = parseLlmJson(rec.response);
+  return parsed !== null && typeof parsed === "object" ? JSON.stringify(parsed, null, 2) : rec.response || "";
+});
 
 // 全屏与重绘管理函数
 const toggleFullscreen = (e) => {
@@ -3295,8 +4326,17 @@ const handleFullscreenChange = () => {
   // 检测当前是否处于全屏状态
   const isFullscreen = !!document.fullscreenElement;
 
+  // 散点卡进出全屏：悬浮框要换地方挂（见 scatterTooltipHost），重建一次图表，数据随后由 refreshScatterFilter 放回去
+  const scatterCard = scatterChartRef.value?.closest(".chart-card");
+  const cardIsFullscreen = !!scatterCard && document.fullscreenElement === scatterCard;
+  if (scatterChartRef.value && cardIsFullscreen !== scatterCardFullscreen) {
+    scatterCardFullscreen = cardIsFullscreen;
+    createScatterChart();
+    if (scatterDataArrayRaw.length) refreshScatterFilter();
+  }
+
   // 设定全屏和非全屏的字号大小
-  const axisFontSize = isFullscreen ? 16 : 12; // 坐标轴字号
+  const axisFontSize = isFullscreen ? 16 : 13; // 坐标轴字号
   const tooltipFontSize = isFullscreen ? 18 : 13; // 悬浮框字号
 
   // 提取主题颜色，防止覆盖掉原有的深色/浅色模式适配
@@ -3377,6 +4417,7 @@ const resetOptimizationRuntime = () => {
   }
   const taskId = currentTaskId.value;
   isRunning.value = false;
+  pauseState.value = "none";
   currentTaskId.value = null;
   if (islandState && islandState.CstOpt.taskId === taskId) {
     islandState.CstOpt.isRunning = false;
@@ -3475,6 +4516,13 @@ const connectWebSocket = (taskId) => {
       );
       scrollToBottom();
 
+      // 不带点的进度消息（暂停、恢复、体检、复盘）：只进日志，不动图表里的点
+      if (!Array.isArray(data.batch_logs) || data.batch_logs.length === 0) {
+        if (data.telemetry?.["阶段"] === "已暂停") pauseState.value = "paused";
+        else if (data.telemetry?.["阶段"] === "已恢复") pauseState.value = "none";
+        return;
+      }
+
       //2. 覆盖波形数据
       allDataPool[data.gen] = data.waves_dict;
 
@@ -3491,7 +4539,7 @@ const connectWebSocket = (taskId) => {
           data: trendSeriesData[t.name],
         }));
         trendChart.setOption({
-          xAxis: { data: trendAxisData },
+          xAxis: { data: trendAxisData, name: isColdBo.value ? "点" : "Gen" },
           series: dynamicSeries,
         });
       }
@@ -3522,19 +4570,32 @@ const connectWebSocket = (taskId) => {
       logs.value.push(
         `<span style='color:#3b82f6;'>[SYSTEM]</span> ${data.message}`,
       );
+      if (boReviewExpected()) {
+        logs.value.push(
+          `<span style='color:#3b82f6;'>[SYSTEM]</span> 收尾复盘报告在后台生成，稍后在“任务记录”里看`,
+        );
+      }
       scrollToBottom();
+      fetchHistoryTasks();
     } else if (data.type === "stopped") {
       resetOptimizationRuntime();
       logs.value.push(
         `<span style='color:#f59e0b;'>[STOPPED]</span> ${data.message || "任务已安全停止，可从断点继续"}`,
       );
+      if (boReviewExpected()) {
+        logs.value.push(
+          `<span style='color:#3b82f6;'>[SYSTEM]</span> 收尾复盘报告在后台生成，稍后在“任务记录”里看`,
+        );
+      }
       scrollToBottom();
+      fetchHistoryTasks();
     } else if (data.type === "error") {
       resetOptimizationRuntime();
       logs.value.push(
         `<span style='color:#ef4444;'>[ERROR]</span> 引擎中断: ${data.message}`,
       );
       scrollToBottom();
+      fetchHistoryTasks();
     }
   };
 
@@ -3562,6 +4623,105 @@ const connectWebSocket = (taskId) => {
 
 selectedTrendLines.value = config.targetsList.map((t) => t.name);
 
+// 这次运行结束后后台会不会写复盘报告（LLM 总开关和收尾复盘都开着才会）
+const boReportExpected = computed(() => isColdBo.value
+  && config.algo.bo.llmAssist.enabled && config.algo.bo.llmAssist.report);
+// 后端写不写还有两个条件：跑完了开局，并且有达标点（同 engine/task_bo.py）。不写的时候这里就不提
+const boReviewExpected = () => boReportExpected.value
+  && scatterDataArrayRaw.length > coldBoInitialBudget.value
+  && scatterDataArrayRaw.some((item) => item.metrics?._bo?.status === "feasible");
+
+// 请求失败的原因。后端的报错有四种样子：{message}、{detail: 一段文字}、数据校验错误的数组、纯文本
+const errorText = (error, fallback) => {
+  const data = error?.response?.data;
+  if (typeof data === "string" && data.trim()) return data;
+  if (typeof data?.message === "string" && data.message) return data.message;
+  const detail = data?.detail;
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail) && detail.length) {
+    const first = detail[0] || {};
+    const where = Array.isArray(first.loc) ? first.loc.filter((part) => part !== "body").join(".") : "";
+    return [where, first.msg].filter(Boolean).join("：");
+  }
+  return fallback || "未知错误";
+};
+
+// ====== 开跑前体检 ======
+// 只对混合 BO、大模型助手和体检开关都开着时做。点“启动”之后、清图表和锁界面之前跑在后端：不建任务、不仿真。
+// precheckBeforeStart 返回 { decision, note }：decision 是 "passed"（没有发现）、"skipped"（有发现，用户选了跳过），
+// 或者 null（这次没体检或没跑成，照常启动）；note 是写进日志的一句话。
+// 用户选“回去修改”时 decision 是 "back"，启动流程就停在那里，表单原样保留。
+const prechecking = ref(false);
+
+// 体检认出来的角色填进“物理角色”一栏：和引擎默认名一样的不用填，别的填上，下次启动时随配置发给后端
+const applyPrecheckRoles = (roles) => {
+  for (const { role, name } of roles || []) {
+    if (name && name !== DEFAULT_ROLES[role]) config.algo.bo.roles[role] = name;
+  }
+};
+
+// 体检有发现时的弹窗：上面是认出的角色对应表，下面是逐条发现（提醒排在前）。
+// 用户选了“跳过，照常跑”给 true；选了“回去修改”或关掉弹窗给 false。
+const askPrecheckDecision = (report) => new Promise((resolve) => {
+  let settled = false;
+  const settle = (skipped) => {
+    if (settled) return;
+    settled = true;
+    resolve(skipped);
+  };
+  const missing = report.roles.filter((r) => !r.name).length;
+  dialog.warning({
+    title: `开跑前体检：${report.findings.length} 项发现`,
+    style: { width: "640px" },
+    content: () => h("div", { class: "precheck-body" }, [
+      h("div", { class: "precheck-heading" }, `认出的物理角色（${report.roles.length - missing} / ${report.roles.length}）`),
+      h("div", { class: "precheck-roles" }, report.roles.flatMap((r) => [
+        h("span", { class: "precheck-role-key" }, r.label),
+        h("span", { class: r.name ? "" : "is-missing" }, r.name ? `${r.name}（${r.source}）` : "没认出"),
+      ])),
+      report.llm?.note ? h("p", { class: "precheck-note" }, `大模型的备注：${report.llm.note}`) : null,
+      h("div", { class: "precheck-heading" }, "发现"),
+      ...report.findings.map((f) => h("div", { class: ["precheck-finding", f.severity === "warn" ? "is-warn" : ""] }, [
+        h("span", { class: "precheck-tag" }, f.severity === "warn" ? "提醒" : "提示"),
+        f.text,
+      ])),
+      report.notes?.length ? h("p", { class: "precheck-note" }, `没跑成的步骤：${report.notes.join("；")}`) : null,
+      h("p", { class: "precheck-foot" }, "体检只报告，不改配置。认出的角色已经填进“物理角色”。选“跳过”照常启动；选“回去修改”停在这一步，改完再点启动会重新体检。"),
+    ].filter(Boolean)),
+    positiveText: "跳过，照常跑",
+    negativeText: "回去修改",
+    closable: false,
+    maskClosable: false,
+    onPositiveClick: () => settle(true),
+    onNegativeClick: () => settle(false),
+    onAfterLeave: () => settle(false),
+  });
+});
+
+const precheckBeforeStart = async () => {
+  const assist = config.algo.bo.llmAssist;
+  if (!isColdBo.value || !assist.enabled || !assist.precheck) return { decision: null, note: "" };
+  try {
+    const { data } = await axios.post(`${API_BASE}/precheck`, buildConfigPayload());
+    const report = data?.precheck || {};
+    applyPrecheckRoles(report.roles);
+    if (report.state === "findings") {
+      return await askPrecheckDecision(report)
+        ? { decision: "skipped", note: `开跑前体检：${report.findings.length} 项发现，你选择了跳过，照常跑（明细在这个任务的任务记录里）` }
+        : { decision: "back", note: "开跑前体检：你选择了回去修改。改完再点“启动联合优化”，会重新体检" };
+    }
+    const meta = report.llm?.model ? `（大模型 ${report.llm.model}，${report.llm.latency_s} 秒）` : "";
+    if (report.state === "passed") {
+      const known = report.roles.filter((r) => r.name).length;
+      return { decision: "passed", note: `开跑前体检：没有发现问题${meta}。认出 ${known} / ${report.roles.length} 个物理角色` };
+    }
+    // 没跑成（大模型没配、配置没过引擎的检查、后端出错）：不挡启动，原因写进日志
+    return { decision: null, note: `开跑前体检没跑成（${report.reason || "后端没有给出结果"}），照常启动` };
+  } catch (error) {
+    return { decision: null, note: `开跑前体检没跑成（${errorText(error, error.message)}），照常启动` };
+  }
+};
+
 const startOptimization = async () => {
   // 1. 基础校验 (防呆设计)
   if (!config.cstPath) {
@@ -3578,6 +4738,16 @@ const startOptimization = async () => {
     return;
   }
 
+  // 开跑前体检：在清图表、锁界面之前做。有发现就弹窗等用户选；选“回去修改”就停在这里，表单原样保留
+  prechecking.value = true;
+  const precheck = await precheckBeforeStart();
+  prechecking.value = false;
+  if (precheck.decision === "back") {
+    logs.value.push(`<span style='color:#3b82f6;'>[SYSTEM]</span> ${precheck.note}`);
+    scrollToBottom();
+    return;
+  }
+
   currentGen.value = 0;
   runtimeTotal.value = 0;
   Object.keys(bestMetrics).forEach((k) => delete bestMetrics[k]);
@@ -3587,6 +4757,7 @@ const startOptimization = async () => {
   for (const key in allDataPool) delete allDataPool[key]; // 清空波形池
   for (const key in telemetryData) delete telemetryData[key]; //清空旧遥测数据
   logs.value = []; // 清空日志
+  if (precheck.note) logs.value.push(`<span style='color:#3b82f6;'>[SYSTEM]</span> ${precheck.note}`);
 
   if (isColdBo.value) {
     autoTrackLatest.value = true;
@@ -3599,14 +4770,18 @@ const startOptimization = async () => {
 
   // 2. 界面状态锁定，开始请求
   isRunning.value = true;
+  pauseState.value = "none";
   logs.value.push(
     "<span style='color:#22a87a;'>[INFO]</span> 正在将配置发送至后台引擎...",
   );
   scrollToBottom();
 
   try {
-    // 3. 发送 POST 请求，把配置表交给后端
-    const response = await axios.post(`${API_BASE}/start_optimization`, config);
+    // 3. 发送 POST 请求，把配置表交给后端（只带后端读的键）
+    const payload = buildConfigPayload();
+    // 体检跑过、用户确认过角色对应表：后端据此把角色表按工程存下来，并把这次体检记进任务记录
+    if (precheck.decision) payload.algo.bo.precheckDecision = precheck.decision;
+    const response = await axios.post(`${API_BASE}/start_optimization`, payload);
 
     // 4. 后端接收成功，下发 Task ID
     if (response.data.status === "success") {
@@ -3628,16 +4803,13 @@ const startOptimization = async () => {
       );
       scrollToBottom();
 
-      // 5. 拿着刚发下来的 Task ID，接上专属数据线 ✨
+      // 5. 连接该任务的专属 WebSocket 数据流
       connectWebSocket(newTaskId);
     }
   } catch (error) {
     // 如果连 POST 请求都发不过去（比如后端没开）
     console.error("请求失败:", error);
-    const detail =
-      error.response?.data?.message ||
-      error.response?.data?.detail ||
-      error.message;
+    const detail = errorText(error, error.message);
     message.error(`任务启动失败: ${detail}`);
     logs.value.push(
       `<span style='color:#ef4444;'>[ERROR]</span> 连接失败: ${error.message}`,
@@ -3684,729 +4856,625 @@ watch(isDarkMode, () => {
 </script>
 
 <style scoped>
+/* ==========================================================================
+   Unified CST Workbench View (Tokens-Driven, Borderless Elevated Cards)
+   ========================================================================== */
 .cst-container {
   display: flex;
-  height: 100vh;
-  background-color: var(--n-body-color);
-  color: var(--n-text-color);
-}
-
-/* 左侧样式 */
-.sidebar {
-  flex: 4;
-  max-width: 40%;
-  padding: 24px;
-  display: flex;
-  flex-direction: column;
-  border-right: 1px solid var(--n-border-color);
-  background-color: var(--n-color);
-  z-index: 10;
-}
-.sidebar-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 20px;
-}
-.vertical-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  width: 100%;
-}
-.modern-card {
-  margin-bottom: 20px;
-  border-radius: 8px;
-  background-color: var(--n-card-color);
-  border: 1px solid rgba(255, 255, 255, 0.08) !important;
-  box-shadow:
-    0 6px 16px rgba(0, 0, 0, 0.15),
-    inset 0 1px 1px rgba(255, 255, 255, 0.06) !important;
-}
-.card-title {
-  font-weight: 600;
-  font-size: 14px;
-  color: var(--n-text-color);
-  white-space: nowrap; 
-  flex-shrink: 0; 
-}
-.var-item {
-  padding: 16px;
-  border: 1px solid var(--n-border-color);
-  border-radius: 8px;
-  margin-bottom: 12px;
-  background-color: var(--n-color);
-}
-.inner-label {
-  font-size: 12px;
-  color: var(--n-text-color-3);
-  font-weight: bold;
-}
-.var-fix-row {
-  display: flex;
-  align-items: center;
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px dashed var(--n-border-color);
-}
-.fix-label {
-  font-size: 14px;
-  color: var(--n-text-color-2);
-  white-space: nowrap;
-}
-.inner-panel {
-  padding: 16px;
-  background-color: var(--n-color);
-  border: 1px solid var(--n-border-color);
-  border-radius: 8px;
-  margin-top: 8px;
-}
-.action-area {
-  margin-top: auto;
-  padding-top: 20px;
-  border-top: 1px solid var(--n-border-color);
-  background: transparent;
-}
-.start-btn {
-  width: 100%;
-  font-size: 16px;
-  font-weight: bold;
-  letter-spacing: 2px;
-  border-radius: 8px;
-  height: 50px;
-}
-
-:deep(.n-form-item) {
-  margin-bottom: 16px;
-}
-:deep(.n-form-item .n-form-item-label) {
-  font-weight: 500;
-  font-size: 14px;
-  margin-bottom: 6px;
-}
-
-/* 右侧大屏基础布局 */
-.main-content {
-  flex: 6; 
-  padding: 24px;
-  display: flex;
-  flex-direction: column;
-  background-color: var(--n-body-color);
-
-  overflow-y: auto;
-}
-
-.main-content::-webkit-scrollbar {
-  width: 8px;
-}
-.main-content::-webkit-scrollbar-thumb {
-  background: rgba(128, 128, 128, 0.3);
-  border-radius: 4px;
-}
-.main-content::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-/* 卡片通用 */
-.metric-card,
-.chart-card {
-  background-color: var(--n-card-color);
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.06) !important;
-  box-shadow:
-    0 2px 10px rgba(0, 0, 0, 0.08),
-    inset 0 1px 0 rgba(255, 255, 255, 0.03) !important;
-}
-.modern-card {
-  margin-bottom: 20px;
-  border-radius: 8px;
-  background-color: var(--n-card-color);
-  border: 1px solid rgba(255, 255, 255, 0.06) !important;
-  box-shadow:
-    0 2px 10px rgba(0, 0, 0, 0.08),
-    inset 0 1px 0 rgba(255, 255, 255, 0.03) !important;
-}
-.card-header {
-  padding: 12px 16px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  background: rgba(255, 255, 255, 0.02);
-  border-radius: 8px 8px 0 0;
-}
-.echarts-container {
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-}
-
-.text-sub {
-  color: var(--n-text-color-3);
-}
-
-/* 引入数据专属字体和等宽特性 (tabular-nums 防抖动) */
-.text-neon-white,
-.text-neon-green,
-.text-neon-orange,
-.text-neon-blue {
-  font-size: 28px;
-  font-weight: bold;
-  font-family:
-    "JetBrains Mono", "Fira Code", "Roboto Mono", Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.5px;
-}
-
-.text-neon-white {
-  color: var(--n-text-color);
-}
-.text-neon-green {
-  color: #22a87a;
-}
-.text-neon-orange {
-  color: #f59e0b;
-}
-.text-neon-blue {
-  color: #3b82f6;
-}
-
-.n-config-provider:not([theme="light"]) .text-neon-white {
-  text-shadow: 0 0 10px rgba(255, 255, 255, 0.3);
-}
-.n-config-provider:not([theme="light"]) .text-neon-green {
-  text-shadow: 0 0 10px rgba(34, 168, 122, 0.4);
-}
-.n-config-provider:not([theme="light"]) .text-neon-orange {
-  text-shadow: 0 0 10px rgba(245, 158, 11, 0.4);
-}
-.n-config-provider:not([theme="light"]) .text-neon-blue {
-  text-shadow: 0 0 10px rgba(59, 130, 246, 0.4);
-}
-
-/* 中间排：模型 (25%) + 波形 (50%) + 日志 (25%) */
-.middle-row {
-  display: flex;
-  gap: 16px;
-  margin-bottom: 16px;
-  flex: 1;
-  /* 无论屏幕多扁，波形审查台和日志区最低也要保持 400px，保证波形可读 */
-  min-height: 400px;
-}
-/* 底排：趋势 (50%) + 散点 (50%) */
-.bottom-row {
-  display: flex;
-  gap: 16px;
-  /* 稍微增加底排的纵向 flex 权重，压缩顶部模块，给散点图和折线图更多空间 */
-  flex: 1.2;
-  min-height: 420px;
-}
-/* 模型预览区 */
-.model-preview-container {
-  flex: 1;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  background-color: var(--n-code-color);
-  position: relative;
-  overflow: hidden;
-  min-height: 0;
-  border-radius: 0 0 8px 8px;
-}
-.model-image {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-}
-.hologram-scanner {
-  text-align: center;
-  position: relative;
-}
-.scanner-line {
-  position: absolute;
-  top: 0;
-  left: -50%;
-  width: 200%;
-  height: 2px;
-  background: #3b82f6;
-  box-shadow: 0 0 15px 2px #3b82f6;
-  animation: scan 1.5s linear infinite;
-}
-@keyframes scan {
-  0% {
-    top: -20px;
-    opacity: 0;
-  }
-  10% {
-    opacity: 1;
-  }
-  90% {
-    opacity: 1;
-  }
-  100% {
-    top: 120%;
-    opacity: 0;
-  }
-}
-.placeholder-text {
-  font-family: var(--font-mono);
-  color: var(--n-text-color-3);
-}
-
-/* 波形审查台参数区 */
-.param-tags-container {
-  display: flex;
-  align-items: flex-start;
-  width: 100%;
-}
-.param-tags-wrapper {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  max-height: 52px;
-  overflow-y: auto;
-  padding-right: 4px;
-}
-
-/* 终端样式 */
-.terminal-card {
-  border-color: rgba(34, 168, 122, 0.3);
-}
-.log-window {
-  flex: 1;
-  background-color: var(--n-code-color); /* 自动切换：暗色深灰，浅色浅灰 */
-  padding: 12px;
-  overflow-y: auto;
-  min-height: 0;
-  font-family: "Consolas", monospace;
-  font-size: 12px;
-  color: var(--n-text-color); /* 自动切换文字颜色 */
-  border-radius: 0 0 8px 8px;
-}
-
-/* 美化 Log 窗口的滚动条 */
-.log-window::-webkit-scrollbar {
-  width: 6px;
-}
-.log-window::-webkit-scrollbar-thumb {
-  background: rgba(34, 168, 122, 0.4);
-  border-radius: 3px;
-}
-.log-window::-webkit-scrollbar-track {
-  background: transparent;
-}
-.log-item {
-  margin-bottom: 6px;
-  line-height: 1.4;
-}
-.log-prefix {
-  color: #3b82f6;
-  font-weight: bold;
-  margin-right: 8px;
-}
-
-/* 新代码 */
-.chart-card:fullscreen {
-  width: 100vw;
-  height: 100vh !important;
-  margin: 0 !important;
-  border-radius: 0;
-  display: flex;
-  flex-direction: column;
-  z-index: 9999;
-  padding: 16px;
-  overflow: hidden;
-  /* 为全屏卡片添加全局模糊滤镜，并强制应用 */
-  backdrop-filter: blur(8px) !important;
-  -webkit-backdrop-filter: blur(8px) !important;
-}
-
-.chart-card:fullscreen .card-title {
-  font-size: 20px !important;
-}
-
-.chart-card:fullscreen .text-sub {
-  font-size: 16px !important;
-}
-
-.chart-card:fullscreen .param-tags-wrapper .n-tag {
-  font-size: 16px !important;
-  padding: 0 16px !important;
-  height: auto !important;
-  line-height: 1.5 !important;
-}
-
-/* 如果有单选按钮组件等，也可以酌情放大 */
-.chart-card:fullscreen .n-radio-button {
-  font-size: 16px !important;
-}
-
-.chart-card.light-mode:fullscreen {
-  /* 将白色背景改为半透明，增加通透感 */
-  background-color: rgba(255, 255, 255, 0.4) !important;
-}
-
-.chart-card.dark-mode:fullscreen {
-  /* 将黑色背景改为半透明，增加通透感 */
-  background-color: rgba(24, 24, 28, 0.4) !important;
-}
-
-.chart-card:fullscreen::backdrop {
-  /* 确保浏览器底层的 backdrop 是透明的 */
-  background-color: transparent !important;
-}
-
-/* 穿透修改内容层，打断 flex 尺寸死锁 */
-.chart-card {
-  display: flex !important;
-  flex-direction: column !important;
-  min-width: 0 !important;
-  min-height: 0 !important;
-}
-:deep(.n-card__content) {
-  flex: 1 !important;
-  display: flex !important;
-  flex-direction: column !important;
-  min-width: 0 !important;
-  min-height: 0 !important;
-}
-.params-list-container {
-  position: relative;
-}
-
-/* 确立移动过程中的过渡曲线（FLIP动画） */
-.list-anim-move,
-.list-anim-enter-active,
-.list-anim-leave-active {
-  transition: all 0.4s cubic-bezier(0.25, 0.8, 0.25, 1);
-}
-
-/* 元素进入和离开时的状态 */
-.list-anim-enter-from,
-.list-anim-leave-to {
-  opacity: 0;
-  transform: translateY(15px) scale(0.98);
-}
-
-/* 确保离开的元素被拔出文档流，这样下面的元素才能顺滑滑上来补位 */
-.list-anim-leave-active {
-  position: absolute;
-  width: 100%;
-}
-
-/* ===== Desktop visual refresh: Structure Board language ===== */
-.cst-container {
-  gap: 20px;
+  gap: var(--gap-card);
+  box-sizing: border-box;
   height: calc(100vh - var(--app-header-height));
-  padding: 26px 30px 30px;
-  box-sizing: border-box;
-  position: relative;
-  isolation: isolate;
+  /* 工作台页内容密集，打开 AI 面板后还要让出 360px，左右留白比首页窄 */
+  padding: var(--pad-page-y) 24px;
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+  min-width: 0;
   overflow: hidden;
-  background: transparent;
-}
-
-.cst-container.light-mode {
-  background: var(--n-body-color);
-}
-
-.cst-container > .sidebar,
-.cst-container > .main-content {
-  position: relative;
-  z-index: 1;
 }
 
 .sidebar {
-  flex: 0 0 400px;
-  min-width: 400px;
-  max-width: none;
-  height: 100%;
-  padding: 18px;
-  box-sizing: border-box;
+  width: 372px;
+  flex: 0 0 372px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  background-color: transparent;
   overflow: hidden;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  border-radius: 20px;
-  background: rgba(255, 255, 255, 0.025);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  backdrop-filter: blur(16px);
 }
 
-.light-mode .sidebar {
-  background: rgba(255, 255, 255, 0.82);
-  box-shadow: 0 14px 38px rgba(15, 23, 42, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.86);
-}
-
-.sidebar-header {
-  min-height: 58px;
-  margin-bottom: 14px;
-  padding: 2px 2px 13px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
-}
-
-.sidebar-header h2 {
-  font-size: 22px;
-  line-height: 1.15;
-}
-
-.sidebar-header h2::before {
-  content: "SAEA OPTIMIZATION";
-  display: block;
-  margin-bottom: 6px;
-  color: #22d3ee;
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: 1.8px;
-}
-
-.sidebar > :deep(.n-scrollbar) {
+.sidebar :deep(.n-scrollbar) {
   flex: 1;
   min-height: 0;
   max-height: none !important;
-  padding-right: 5px !important;
 }
 
+.sidebar-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 0 2px;
+}
+
+.sidebar-header h2 {
+  margin: 0;
+  font-size: var(--fs-page);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+/* Main workspace column */
 .main-content {
   flex: 1;
   min-width: 0;
-  height: 100%;
-  padding: 0 4px 0 0;
-  background: transparent;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background-color: transparent;
+  overflow: hidden;
 }
 
+/* 主区从上到下：状态条 → 左右两栏（左栏整轮、右栏单点）→ 日志条 */
+.work-area {
+  display: flex;
+  gap: var(--gap-card);
+  margin-bottom: var(--gap-card);
+  flex: 1;
+  min-height: 0;
+}
+
+/* 左栏约六成：趋势和散点上下叠 */
+.col-run {
+  flex: 1.38 1 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-card);
+  min-width: 0;
+  min-height: 0;
+}
+
+.col-run > .chart-card {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+/* 趋势卡按自己的宽度决定用长标题还是短标题（写成容器，下面的规则按它的宽度生效） */
+.trend-card {
+  container-type: inline-size;
+}
+
+.chart-body {
+  flex: 1;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+
+.chart-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* 状态条 */
+/* 状态条按自己的宽度决定排一行还是两行：主区变窄（打开 AI 面板、窗口不宽）时排成 2×2，
+   所以把这张卡声明成容器，下面的规则按容器宽度生效 */
+.status-card {
+  flex: 0 0 auto;
+  margin-bottom: var(--gap-card);
+  container-type: inline-size;
+}
+
+.status-card :deep(.n-card-content) {
+  padding: 16px var(--pad-card) !important;
+}
+
+.status-strip {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--gap-card);
+}
+
+.status-item {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.status-item + .status-item {
+  padding-left: var(--gap-card);
+  border-left: 1px solid var(--table-divider);
+}
+
+.status-item.status-progress {
+  flex: 1.5 1 0;
+}
+
+@container (max-width: 860px) {
+  .status-strip {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px var(--gap-card);
+  }
+
+  .status-item,
+  .status-item.status-progress {
+    flex: none;
+  }
+
+  .status-item + .status-item {
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  /* 只给右列画分隔线 */
+  .status-item:nth-child(even) {
+    padding-left: var(--gap-card);
+    border-left: 1px solid var(--table-divider);
+  }
+}
+
+.status-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 20px;
+  font-size: var(--fs-label);
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.status-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-caption);
+  font-weight: 400;
+}
+
+.status-value-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.status-value {
+  font-size: var(--fs-kpi);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.status-total {
+  font-size: var(--fs-title);
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.status-bar {
+  margin-top: 4px;
+}
+
+.status-accent-green {
+  color: var(--accent-success);
+}
+
+.status-accent-orange {
+  color: var(--accent-amber);
+}
+
+.status-accent-blue {
+  color: var(--accent-primary);
+}
+
+.status-accent-white {
+  color: var(--text-primary);
+}
+
+/* 散点图卡片头：标题一行，三个轴的选择放下面（够宽一行，不够宽一行两个）。
+   选择器带上 .card-header，是为了盖过通用头部里的居中对齐，让里面两行撑满卡片宽度 */
+.card-header.scatter-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.scatter-header-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.scatter-filter {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.scatter-filter .text-sub {
+  font-size: var(--fs-caption);
+  white-space: nowrap;
+}
+
+/* 得分底线可以直接填数：滑块当粗调，这个数字框是细调。不放步进按钮，宽度留给七位数字 */
+.scatter-filter-input {
+  width: 104px;
+}
+
+/* 散点卡也写成容器：轴选择的排法按卡片自身宽度定。最长的选项文字 108 像素，
+   一组选择框至少要 200 宽，三个排一行要卡片 680 以上；不够宽就一行两个 */
+.scatter-card {
+  container-type: inline-size;
+}
+
+.scatter-axes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.scatter-axes > .n-input-group {
+  flex: 1 1 calc(50% - 6px);
+  max-width: calc(50% - 6px);
+}
+
+@container (min-width: 680px) {
+  .scatter-axes {
+    flex-wrap: nowrap;
+  }
+
+  .scatter-axes > .n-input-group {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: 220px;
+  }
+}
+
+.title-short {
+  display: none;
+}
+
+/* 卡片不到 560 宽时整行控件放不下，换短标题 */
+@container (max-width: 560px) {
+  .trend-card .title-long {
+    display: none;
+  }
+
+  .trend-card .title-short {
+    display: inline;
+  }
+}
+
+/* 个体检查台：右栏整列高 */
+.work-area > .inspector-card {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 正文写成尺寸容器：波形的封顶高度要用它的宽度和高度来算（cqw、cqh） */
+.inspector-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  container-type: size;
+}
+
+/* 屏幕大时波形不要竖起来：高度不超过“宽度的 76%”和“正文高度的 66%”里较大的那个，
+   这样 2K、4K 下最矮也在 1.15 比 1 左右。1920 和 1080p 下波形本来就更矮，这条不生效 */
+.inspector-wave {
+  max-height: max(76cqw, 66cqh);
+}
+
+/* 下面一条：这个点的参数或结构。高度不跟内容走，两个页签一样高，切换时波形不跳：
+   占正文高度的 42.5%，最矮 160（1080p 以下把高度让给波形），最高 340（2K、4K 下不留大片空白），
+   放不下的参数滚动。波形被封顶时多出来的高度留在它和波形之间 */
+.inspector-side {
+  flex: 0 0 clamp(160px, 42.5%, 340px);
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid var(--table-divider);
+}
+
+.inspector-side-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px var(--pad-card) 0;
+}
+
+.card-subtitle {
+  margin-left: 10px;
+  font-size: var(--fs-label);
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.inspector-pane {
+  flex: 1;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 标题一行（全屏按钮在右），波形控件单独一行：右栏只有四成宽，合在一行放不下 */
+.card-header.inspector-header {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.inspector-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 0 var(--pad-card) 12px;
+  border-bottom: 1px solid var(--table-divider);
+}
+
+.inspector-params {
+  padding: 12px var(--pad-card) var(--pad-card);
+  overflow-y: auto;
+}
+
+.param-tag {
+  font-family: var(--font-mono);
+  font-size: var(--fs-body);
+}
+
+.model-refresh-btn {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+}
+
+/* 日志条 */
+.log-card {
+  flex: 0 0 auto;
+}
+
+.log-card.is-open {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 6;
+  box-shadow: var(--shadow-overlay) !important;
+}
+
+.log-head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 48px;
+  padding: 0 var(--pad-card);
+  cursor: pointer;
+  user-select: none;
+}
+
+.log-head:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  border-radius: var(--radius-card);
+}
+
+.log-title {
+  font-size: var(--fs-label);
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.log-latest {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+}
+
+.log-telemetry {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  flex-wrap: nowrap;
+}
+
+.log-card.is-open .log-telemetry {
+  margin-left: 0;
+}
+
+.log-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.log-card.is-open .log-chevron {
+  transform: rotate(180deg);
+}
+
+.log-card.is-open .log-window {
+  height: 240px;
+}
+
+/* Borderless Elevated Cards */
 .modern-card,
 .metric-card,
 .chart-card {
-  overflow: hidden;
-  border: 1px solid rgba(148, 163, 184, 0.16) !important;
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.025) !important;
-  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
-  backdrop-filter: blur(14px);
-}
-
-.light-mode .modern-card,
-.light-mode .metric-card,
-.light-mode .chart-card {
-  background: rgba(255, 255, 255, 0.90) !important;
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.075), inset 0 1px 0 rgba(255, 255, 255, 0.88) !important;
+  border-radius: var(--radius-card) !important;
+  background-color: var(--surface-card) !important;
+  border: none !important;
+  box-shadow: var(--shadow-card) !important;
+  color: var(--text-primary);
 }
 
 .modern-card {
-  margin-bottom: 14px;
+  margin-bottom: var(--gap-card);
 }
 
-.project-task-card :deep(.n-card-header),
-.project-task-card :deep(.n-card-content) {
-  border-bottom: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
+.sidebar .modern-card :deep(.n-card-header) {
+  padding: 14px 18px;
 }
 
-.metric-card {
-  --metric-accent: #22d3ee;
-  position: relative;
-  min-height: 150px;
+.sidebar .modern-card :deep(.n-card-content) {
+  padding: 0 18px 14px;
 }
 
-.metric-accent-cyan { --metric-accent: #22d3ee; }
-.metric-accent-green { --metric-accent: #22a87a; }
-.metric-accent-orange { --metric-accent: #f59e0b; }
-.metric-accent-blue { --metric-accent: #3b82f6; }
-.metric-accent-white { --metric-accent: var(--n-text-color); }
-
+.metric-card :deep(.n-card__content),
 .metric-card :deep(.n-card-content) {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
+  padding: 18px var(--pad-card) !important;
 }
 
-.metric-card :deep(.n-statistic__label) {
-  color: var(--metric-accent);
-  font-size: 17px;
-  font-weight: 850;
-  line-height: 1.35;
-  letter-spacing: 0.15px;
+.metric-card :deep(.n-statistic-label) {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
-.metric-card :deep(.n-statistic-value__content),
-.metric-progress-value {
-  font-weight: 850;
+.metric-card :deep(.n-statistic-value__content) {
+  font-variant-numeric: tabular-nums;
 }
 
-.metric-progress-value {
-  font-size: 28px !important;
-  letter-spacing: -0.4px;
-}
-
-.metric-progress-value .text-sub {
-  font-size: 22px !important;
-  font-weight: 750 !important;
-}
-
-.metric-card .text-neon-white,
-.metric-card .text-neon-green,
-.metric-card .text-neon-orange,
-.metric-card .text-neon-blue {
-  font-size: 32px;
-  font-weight: 850;
-}
-
-.metric-progress-value,
-.metric-progress-value .text-sub {
-  color: var(--metric-accent);
-}
-
-.metric-card::before {
-  content: "";
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 3px;
-  background: var(--metric-accent);
-  box-shadow: 0 0 18px color-mix(in srgb, var(--metric-accent) 70%, transparent);
-  z-index: 2;
+.chart-card {
+  overflow: hidden;
+  min-width: 0;
+  min-height: 0;
 }
 
 .card-header {
-  padding: 13px 16px;
-  border-bottom: 0;
-  border-radius: 18px 18px 0 0;
-  background: transparent;
+  padding: 14px var(--pad-card);
+  border-bottom: 1px solid var(--table-divider);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  background-color: transparent;
 }
 
 .card-title {
-  font-size: 15px;
+  font-weight: 600;
+  font-size: var(--fs-title);
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.card-title-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.help-tip-icon {
+  cursor: help;
+  margin-left: 4px;
+  vertical-align: -2px;
+  color: var(--text-muted);
+}
+
+/* Metric typography — restrained semantic color, zero neon glow */
+.text-sub {
+  color: var(--text-secondary);
+}
+
+.metric-progress-value {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.text-neon-green {
+  font-size: 28px;
   font-weight: 700;
-  letter-spacing: 0.2px;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-success);
 }
 
-.var-item,
-.inner-panel {
-  border-color: rgba(148, 163, 184, 0.15);
-  border-radius: 13px;
-  background: rgba(148, 163, 184, 0.055);
-}
-
-.var-item {
-  padding: 13px;
-  margin-bottom: 9px;
-}
-
-.inner-panel {
-  padding: 13px;
-}
-
-.action-area {
-  margin-top: 12px;
-  padding-top: 14px;
-  border-top-color: rgba(148, 163, 184, 0.14);
-}
-
-.start-btn {
-  height: 48px;
-  border-radius: 14px;
-  font-size: 15px;
-  letter-spacing: 1.4px;
-  box-shadow: 0 10px 24px rgba(34, 168, 122, 0.18);
-}
-
-.middle-row,
-.bottom-row {
-  gap: 16px;
-}
-
-.model-preview-container,
-.log-window {
-  border-radius: 0 0 18px 18px;
-}
-
-.model-preview-container {
-  background: transparent;
-}
-
-.light-mode .model-preview-container {
-  background: transparent;
-}
-
-.log-window {
-  background: transparent;
-}
-
-.light-mode .log-window {
-  background: transparent;
-}
-
-.log-prefix {
-  color: #22d3ee;
-}
-
-.cst-container :deep(.n-input),
-.cst-container :deep(.n-input-number),
-.cst-container :deep(.n-base-selection) {
-  border-radius: 10px;
-}
-
-.cst-container :deep(.n-collapse-item__header-main) {
+.text-neon-orange {
+  font-size: 28px;
   font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-amber);
 }
 
-.cst-container :deep(.n-card-header) {
-  padding: 14px 16px 10px;
+.text-neon-blue {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-primary);
 }
 
-.cst-container :deep(.n-card__content) {
-  padding: 13px 16px 15px;
+.text-neon-white {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
 }
 
-.chart-card :deep(.n-card__content) {
-  padding: 0;
-}
-
+/* Sidebar Config Launch Stack */
 .config-launch-stack {
-  display: grid;
-  gap: 10px;
-  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: var(--gap-card);
 }
 
 .config-launch-card {
-  --launch-accent: #22d3ee;
-  appearance: none;
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) auto;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
   width: 100%;
-  min-height: 92px;
-  padding: 14px;
-  color: var(--n-text-color);
-  font: inherit;
+  padding: 14px 18px;
   text-align: left;
+  color: var(--text-primary);
+  /* 配置入口是分量轻的面：磨砂面加一道小阴影，悬停时变成实心白卡 */
+  background-color: var(--surface-veil);
+  background-image: var(--card-sheen);
+  backdrop-filter: var(--veil-blur);
+  -webkit-backdrop-filter: var(--veil-blur);
+  border: none;
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-raised);
   cursor: pointer;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  border-radius: 16px;
-  background:
-    linear-gradient(135deg, color-mix(in srgb, var(--launch-accent) 9%, transparent), transparent 62%),
-    rgba(148, 163, 184, 0.045);
-  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+  font-family: inherit;
+  transition:
+    background-color var(--dur-base) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out);
 }
 
-.config-launch-card:hover,
-.config-launch-card:focus-visible {
-  transform: translateY(-2px);
-  border-color: color-mix(in srgb, var(--launch-accent) 46%, transparent);
-  box-shadow: 0 12px 24px color-mix(in srgb, var(--launch-accent) 10%, transparent);
+.config-launch-card:hover {
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-card);
 }
 
 .config-launch-card:focus-visible {
-  outline: 2px solid var(--launch-accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
-}
-
-.target-launch-card {
-  --launch-accent: #a78bfa;
-}
-
-.algorithm-launch-card {
-  --launch-accent: #3fe0a3;
 }
 
 .config-launch-index {
@@ -4414,403 +5482,1242 @@ watch(isDarkMode, () => {
   width: 34px;
   height: 34px;
   place-items: center;
-  color: var(--launch-accent);
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
-  font-weight: 800;
-  border: 1px solid color-mix(in srgb, var(--launch-accent) 35%, transparent);
-  border-radius: 11px;
-  background: color-mix(in srgb, var(--launch-accent) 9%, transparent);
+  border-radius: var(--radius-chip);
+  background-color: var(--ctl-bg, var(--surface-raised));
+  box-shadow: var(--ctl-shadow, none), 0 0 0 1px var(--ctl-ring, transparent);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
-.config-launch-copy,
-.config-launch-copy small,
-.config-launch-copy b,
-.config-launch-copy > span {
-  display: block;
+.config-launch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
   min-width: 0;
 }
 
-.config-launch-copy small {
-  color: var(--launch-accent);
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: 1.25px;
-}
-
 .config-launch-copy b {
-  margin-top: 3px;
   font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .config-launch-copy > span {
-  margin-top: 4px;
+  font-size: 13px;
+  color: var(--text-secondary);
   overflow: hidden;
-  color: var(--n-text-color-3);
-  font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .config-launch-action {
-  color: var(--launch-accent);
-  font-size: 11px;
-  font-weight: 700;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-primary);
   white-space: nowrap;
+}
+
+/* Action Area */
+.action-area {
+  padding-top: 8px;
+  flex-shrink: 0;
+}
+
+.start-btn {
+  width: 100%;
+  height: 44px;
+  border-radius: var(--radius-control);
+  font-weight: 600;
+  font-size: 14px;
+}
+
+/* Model Preview */
+.model-preview-container {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  min-height: 0;
+  background-color: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.model-image {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--radius-chip);
+}
+
+.hologram-scanner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.placeholder-text {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+/* Parameter Tags */
+.param-tags-container {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+  gap: 8px;
+}
+
+/* 还没有数据时，提示文字放在右栏正中 */
+.param-tags-container:has(> .text-sub:only-child) {
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+}
+
+.param-tags-wrapper {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+/* Log Window — crisp contrast in both Light and Dark */
+.log-window {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  padding: 16px var(--pad-card);
+  background-color: var(--surface-code);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.65;
+  word-break: break-word;
+}
+
+.log-item {
+  margin-bottom: 6px;
+}
+
+.log-prefix {
+  color: var(--accent-primary);
+  font-weight: 600;
+  margin-right: 8px;
+  user-select: none;
+}
+
+/* Form / Editor Elements inside Drawer */
+.params-list-container {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.inner-label {
+  font-size: 13px;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.var-fix-row {
+  display: flex;
+  align-items: center;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--input-border);
+}
+
+.fix-label {
+  font-size: 13px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.sweep-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.step-hint {
+  font-size: 13px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  text-align: right;
+}
+
+.total-count-tag {
+  margin-top: 14px;
+  padding: 12px 16px;
+  border-radius: var(--radius-control);
+  background-color: var(--surface-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.total-count-tag .text-neon-blue {
+  font-size: 18px;
+}
+
+/* Configuration Workspace Drawer */
+:global(.config-workspace-drawer) {
+  background-color: var(--bg-base) !important;
+  /* 抽屉和页面用同一块底面 */
+  background-image: var(--bg-canvas) !important;
+  box-shadow: var(--shadow-overlay) !important;
+}
+
+:global(.n-drawer.config-workspace-drawer .n-drawer-header) {
+  height: 64px;
+  min-height: 0;
+  padding: 0 24px !important;
+  box-sizing: border-box;
+  border-bottom: 0;
+  background-color: transparent;
+}
+
+:global(.n-drawer.config-workspace-drawer .n-drawer-header__main) {
+  font-size: var(--fs-page);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+/* 滚动条的位置一直留着：不然内容一超出高度，滚动条一出来，整栏内容会突然变窄 10 像素 */
+:global(.n-drawer.config-workspace-drawer .n-drawer-body-content-wrapper) {
+  scrollbar-gutter: stable;
+}
+
+.config-workspace-surface {
+  min-height: calc(100vh - 64px - 52px);
+  padding-bottom: 24px;
 }
 
 .workspace-intro {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 18px;
-  margin-bottom: 14px;
-  padding: 14px 16px;
-  border: 1px solid rgba(34, 211, 238, 0.16);
-  border-radius: 15px;
-  background: rgba(34, 211, 238, 0.055);
+  gap: 16px;
+  margin-bottom: 16px;
+  padding: 14px 20px;
+  border-radius: var(--radius-card);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-card);
 }
 
-.workspace-intro small,
+/* 任务名很长时省略，鼠标停上去由提示看全名 */
+.workspace-task-tag {
+  max-width: 400px;
+}
+
+.workspace-task-tag :deep(.n-tag__content) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .workspace-intro b {
   display: block;
-}
-
-.workspace-intro small {
-  margin-bottom: 3px;
-  color: #22d3ee;
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: 1.5px;
-}
-
-.workspace-intro b {
-  font-size: 14px;
-}
-
-.config-workspace-surface .modern-card {
-  margin-top: 14px;
-  background: rgba(255, 255, 255, 0.025) !important;
-}
-
-.config-workspace-surface.workspace-light .modern-card {
-  background: rgba(255, 255, 255, 0.94) !important;
-}
-
-.config-workspace-surface :deep(.n-tab-pane) {
-  padding-top: 2px;
-}
-
-.config-workspace-surface :deep(.n-collapse-item__header-main) {
   font-size: 15px;
-  font-weight: 750;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
-.config-workspace-surface .variable-editor-card .params-list-container {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
-}
-
-.config-workspace-surface .variable-editor-card .var-item {
-  margin-bottom: 0;
-  padding: 16px;
-}
-
-.config-workspace-surface .inner-panel {
-  padding: 16px;
-}
-
-.config-workspace-surface > :deep(.n-tabs) {
-  min-width: 0;
-}
-
-/* ===== Wide configuration workspace ===== */
-.config-workspace-surface {
-  --editor-panel: rgba(255, 255, 255, 0.025);
-  --editor-panel-strong: rgba(255, 255, 255, 0.040);
-  --editor-subpanel: rgba(255, 255, 255, 0.035);
-  --editor-border: rgba(255, 255, 255, 0.10);
-  --editor-shadow: 0 16px 38px rgba(0, 0, 0, 0.14);
-  min-height: calc(100vh - 126px);
-  padding-bottom: 18px;
-}
-
-.config-workspace-surface.workspace-light {
-  --editor-panel: rgba(255, 255, 255, 0.92);
-  --editor-panel-strong: rgba(248, 250, 252, 0.98);
-  --editor-subpanel: rgba(241, 245, 249, 0.78);
-  --editor-border: rgba(100, 116, 139, 0.16);
-  --editor-shadow: 0 14px 34px rgba(15, 23, 42, 0.07);
-}
-
-:global(.config-workspace-drawer) {
-  border-left: 1px solid rgba(148, 163, 184, 0.16);
-  box-shadow: -28px 0 80px rgba(0, 0, 0, 0.28);
-}
-
-:global(.config-workspace-drawer.workspace-drawer-dark) {
-  background: #0e0e12;
-}
-
-:global(.config-workspace-drawer.workspace-drawer-light) {
-  background:
-    radial-gradient(circle at 8% 0%, rgba(34, 211, 238, 0.10), transparent 30%),
-    #f8fafc;
-}
-
-:global(.config-workspace-drawer .n-drawer-header) {
-  min-height: 66px;
-  padding: 0 24px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
-  background: rgba(255, 255, 255, 0.025);
-  backdrop-filter: blur(18px);
-}
-
-:global(.config-workspace-drawer.workspace-drawer-light .n-drawer-header) {
-  background: rgba(255, 255, 255, 0.64);
-}
-
-.workspace-intro {
-  position: relative;
-  overflow: hidden;
-  min-height: 70px;
-  padding: 16px 18px 16px 72px;
-  border-color: rgba(34, 211, 238, 0.22);
-  background:
-    linear-gradient(110deg, rgba(34, 211, 238, 0.10), transparent 58%),
-    var(--editor-panel);
-  box-shadow: var(--editor-shadow);
-}
-
-.workspace-intro::before {
-  content: "OP";
-  position: absolute;
-  left: 18px;
-  top: 50%;
-  display: grid;
-  width: 38px;
-  height: 38px;
-  place-items: center;
-  color: #67e8f9;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
-  font-weight: 800;
-  border: 1px solid rgba(34, 211, 238, 0.28);
-  border-radius: 12px;
-  background: rgba(34, 211, 238, 0.10);
-  transform: translateY(-50%);
-}
-
-.config-workspace-surface :deep(.n-tabs-nav-scroll-content) {
-  gap: 6px;
-  padding: 5px;
-  border: 1px solid var(--editor-border);
-  border-radius: 14px;
-  background: var(--editor-subpanel);
-}
-
-.config-workspace-surface :deep(.n-tabs-tab) {
-  padding: 9px 18px !important;
-  border-radius: 10px;
-  transition: color 0.2s ease, background 0.2s ease;
-}
-
-.config-workspace-surface :deep(.n-tabs-tab--active) {
-  background: rgba(34, 211, 238, 0.10);
-}
-
-.config-workspace-surface :deep(.n-tabs-bar) {
-  display: none;
+.workspace-intro-sub {
+  display: block;
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--text-secondary);
 }
 
 .config-workspace-surface .editor-section-card {
-  margin-top: 16px;
-  overflow: hidden;
-  border: 1px solid var(--editor-border) !important;
-  border-radius: 18px;
-  background: var(--editor-panel) !important;
-  box-shadow: var(--editor-shadow) !important;
+  margin-top: 14px;
 }
 
-.editor-section-card :deep(.n-card-header) {
-  padding: 17px 18px 14px !important;
-  border-bottom: 1px solid var(--editor-border);
-  background: linear-gradient(90deg, rgba(34, 211, 238, 0.07), transparent 58%);
+/* Fullscreen support for chart cards */
+.chart-card:fullscreen {
+  background-color: var(--surface-card) !important;
+  color: var(--text-primary);
+  border-radius: 0 !important;
+  width: 100vw;
+  height: 100vh;
 }
 
-.editor-section-card :deep(.n-card__content) {
-  padding: 18px !important;
+/* Restrained fade transition only */
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity var(--dur-base) var(--ease-out);
+}
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
 }
 
-.editor-section-card .card-title {
+/* 矮屏（视口高度 940 以下，例如 1440×900、1536×864）：页面留白和卡片间距收到 16，省下的高度让给图表 */
+@media (max-height: 940px) {
+  .cst-container {
+    --gap-card: 16px;
+    --pad-page-y: 16px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .cst-container {
+    flex-direction: column;
+    height: auto;
+    overflow: visible;
+  }
+  .sidebar {
+    width: 100%;
+    flex: none;
+    overflow: visible;
+  }
+  .main-content {
+    padding: 0 20px 24px;
+    overflow: visible;
+  }
+  .work-area {
+    flex-direction: column;
+  }
+
+  .col-run > .chart-card {
+    min-height: 360px;
+  }
+
+  .work-area > .inspector-card {
+    min-height: 480px;
+  }
+}
+
+/* ==========================================================================
+   配置抽屉里的青绿色：仿真次数条和“柔性归一化”块共用一个值。
+   三层深度的变量和控件规则已经提成全站的（tokens.css 和组件库覆盖），这里不再重复。
+   ========================================================================== */
+.light-mode,
+.workspace-light {
+  --tint-soft: var(--accent-success-soft);
+  --tint-soft-ink: var(--accent-success);
+}
+
+.dark-mode,
+.workspace-dark {
+  /* 条原来偏蓝、块偏黄绿，统一成条的色相并比条亮一档 */
+  --tint-soft: rgba(45, 212, 191, 0.24);
+  --tint-soft-ink: #5eead4;
+}
+
+/* 数字框里写在框内的字段名：做成和输入组字段名同款的左侧凹段，字段名和数值不再连成一句 */
+.config-workspace-surface :deep(.n-input__prefix) {
+  align-self: stretch;
+  margin: 0 10px 0 -12px;
+  padding: 0 10px 0 12px;
+  background-color: var(--tray-bg);
+  border-radius: calc(var(--radius-control) - 1px) 0 0 calc(var(--radius-control) - 1px);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+/* ---------- 左侧栏：字段组 ---------- */
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-group + .field-group {
+  margin-top: 20px;
+}
+
+.field-head {
   display: flex;
   align-items: center;
-  gap: 9px;
-  font-size: 15px;
-  font-weight: 750;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
 }
 
-.editor-section-card .card-title::before {
-  content: "01";
-  color: #22d3ee;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 1px;
+.field-label {
+  font-size: var(--fs-label);
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
-.variable-editor-card .params-list-container {
-  counter-reset: variable-card;
+/* “从历史记录带入”的小入口：淡蓝的胶囊，一眼看出是快捷方式而不是正式输入框 */
+.sidebar .field-shortcut {
+  flex: 0 0 176px;
+  display: inline-block;
+  width: 176px;
 }
 
-.variable-editor-card .var-item {
-  counter-increment: variable-card;
-  position: relative;
-  min-height: 82px;
-  padding: 18px 18px 18px 72px !important;
-  overflow: hidden;
-  border: 1px solid var(--editor-border);
-  border-radius: 15px;
-  background:
-    linear-gradient(135deg, rgba(34, 211, 238, 0.055), transparent 52%),
-    var(--editor-subpanel) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+.sidebar .field-shortcut :deep(.n-base-selection) {
+  background-color: var(--accent-primary-soft) !important;
+  box-shadow: none !important;
 }
 
-.variable-editor-card .var-item::before {
-  content: "0" counter(variable-card);
-  position: absolute;
-  left: 18px;
-  top: 18px;
-  display: grid;
-  width: 36px;
-  height: 36px;
-  place-items: center;
-  color: #22d3ee;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 10px;
-  font-weight: 800;
-  border: 1px solid rgba(34, 211, 238, 0.25);
-  border-radius: 11px;
-  background: rgba(34, 211, 238, 0.08);
+.sidebar .field-shortcut :deep(.n-base-selection-label),
+.sidebar .field-shortcut :deep(.n-base-selection-input__content),
+.sidebar .field-shortcut :deep(.n-base-selection-placeholder),
+.sidebar .field-shortcut :deep(.n-base-selection-placeholder span),
+.sidebar .field-shortcut :deep(.n-base-suffix__arrow) {
+  color: var(--accent-primary);
+  font-weight: 500;
 }
 
-.variable-editor-card .var-item::after,
-.targets-workspace-pane .params-list-container > .var-item::after {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto;
-  height: 2px;
-  background: linear-gradient(90deg, #22d3ee, transparent 58%);
-  opacity: 0.8;
+.sidebar .field-shortcut :deep(.n-base-selection__border),
+.sidebar .field-shortcut :deep(.n-base-selection__state-border) {
+  border-color: transparent !important;
 }
 
-.config-workspace-surface :deep(.n-input),
-.config-workspace-surface :deep(.n-input-number),
-.config-workspace-surface :deep(.n-base-selection) {
-  border-radius: 10px;
+/* ---------- 抽屉：页签 ---------- */
+.workspace-tabs {
+  margin-bottom: 16px;
 }
 
+/* 页签轨道是凹槽，选中的那一块是凸起的深色胶囊 */
+.workspace-tabs :deep(.n-tabs-rail) {
+  display: flex;
+  padding: 4px !important;
+  border-radius: 12px !important;
+  background-color: var(--tray-bg) !important;
+  box-shadow: var(--tray-shadow);
+}
+
+.workspace-tabs :deep(.n-tabs-tab) {
+  flex: 1 1 0;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 38px;
+  font-weight: 500;
+}
+
+.workspace-tabs :deep(.n-tabs-tab.n-tabs-tab--active),
+.workspace-tabs :deep(.n-tabs-tab.n-tabs-tab--active .n-tabs-tab__label) {
+  font-weight: 600;
+}
+
+.workspace-tabs :deep(.n-tabs-tab.n-tabs-tab--active) {
+  box-shadow: var(--ctl-lift) !important;
+}
+
+/* ---------- 抽屉：分段卡片 ---------- */
 .targets-workspace-pane :deep(.n-collapse-item),
 .algorithm-workspace-pane :deep(.n-collapse-item) {
-  margin-bottom: 12px;
-  padding: 0 16px 16px;
-  border: 1px solid var(--editor-border);
-  border-radius: 18px;
-  background: var(--editor-panel);
-  box-shadow: var(--editor-shadow);
+  margin-bottom: 16px;
+  padding: 0;
+  border-radius: var(--radius-card);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-card);
+  border: none !important;
 }
 
-.targets-workspace-pane :deep(.n-collapse-item__header),
-.algorithm-workspace-pane :deep(.n-collapse-item__header) {
-  min-height: 58px;
+/* 选择器写到“手风琴 > 分段 > 标题行”这一层，是为了盖过组件自带的“第一段的标题不加上内边距” */
+.targets-workspace-pane :deep(.n-collapse > .n-collapse-item > .n-collapse-item__header),
+.algorithm-workspace-pane :deep(.n-collapse > .n-collapse-item > .n-collapse-item__header) {
+  padding: 16px 20px 6px;
 }
 
 .targets-workspace-pane :deep(.n-collapse-item__header-main),
 .algorithm-workspace-pane :deep(.n-collapse-item__header-main) {
-  color: var(--n-text-color);
-  font-size: 15px;
-  font-weight: 750;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .targets-workspace-pane :deep(.n-collapse-item__content-inner),
 .algorithm-workspace-pane :deep(.n-collapse-item__content-inner) {
-  padding-top: 2px;
+  padding: 12px 20px 20px;
 }
 
-.targets-workspace-pane .inner-panel,
-.algorithm-workspace-pane .inner-panel {
-  margin-top: 4px;
-  padding: 18px !important;
-  border: 1px solid var(--editor-border);
-  border-radius: 15px;
-  background: var(--editor-subpanel) !important;
+/* 分段卡片里面再分的两段（超参数微调、基因注入）是凹槽，不再套一层卡片 */
+.algorithm-workspace-pane .algo-sub-collapse :deep(.n-collapse-item) {
+  margin-bottom: 12px;
+  padding: 0;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
 }
 
-.targets-workspace-pane .params-list-container {
-  counter-reset: target-card;
+.algorithm-workspace-pane .algo-sub-collapse :deep(.n-collapse-item:last-child) {
+  margin-bottom: 0;
 }
 
-.targets-workspace-pane .params-list-container > .var-item {
-  counter-increment: target-card;
-  position: relative;
+.algorithm-workspace-pane .algo-sub-collapse :deep(.n-collapse-item:first-child > .n-collapse-item__header),
+.algorithm-workspace-pane .algo-sub-collapse :deep(.n-collapse-item__header) {
+  padding: 12px 16px;
+}
+
+.algorithm-workspace-pane .algo-sub-collapse :deep(.n-collapse-item__header-main) {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.algorithm-workspace-pane .algo-sub-collapse :deep(.n-collapse-item__content-inner) {
+  padding: 4px 16px 16px;
+}
+
+/* ---------- 抽屉：表单 ---------- */
+/* 字段名：比正文浅一档、加重一点，和下面的数值分出层次 */
+.config-workspace-surface :deep(.n-form-item-label) {
+  padding-bottom: 8px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+/* 内容面板是凹槽；里面的块与块之间等距，字段名不再贴着上一块的输入框 */
+.inner-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+/* 组件库把行间距、列间距直接写在网格元素自己的行内样式里（没传 y-gap 就是 0），
+   样式表里不加 !important 盖不过它：上一行的输入框会和下一行的字段名贴在一起 */
+.algorithm-workspace-pane :deep(.n-grid) {
+  row-gap: 16px !important;
+}
+
+/* 仿真次数：青绿色的凹槽条，数字最大；底色和数字色与“柔性归一化”那块是同一组 */
+.budget-hint {
+  align-self: flex-start;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  padding: 8px 14px;
+  border-radius: var(--radius-control);
+  background-color: var(--tint-soft, var(--accent-success-soft));
+  box-shadow: var(--tray-shadow);
+  font-size: var(--fs-label);
+  color: var(--text-secondary);
+}
+
+.budget-hint b {
+  font-size: var(--fs-title);
+  font-weight: 700;
+  color: var(--tint-soft-ink, var(--accent-success));
+  font-variant-numeric: tabular-nums;
+}
+
+.config-workspace-surface :deep(.n-alert) {
+  border: 0;
+  border-radius: var(--radius-control);
+  box-shadow: var(--tray-shadow);
+}
+
+.mut-box,
+.acq-hint {
+  padding: 10px 12px;
+  border-radius: var(--radius-chip);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.acq-hint {
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+}
+
+.inject-hint {
+  margin-bottom: 12px;
+  font-size: var(--fs-body);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* 目标页签里只有一项的全局设置：字段名在左、输入框在右，同一行 */
+.env-item :deep(.n-form-item-label) {
+  align-items: center;
+  padding: 0 12px 0 0;
+}
+
+.env-control {
+  max-width: 440px;
+}
+
+/* 同一格子里上下叠着的两个字段之间也要隔开 */
+.config-workspace-surface :deep(.n-form-item + .n-form-item) {
+  margin-top: 16px;
+}
+
+/* ---------- 抽屉：变量列表 ---------- */
+/* 整个列表是一条凹槽，行与行之间用细线分隔（原来每行一个带边框的盒子） */
+.variables-workspace-pane :deep(.n-button--dashed) {
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.variables-workspace-pane .params-list-container {
+  gap: 0;
+  padding: 2px 0;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.variables-workspace-pane .var-item {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--table-divider);
+}
+
+.variables-workspace-pane .var-item:first-child {
+  border-radius: var(--radius-control) var(--radius-control) 0 0;
+}
+
+.variables-workspace-pane .var-item:last-child {
+  border-bottom: 0;
+  border-radius: 0 0 var(--radius-control) var(--radius-control);
+}
+
+.variables-workspace-pane .var-fix-row {
   margin-top: 12px;
-  padding: 50px 18px 18px !important;
+  padding-top: 12px;
+  border-top: 1px solid var(--table-divider);
+}
+
+/* ---------- 抽屉：目标卡 ---------- */
+.targets-workspace-pane .params-list-container {
+  gap: 16px;
+}
+
+.targets-workspace-pane .var-item {
+  padding: 16px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.target-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.target-name {
+  width: 260px;
+  flex: 0 1 auto;
+}
+
+.target-index {
+  font-weight: 600;
+}
+
+/* 带颜色的内容框：淡色凹槽，标题前一个同色圆点，不再用虚线框。
+   上面留 14 像素：它紧跟在最后几行表单后面，不留的话会贴在一起（相邻两块之间仍是 14，竖向外边距会合并） */
+.target-box {
+  padding: 12px 14px 14px;
+  margin-top: 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-chip);
+  box-shadow: var(--tray-shadow);
+}
+
+.target-box:last-child {
+  margin-bottom: 0;
+}
+
+.target-box-soft {
+  background-color: var(--tint-soft, var(--accent-success-soft));
+}
+
+.target-box-info {
+  background-color: var(--accent-primary-soft);
+}
+
+.target-box-warn,
+.target-box-hard {
+  background-color: var(--accent-amber-soft);
+}
+
+/* 刚性拦截关着时退成中性色 */
+.target-box.is-off {
+  background-color: var(--surface-subtle);
+}
+
+/* 深色：带色的框照样整块涂色，颜色比浅色主题用的更亮。
+   “刚性拦截”这类框用玫红、不用黄：黄压在深蓝底上会闷成橄榄褐。
+   面板亮了，框里的说明字也要跟着提亮才看得清：玫红块上说明字 6.4、标题 5.4 */
+.dark-mode .target-box,
+.workspace-dark .target-box {
+  --text-secondary: #e8ecf2;
+  --text-muted: #e3e8ef;
+  --text-tertiary: #e3e8ef;
+}
+
+.dark-mode .target-box-info,
+.workspace-dark .target-box-info {
+  background-color: rgba(147, 197, 253, 0.3);
+}
+
+.dark-mode .target-box-warn,
+.dark-mode .target-box-hard:not(.is-off),
+.workspace-dark .target-box-warn,
+.workspace-dark .target-box-hard:not(.is-off) {
+  background-color: rgba(251, 113, 133, 0.46);
+}
+
+.dark-mode .target-box-info .target-box-title,
+.workspace-dark .target-box-info .target-box-title {
+  color: #bfdbfe;
+}
+
+.dark-mode .target-box-warn .target-box-title,
+.dark-mode .target-box-hard:not(.is-off) .target-box-title,
+.workspace-dark .target-box-warn .target-box-title,
+.workspace-dark .target-box-hard:not(.is-off) .target-box-title {
+  color: #fecdd3;
+}
+
+.target-box-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.target-box-title::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.target-box-soft .target-box-title {
+  color: var(--tint-soft-ink, var(--accent-success));
+}
+
+.target-box-info .target-box-title {
+  color: var(--accent-primary);
+}
+
+.target-box-warn .target-box-title,
+.target-box-hard .target-box-title {
+  color: var(--accent-amber);
+}
+
+.target-box.is-off .target-box-title {
+  color: var(--text-muted);
+}
+
+.target-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.target-box-head .target-box-title {
+  margin-bottom: 0;
+}
+
+.target-box-row {
+  margin-top: 12px;
+}
+
+.target-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+/* ==========================================================================
+   BO 的模块开关、物理角色、高级设置
+   ========================================================================== */
+/* 开关列表和物理角色：各是一块凸起的面板（面板在凹槽里，开关是面板上的控件） */
+.switch-list,
+.role-block {
   overflow: hidden;
-  border: 1px solid var(--editor-border);
-  border-radius: 17px;
-  background:
-    linear-gradient(135deg, rgba(167, 139, 250, 0.07), transparent 50%),
-    var(--editor-subpanel) !important;
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.08);
+  border-radius: var(--radius-control);
+  background-color: var(--ctl-bg);
+  box-shadow: var(--ctl-shadow), 0 0 0 1px var(--ctl-ring);
 }
 
-.targets-workspace-pane .params-list-container > .var-item::before {
-  content: "OBJECTIVE 0" counter(target-card);
-  position: absolute;
-  left: 18px;
-  top: 16px;
-  color: #a78bfa;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: 1.4px;
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
 }
 
-.targets-workspace-pane .params-list-container > .var-item::after {
-  background: linear-gradient(90deg, #a78bfa, transparent 58%);
+.switch-row:not(:first-child) {
+  border-top: 1px solid var(--table-divider);
 }
 
-.targets-workspace-pane .var-item > div[style*="background"] {
-  padding: 15px !important;
-  border-radius: 14px !important;
-  border-style: solid !important;
+/* 上一行开关的下一层（LLM 开着才出现的几行）：底色沉一档，表示从属 */
+.switch-row.is-sub {
+  padding-left: 28px;
+  background-color: rgba(31, 36, 58, 0.028);
 }
 
-.algorithm-workspace-pane .inner-panel {
-  padding: 20px !important;
-  background:
-    linear-gradient(135deg, rgba(63, 224, 163, 0.055), transparent 52%),
-    var(--editor-subpanel) !important;
+.dark-mode .switch-row.is-sub,
+.workspace-dark .switch-row.is-sub {
+  background-color: rgba(0, 0, 0, 0.16);
 }
 
-.algorithm-workspace-pane .inner-panel > :deep(.n-collapse) {
-  margin-top: 18px !important;
+/* 放着输入框的那一行：说明文字和输入框底对齐。
+   输入框组默认占满整行，这里只要内容那么宽，靠右放 */
+.switch-row.is-fields {
+  padding-top: 4px;
+  padding-bottom: 12px;
+  align-items: flex-end;
 }
 
-.algorithm-workspace-pane .inner-panel > :deep(.n-collapse) .n-collapse-item {
-  margin-bottom: 10px;
-  padding: 0 14px 12px;
-  border: 1px solid var(--editor-border);
-  border-radius: 14px;
-  background: rgba(148, 163, 184, 0.035);
-  box-shadow: none;
+.switch-row.is-fields :deep(.n-input-group) {
+  flex: 0 0 auto;
+  width: auto;
 }
 
-.algorithm-workspace-pane :deep(.n-form-item-label),
-.targets-workspace-pane :deep(.n-form-item-label) {
+.switch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.switch-copy b {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.switch-copy span {
+  font-size: var(--fs-caption);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* 开关和字段旁的「图解」：一枚小胶囊链接，点了在新标签页打开首页的图解 */
+.switch-guide {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  margin-left: 8px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent-primary-soft);
+  color: var(--accent-primary);
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 500;
+  line-height: 1;
+  text-decoration: none;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.switch-guide:hover {
+  text-decoration: underline;
+}
+
+.switch-guide:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* 开关行里的一句提醒：开关开着、这次却不会生效 */
+.switch-copy .switch-note {
+  color: var(--accent-amber);
+}
+
+/* 开关行里的小数字框：不带步进按钮，留出清除按钮和三四位数字的位置 */
+.quota-input {
+  flex: 0 0 110px;
+  width: 110px;
+}
+
+/* 开关行里放下拉框（名额的思考强度、模型）：固定宽度靠右，不跟着拉伸 */
+.switch-row .quota-select {
+  flex: 0 0 220px;
+  width: 220px;
+}
+
+.role-block {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px 14px;
+}
+
+.block-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.block-head b {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.block-head span {
+  font-size: var(--fs-caption);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.role-block :deep(.n-grid) {
+  row-gap: 10px !important;
+}
+
+.role-block :deep(.n-form-item + .n-form-item) {
+  margin-top: 0;
+}
+
+.role-block :deep(.n-form-item-label) {
+  padding: 0 10px 0 0;
+  font-size: var(--fs-label);
+}
+
+/* 高级设置里“两个数拼一行”的输入框 */
+.inline-fields {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.inline-fields :deep(.n-input-number) {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.inline-fields > span {
+  flex: 0 0 auto;
+  font-size: var(--fs-label);
+  color: var(--text-secondary);
+}
+
+.budget-breakdown {
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+}
+
+/* 左侧栏：字段下面的一行说明、续跑按钮 */
+.field-hint {
+  font-size: var(--fs-caption);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.resume-btn {
+  flex-shrink: 0;
+}
+
+/* 暂停按钮：和“强制终止”同高同圆角，宽度固定不跟着拉伸 */
+.pause-btn {
+  flex: 0 0 124px;
+  width: 124px;
+}
+
+.pause-btn.n-button--default-type {
+  box-shadow: var(--ctl-shadow), 0 0 0 1px var(--ctl-ring) !important;
+}
+
+/* 状态条右端的“任务记录”：不参与均分宽度 */
+.status-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  padding-left: var(--gap-card);
+  border-left: 1px solid var(--table-divider);
+}
+
+.records-btn {
+  font-weight: 500;
+}
+
+@container (max-width: 860px) {
+  .status-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    padding-left: 0;
+    border-left: 0;
+  }
+}
+
+/* ==========================================================================
+   任务记录抽屉：左边目录、右边正文，各滚各的
+   ========================================================================== */
+.records-surface {
+  height: 100%;
+  min-height: 0;
+  padding-bottom: 0;
+}
+
+.records-layout {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+}
+
+.records-list {
+  flex: 0 0 280px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px 12px;
+  overflow-y: auto;
+  background-color: var(--tray-bg);
+  box-shadow: inset -1px 0 0 var(--table-divider);
+}
+
+.records-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px 4px;
+}
+
+.records-task-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-label);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+/* 目录里的一条：凸起的小卡片，选中时淡蓝 */
+.record-item {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background-color: var(--ctl-bg);
+  box-shadow: var(--ctl-shadow), 0 0 0 1px var(--ctl-ring);
+  font: inherit;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  transition:
+    box-shadow var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.record-item:hover {
+  box-shadow: var(--ctl-lift) !important;
+}
+
+.record-item.is-active {
+  background-color: var(--accent-primary-soft);
+  box-shadow: var(--ctl-shadow), 0 0 0 1px var(--accent-primary) !important;
+}
+
+.record-item b {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.record-item > span:not(.record-preview) {
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+}
+
+/* 回复的开头两行，用来认是哪一条 */
+.record-preview {
+  display: -webkit-box;
+  margin-top: 2px;
+  overflow: hidden;
+  font-size: var(--fs-caption);
+  line-height: 1.45;
+  color: var(--text-secondary);
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.records-empty {
+  padding: 12px 8px;
+  font-size: var(--fs-label);
+}
+
+.records-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 20px 0;
+}
+
+/* 切换“回复 / 推理过程 / 提示词”的一行固定在上面，只有下面的正文滚动 */
+.record-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--table-divider);
+}
+
+.record-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 24px 0;
+}
+
+/* 回复按字段摊开后的样子：小标题 + “字段名 内容”，层级用缩进 */
+.record-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.record-heading {
+  margin-top: 8px;
+  font-size: var(--fs-label);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.record-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: var(--fs-label);
+  line-height: 1.6;
+}
+
+.record-key {
+  flex: 0 0 auto;
+  min-width: 4em;
+  color: var(--text-secondary);
+}
+
+.record-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.record-plain {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-caption);
+  line-height: 1.6;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 点详情抽屉：一栏，只有正文滚动；最上面是这个点的来历和状态 */
+.point-detail-body {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px 24px;
+}
+
+.point-detail-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+/* 开跑前体检的弹窗（挂在 body 下，所以要写成全局的）：上面是角色对应表，下面是逐条发现。
+   提醒用琥珀色，和这一页里“本次不生效”那类提醒是同一个颜色 */
+:global(.precheck-body) {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+  font-size: var(--fs-body);
+  line-height: 1.65;
+  color: var(--text-primary);
+}
+
+:global(.precheck-heading) {
+  margin-top: 2px;
+  font-size: var(--fs-label);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+}
+
+:global(.precheck-roles) {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 14px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--fs-caption);
+}
+
+:global(.precheck-role-key) {
+  font-family: var(--font-sans);
+  color: var(--text-secondary);
+}
+
+:global(.precheck-roles .is-missing) {
+  color: var(--accent-amber);
+}
+
+:global(.precheck-finding) {
+  padding-left: 10px;
+  border-left: 2px solid var(--border-default);
+}
+
+:global(.precheck-finding.is-warn) {
+  border-left-color: var(--accent-amber);
+}
+
+:global(.precheck-tag) {
+  margin-right: 8px;
+  font-size: var(--fs-label);
+  color: var(--text-tertiary);
+}
+
+:global(.precheck-finding.is-warn .precheck-tag) {
+  color: var(--accent-amber);
+}
+
+:global(.precheck-note) {
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+}
+
+:global(.precheck-foot) {
+  font-size: var(--fs-caption);
+  color: var(--text-tertiary);
 }
 </style>

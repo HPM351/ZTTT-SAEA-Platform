@@ -18,10 +18,7 @@ import argparse
 import json
 import math
 import re
-import sys
 from pathlib import Path
-
-from . import llm_hooks
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -541,6 +538,8 @@ def describe(project_path, policy=None):
             open_text += f"叶片上有贯穿狭缝 φ {spans(vane_slot)}；"
         params = dict(r_tip=r_tip, r_tip_expr=r_tip_expr, n=n, cav_center=cav_center, vane_center=vane_center, vane=vane, cav_angle=ca1 - ca0, block=(b0, b1, bz0, bz1), open_text=open_text,
                       cathode_r=cath_main.extent()[1] if cath_main else None,   # 阴极主体半径，B-H 推导用
+                      # 阴极主体外半径的参数名（多数管子就是阴极半径那个变量）；开跑前体检认角色用
+                      cathode_r_expr=str(cath_main.cells[0].expr.get("外半径", "")).strip() if (cath_main and cath_main.cells) else None,
                       # 阴极半径是不是优化变量（C_260515 的阴极固定，σ 一段的说法不同）；没有策略对象时为 None
                       cathode_variable=(str(cath_main.cells[0].expr.get("外半径", "")).strip() in policy.names) if (policy is not None and cath_main and cath_main.cells) else None,
                       # 叶片顶端半径的参数是不是优化变量（12 腔的 anode_inner_r 是固定参数，B-H 一段不能说它是变量）；没有策略对象时为 None
@@ -584,11 +583,13 @@ def describe(project_path, policy=None):
     # ---- 尺寸与波段 ----
     L.append("")
     L.append("### 五、尺寸与波段")
+    va_name = policy.roles["voltage"] if policy is not None else "Va"
+    b_name = policy.roles["magnetic_field"] if policy is not None else "Bz"
     if params and cath_solid:
         r_tip, n = params["r_tip"], params["n"]
         rc = cath_solid[0].extent()[1]
         sigma = rc / r_tip
-        u_a = values.get("Va"); b = values.get("Bz")
+        u_a = values.get(va_name); b = values.get(b_name)
         if u_a and b:
             lam = solve_lambda(2 * r_tip / 10, n, sigma, u_a, b * 1e4)
             if lam:
@@ -612,8 +613,8 @@ def describe(project_path, policy=None):
         head.append(f"- 输出形式：{verdict_text}。{params.get('open_text', '')}")
         head.append(f"- 波段：{band_text or '未能估计'}" + (f"；工程求解器频率范围 {freq}。" if freq else "。"))
         head.append(f"- 整机轴向 z {fmt(model.zmin)}–{fmt(model.zmax)} mm，最大半径 {fmt(model.rmax)} mm；"
-                    f"磁场 {fmt(values.get('Bz') or float('nan'))} T 沿 z 轴；阴极半径 {fmt(cath_solid[0].extent()[1]) if cath_solid else '?'} mm，"
-                    f"电压基准值 {fmt((values.get('Va') or float('nan')) / 1e3)} kV。")
+                    f"磁场 {fmt(values.get(b_name) or float('nan'))} T 沿 z 轴；阴极半径 {fmt(cath_solid[0].extent()[1]) if cath_solid else '?'} mm，"
+                    f"电压基准值 {fmt((values.get(va_name) or float('nan')) / 1e3)} kV。")
     L[1:1] = head + [""]
 
     # ---- 剖面图 ----
@@ -774,15 +775,15 @@ def sigma_text(info):
     return head + SIGMA_NOTE
 
 
-def tube_section(project_path, policy, f0=None):
-    """开局提示词里的管型节：结构描述 + 部件作用 + 本地推导（B-H 阈值和阴-阳极直径比）。f0 缺省取频率目标的中心。"""
-    text, _model, params = describe(project_path, policy)
-    parameters, history = read_project(project_path)
-    solids, _ = build_model(history, parameter_values(parameters, policy))
-    roles = "\n".join(roles_text(solids))
-    # Bz 是优化变量时（C_260515 这类）固定参数里没有它，用基准值做推导，文字里说明每个设计按自己的 Bz 代入
-    variable_b = "Bz" in policy.names
-    b_t = float(policy.fixed.get("Bz") or (policy.physical(policy.anchor).get("Bz") if variable_b else 0.0) or 0.0)
+def tube_section(project_path, policy, f0=None, *, described=None):
+    """开局提示词里的管型节：结构描述 + 部件作用 + 本地推导（B-H 阈值和阴-阳极直径比）。f0 缺省取频率目标的中心。
+    described=(text, model, params) 给定时直接复用，不再重复解析工程建模历史树。"""
+    text, model, params = described if described is not None else describe(project_path, policy)
+    roles = "\n".join(roles_text(model.solids)) if model is not None else ""
+    # 磁场是优化变量时（C_260515 这类）固定参数里没有它，用基准值做推导，文字里说明每个设计按自己的磁场代入
+    b_name = policy.named("magnetic_field")
+    variable_b = bool(b_name and b_name in policy.names)
+    b_t = float((policy.fixed.get(b_name) or (policy.physical(policy.anchor).get(b_name) if variable_b else 0.0) or 0.0) if b_name else 0.0)
     if f0 is None:
         freq = next((t["name"] for t in policy.targets.values() if t.get("mode") == "target"), None)
         f0 = policy.target_centers.get(freq) if freq else None

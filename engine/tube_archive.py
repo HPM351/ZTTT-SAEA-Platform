@@ -78,9 +78,10 @@ def load_points(policy, task_ids, info):
                 continue
             seen.add(key)
             fluc = m.get("效率_fluc_rel") if m.get("效率_fluc_rel") is not None else m.get("Efficiency_fluc_rel")
+            va_name = policy.roles["voltage"]
             task_rows.append({"p": full, "x": ((np.array([full[n] for n in policy.names]) - policy.low) / policy.width).tolist(),
                               "eff": float(eff), "pw": None if pw is None else float(pw), "f": float(f), "fluc": fluc, "task": tid,
-                              "cur": _pick(m, ("电流", "current", "Current")), "va": float(p.get("Va", full.get("Va", 0)) or 0)})
+                              "cur": _pick(m, ("电流", "current", "Current")), "va": float(p.get(va_name, full.get(va_name, 0)) or 0)})
         _normalise(task_rows)
         for r in task_rows:
             if not 0 <= r["eff"] <= 100:
@@ -100,19 +101,21 @@ def load_points(policy, task_ids, info):
 
 def wr_of(full, f_ghz, info, policy):
     """一个设计的工作比。f 为 None 时按频率目标的中心算；磁场 / 阴极 / 阳极内半径是变量时取设计自己的值。"""
-    if not info or not info.get("n") or "Va" not in full:
+    va_name, rc_name, b_name = policy.roles["voltage"], policy.roles["cathode_radius"], policy.roles["magnetic_field"]
+    if not info or not info.get("n") or va_name not in full:
         return None
     if not f_ghz:
         target = next((t["name"] for t in policy.targets.values() if t.get("mode") == "target"), None)
         f_ghz = policy.target_centers.get(target) if target else None
     if not f_ghz:
         return None
-    r_a = full.get(info.get("r_tip_expr")) if info.get("r_tip_expr") in full else info.get("r_tip")
-    r_c = full.get("cathode_r") if info.get("cathode_variable") else info.get("cathode_r")
-    b = full.get("Bz")                      # 磁场：变量或固定参数都在 full 里
+    r_a = full.get(info.get("r_tip_expr")) if info.get("r_tip_expr") in full else (
+        full.get(policy.roles["anode_inner_radius"], info.get("r_tip")))
+    r_c = full.get(rc_name) if info.get("cathode_variable") else info.get("cathode_r")
+    b = full.get(b_name)                      # 磁场：变量或固定参数都在 full 里
     if not r_a or not r_c or not b:
         return None
-    return full["Va"] / 1e3 / v_bh(f_ghz, r_a, r_c, b, int(info["n"]) // 2)
+    return full[va_name] / 1e3 / v_bh(f_ghz, r_a, r_c, b, int(info["n"]) // 2)
 
 
 BINS = ((0, 0.9), (0.9, 1.0), (1.0, 1.1), (1.1, 1.2), (1.2, 1.3), (1.3, 99))

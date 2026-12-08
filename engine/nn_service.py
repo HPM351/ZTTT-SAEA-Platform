@@ -1035,8 +1035,10 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 ]
 
             heatmap_data = []
+            # 行和列的顺序：输入参数 + 模型的输出头。前端按它写坐标轴上的名字
+            heatmap_cols = param_names + list(head_cache.keys())
             if pop.shape[0] > 1:
-                all_cols = param_names + list(head_cache.keys())
+                all_cols = heatmap_cols
                 all_vals = np.hstack([pop] + [head_cache[k].reshape(-1, 1) for k in head_cache.keys()])
                 df_corr = pd.DataFrame(all_vals, columns=all_cols)
                 corr_matrix = df_corr.corr().fillna(0).values.tolist()
@@ -1053,6 +1055,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 "pareto_data": pareto_data,
                 "boxplot_data": boxplot_dict,
                 "heatmap_data": heatmap_data,
+                "heatmap_cols": heatmap_cols,
                 "waves_dict": waves_dict_for_ui if is_online else {}
             }
             if is_online and current_online_metrics:

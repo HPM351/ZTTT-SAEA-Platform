@@ -6,7 +6,6 @@ Checkpoint Manager — 优化断点续跑核心模块
   - SQLite WAL 模式保证原子写入，崩溃不丢数据
   - 统一接口：save / load / delete，三个算法引擎和在线学习共用
 """
-import json
 import logging
 from datetime import datetime
 from typing import Optional, Dict, Any
@@ -15,19 +14,6 @@ import numpy as np
 from database import SessionLocal, Checkpoint
 
 logger = logging.getLogger(__name__)
-
-
-class NumpyEncoder(json.JSONEncoder):
-    """扩展 JSON 编码器，处理 numpy 标量与数组"""
-
-    def default(self, obj):
-        if isinstance(obj, np.integer):
-            return int(obj)
-        if isinstance(obj, np.floating):
-            return float(obj)
-        if isinstance(obj, np.ndarray):
-            return obj.tolist()
-        return super().default(obj)
 
 
 def _serialize_cache(cache: dict) -> list:

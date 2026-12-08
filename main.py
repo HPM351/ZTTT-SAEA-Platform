@@ -3,13 +3,14 @@ import io
 import asyncio
 import hashlib
 import json
+import logging
 import sys
 import re
+import time
 import uuid
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 import psutil
-from sqlalchemy import desc, func
 from database import init_db
 import platform # 引入系统判断库
 from PIL import Image
@@ -21,13 +22,15 @@ from engine.nn_service import get_nn_task_metadata, nn_router
 from engine.api_data_center import router as data_center_router
 import tkinter as tk
 from tkinter import filedialog
-from database import SessionLocal, Task, Generation, Individual, Waveform
+from database import SessionLocal, Task, Generation, Individual
 from schemas import OptimizationConfig
 from engine.task_saea import run_optimization_task
 from engine.bo_cold import COLD_BO_TYPES, ColdBO
-from engine.task_bo import run_cold_bo_task
-from engine.checkpoint_manager import load_checkpoint, delete_checkpoint
-from typing import Dict, Any, Optional
+from engine.task_bo import ARCHIVE_ROOT, run_cold_bo_task
+from engine.checkpoint_manager import load_checkpoint
+from engine.precheck import advisor as precheck_advisor, run as run_precheck, with_saved_roles
+from engine import home_summary
+from typing import Dict, Any, List, Optional
 from engine.task_sweep import run_sweep_task
 from engine.task_runtime import get_running_task_id, task_status_flags
 from fastapi import Query
@@ -326,9 +329,25 @@ def get_running_task():
             "status": "success",
             "task_id": task_id,
             "task_status": task_status_flags.get(task_id),
+            # 任务正停在软暂停上（引擎在点间隙等“继续”）
+            "paused": (ARCHIVE_ROOT / task_id / "pause_requested").exists(),
             **get_nn_task_metadata(task_id),
+            # 顶栏胶囊显示用的任务名、工程路径和进度：任务自己的页面不在前台时靠它更新
+            **_running_task_summary(task_id),
         }
     return {"status": "none"}
+
+
+def _running_task_summary(task_id: str) -> dict:
+    """任务库里记着的任务名、工程路径和进度；读不到（没有记录、数据库出错）就给空的，不影响其余字段。"""
+    db = SessionLocal()
+    try:
+        return home_summary.running_task(db, task_id) or {}
+    except Exception as e:
+        print(f"读取运行中任务 {task_id} 的信息失败: {e}")
+        return {}
+    finally:
+        db.close()
 
 
 @app.post("/api/stop_optimization/{task_id}")
@@ -348,15 +367,14 @@ async def stop_optimization(task_id: str):
 # ==========================================
 # 软暂停（点间隙等待，CST 保持打开，Agent 可实时调参）
 # ==========================================
-from pathlib import Path as _Path
+# 暂停标记的路径和引擎里是同一个（engine/task_bo.py 的 ARCHIVE_ROOT）
 
 @app.post("/api/pause_optimization/{task_id}")
 async def pause_optimization(task_id: str):
-    """请求软暂停：当前 CST 点算完后暂停，等待用户/Agent 指令后恢复。
-    暂停期间可通过 /api/llm/discuss 让 Agent 调整信赖域等参数。"""
+    """请求软暂停：当前 CST 点算完后暂停，等用户在页面上点“继续运行”后恢复。"""
     if task_status_flags.get(task_id) not in ("running", "stopping"):
         return {"status": "error", "message": "任务不在运行中"}
-    pause_file = _Path(f"backups/bo_runs/{task_id}/pause_requested")
+    pause_file = ARCHIVE_ROOT / task_id / "pause_requested"
     pause_file.parent.mkdir(parents=True, exist_ok=True)
     pause_file.write_text("paused", encoding="utf-8")
     return {"status": "success", "message": "暂停指令已发送，当前点算完后进入等待状态"}
@@ -365,7 +383,7 @@ async def pause_optimization(task_id: str):
 @app.post("/api/resume_pause/{task_id}")
 async def resume_pause(task_id: str):
     """解除软暂停，优化继续。"""
-    pause_file = _Path(f"backups/bo_runs/{task_id}/pause_requested")
+    pause_file = ARCHIVE_ROOT / task_id / "pause_requested"
     if pause_file.exists():
         pause_file.unlink()
         return {"status": "success", "message": "已恢复优化"}
@@ -425,37 +443,32 @@ def browse_cst_file():
 # ==========================================
 # 3. HTTP 路由: 任务控制与状态
 # ==========================================
+# CST 探针：真试一次任务启动时要做的那个导入（只导入，不启动工程）。能导入就算在线。
+# 放在线程里做、不挡事件循环；结论缓存 CST_PROBE_EVERY 秒，首页每 2.5 秒轮询一次不会每次都试
+# （新进程里第一次导入实测 0.03 秒，之后走缓存）。原先的判法是看环境变量里有没有带 CST 的，装过就永远“在线”。
+CST_PROBE_EVERY = 5.0
+_cst_probe = {"checked_at": -1e9, "alive": None, "detail": "还没检测"}
+
+
+def _probe_cst():
+    try:
+        import cst.interface  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        return False, f"导入 cst.interface 失败（{type(exc).__name__}: {str(exc)[:60]}）"
+    return True, "能调用 cst.interface（任务启动用的是同一个导入）"
+
+
 @app.get("/api/health")
 async def health_check():
-    """健康检查：检测 FastAPI 可用性与 CST 环境。"""
-
-    # 1. CST 探针：检测环境变量或默认路径
-    cst_alive = False
-    try:
-        for key, value in os.environ.items():
-            if "CST" in key.upper() or "CST" in value.upper():
-                cst_alive = True
-                break
-
-        if not cst_alive:
-            env_cst_path = os.getenv("CST_PYTHON_PATH", "")
-            common_paths = [
-                env_cst_path,  # 优先探测配置文件或终端引导填写的路径
-                r"C:\Program Files (x86)\CST Studio Suite 2024",
-                r"C:\Program Files (x86)\CST Studio Suite 2023",
-                r"C:\Program Files\CST Studio Suite 2024"
-            ]
-            for p in common_paths:
-                if p and os.path.exists(p):
-                    cst_alive = True
-                    break
-    except Exception:
-        cst_alive = False
-
-    return {
-        "status": "ok",
-        "cst_alive": cst_alive
-    }
+    """健康检查：这个接口能应答就是后台在线；CST 在线指任务启动时要做的那个导入能成。
+    cst_alive 是 true / false；还没试出来（第一次导入超过 2 秒）是 null，前端保持上一次的显示。"""
+    if time.monotonic() - _cst_probe["checked_at"] > CST_PROBE_EVERY:
+        try:
+            alive, detail = await asyncio.wait_for(asyncio.to_thread(_probe_cst), timeout=2.0)
+        except Exception:  # noqa: BLE001 这次没试出来：沿用上一次的结论，一次卡顿不等于离线
+            alive, detail = _cst_probe["alive"], _cst_probe["detail"]
+        _cst_probe.update(checked_at=time.monotonic(), alive=alive, detail=detail)
+    return {"status": "ok", "cst_alive": _cst_probe["alive"], "cst_detail": _cst_probe["detail"]}
 
 
 @app.get("/api/system_status")
@@ -473,64 +486,28 @@ def get_system_status():
 
 
 @app.get("/api/recent_tasks")
-def get_recent_tasks(task_type: str = Query("all", description="任务类型: all, opt, sweep 或 nn")):
-    """从数据库读取最近的 5 次历史任务及其真实进度 (智能兼容全类型)"""
+def get_recent_tasks(
+    task_type: str = Query("all", description="任务类型: all, opt, sweep 或 nn"),
+    days: int = Query(0, description="只看最近几天；0 表示不限时间"),
+    limit: int = Query(5, description="最多几条；0 表示不限条数"),
+):
+    """从数据库读取任务及其真实进度。首页要最近 7 天的全部（days=7&limit=0）；别的页面不带参数，还是最新的 5 个。
+    时间窗口里一个任务都没有时退回给最新的 5 个，返回里 fallback 为 true。"""
     db = SessionLocal()
     try:
-        query = db.query(Task).filter(Task.status != "archived_logs")
-        # 根据请求隔离类型，如果是 all 则全盘扫描
-        if task_type == "sweep":
-            query = query.filter(Task.id.like("sweep_%"))
-        elif task_type == "opt":
-            query = query.filter(Task.id.like("sim_%"))
-        elif task_type == "nn":
-            query = query.filter(Task.id.like("nn_%"))
+        return {"status": "success", **home_summary.recent_tasks(db, task_type, days, limit)}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+    finally:
+        db.close()
 
-        tasks = query.order_by(desc(Task.created_at)).limit(5).all()
 
-        result = []
-        for t in tasks:
-            is_sweep = t.id.startswith("sweep_")
-            is_nn = t.id.startswith("nn_")
-
-            # 1. 动态界定当前任务属于哪条业务线
-            task_category = "sweep" if is_sweep else ("nn" if is_nn else "opt")
-
-            # 2. 智能提取当前进度 (Current Progress)
-            if is_sweep:
-                # 扫参任务没有 Generation，进度等于跑完的个体数 (ind_index)
-                current_progress = db.query(func.max(Individual.ind_index)).filter(
-                    Individual.task_id == t.id).scalar() or 0
-                max_score = None  # 扫参无冠军分数
-            else:
-                # 优化与在线学习，进度看已完成的代数 (gen_index)
-                current_progress = db.query(func.max(Generation.gen_index)).filter(
-                    Generation.task_id == t.id).scalar() or 0
-                max_score = db.query(func.max(Generation.best_score)).filter(Generation.task_id == t.id).scalar()
-
-            # 3. 智能计算总任务量 (Total Progress)
-            total_progress = 50
-            if t.config_json:
-                if is_sweep:
-                    sweep_vars = [v for v in t.config_json.get('paramsList', []) if v.get('isSweep')]
-                    total_progress = 1
-                    for v in sweep_vars:
-                        total_progress *= int(v.get('points', 1))
-                elif 'algo' in t.config_json:
-                    total_progress = t.config_json['algo'].get('nGen', 50)
-                    if t.config_json['algo'].get('type') in COLD_BO_TYPES:
-                        total_progress = current_progress if t.status == "completed" else t.config_json.get("bo_total_calls", total_progress)
-
-            result.append({
-                "id": t.id,
-                "name": t.name,
-                "status": t.status,
-                "type": task_category,  # 告诉前端这是什么任务
-                "currentGen": current_progress,
-                "totalGen": total_progress,
-                "bestEff": f"Score: {max_score:.2e}" if max_score is not None else "--"
-            })
-        return {"status": "success", "tasks": result}
+@app.get("/api/tube_records")
+def get_tube_records():
+    """这根管子的纪录：最近一个任务那根管子上，混合 BO 的达标点里最高的效率和最大的功率（首页用）。"""
+    db = SessionLocal()
+    try:
+        return {"status": "success", **home_summary.tube_records(db)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
     finally:
@@ -608,6 +585,26 @@ async def start_sweep(config: Dict[str, Any], background_tasks: BackgroundTasks)
         return Response(status_code=500, content=f"Failed to start sweep task: {str(e)}")
 
 
+@app.post("/api/precheck")
+def precheck_config(config: OptimizationConfig):
+    """开跑前的物理体检（混合 BO、大模型助手开着时，前端在点“启动”之后、建任务之前调）：大模型认参数的物理角色，
+    脚本算上下界的次序、电压范围够不够得着工作比窗口、基准值贴不贴边。只报告：不建任务、不仿真、不改配置。
+    没跑成时 state 是 unavailable、原因在 reason 里，前端照常启动。"""
+    empty = {"state": "unavailable", "roles": [], "findings": [], "notes": []}
+    try:
+        config_dict = config.model_dump()
+        llm_cfg = (config_dict["algo"].get("bo") or {}).get("llmAssist") or {}
+        if config.algo.type not in COLD_BO_TYPES:
+            return {"status": "success", "precheck": {**empty, "reason": "只有混合 BO 做体检"}}
+        if not llm_cfg.get("enabled") or not llm_cfg.get("precheck", True):
+            return {"status": "success", "precheck": {**empty, "reason": "大模型助手或开跑前体检没有打开"}}
+        report = run_precheck(config_dict, advisor=precheck_advisor(config.cstPath, ARCHIVE_ROOT), run_root=ARCHIVE_ROOT)
+        return {"status": "success", "precheck": report}
+    except Exception as exc:
+        logging.getLogger(__name__).exception("开跑前体检出错")
+        return {"status": "success", "precheck": {**empty, "reason": f"体检出错：{exc}"}}
+
+
 @app.post("/api/start_optimization")
 async def start_optimization(config: OptimizationConfig, background_tasks: BackgroundTasks):
     """
@@ -656,6 +653,8 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
             try:
                 if not os.path.isfile(config.cstPath) or not config.cstPath.lower().endswith(".cst"):
                     raise ValueError("请选择存在的 .cst 项目文件")
+                # 这根管子上次体检确认过的角色对应表并进来（页面上手动指定的优先）：开局点数和任务里用的是同一份
+                with_saved_roles(config_dict, ARCHIVE_ROOT)
                 config_dict["bo_total_calls"] = ColdBO(config_dict).max_calls
             except (TypeError, ValueError) as exc:
                 return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
@@ -744,12 +743,14 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
         runner = run_cold_bo_task if ckpt["algo_type"] in COLD_BO_TYPES else run_optimization_task
         background_tasks.add_task(runner, task_id, config_dict, manager, loop, task_status_flags)
 
+        # 逐点选点的 BO 按点号说，按批的 GA / PSO 按代说（断点里记的是已经做完几个，接着跑的是下一个）
+        unit = "点" if ckpt["algo_type"] in COLD_BO_TYPES else "代"
         return {
             "status": "success",
             "task_id": task_id,
             "task_name": task_name,
             "resume_gen": ckpt["gen"] + 1,
-            "message": f"任务 [{task_name}] 已从第 {ckpt['gen']+1} 代恢复运行"
+            "message": f"任务 [{task_name}] 已从第 {ckpt['gen']+1} {unit}恢复运行"
         }
     except Exception as e:
         return Response(status_code=500, content=f"恢复失败: {str(e)}")
@@ -758,17 +759,14 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
 # ==========================================
 # AI Agent 对话接口（侧栏/命令面板共用）
 # ==========================================
-from pydantic import BaseModel as PydanticBaseModel
-from typing import List as TypingList, Optional as TypingOptional
-
-class LlmDiscussRequest(PydanticBaseModel):
+class LlmDiscussRequest(BaseModel):
     task_id: str
     message: str
     permission: str = "report_only"  # report_only / confirm_each / auto_adjust
 
-class LlmDiscussResponse(PydanticBaseModel):
+class LlmDiscussResponse(BaseModel):
     reply: str
-    actions: TypingList[dict] = []
+    actions: List[dict] = []
     history_count: int = 0
     error: bool = False
 
@@ -799,6 +797,102 @@ async def llm_history(task_id: str):
         return {"status": "success", "messages": messages, "count": len(messages)}
     except Exception as e:
         return {"status": "error", "message": str(e), "messages": []}
+
+
+def _llm_folder(task_id: str):
+    """任务归档里放 LLM 调用记录的目录。任务编号只允许字母、数字、下划线，不能带着路径。"""
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", task_id):
+        return None
+    return ARCHIVE_ROOT / task_id / "llm"
+
+
+def _read_review(path):
+    """复盘报告文件：旧路径存的是报告 JSON；代理路径存的是 {agent_reply, tool_calls}，只留回复和用过的工具名。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return None, ""
+    if isinstance(data, dict) and "agent_reply" in data:
+        tools = [str(call.get("tool")) for call in data.get("tool_calls") or [] if isinstance(call, dict)]
+        text = str(data.get("agent_reply") or "")
+        return {"复盘报告": text, "用过的工具": tools}, text
+    summary = str(data.get("summary") or "") if isinstance(data, dict) else ""
+    return data, summary
+
+
+@app.get("/api/llm/options")
+def llm_options():
+    """后端配置里的大模型名字（不带密钥），名额的“模型”“思考强度”下拉框用。
+    思考强度只列接口认的三档：z.ai 文档里 GLM-5.4、GLM-5.3 系列只支持 low / high / max。"""
+    from engine.llm_advisor import LLMAdvisor
+    advisor = LLMAdvisor()
+    return {"available": advisor.available, "model": advisor.model, "fallback": advisor.fallback_models,
+            "efforts": ["low", "high", "max"]}
+
+
+@app.get("/api/llm/records/{task_id}")
+def llm_records(task_id: str):
+    """某个任务归档里大模型的调用记录（开局设计、体检、名额建议、复盘）。这里只给目录，正文按条取。"""
+    folder = _llm_folder(task_id)
+    if folder is None:
+        return {"status": "error", "message": "任务编号不合法", "records": []}
+    records = []
+    log = folder / "llm_log.jsonl"
+    if log.is_file():
+        for index, line in enumerate(log.read_text(encoding="utf-8").splitlines()):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue  # 任务还在跑时最后一行可能没写完
+            if isinstance(entry, dict):
+                response = str(entry.get("response") or "")
+                usage = entry.get("usage") or {}
+                records.append({
+                    "id": f"log-{index}", "source": "log", "tag": entry.get("tag"), "ts": entry.get("ts"),
+                    "model": entry.get("model"), "thinking": entry.get("thinking"),
+                    "latency_s": entry.get("latency_s"), "fell_back": entry.get("fell_back"),
+                    "tokens": usage.get("total_tokens"), "preview": response[:160].strip(),
+                    "has_reasoning": bool(entry.get("reasoning")),
+                })
+    review = folder / "review.json"
+    if review.is_file():
+        _, preview = _read_review(review)
+        records.append({
+            "id": "review", "source": "review", "tag": "review_file", "ts": review.stat().st_mtime,
+            "model": None, "thinking": None, "latency_s": None, "fell_back": None, "tokens": None,
+            "preview": preview[:160].strip(), "has_reasoning": False,
+        })
+    return {"status": "success", "task_id": task_id, "records": records}
+
+
+@app.get("/api/llm/records/{task_id}/{record_id}")
+def llm_record(task_id: str, record_id: str):
+    """取一条记录的正文：回复、推理过程（有的话）、提示词。"""
+    folder = _llm_folder(task_id)
+    if folder is None:
+        return JSONResponse(status_code=404, content={"status": "error", "message": "任务编号不合法"})
+    if record_id == "review":
+        path = folder / "review.json"
+        if not path.is_file():
+            return JSONResponse(status_code=404, content={"status": "error", "message": "这个任务没有复盘报告"})
+        payload, _ = _read_review(path)
+        if payload is None:
+            return JSONResponse(status_code=404, content={"status": "error", "message": "复盘报告文件读不出来"})
+        return {"status": "success", "id": record_id, "tag": "review_file", "model": None,
+                "response": json.dumps(payload, ensure_ascii=False, indent=2), "reasoning": "", "prompt": ""}
+    match = re.fullmatch(r"log-(\d+)", record_id)
+    log = folder / "llm_log.jsonl"
+    entry = None
+    if match and log.is_file():
+        try:
+            entry = json.loads(log.read_text(encoding="utf-8").splitlines()[int(match.group(1))])
+        except (ValueError, IndexError):
+            entry = None
+    if not isinstance(entry, dict):
+        return JSONResponse(status_code=404, content={"status": "error", "message": "没有这条记录"})
+    return {"status": "success", "id": record_id, "tag": entry.get("tag"), "model": entry.get("model"),
+            "response": str(entry.get("response") or ""), "reasoning": str(entry.get("reasoning") or ""),
+            "prompt": str(entry.get("prompt") or "")}
 
 
 @app.get("/api/get_model_image")

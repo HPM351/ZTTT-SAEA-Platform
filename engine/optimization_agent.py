@@ -73,7 +73,6 @@ def _get_tools():
             f"  已完成: {len(records)} 点",
             f"  信赖域半径: {state['radius']:.3f}",
             f"  搜索策略: {'全域重启' if state['restart'] else '信赖域搜索'}",
-            f"  在线网络: {'已准入' if (state.get('network') or {}).get('accepted') else '未准入'}",
         ]
         if best:
             lines.append(f"  当前最优: #{best['index']} 目标={best['objective']:.4f}")
@@ -83,16 +82,9 @@ def _get_tools():
         lines.append("  最近点:")
         for r in records[-5:]:
             obj = None if r["objective"] is None else round(r["objective"], 4)
-            freq = r["constraints"].get("频率 (GHz)")
+            freq = r["constraints"].get(policy.frequency) if policy.frequency else None
             freq_s = f" 频率={freq:.3f}" if freq is not None else ""
             lines.append(f"    #{r['index']} [{r['status']}] 目标={obj}{freq_s}")
-        # 权重信息
-        errors = state.get("predictor_errors") or []
-        if errors:
-            import numpy as np
-            gp_e = float(np.mean([e["gp"] for e in errors]))
-            hy_e = float(np.mean([e["hybrid"] for e in errors]))
-            lines.append(f"  近{len(errors)}点预测误差: GP={gp_e:.4f} 混合={hy_e:.4f}")
         return "\n".join(lines)
 
     @tool

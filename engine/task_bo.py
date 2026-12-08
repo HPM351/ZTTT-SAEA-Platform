@@ -7,10 +7,8 @@ from pathlib import Path
 import shutil
 from time import monotonic
 
-import numpy as np
-
 from database import Checkpoint, Generation, Individual, SessionLocal, Task, Waveform
-from . import llm_hooks, lawlib, tube_describe
+from . import llm_hooks, lawlib, precheck, tube_describe
 from .bo_cold import ColdBO, number
 from .cst_wrapper import run_single_simulation
 from .llm_advisor import LLMAdvisor
@@ -24,7 +22,8 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 ARCHIVE_ROOT = Path(__file__).resolve().parents[1] / "backups" / "bo_runs"
-PHASES = {"baseline": "基准", "sensitivity": "敏感度分析", "search": "BO 选点", "confirmation": "复核"}
+# sensitivity 是键名，沿用；这个阶段现在跑的是铺开点、LLM 开局设计和联合扰动，所以对外叫“开局设计”
+PHASES = {"baseline": "基准", "sensitivity": "开局设计", "search": "BO 选点", "confirmation": "复核"}
 STATUSES = {"feasible": "达标", "infeasible": "未达标", "unavailable": "指标缺失",
             "solve_error": "求解失败", "interrupted": "中断"}
 
@@ -65,24 +64,6 @@ def _curve_data(raw):
 
 def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None):
     observed = policy.observe(state, proposal, raw, seconds, status)
-    if proposal["phase"] != "confirmation":
-        try:
-            policy.score_predictors(state)
-        except (ValueError, ArithmeticError, RuntimeError):
-            logger.exception("[%s] Predictor scoring failed, resetting error window", task_id)
-            state["predictor_errors"] = []
-    training = None
-    if proposal["phase"] != "confirmation":
-        try:
-            training = policy.train_online(state)
-        except (ValueError, ArithmeticError, RuntimeError) as exc:
-            logger.exception("[%s] Online training failed, falling back to GP", task_id)
-            state["network"] = None
-            training = {"status": f"训练失败，继续使用 GP（{type(exc).__name__}）"}
-    if training:
-        state["last_training"] = training
-        observed["training"] = training
-
     index = observed["index"]
     best = policy.best(state["records"])
     best_metrics = best["metrics"] if best else {}
@@ -94,7 +75,13 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
         "error": observed["error"], "seconds": observed["seconds"], "constraints": observed["constraints"],
         "strategy": observed.get("strategy"), "model": observed.get("model"),
         "feasibility": observed.get("feasibility"), "prediction": observed.get("prediction"),
+        # 选点时算出来的信赖域半径，和这一步是不是重启步（半径缩到下限后放开全域的那一步），存下来供事后查看
+        "radius": proposal.get("radius"), "restart": bool(proposal.get("restart")),
     }}
+    if proposal.get("challenger"):
+        # 挑战者会话的步：记下以哪个点为中心
+        metrics["_bo"]["challenger"] = {"index": int(proposal["challenger"]["index"]),
+                                        "objective": float(proposal["challenger"]["objective"])}
     if "selection_audit" in observed:
         metrics["_bo"]["selection_audit"] = observed["selection_audit"]
     if observed.get("quota"):
@@ -128,13 +115,9 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
             # 进带模块的步：不经采集函数裁决，也不计信赖域。记下从谁出发、改了什么
             step = proposal["band"]
             what = (f"把 {step['variable']} 改到 {step['position']:g}" if step["kind"] == "pullIn"
-                    else f"阴极 {step['cathode_r']:g} mm、电压 {step['Va'] / 1e3:g} kV")
+                    else f"阴极 {step['cathode_radius']:g} mm、电压 {step['voltage'] / 1e3:g} kV")
             telemetry["进带"] = f"从 #{step['from']} 出发，{what}"
         audit = observed.get("selection_audit") or {}
-        if audit.get("tilt"):
-            tilt = audit["tilt"]
-            telemetry["温和倾斜"] = (f"{tilt['side']}：翻了 {tilt['flipped']} 个覆盖点，反方向一侧 {tilt['wrong_before']} → "
-                                     f"{tilt['wrong_after']}（相关：{'、'.join(tilt['relevant'])}）")
         if "anchored_candidates" in audit:
             used = (audit.get("selected_choice") or {}).get("anchored")
             telemetry["锚定预测"] = (f"池内 {audit['anchored_candidates']} 个候选有锚；"
@@ -155,19 +138,7 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
             # 挑战者会话：以被挡的高功率点为中心，找可行且主目标不低于它的点
             session = proposal["challenger"]
             telemetry["挑战者"] = (f"以 #{session['index']}（主目标读数 {session['objective']:.4g}）为中心，"
-                                 f"第 {policy.CHALLENGER['steps'] - session['left'] + 1}/{policy.CHALLENGER['steps']} 步")
-        if proposal.get("ensemble_weight") is not None:
-            errors = state.get("predictor_errors") or []
-            telemetry["混合权重(ANN+GP)"] = proposal["ensemble_weight"]
-            if errors:
-                telemetry["近5点误差 GP/混合"] = (round(float(np.mean([e["gp"] for e in errors])), 4),
-                                              round(float(np.mean([e["hybrid"] for e in errors])), 4))
-    if policy.online:
-        online = state.get("last_training") or {"status": "等待积累有效实算样本"}
-        telemetry["在线学习"] = online["status"]
-        if "gp_mae" in online:
-            telemetry.update({"验证 GP MAE": round(online["gp_mae"], 6),
-                              "验证 ANN+GP MAE": round(online["hybrid_mae"], 6), "训练触发样本数": online["samples"]})
+                                 f"第 {policy.challenger['steps'] - session['left'] + 1}/{policy.challenger['steps']} 步")
     return {
         "type": "progress", "gen": index, "total_gen": policy.max_calls,
         "best_metrics": best_metrics, "telemetry": telemetry,
@@ -184,21 +155,22 @@ def _start_failure(message):
 
 
 def prepare_warm_start(policy, work, warm_cfg, task_id):
-    """开局提示词里不依赖本次仿真的部分：归档轴向实验表、管型节（含工作比窗口）、方向表、基准点实测。
-    只改 warm_cfg，返回归档轴向实验表（没有则 None）。任何一步失败都只是少一块，不阻塞任务。
+    """开局提示词里不依赖本次仿真的部分：管型节（含工作比窗口）、归档回归方向表；同时把管型描述里读到的管子参数
+    （腔数、阳极内半径、磁场）交给策略对象，救活和工作比约束要用。只改 warm_cfg 和策略对象，返回归档轴向实验表（没有则 None）。
+    任何一步失败都只是少一块，不阻塞任务。
 
     先验来源由 warm_cfg 声明（默认都可以用本管归档）：
-      archive: False          不碰本管归档：不给归档回归方向表，不查归档里的基准点实测
+      archive: False          不碰本管归档：不给归档回归方向表
       windowTubes: [键, ...]  工作比窗口只取这几根别的管子的跨管统计，不读归档；
                               archive 为 False 又没给这个时不带工作比窗口
-      afterBaseline: True     基准点仿真之后再调 LLM，基准点实测取本次运行的第 1 个点（这里不查归档）
+    基准点实测固定取本次运行的第 1 个点（基准点仿真之后再问 LLM），不查归档，也不用配置里手写的。
     """
     from . import archived_slopes, tube_archive
     archive_off = warm_cfg.get("archive", True) is False
     archived = None
     if warm_cfg.get("sensitivitiesFrom"):
         # 三件套之“耦合敏感度”：混合开局没有轴向扰动点，把同一根管子先前任务的轴向斜率交给策略对象，
-        # 核先验、方向候选、运行中的 LLM 提示词由此拿到敏感度（读不到就按没有处理）
+        # 方向候选、运行中的 LLM 提示词由此拿到敏感度（读不到就按没有处理）
         try:
             archived = archived_slopes.load_archived_slopes(warm_cfg["sensitivitiesFrom"], policy)
             policy.archived_slopes = archived["slopes"]
@@ -208,44 +180,44 @@ def prepare_warm_start(policy, work, warm_cfg, task_id):
         except Exception:  # noqa: BLE001 降级：读不到归档斜率不阻塞任务
             logger.exception("[%s] 归档轴向斜率读取失败，跳过", task_id)
     info = {}
-    try:
-        if warm_cfg.get("structure") == "geometry":
-            # 三件套之“知识”：几何级结构描述 + 部件作用 + B-H 阈值推导和 σ 范围
-            tube = tube_describe.tube_section(work, policy)
-            _text, _model, info = tube_describe.describe(work, policy)
-            try:
-                # 工作比窗口：按本管归档统计（不够 100 点给跨管统计）。三根管上都成立的规律，
-                # 不再经过按变量名匹配的规律库（阴极固定的管子载入不了 L008）
-                if archive_off and not warm_cfg.get("windowTubes"):
-                    window = None       # 先验来源 = 无、又没指定别的管子：不带
-                else:
-                    window = tube_archive.working_ratio_window_text(policy, work, info, tubes=warm_cfg.get("windowTubes"))
-            except Exception:  # noqa: BLE001
-                logger.exception("[%s] 工作比窗口生成失败，管型节不带它", task_id)
-                window = None
-            warm_cfg["tube"] = tube + (f"\n\n{window}" if window else "")
-            if info.get("r_tip") and info.get("n"):
-                # 优化过程中的提示词（名额制）要给每个点算工作比：阈值公式的输入放这里，不另读工程
-                warm_cfg["bh"] = {"r_a": info["r_tip"],
-                                  "r_a_var": info.get("r_tip_expr") if info.get("r_tip_expr") in policy.names else None,
-                                  "n": info["n"], "b": float(policy.fixed.get("Bz") or policy.physical(policy.anchor).get("Bz") or 0),
-                                  "eff": next((t["name"] for t in policy.targets.values()
-                                               if "效率" in t["name"] or "eff" in t["name"].lower()), None)}
-        elif warm_cfg.get("modelHistory"):
-            # 把工程的建模历史树（参数说明加几何构造步骤）作为管型描述一并给 LLM；读不到就当没有
-            warm_cfg["tube"] = llm_hooks.model_history_text(work, policy)
-    except Exception:  # noqa: BLE001 读不了工程结构就不带管型，不能让任务死在第一次仿真之前
-        logger.exception("[%s] 管型描述生成失败，开局提示词不带管型", task_id)
-        warm_cfg.pop("tube", None)
+    geometry = warm_cfg.get("structure") == "geometry"
+    if geometry or policy.needs_tube_parameters():
+        # 管型描述：LLM 开局要的管型节从这里出；不带 LLM 的任务也读一次，救活和工作比约束等着管子参数
+        try:
+            described = tube_describe.describe(work, policy)
+            _text, _model, info = described
+            # 管子参数交给策略对象：救活要腔数，工作比约束要阳极内半径、磁场、腔数、阴极半径（配置里显式给了的不覆盖）。
+            # 磁场是固定参数时取配置里的值，是优化变量时取基准点的值（约束真正用的是候选自己的值）
+            field = policy.named("magnetic_field")
+            policy.set_tube_parameters(
+                cavities=info.get("n"), anode_inner_radius=info.get("r_tip"),
+                anode_inner_radius_variable=info.get("r_tip_expr"), cathode_radius=info.get("cathode_r"),
+                magnetic_field=policy.fixed.get(field) or policy.physical(policy.anchor).get(field) if field else None)
+            if geometry:
+                tube = tube_describe.tube_section(work, policy, described=described)
+                try:
+                    # 工作比窗口：按本管归档统计（不够 100 点给跨管统计）。三根管上都成立的规律，
+                    # 不再经过按变量名匹配的规律库（阴极固定的管子载入不了 L008）
+                    if archive_off and not warm_cfg.get("windowTubes"):
+                        window = None       # 先验来源 = 无、又没指定别的管子：不带
+                    else:
+                        window = tube_archive.working_ratio_window_text(policy, work, info, tubes=warm_cfg.get("windowTubes"))
+                except Exception:  # noqa: BLE001
+                    logger.exception("[%s] 工作比窗口生成失败，管型节不带它", task_id)
+                    window = None
+                warm_cfg["tube"] = tube + (f"\n\n{window}" if window else "")
+        except Exception:  # noqa: BLE001 读不了工程结构：提示词不带管型，救活和工作比约束拿不到管子参数，不能让任务死在第一次仿真之前
+            logger.exception("[%s] 管型描述生成失败：提示词不带管型，救活和工作比约束拿不到管子参数", task_id)
+            warm_cfg.pop("tube", None)
     if archived is not None:
         # 三件套之“耦合敏感度”进提示词：只给方向和实测范围
         try:
             warm_cfg["directions"] = archived_slopes.direction_table_text(archived, policy)
         except Exception:  # noqa: BLE001
             logger.exception("[%s] 方向表生成失败，开局提示词不带方向", task_id)
-    elif warm_cfg.get("structure") == "geometry" and not archive_off:
+    elif geometry and not archive_off:
         # 敏感度来源的优先级：自己的轴向实验 > 本管归档在基线附近的局部回归 > 不带；别的管子移植的表不用。
-        # 回归表只进提示词，不进 GP 的核先验（观察性的，变量之间相关）
+        # 回归表只进提示词，不进 GP（观察性的，变量之间相关）
         try:
             regression = tube_archive.regression_slopes(policy, work, info)
             if regression:
@@ -253,15 +225,18 @@ def prepare_warm_start(policy, work, warm_cfg, task_id):
                 logger.info("[%s] 没有轴向实验，方向表来自归档局部回归（有效点 %s）", task_id, regression["n_axis"])
         except Exception:  # noqa: BLE001
             logger.exception("[%s] 归档回归方向表生成失败，开局提示词不带方向", task_id)
-    if not warm_cfg.get("context") and not archive_off and not warm_cfg.get("afterBaseline"):
-        # 基准点的完整实测：配置里没手写时，从同一根管子先前的任务里找各参数取基准值的记录
-        try:
-            found = archived_slopes.find_anchor_record(policy, work)
-            if found:
-                warm_cfg["context"] = llm_hooks.anchor_context_text(policy, found)
-        except Exception:  # noqa: BLE001
-            logger.exception("[%s] 基准点实测查找失败，开局提示词不带实测", task_id)
     return archived
+
+
+def startup_reminder(policy, advisor):
+    """开跑前的提醒（只提醒，不改任何行为，12-07）：配置里开着、这次却不生效的功能，和大模型没配置。没有可说的返回 None。
+    引擎里本来就是静默跳过；难做稳的功能不硬做，把话说清楚，由用户自己判断要不要停下来改配置。"""
+    reminders = policy.idle_modules()
+    if advisor is not None and not advisor.available:
+        reminders.append("大模型（后端没有配置：开局设计、体检、名额、复盘都会跳过）")
+    if not reminders:
+        return None
+    return "提醒：以下功能开着、这次不生效，照常按没有它们来跑：" + "；".join(reminders)
 
 
 def apply_warm_points(policy, state, warm_points):
@@ -275,14 +250,13 @@ def apply_warm_points(policy, state, warm_points):
 
 
 def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
-    """afterBaseline 模式：基准点（本次运行的第 1 次仿真）落地后才请 LLM 给开局建议点。
+    """基准点（本次运行的第 1 次仿真）落地后才请 LLM 给开局建议点。
     实测只取这一个点、不查归档；建议点写入 state 并立刻存盘。LLM 任何失败都按纯铺开开局。"""
     info = {}
     cfg = dict(warm_cfg)
     record = next((r for r in state["records"] if r.get("label") == "基准"), state["records"][0])
-    if not cfg.get("context"):
-        cfg["context"] = llm_hooks.baseline_context_text(policy, record)
-        cfg["contextTitle"] = "基准点实测（本次优化的第 1 次仿真，计在本臂预算里）"
+    cfg["context"] = llm_hooks.baseline_context_text(policy, record)
+    cfg["contextTitle"] = "基准点实测（本次优化的第 1 次仿真，计在本臂预算里）"
     try:
         warm_points = llm_hooks.run_warm_start(policy, advisor, cfg, info)
     except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
@@ -302,21 +276,16 @@ def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
 
 
 def quota_proposal(policy, state, advisor, inrun_cfg):
-    """搜索阶段的名额（每 every 个搜索步 1 个）：这一步不经采集函数裁决，直接仿真 proposer 给的点。
-    physics 提议者：候选池里物理可行区中离已评估点最远的点；llm 提议者：LLM 读完已评估表和成绩单后的三个候选里按规则取一个。
-    返回 (forced, 名额记录)；不是名额步时都是 None。提议者给不出点（候选池里没有物理可行区的点、LLM 失败）时 forced 为 None，
+    """搜索阶段的名额（每 every 个搜索步 1 个）：这一步不经采集函数裁决，直接仿真 LLM 给的点——
+    LLM 读完已评估表和成绩单后给的三个候选里，按 quota_target_role 的规则取一个。
+    返回 (forced, 名额记录)；不是名额步时都是 None。LLM 给不出点（LLM 不可用、失败、全部落不了地）时 forced 为 None，
     这一步退回采集函数选点，名额记录里写明原因。"""
     step = policy.quota_step(state)
     if step is None:
         return None, None
     proposer = policy.quota["proposer"]
     entry = {"ordinal": step, "proposer": proposer, "index": len(state["records"]) + 1}
-    if proposer == "physics":
-        x = policy.physics_quota_point(state)
-        if x is not None:
-            return (x, "名额·物理", entry), entry
-        entry["fallback"] = "候选池里没有物理可行区的点，这一步退回采集函数选点"
-    elif advisor is not None and advisor.available:
+    if advisor is not None and advisor.available:
         try:
             pick = llm_hooks.run_quota_proposal(policy, state, advisor, inrun_cfg, step, entry)
         except Exception:  # noqa: BLE001 红线：LLM 失败绝不阻塞选点
@@ -331,15 +300,11 @@ def quota_proposal(policy, state, advisor, inrun_cfg):
     return None, entry
 
 
-def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor=None, llm_cfg=None, reopen=None,
+def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor=None, reopen=None,
                     deferred_warm=None, inrun_cfg=None):
     """Stop between attempts or at the CST interrupt, preserving a single row per attempt.
-    deferred_warm：可调用，基准点落地后请 LLM 给开局建议点（afterBaseline 模式）；没有就跳过。
-    inrun_cfg：名额的 LLM 提议者用的提示词上下文（管型节、规律、B-H 输入、思考预算）。"""
-    initial_calls = len(policy.initial)
-    pause_after_initial = policy.pause_after_sensitivity and len(state["records"]) < initial_calls
-    llm_cfg = llm_cfg or {}
-    policy_interval = llm_cfg.get("policyInterval")
+    deferred_warm：可调用，基准点落地后请 LLM 给开局建议点；没有就跳过。
+    inrun_cfg：名额的 LLM 提议者用的提示词上下文（管型节、规律、思考预算）。"""
     pending = state["pending"]
     if pending is not None:
         emit(_record_attempt(task_id, policy, state, pending, {"error": "上次运行在仿真提交后退出"},
@@ -351,7 +316,7 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
         if _pause_file.exists():
             emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
                   "best_metrics": {}, "telemetry": {"阶段": "已暂停"},
-                  "message": "优化已暂停（点间隙），可通过 AI 助手调整参数后恢复",
+                  "message": "优化已暂停（当前这个点算完后停下）。点页面上的“继续运行”接着算",
                   "batch_logs": [], "waves_dict": {}})
             logger.info("[%s] Soft pause engaged", task_id)
             import time as _time
@@ -365,42 +330,28 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
                   "batch_logs": [], "waves_dict": {}})
             logger.info("[%s] Soft pause released, radius=%.3f", task_id, state["radius"])
 
-        if pause_after_initial and len(state["records"]) == initial_calls:
-            return "sensitivity_paused"
         if deferred_warm is not None and state["records"] and not state.get("warm_done"):
-            # 基准点已经落地：现在才请 LLM 给开局建议点（afterBaseline 模式，实测取本次运行的第 1 个点）。
-            # 失败按纯铺开开局，不重试
+            # 基准点已经落地：现在才请 LLM 给开局建议点（实测取本次运行的第 1 个点）。失败按纯铺开开局，不重试
             try:
                 deferred_warm()
             except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
                 logger.exception("[%s] deferred LLM warm start failed, degrading", task_id)
             state["warm_done"] = True
-        # LLM-2 候选注入：同步阻塞式——选点步骤内完成（或超时降级）才提交仿真，杜绝时序错位
-        extra_candidates = []
-        knowledge = None
-        if (advisor is not None and advisor.available
-                and llm_hooks.should_inject(policy, state, llm_cfg)):
-            try:
-                extra_candidates, llm_diagnosis, knowledge = llm_hooks.run_candidates(
-                    policy, state, advisor, use_kb=llm_cfg.get("useKb", False))
-            except Exception:  # noqa: BLE001 红线：LLM 失败绝不阻塞选点
-                logger.exception("[%s] LLM candidate injection failed, degrading", task_id)
-                extra_candidates = []
-            if extra_candidates:
-                logger.info("[%s] LLM 注入 %d 个候选（%s）", task_id, len(extra_candidates),
-                            str(llm_diagnosis)[:80])
         forced, quota_entry = quota_proposal(policy, state, advisor, inrun_cfg)
         if quota_entry is not None:
             state.setdefault("quota_log", []).append(quota_entry)
             logger.info("[%s] 名额 %s：%s", task_id, quota_entry["ordinal"],
                         "退回采集函数（" + quota_entry["fallback"] + "）" if "fallback" in quota_entry
                         else forced[1])
-        proposal = policy.propose(state, extra_candidates, forced=forced)
+            if "fallback" in quota_entry:
+                # 提醒：这一步的名额没拿到大模型的点，照常由采集函数选（只提醒，不改流程）
+                emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
+                      "best_metrics": {},
+                      "message": f"提醒：第 {quota_entry['ordinal']} 个名额没生效（{quota_entry['fallback']}）",
+                      "batch_logs": [], "waves_dict": {}})
+        proposal = policy.propose(state, forced=forced)
         if proposal is None:
             return "completed"
-        # 知识块随 proposal 进入 observe -> selection_audit，事后可查这次 LLM 看到了什么、用了什么
-        if knowledge is not None:
-            proposal["knowledge"] = knowledge
         if is_stopping():
             break
         state["pending"] = proposal
@@ -421,26 +372,6 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
         consecutive_errors = consecutive_errors + 1 if "error" in raw else 0
         if consecutive_errors >= 2:
             raise RuntimeError(f"CST 连续两次求解失败，已保存断点。最近一次错误为 {raw['error']}")
-        # LLM-3 元策略建议：纯建议制，只推送不改 state
-        if (advisor is not None and advisor.available and policy_interval
-                and proposal["phase"] == "search" and "error" not in raw):
-            done_search = len(state["records"]) - initial_calls
-            if done_search > 0 and done_search % policy_interval == 0:
-                try:
-                    advice = llm_hooks.run_policy_advice(policy, state, advisor)
-                except Exception:  # noqa: BLE001
-                    logger.exception("[%s] LLM policy advice failed", task_id)
-                    advice = None
-                if advice:
-                    suggestion = advice["json"]
-                    emit({"type": "progress", "gen": len(state["records"]),
-                          "total_gen": policy.max_calls, "best_metrics": {},
-                          "telemetry": {"阶段": "LLM 元策略建议",
-                                        "建议": suggestion.get("suggestion"),
-                                        "幅度": suggestion.get("magnitude")},
-                          "message": (f"LLM 元策略建议：{suggestion.get('suggestion')}——"
-                                      f"{str(suggestion.get('reason'))[:80]}（仅建议，不自动执行）"),
-                          "batch_logs": [], "waves_dict": {}})
     return "stopped"
 
 
@@ -466,14 +397,8 @@ def _write_summary(folder, policy, state, status):
         "candidate_confirmed": all(r["feasible"] for r in repeats) if repeats and status == "completed" else None,
         "sensitivity_per_normalized_range": policy.sensitivity_report(records),
         "variable_names": policy.names, "parameters_by_point": parameters, "records": records,
-        "online_training": state.get("last_training"),
         "warm_start": state.get("warm_start"), "quota_log": state.get("quota_log"),
     })
-    if state["network"]:
-        _write_json(folder / "online_model.json", {
-            "variable_names": policy.names, "lower_bounds": policy.low.tolist(), "upper_bounds": policy.high.tolist(),
-            "objective": policy.objective, "snapshot": state["network"],
-        })
 
 
 def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
@@ -496,20 +421,14 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
         else:
             llm_cfg = (config_dict.get("algo", {}).get("bo") or {}).get("llmAssist") or {}
             advisor = LLMAdvisor(task_id=task_id, run_root=ARCHIVE_ROOT) if llm_cfg.get("enabled") else None
-            if advisor is not None and advisor.available and llm_cfg.get("precheck", True):
+            # 这次启动之前做过开跑前体检、用户确认过角色对应表：角色表按工程存下来，结果和用户的选择记进任务记录
+            # （开跑前的体检本身在建任务之前跑，见 engine/precheck.py）
+            decision = (config_dict.get("algo", {}).get("bo") or {}).get("precheckDecision")
+            if decision and not state["records"]:
                 try:
-                    precheck = llm_hooks.run_precheck(policy, advisor)
-                except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
-                    logger.exception("[%s] LLM precheck failed", task_id)
-                    precheck = None
-                if precheck:
-                    findings = precheck["json"].get("findings") or []
-                    emit({"type": "progress", "gen": 0, "total_gen": policy.max_calls,
-                          "best_metrics": {}, "telemetry": {"阶段": "LLM 配置体检",
-                          "风险等级": precheck["json"].get("risk_level")},
-                          "message": f"LLM 配置体检：风险 {precheck['json'].get('risk_level')}，"
-                                     f"{len(findings)} 项发现（详见任务归档 llm/）",
-                          "batch_logs": [], "waves_dict": {}})
+                    precheck.record_in_task(task_id, config_dict, decision, ARCHIVE_ROOT)
+                except Exception:  # noqa: BLE001 红线：体检记录写不进去不挡任务
+                    logger.exception("[%s] 体检记录写进任务失败", task_id)
 
             from cst.interface import DesignEnvironment
 
@@ -559,101 +478,40 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                 holder["project"] = new_env.open_project(str(work))
 
             warm_cfg = dict(llm_cfg.get("warmStart") or {})
-            if advisor is not None and advisor.available and not warm_cfg.get("laws"):
-                # agent 语义绑定与配对提案（缓存在规律库；初始设计惰性求值会读到）。
-                # 规律由配置显式给出的试验不做绑定：那些规律不来自库，也不让库的 agent 改写它们
+            if advisor is not None and advisor.available and not warm_cfg.get("laws") and not decision:
+                # agent 语义绑定（规律里说的参数是哪一个，缓存在规律库；初始设计惰性求值会读到）。
+                # 规律由配置显式给出的试验不做绑定：那些规律不来自库，也不让库的 agent 改写它们。
+                # 这次启动之前做过开跑前体检的，绑定已经在体检里做完，不再调一次
                 lawlib.agent_bind(policy.names, advisor, values=policy.physical(policy.anchor))
             # 续跑：开局建议点随检查点保存，直接沿用。不沿用时 initial 列表里 LLM 的位置会变成铺开点，
             # 还没仿真的建议点被静默顶掉（propose 按记录数取 initial[count]）。
             policy.warm_points = [list(x) for x in (state.get("warm_points") or [])]
-            wants_warm = bool(advisor is not None and advisor.available and warm_cfg
-                              and policy.init_design == "hybrid")
-            # 需要组装提示词的情形：全新任务；afterBaseline 模式下建议点还没定（含续跑时补做）；
-            # 或者名额的提议者是 LLM 而提示词上下文还没组装（续跑时 warm_cfg 是空的）
+            wants_warm = bool(advisor is not None and advisor.available and warm_cfg)
+            # 需要组装提示词上下文的情形：全新任务，或者续跑时建议点还没定（基准点落地后的 LLM 还没问）；
+            # 或者名额的提议者是 LLM 而提示词上下文还没组装（续跑时 warm_cfg 是空的）。
+            # 不带 LLM 的任务也要读一次管型：救活和工作比约束等着管型描述里的管子参数
             quota_llm = bool(policy.quota and policy.quota["proposer"] == "llm" and advisor is not None and advisor.available)
-            needs_warm = wants_warm and (not state["records"]
-                                         or (warm_cfg.get("afterBaseline") and not state.get("warm_done")))
+            needs_warm = wants_warm and (not state["records"] or not state.get("warm_done"))
             needs_inrun = quota_llm and warm_cfg.get("structure") == "geometry" and not warm_cfg.get("tube")
-            if needs_warm or needs_inrun:
+            if needs_warm or needs_inrun or policy.needs_tube_parameters():
                 prepare_warm_start(policy, work, warm_cfg, task_id)
+            reminder = startup_reminder(policy, advisor)
+            if reminder:
+                emit({"type": "progress", "gen": 0, "total_gen": policy.max_calls, "best_metrics": {},
+                      "message": reminder, "batch_logs": [], "waves_dict": {}})
             deferred_warm = None
-            # 名额的 LLM 提议者复用开局的提示词上下文（管型节、规律、B-H 输入）；固定要三个角色的候选，思考预算由 llmAssist.quota 给
+            # 名额的 LLM 提议者复用开局的提示词上下文（管型节、规律）；固定要三个角色的候选，思考预算由 llmAssist.quota 给
             inrun_cfg = ({**warm_cfg, "count": 3, **(llm_cfg.get("quota") or {})} if quota_llm else None)
             if needs_warm:
-                if warm_cfg.get("afterBaseline"):
-                    # 基准点仿真之后再问 LLM：真正的调用在 execute_cold_bo 的循环里，基准点落地后
-                    def deferred_warm():
-                        return run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit)
-                else:
-                    # 混合开局：仿真开始前请 LLM 给出开局建议点，替换部分铺开点。任何失败都按纯铺开开局。
-                    info = {}
-                    try:
-                        warm_points = llm_hooks.run_warm_start(policy, advisor, warm_cfg, info)
-                    except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
-                        logger.exception("[%s] LLM warm start failed, degrading", task_id)
-                        warm_points = []
-                    apply_warm_points(policy, state, warm_points)
-                    # 留痕：实际使用的模型、是否回退到备用模型、LLM 原始设计（预期值和理由）
-                    state["warm_start"] = {k: info.get(k) for k in ("model", "fell_back", "prompt_chars", "designs", "error")}
-                    logger.info("[%s] 开局建议点 %d 个（模型 %s%s）", task_id, len(policy.warm_points), info.get("model"),
-                                "，回退自备用模型" if info.get("fell_back") else "")
-                    emit({"type": "progress", "gen": 0, "total_gen": policy.max_calls,
-                          "best_metrics": {}, "telemetry": {"阶段": "开局编译"},
-                          "message": f"开局设计：{len(policy.warm_points)} 个 LLM 建议点（{info.get('model') or '无'}"
-                                     f"{'，备用模型' if info.get('fell_back') else ''}），"
-                                     f"{policy.hybrid_random - len(policy.warm_points)} 个铺开点，4 个联合扰动点",
-                          "batch_logs": [], "waves_dict": {}})
+                # 基准点仿真之后再问 LLM：真正的调用在 execute_cold_bo 的循环里，基准点落地后。
+                # 实测只取本次运行的第 1 个点；不查归档，也不用配置里手写的
+                def deferred_warm():
+                    return run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit)
             status = execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping,
-                                     advisor=advisor, llm_cfg=llm_cfg, reopen=reopen_project,
+                                     advisor=advisor, reopen=reopen_project,
                                      deferred_warm=deferred_warm, inrun_cfg=inrun_cfg)
             best = policy.best(state["records"])
-            if status == "sensitivity_paused":
-                audit_note = ""
-                if advisor is not None and advisor.available and llm_cfg.get("spaceAudit", True):
-                    # 优先走 LangGraph agent（带工具调用+对话记忆），降级走旧路径
-                    agent_result = None
-                    if _AGENT_AVAILABLE:
-                        try:
-                            agent_result = run_agent(
-                                task_id, policy, state,
-                                "敏感度阶段刚完成。请用工具查看任务状态和灵敏度数据，"
-                                "判断可行域是否在当前参数范围内（in_bounds/out_of_bounds/contradictory），"
-                                "并给出具体建议。如有需要可查询知识库获取设计公式支撑。",
-                                permission=llm_cfg.get("permission", "report_only"))
-                        except Exception:
-                            logger.exception("[%s] Agent space audit failed, falling back", task_id)
-
-                    if agent_result and not agent_result.get("error"):
-                        _persist_proposal(task_id, policy, state)
-                        audit_note = f" AI 审计：{agent_result['reply'][:120]}"
-                        emit({"type": "progress", "gen": len(state["records"]),
-                              "total_gen": policy.max_calls, "best_metrics": {},
-                              "telemetry": {"阶段": "AI 空间审计",
-                                            "工具调用": [a["tool"] for a in agent_result.get("actions", [])]},
-                              "message": agent_result["reply"][:200],
-                              "batch_logs": [], "waves_dict": {}})
-                    else:
-                        try:
-                            audit = llm_hooks.run_space_audit(policy, state, advisor)
-                        except Exception:  # noqa: BLE001
-                            logger.exception("[%s] LLM space audit failed", task_id)
-                            audit = None
-                        if audit:
-                            verdict = audit["json"].get("verdict")
-                            proposals = audit["json"].get("proposals") or []
-                            _persist_proposal(task_id, policy, state)
-                            audit_note = (f" LLM 空间审计：{verdict}"
-                                          + (f"，{len(proposals)} 条边界修正提案（详见归档 llm/）" if proposals else "")
-                                          + "。")
-                            emit({"type": "progress", "gen": len(state["records"]),
-                                  "total_gen": policy.max_calls, "best_metrics": {},
-                                  "telemetry": {"阶段": "LLM 空间审计", "判定": verdict},
-                                  "message": f"LLM 空间审计判定：{verdict}",
-                                  "batch_logs": [], "waves_dict": {}})
-                status = "stopped"
-                message = ("基准和敏感度阶段已结束，断点已保存。可在数据中心恢复任务，进入 BO 选点。"
-                           + audit_note)
-            elif status == "stopped":
+            if status == "stopped":
                 message = "BO 已停止，断点已保存"
             elif best:
                 message = f"已完成 {len(state['records'])} 次尝试。当前已实算最优达标点为第 {best['index']} 点"
@@ -676,10 +534,13 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             except Exception:
                 logger.exception("[%s] BO summary could not be written", task_id)
                 message += "。summary.json 写入失败，实算记录仍在任务库中"
-        if policy is not None and state is not None and llm_cfg.get("lawWriteback", True):
-            # 规律库收尾回写：配对探针交互项 + 单调律符号一致性（内部全降级，不影响任务）。
-            # llmAssist.lawWriteback 为 False 时不写：对照试验期间不让某一臂的结果改写规律库
-            lawlib.writeback_task_outcomes(task_id, policy, _load_state(task_id, policy)["records"])
+        # 任务已经结束，没解除的软暂停请求作废：不然下次从断点续跑，一上来就停在点间隙
+        pause_file = ARCHIVE_ROOT / task_id / "pause_requested"
+        if pause_file.exists():
+            try:
+                pause_file.unlink()
+            except OSError:
+                logger.exception("[%s] pause flag could not be removed", task_id)
         with SessionLocal.begin() as db:
             db.query(Task).filter(Task.id == task_id).update({"status": status})
             if status == "completed":
@@ -711,6 +572,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
 
             if agent_review and not agent_review.get("error"):
                 review_text = agent_review["reply"]
+                (folder / "llm").mkdir(parents=True, exist_ok=True)
                 (folder / "llm" / "review.json").write_text(
                     json.dumps({"agent_reply": review_text,
                                 "tool_calls": agent_review.get("actions", [])},
@@ -718,7 +580,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                 emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
                       "best_metrics": {}, "telemetry": {"阶段": "AI 复盘报告",
                       "工具调用": [a["tool"] for a in agent_review.get("actions", [])]},
-                      "message": f"AI 复盘报告已生成（详见任务归档 llm/review.json）：{review_text[:150]}",
+                      "message": f"AI 复盘报告已生成（在“任务记录”里看）：{review_text[:150]}",
                       "batch_logs": [], "waves_dict": {}})
             else:
                 try:
@@ -728,9 +590,10 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                     review = None
                 if review:
                     summary = str(review["json"].get("summary") or "")[:120]
+                    (folder / "llm").mkdir(parents=True, exist_ok=True)
                     (folder / "llm" / "review.json").write_text(
                         json.dumps(review["json"], ensure_ascii=False, indent=2), encoding="utf-8")
                     emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
                           "best_metrics": {}, "telemetry": {"阶段": "LLM 复盘报告"},
-                          "message": f"LLM 复盘与机制报告已生成：{summary}（详见任务归档 llm/review.json）",
+                          "message": f"LLM 复盘与机制报告已生成：{summary}（在“任务记录”里看）",
                           "batch_logs": [], "waves_dict": {}})

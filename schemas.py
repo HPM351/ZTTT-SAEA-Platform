@@ -34,24 +34,16 @@ class PsoConfig(BaseModel):
 class LlmAssistConfig(BaseModel):
     """LLM 辅助开关（key/通道在后端本地配置，不由前端下发）。"""
     enabled: bool = False
-    model: Optional[str] = None            # 覆盖全局默认模型
-    thinking: Literal["disabled", "enabled"] = "disabled"
-    precheck: bool = True                  # LLM-0 启动前配置体检（纯报告）
-    spaceAudit: bool = True                # LLM-1 敏感度断点空间审计
-    candidates: bool = False               # LLM-2 候选注入（默认关，等重放数据结论）
-    useKb: bool = False                    # 候选注入时检索知识库（C 臂实验用，默认关）
-    policyInterval: Optional[int] = Field(default=None, ge=2, le=24)  # LLM-3 每 N 点元策略建议
-    quota: Optional[Dict[str, Any]] = None            # 名额的 LLM 提议者的调用设置（effort、maxTokens、timeout）
-    report: bool = True                    # LLM-5 结束复盘与机制报告
-    warmStart: Optional[Dict[str, Any]] = None   # 混合开局：仿真开始前请 LLM 给出开局建议点（count、context、thinking）
-
-
-class LawAssistConfig(BaseModel):
-    """规律库辅助开关（语义绑定随 LLM 通道自动进行；pairs 显式开关保证实验可归因）。"""
-    pairs: bool = False                    # 初始设计配对由规律库/agent 提案驱动（默认关）
+    # 12-07 删了没人读的 model、thinking（原本想整体换模型、整体开关思考）：每处调用各自决定，名额的走 quota
+    precheck: bool = True                  # 开跑前的物理体检（纯报告，不阻断任务）
+    quota: Optional[Dict[str, Any]] = None            # 名额的 LLM 提议者的调用设置（effort、model、maxTokens、timeout）
+    report: bool = True                    # 收尾的复盘与机制报告
+    warmStart: Optional[Dict[str, Any]] = None   # 混合开局：基准点落地后请 LLM 给开局建议点（count、structure、sensitivitiesFrom、effort、thinking）
 
 
 class BoConfig(BaseModel):
+    # 下面四个是旧版 skopt BO（任务类型 BO，engine/task_saea.py）的采集函数设置，ColdBO 不读。后端入库前做 model_dump()，
+    # 模型里没声明的字段会被丢掉（12-05 清洗时误删过一次，界面上的开关就全成了摆设）
     acqFunc: str = "EI"
     useAutoAcq: Optional[bool] = True
     kappa: float = 2.5
@@ -60,17 +52,20 @@ class BoConfig(BaseModel):
     modeMetric: Optional[str] = None
     perturbation: float = Field(default=0.10, gt=0, le=0.50)
     confirmationCount: int = Field(default=3, ge=0, le=3)
-    pauseAfterSensitivity: bool = False
-    initDesign: Literal["axial", "hybrid"] = "axial"   # hybrid：铺开点加基准点附近的联合扰动，没有轴向点
-    hybridRandom: int = Field(default=10, ge=1)        # hybrid 开局里铺开点（含开局建议点）的个数
-    stageAPriors: Optional[List[Dict[str, Any]]] = None  # 还没有可行点时的有界先验：name、below、multiplier
-    physics: Optional[Dict[str, Any]] = None             # 无 LLM 的混合策略：workingRatio（按候选阴极算的工作比窗口）、cathodeBelow、initPoints、quota
-    targetPull: Optional[Dict[str, Any]] = None         # 带内靠近偏好：weight (0,1]；scale 为半带宽的倍数，默认 1
+    hybridRandom: int = Field(default=10, ge=1)        # 混合开局里铺开点（含开局建议点）的个数
+    physics: Optional[Dict[str, Any]] = None             # workingRatio（工作比约束，默认开）、quota（搜索阶段的 LLM 名额）
+    # 下面几个原样交给 ColdBO，键的合法性由引擎校验；不传就是引擎的默认值
+    band: Optional[Dict[str, Any]] = None               # 模块 1 = 拉进带 + 救活（默认开）：enabled / pullIn / rescue / reach / cavities / ratio / sigma
+    lock: Optional[Dict[str, Any]] = None               # 模块 2 = 锁频投影（默认开）：enabled / margin / soft（软限制，默认关）/ restartFree（默认关）
+    anchor: Optional[Dict[str, Any]] = None             # 锚定预测（默认关）：radius
+    trust: Optional[Dict[str, Any]] = None              # 挑战者（默认开）：challengers / margin（功率门槛，默认 0.2）/ steps（步数，默认 3）
+    roles: Optional[Dict[str, Any]] = None              # 物理角色 → 参数名（cathode_radius、voltage、anode_inner_radius、magnetic_field…）
+    precheckDecision: Optional[Literal["passed", "skipped"]] = None   # 这次启动之前做过开跑前体检、用户确认过角色对应表；值是对发现的选择
     centeredSlot: bool = False
     parameterDecimals: Optional[Literal[2]] = None
+    discernible: Optional[float] = None                 # “对频率有可辨影响”的门槛（GHz）；不传 = 带宽的 1/3
     seed: int = Field(default=7, ge=0, lt=2**32)
     llmAssist: Optional[LlmAssistConfig] = None
-    lawAssist: Optional[LawAssistConfig] = None
 
 class AlgoConfig(BaseModel):
     type: str = "SAEA-GA"  # ✨ 核心修复 1：注册算法类型，确保 BO 和 PSO 能被识别

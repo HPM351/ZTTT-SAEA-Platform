@@ -66,11 +66,52 @@ class MainContractTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response["status"], "success")
         self.assertEqual(task_status_flags["sim_active"], "stopping")
-        self.assertEqual(main.get_running_task()["task_id"], "sim_active")
-        self.assertEqual(
-            main.get_running_task()["task_status"],
-            "stopping",
-        )
+        # the answer now also looks the task record up; there is none here
+        from types import SimpleNamespace
+
+        class NoRecord:
+            def query(self, *args):
+                return SimpleNamespace(filter=lambda *a, **k: SimpleNamespace(first=lambda: None))
+
+            def close(self):
+                pass
+
+        with patch.object(main, "SessionLocal", NoRecord):
+            answer = main.get_running_task()
+        self.assertEqual((answer["task_id"], answer["task_status"]), ("sim_active", "stopping"))
+        self.assertEqual({"task_name", "cst_path", "currentGen", "totalGen"} & set(answer), set())
+
+    async def test_resume_speaks_in_points_for_the_point_by_point_bo_and_in_generations_otherwise(self):
+        """12-07：续跑的说法按算法来。逐点选点的 BO 按点号，按批的 GA / PSO 按代。"""
+        from types import SimpleNamespace
+
+        from database import Task
+        task = Task(id="sim_half", name="half", cst_path="x.cst", config_json="{}", status="stopped")
+
+        class Session:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def query(self, *args):
+                return SimpleNamespace(filter=lambda *a, **k: SimpleNamespace(
+                    first=lambda: task, update=lambda values: setattr(task, "status", values["status"])))
+
+            def commit(self):
+                pass
+
+            def close(self):
+                pass
+
+        for kind, unit in (("BO-COLD", "点"), ("SAEA-GA", "代")):
+            task.status = "stopped"
+            with patch.object(main, "get_running_task_id", lambda **kwargs: None), \
+                    patch.object(main, "load_checkpoint", lambda task_id: {"algo_type": kind, "gen": 12}), \
+                    patch.object(main, "SessionLocal", Session):
+                response = await main.resume_optimization("sim_half", SimpleNamespace(add_task=lambda *a, **k: None))
+            self.assertEqual(response["message"], f"任务 [half] 已从第 13 {unit}恢复运行")
 
     async def test_terminal_message_is_replayed_to_late_websocket(self):
         manager = main.ConnectionManager()

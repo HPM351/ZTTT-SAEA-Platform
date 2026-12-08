@@ -37,10 +37,14 @@ Model/3D/
 
 # 本地报告/产出（不参与版本管理）
 reports/
+experiments/
 
 # CST 报错快照与实验原始数据（本地保留）
 error_packages/
-tools/llm_replay/out/
 
 # 依赖生成脚本（仅本地使用）
 auto_gen_deps.py
+
+# 偏个人、与项目代码无关的资料（不参与版本管理）
+models/embedding/
+tools/lit_init/

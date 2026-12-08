@@ -1,760 +1,555 @@
 <template>
-  <div class="home-container">
-<!-- ================= 模块 1: 欢迎区与主题切换 ================= -->
-    <div class="home-theme-toggle">
-      <n-switch v-model:value="isDarkMode" size="large">
-        <template #checked-icon>🌙</template>
-        <template #unchecked-icon>☀️</template>
-      </n-switch>
-      </div>
-    <n-space vertical :size="32">
-      <div class="welcome-header">
-        <span class="welcome-eyebrow">RESEARCH OPTIMIZATION WORKBENCH</span>
-        <h1 class="glow-text">ZTTT SAEA Platform</h1>
-        <p class="sub-title">基于代理模型辅助进化算法的微波器件智能优化平台</p>
-      </div>
-<!-- ================= 模块 2: 核心功能导航卡片 ================= -->
-      <div class="card-grid-wrap">
-      <n-grid class="home-nav-grid" :x-gap="24" :y-gap="24" :cols="2">
-        <n-gi>
-          <n-card
-            class="nav-card sweep-card"
-            hoverable
-            @click="goToPage('CstSweep')"
-            @mousemove="handleCardMouseMove($event, 'sweep')"
-            @mouseleave="handleCardMouseLeave('sweep')"
+  <div class="home-page">
+    <main class="home-wrap">
+      <!-- ================= 顶部精简页头 ================= -->
+      <header class="page-head">
+        <div class="page-head-copy">
+          <h1>工作台概览</h1>
+          <p>查看本地仿真状态、最近实验进度，或直接进入对应模块。</p>
+        </div>
+        <div class="page-head-actions">
+          <button
+            type="button"
+            class="pill-btn is-secondary"
+            @click="reconnectSystemProbe"
           >
-            <div class="nav-content">
-              <div class="custom-icon-box">
-                <img
-                  src="/cst-logo.png"
-                  alt="CST Logo"
-                  class="custom-logo-img"
-                />
-              </div>
-              <div class="nav-text">
-                <h3>CST 联合扫参</h3>
-                <p>多维参数笛卡尔积遍历，快速构建物理样本空间</p>
-              </div>
-            </div>
-            <div class="nav-action">进入工作台  <n-icon :size="16"><ArrowRight /></n-icon></div>
-          </n-card>
-        </n-gi>
+            <RefreshCw :size="14" :stroke-width="1.85" aria-hidden="true" />
+            <span>刷新状态</span>
+          </button>
+          <router-link :to="{ name: 'CstOpt' }" class="pill-btn is-primary">
+            <span>发起联合优化</span>
+            <ArrowRight :size="14" :stroke-width="1.9" aria-hidden="true" />
+          </router-link>
+        </div>
+      </header>
 
-        <n-gi>
-          <n-card
-            class="nav-card cst-card"
-            hoverable
-            @click="goToPage('CstOpt')"
-            @mousemove="handleCardMouseMove($event, 'cst')"
-            @mouseleave="handleCardMouseLeave('cst')"
-          >
-            <div class="nav-content">
-              <div class="custom-icon-box">
-                <img
-                  src="/cst-logo.png"
-                  alt="CST Logo"
-                  class="custom-logo-img"
-                />
-              </div>
-              <div class="nav-text">
-                <h3>CST 联合仿真优化</h3>
-                <p>调用 CST Studio Suite 进行电磁仿真与 GA 演化</p>
-              </div>
-            </div>
-            <div class="nav-action">进入工作台  <n-icon :size="16"><ArrowRight /></n-icon></div>
-          </n-card>
-        </n-gi>
+      <!-- ================= 第 1 行：核心状态摘要（4 张卡，2 张重点渐变 + 2 张白卡） ================= -->
+      <section class="summary-grid" aria-label="关键状态摘要">
+        <!-- 重点卡 1（冷蓝青渐变）：当前或最近任务进度 -->
+        <article class="kpi-card is-grad-cool">
+          <div class="kpi-top">
+            <span class="kpi-label">{{ primaryTaskLabel }}</span>
+            <span class="kpi-chip is-on-grad">{{ primaryTaskStatusText }}</span>
+          </div>
+          <div class="kpi-value tabular-nums">
+            {{ primaryTaskBigValue
+            }}<span v-if="primaryTaskBigUnit" class="kpi-unit">{{ primaryTaskBigUnit }}</span>
+            <!-- 进入按钮放在大数字这一行的右端，下面的说明文字就能占满整行宽度 -->
+            <button
+              v-if="primaryTask"
+              type="button"
+              class="circle-arrow is-on-grad kpi-go"
+              title="进入该任务工作台"
+              aria-label="进入该任务工作台"
+              @click="openTaskWorkspace(primaryTask)"
+            >
+              <ArrowUpRight :size="15" :stroke-width="2" aria-hidden="true" />
+            </button>
+            <router-link
+              v-else
+              :to="{ name: 'CstOpt' }"
+              class="circle-arrow is-on-grad kpi-go"
+              title="前往联合优化"
+              aria-label="前往联合优化"
+            >
+              <ArrowUpRight :size="15" :stroke-width="2" aria-hidden="true" />
+            </router-link>
+          </div>
+          <div v-if="primaryTaskStats.length" class="kpi-stats">
+            <span v-for="stat in primaryTaskStats" :key="stat">{{ stat }}</span>
+          </div>
+          <div class="kpi-foot">
+            <span class="kpi-sub" :title="primaryTaskSubtitle">{{ primaryTaskSubtitle }}</span>
+          </div>
+        </article>
 
-        <n-gi>
-          <n-card
-            class="nav-card nn-card"
-            hoverable
-            @click="goToPage('NeuralNet')"
-            @mousemove="handleCardMouseMove($event, 'nn')"
-            @mouseleave="handleCardMouseLeave('nn')"
-          >
-            <div class="nav-content">
-              <div class="custom-icon-box">
-                <img
-                  src="/pycharm-logo.png"
-                  alt="PyCharm Logo"
-                  class="custom-logo-img"
-                />
-              </div>
-              <div class="nav-text">
-                <h3>神经网络预测模式</h3>
-                <p>基于深度学习模型秒级预测器件性能，支持在线微调</p>
-              </div>
-            </div>
-            <div class="nav-action">进入工作台  <n-icon :size="16"><ArrowRight /></n-icon></div>
-          </n-card>
-        </n-gi>
+        <!-- 重点卡 2（暖珊瑚琥珀渐变）：这根管子的纪录（最近一个任务那根管子上，混合 BO 的达标点里的最高效率和最大功率） -->
+        <article class="kpi-card is-grad-warm">
+          <div class="kpi-top">
+            <span class="kpi-label">这根管子的纪录</span>
+            <span class="kpi-chip is-on-grad" :title="recordView.chipTitle || null">{{ recordView.chip }}</span>
+          </div>
+          <div class="kpi-value tabular-nums">
+            {{ recordView.value
+            }}<span v-if="recordView.unit" class="kpi-unit">{{ recordView.unit }}</span>
+            <button
+              v-if="recordView.taskId"
+              type="button"
+              class="circle-arrow is-on-grad kpi-go"
+              title="到联合优化里查看这个任务"
+              aria-label="到联合优化里查看这个任务"
+              @click="openRecordTask"
+            >
+              <ArrowUpRight :size="15" :stroke-width="2" aria-hidden="true" />
+            </button>
+          </div>
+          <div v-if="recordView.stats.length" class="kpi-stats">
+            <span v-for="stat in recordView.stats" :key="stat">{{ stat }}</span>
+          </div>
+          <div class="kpi-foot">
+            <span class="kpi-sub" :title="recordView.subtitle">{{ recordView.subtitle }}</span>
+          </div>
+        </article>
 
-        <n-gi v-if="STRUCT_OPT_ENABLED">
-          <n-card
-            class="nav-card struct-card"
-            hoverable
-            @click="goToPage('StructOpt')"
-            @mousemove="handleCardMouseMove($event, 'struct')"
-            @mouseleave="handleCardMouseLeave('struct')"
-          >
-            <div class="nav-content">
-              <div class="custom-icon-box">
-                <n-icon :size="42" class="struct-card-icon"><Box /></n-icon>
-              </div>
-              <div class="nav-text">
-                <h3>结构优化规划</h3>
-                <p>交互预览几何参数、目标配置与结构优化过程</p>
-              </div>
-            </div>
-            <div class="nav-action">进入看板 <n-icon :size="16"><ArrowRight /></n-icon></div>
-          </n-card>
-        </n-gi>
-
-        <n-gi>
-          <n-card
-            class="nav-card db-card"
-            hoverable
-            @click="goToPage('DataCenter')"
-            @mousemove="handleCardMouseMove($event, 'db')"
-            @mouseleave="handleCardMouseLeave('db')"
-          >
-            <div class="nav-content">
-              <div class="custom-icon-box">
-                <img
-                  src="/datagrip-logo.png"
-                  alt="DataGrip Logo"
-                  class="custom-logo-img"
-                />
-              </div>
-              <div class="nav-text">
-                <h3>数据资产管理</h3>
-                <p>查阅历史仿真数据与波形，支持 Excel 导出与离线归档</p>
-              </div>
-            </div>
-            <div class="nav-action">管理库  <n-icon :size="16"><ArrowRight /></n-icon></div>
-          </n-card>
-        </n-gi>
-      </n-grid>
-      </div>
-
-      <n-grid :x-gap="24" :y-gap="24" :cols="3">
-<!-- ================= 模块 3: 系统探针面板 (API/CST/硬件负载) ================= -->
-        <n-gi :span="1">
-          <n-card size="small" class="module-card system-probe-card">
-            <template #header>
-              <div style="display: flex; align-items: center; gap: 8px">
-                <n-icon :size="20"><Monitor /></n-icon>
-                <span>系统探针 (System Probe)</span>
-              </div>
-            </template>
-            <template #header-extra>
-              <n-button
-                size="tiny"
-                secondary
-                type="primary"
-                @click="reconnectSystemProbe"
+        <!-- 摘要卡 3（白卡）：CST 与 FastAPI 服务状态 -->
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">服务连接</span>
+            <button
+              type="button"
+              class="inline-chip-btn"
+              title="重新检测服务"
+              @click="reconnectSystemProbe"
+            >
+              <RefreshCw :size="12" :stroke-width="1.85" aria-hidden="true" />
+              <span>重连</span>
+            </button>
+          </div>
+          <div class="kpi-value" :class="serviceHeadlineClass">{{ serviceHeadlineText }}</div>
+          <div class="service-pair">
+            <div class="mini-chip">
+              <span class="mini-chip-name">CST</span>
+              <span
+                class="status-tag"
+                :class="cstStatus === 'running' ? 'is-online' : 'is-offline'"
+                :title="cstDetail || null"
               >
-                <template #icon>
-                  <n-icon><RefreshCw /></n-icon>
-                </template>
-                重连
-              </n-button>
-            </template>
-            <n-space vertical :size="16">
-              <div class="status-row">
-                <span>CST 仿真引擎</span>
-                <n-badge
-                  dot
-                  :type="cstStatus === 'running' ? 'success' : 'error'"
-                  processing
-                />
-              </div>
-              <div class="status-row">
-                <span>FastAPI 后台服务</span>
-                <n-badge
-                  dot
-                  :type="apiStatus === 'running' ? 'success' : 'error'"
-                  processing
-                />
-              </div>
-              <n-divider style="margin: 4px 0" />
+                <span class="dot" aria-hidden="true"></span>
+                <span>{{ cstStatus === "running" ? "在线" : "离线" }}</span>
+              </span>
+            </div>
+            <div class="mini-chip">
+              <span class="mini-chip-name">后台</span>
+              <span class="status-tag" :class="apiStatus === 'running' ? 'is-online' : 'is-offline'">
+                <span class="dot" aria-hidden="true"></span>
+                <span>{{ apiStatus === "running" ? "在线" : "离线" }}</span>
+              </span>
+            </div>
+          </div>
+        </article>
 
-              <n-grid :cols="2" :x-gap="12">
-                <n-gi style="text-align: center">
-                  <n-progress
-                    type="dashboard"
-                    gap-position="bottom"
-                    :percentage="cpuUsage"
-                    :color="cpuColor"
-                  />
-                  <div class="probe-label">CPU 负载</div>
-                </n-gi>
-                <n-gi style="text-align: center">
-                  <n-progress
-                    type="dashboard"
-                    gap-position="bottom"
-                    :percentage="ramUsage"
-                    :color="ramColor"
-                  />
-                  <div class="probe-label">内存占用</div>
-                </n-gi>
-              </n-grid>
-
-              <n-divider style="margin: 4px 0" />
-
-              <n-descriptions label-placement="left" size="small" :column="1">
-                <n-descriptions-item label="Python">
-                  <span>{{ sysEnv.python }}</span>
-                </n-descriptions-item>
-                <n-descriptions-item label="PyTorch">
-                  <span>{{ sysEnv.pytorch }}</span>
-                </n-descriptions-item>
-                <n-descriptions-item label="CST">
-                  <span>{{ sysEnv.cst }}</span>
-                </n-descriptions-item>
-              </n-descriptions>
-            </n-space>
-          </n-card>
-        </n-gi>
-<!-- ================= 模块 4: 最近任务面板 ================= -->
-        <n-gi :span="2">
-          <n-card size="small" class="module-card recent-tasks-card">
-            <template #header>
-              <div style="display: flex; align-items: center; gap: 8px">
-                <n-icon :size="20"><ClipboardList /></n-icon>
-                <span>最近任务 (Recent Tasks)</span>
-              </div>
-            </template>
-
-            <template #header-extra>
-              <n-space :size="8">
-                <n-button
-                  size="tiny"
-                  secondary
-                  type="info"
-                  @click="restoreTaskDisplay"
-                >
-                  恢复历史
-                </n-button>
-                <n-button
-                  size="tiny"
-                  secondary
-                  type="warning"
-                  @click="clearTaskDisplay"
-                >
-                  清空显示
-                </n-button>
-              </n-space>
-            </template>
-
-            <n-data-table
-              :columns="taskColumns"
-              :data="recentTasks"
-              :bordered="false"
-              size="small"
-            />
-          </n-card>
-        </n-gi>
-
-      </n-grid>
-      <section class="manual-section">
-        <button class="resource-launch-card manual-launch-card" type="button" @click="showDocs = true">
-          <span class="resource-launch-copy">
-            <small>PLATFORM DOCUMENTATION</small>
-            <b>平台手册与打分机制</b>
-            <span>集中查看操作说明、图表释义与评分公式</span>
-          </span>
-          <span class="resource-launch-action">查看手册与公式 →</span>
-        </button>
+        <!-- 摘要卡 4（白卡）：最近 RECENT_DAYS 天的实验，数字是真实任务数（不受下面列表的本地隐藏影响） -->
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">最近实验</span>
+            <router-link :to="{ name: 'DataCenter' }" class="inline-chip-link">
+              <span>全部数据</span>
+              <ArrowRight :size="12" :stroke-width="1.85" aria-hidden="true" />
+            </router-link>
+          </div>
+          <div class="kpi-value tabular-nums">
+            {{ recentWindow.total }}<span class="kpi-unit">条</span>
+          </div>
+          <div class="kpi-foot">
+            <span class="kpi-sub">{{ recentCountSummary }}</span>
+          </div>
+        </article>
       </section>
-      <section class="sandbox-section">
-        <button class="resource-launch-card sandbox-launch-card" type="button" @click="showScoreSandbox = !showScoreSandbox">
-          <span class="resource-launch-copy">
-            <small>SCORING LABORATORY</small>
-            <b>去物理化评分引擎演示沙盒</b>
-            <span>交互查看目标规则、拦截网关与综合适应度的计算过程</span>
-          </span>
-          <span class="resource-launch-action">{{ showScoreSandbox ? "收起实验室" : "展开实验室" }} →</span>
-        </button>
-        <transition name="sandbox-expand">
-          <ScoreSandbox v-if="showScoreSandbox" />
-        </transition>
+
+      <!-- ================= 第 2 行：系统遥测条（大号 CPU / 内存 + 运行环境） ================= -->
+      <section class="telemetry-card" aria-label="主机硬件与运行环境">
+        <div class="telemetry-meters">
+          <div class="meter-item">
+            <div class="meter-head">
+              <span class="meter-label">CPU 负载</span>
+              <span class="meter-number tabular-nums" :style="{ color: cpuNumberColor }">
+                {{ cpuUsage }}<small>%</small>
+              </span>
+            </div>
+            <div class="meter-rail">
+              <div
+                class="meter-fill"
+                :style="{ width: `${cpuUsage}%`, backgroundColor: cpuColor }"
+              ></div>
+            </div>
+          </div>
+
+          <div class="meter-item">
+            <div class="meter-head">
+              <span class="meter-label">内存占用</span>
+              <span class="meter-number tabular-nums" :style="{ color: ramNumberColor }">
+                {{ ramUsage }}<small>%</small>
+              </span>
+            </div>
+            <div class="meter-rail">
+              <div
+                class="meter-fill"
+                :style="{ width: `${ramUsage}%`, backgroundColor: ramColor }"
+              ></div>
+            </div>
+          </div>
+        </div>
+
+        <dl class="env-chips">
+          <div class="env-chip">
+            <dt>Python</dt>
+            <dd class="tabular-nums" :title="sysEnv.python">{{ sysEnv.python }}</dd>
+          </div>
+          <div class="env-chip">
+            <dt>PyTorch</dt>
+            <dd class="tabular-nums" :title="sysEnv.pytorch">{{ sysEnv.pytorch }}</dd>
+          </div>
+          <div class="env-chip">
+            <dt>CST</dt>
+            <dd class="tabular-nums" :title="sysEnv.cst">{{ cstShortName }}</dd>
+          </div>
+        </dl>
       </section>
-    </n-space>
-<!-- ================= 模块 5: 平台使用手册与打分机制 (抽屉视图) ================= -->
-    <n-drawer
-      v-model:show="showDocs"
-      :width="780"
-      placement="left"
-      :class="isDarkMode ? 'acrylic-drawer-dark' : 'acrylic-drawer-light'"
-    >
-      <n-drawer-content closable class="manual-drawer-content">
-        <template #header>
-          <div class="manual-drawer-heading">
-            <span class="manual-drawer-icon"><n-icon :size="22"><BookOpen /></n-icon></span>
-            <span class="manual-drawer-title">
-              <small>PLATFORM REFERENCE</small>
-              <strong>平台手册与打分机制</strong>
-              <span>依据当前工作流与评分引擎整理</span>
+
+      <!-- ================= 第 3 行：最近实验记录 + 真实收敛曲线（仅在有真实优化数据时显示） ================= -->
+      <section
+        class="records-layout"
+        :class="{ 'has-chart': hasRealConvergence }"
+        aria-label="最近实验记录与收敛趋势"
+      >
+        <article class="section-card records-card">
+          <header class="card-head">
+            <div class="card-head-left">
+              <h2>最近实验记录</h2>
+              <span class="count-pill tabular-nums">{{ recentWindow.total }}</span>
+              <span v-if="recentWindow.fallback" class="count-note">近 {{ RECENT_DAYS }} 天没有实验，显示的是更早的</span>
+            </div>
+            <div class="card-head-actions">
+              <button type="button" class="inline-chip-btn" @click="restoreTaskDisplay">
+                <RotateCcw :size="13" :stroke-width="1.8" aria-hidden="true" />
+                <span>恢复历史</span>
+              </button>
+              <button
+                type="button"
+                class="inline-chip-btn"
+                :disabled="recentTasks.length === 0"
+                @click="clearTaskDisplay"
+              >
+                <Trash2 :size="13" :stroke-width="1.8" aria-hidden="true" />
+                <span>清空显示</span>
+              </button>
+            </div>
+          </header>
+
+          <div v-if="recentTasks.length > 0" class="table-scroll">
+            <table class="records-table">
+              <thead>
+                <tr>
+                  <th scope="col">任务名称</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">进度</th>
+                  <th scope="col">最优得分</th>
+                  <th scope="col" class="col-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in recentTasks" :key="row.id || row.name">
+                  <td>
+                    <div class="task-cell">
+                      <span class="task-title" :title="row.name">{{ row.name }}</span>
+                      <span
+                        v-if="showTypePill"
+                        class="type-pill"
+                      >{{ taskTypeLabel(row.type) }}</span>
+                    </div>
+                  </td>
+                  <td>
+                    <span class="status-tag" :class="`status-${row.status || 'default'}`">
+                      <span class="dot" aria-hidden="true"></span>
+                      <span>{{ taskStatusLabel(row.status) }}</span>
+                    </span>
+                  </td>
+                  <td>
+                    <span v-if="row.status === 'error'" class="state-text is-danger">异常中断</span>
+                    <span v-else-if="row.status === 'stopped'" class="state-text is-warning">手动终止</span>
+                    <div v-else class="progress-inline">
+                      <div
+                        class="progress-rail"
+                        role="progressbar"
+                        :aria-valuenow="taskProgressPct(row)"
+                        aria-valuemin="0"
+                        aria-valuemax="100"
+                      >
+                        <div
+                          class="progress-fill"
+                          :style="{ width: `${taskProgressPct(row)}%` }"
+                        ></div>
+                      </div>
+                      <span class="progress-text tabular-nums">{{ taskProgressPct(row) }}%</span>
+                    </div>
+                  </td>
+                  <td class="score-cell tabular-nums">{{ formatBestScore(row.bestEff) }}</td>
+                  <td class="col-right">
+                    <button
+                      type="button"
+                      class="row-enter-btn"
+                      title="进入该任务工作台"
+                      aria-label="进入该任务工作台"
+                      @click="openTaskWorkspace(row)"
+                    >
+                      <ArrowRight :size="15" :stroke-width="1.9" aria-hidden="true" />
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div v-else class="empty-bar">
+            <span class="empty-text">
+              {{
+                hasHiddenTasks
+                  ? "当前列表为空（部分历史任务已在本地隐藏，可点击“恢复历史”重新显示）。"
+                  : "暂无最近实验记录，启动扫参或优化任务后将在此显示。"
+              }}
             </span>
           </div>
-        </template>
+        </article>
 
-        <n-tabs class="manual-tabs" type="segment" animated>
-          <n-tab-pane name="guide" tab="运行指南">
-            <n-scrollbar class="manual-scroll">
-              <div class="manual-pane">
-                <section class="manual-hero guide-hero">
-                  <span class="manual-hero-kicker">WORKFLOW GUIDE</span>
-                  <h2>先确认边界，再启动计算</h2>
-                  <p>这里集中说明任务启动、算法选择、异常恢复和历史数据读取。说明以当前前后端行为为准，不把试验性能力写成默认承诺。</p>
-                  <div class="manual-meta-row">
-                    <span>单任务串行 CST</span>
-                    <span>个体结果实时落库</span>
-                    <span>历史波形按需加载</span>
-                  </div>
-                </section>
+        <!-- 仅当真实拉取到最近一次优化任务的代际数据时才渲染；曲线是“截至每一步的最优得分” -->
+        <article v-if="hasRealConvergence" class="section-card chart-panel" data-focus-id="home-convergence">
+          <header class="card-head">
+            <div class="card-head-left">
+              <h2>最近任务 · 迭代曲线</h2>
+            </div>
+            <span class="chart-task-name" :title="convergenceMeta.taskName">
+              {{ convergenceMeta.taskName }}
+            </span>
+          </header>
+          <div ref="convergenceChartRef" class="convergence-chart"></div>
+        </article>
+      </section>
 
-                <article
-                  v-for="section in manualGuideSections"
-                  :key="section.id"
-                  class="manual-topic-card"
-                  :style="{ '--manual-accent': section.accent }"
-                >
-                  <header class="manual-topic-header">
-                    <span class="manual-topic-icon"><n-icon :size="19"><component :is="section.icon" /></n-icon></span>
-                    <span>
-                      <small>{{ section.eyebrow }}</small>
-                      <b>{{ section.title }}</b>
-                    </span>
-                  </header>
+      <!-- ================= 第 4 行：模块入口（紧凑一行，保留原版模块 Logo） ================= -->
+      <section class="block-section" aria-labelledby="modules-heading">
+        <div class="block-head">
+          <h2 id="modules-heading">功能模块</h2>
+        </div>
 
-                  <n-collapse class="manual-collapse" arrow-placement="right">
-                    <n-collapse-item
-                      v-for="item in section.items"
-                      :key="item.id"
-                      :name="item.id"
-                    >
-                      <template #header>
-                        <span class="manual-question">{{ item.title }}</span>
-                      </template>
-                      <div class="manual-answer">
-                        <p>{{ item.summary }}</p>
-                        <ul v-if="item.points?.length">
-                          <li v-for="point in item.points" :key="point">{{ point }}</li>
-                        </ul>
-                      </div>
-                    </n-collapse-item>
-                  </n-collapse>
-                </article>
-              </div>
-            </n-scrollbar>
-          </n-tab-pane>
+        <div class="modules-row" :class="{ 'has-five': workspaceCards.length >= 5 }">
+          <router-link
+            v-for="card in workspaceCards"
+            :key="card.route"
+            :to="{ name: card.route }"
+            class="module-card"
+          >
+            <div class="module-logo-box">
+              <img
+                v-if="card.logo"
+                :src="card.logo"
+                :alt="card.logoAlt"
+                class="module-logo-img"
+              />
+              <component
+                v-else
+                :is="card.icon"
+                :size="22"
+                :stroke-width="1.8"
+                aria-hidden="true"
+              />
+            </div>
 
-          <n-tab-pane name="charts" tab="图表解读">
-            <n-scrollbar class="manual-scroll">
-              <div class="manual-pane">
-                <section class="manual-hero chart-hero">
-                  <span class="manual-hero-kicker">VISUAL ANALYSIS</span>
-                  <h2>图表先回答问题，再展示数据</h2>
-                  <p>每张图都对应一个明确的分析问题。优先看趋势和异常，再回到单个个体的参数与波形进行物理判断。</p>
-                </section>
+            <div class="module-copy">
+              <h3>{{ card.title }}</h3>
+              <p>{{ card.description }}</p>
+            </div>
 
-                <section
-                  v-for="section in manualChartSections"
-                  :key="section.id"
-                  class="manual-chart-section"
-                  :style="{ '--manual-accent': section.accent }"
-                >
-                  <header class="manual-section-heading">
-                    <span><n-icon :size="19"><component :is="section.icon" /></n-icon></span>
-                    <div>
-                      <small>{{ section.eyebrow }}</small>
-                      <b>{{ section.title }}</b>
-                    </div>
-                  </header>
+            <span class="circle-arrow is-subtle" aria-hidden="true">
+              <ArrowUpRight :size="14" :stroke-width="1.9" />
+            </span>
+          </router-link>
+        </div>
+      </section>
 
-                  <div class="manual-chart-grid">
-                    <article v-for="(chart, index) in section.items" :key="chart.title" class="manual-chart-card">
-                      <span class="manual-chart-index">{{ String(index + 1).padStart(2, "0") }}</span>
-                      <h3>{{ chart.title }}</h3>
-                      <p>{{ chart.purpose }}</p>
-                      <div class="manual-readout"><b>重点看</b><span>{{ chart.reading }}</span></div>
-                    </article>
-                  </div>
-                </section>
-              </div>
-            </n-scrollbar>
-          </n-tab-pane>
+      <!-- ================= 第 5 行：平台手册与混合 BO 策略图解 ================= -->
+      <section class="block-section" aria-label="文档与混合 BO 策略图解">
+        <div class="tools-row">
+          <button type="button" class="tool-card" @click="showDocs = true">
+            <span class="tool-icon" aria-hidden="true">
+              <BookOpen :size="18" :stroke-width="1.8" />
+            </span>
+            <span class="tool-copy">
+              <strong>平台使用手册</strong>
+              <span>查看运行指南与各模块图表解读</span>
+            </span>
+            <span class="pill-tag">查看手册</span>
+          </button>
 
-          <n-tab-pane name="scoring" tab="评分公式">
-            <n-scrollbar class="manual-scroll">
-              <div class="manual-pane">
-                <section class="manual-hero score-hero">
-                  <span class="manual-hero-kicker">FITNESS PIPELINE · V3</span>
-                  <h2>评分由目标定义驱动，与具体物理量解耦</h2>
-                  <p>每个目标独立完成基础得分、波形质量修正和刚性约束判定，最后按算法类型结算。仅展示目标不会进入评分。</p>
-                  <div class="score-flow">
-                    <span><i>01</i>基础得分</span>
-                    <span><i>02</i>软惩罚</span>
-                    <span><i>03</i>刚性约束</span>
-                    <span><i>04</i>算法结算</span>
-                  </div>
-                </section>
+          <button
+            type="button"
+            class="tool-card"
+            :aria-expanded="showBoGuide"
+            @click="showBoGuide = !showBoGuide"
+          >
+            <span class="tool-icon" aria-hidden="true">
+              <Workflow :size="18" :stroke-width="1.8" />
+            </span>
+            <span class="tool-copy">
+              <strong>混合 BO 策略图解</strong>
+              <span>通过交互示例与示意图了解联合优化各可选功能如何运行</span>
+            </span>
+            <span class="pill-tag" :class="{ 'is-active': showBoGuide }">
+              {{ showBoGuide ? "收起图解" : "展开图解" }}
+            </span>
+          </button>
+        </div>
 
-                <section class="score-doc-section">
-                  <header class="score-doc-heading">
-                    <span>01</span>
-                    <div><small>BASE FITNESS</small><b>基础适应度</b></div>
-                  </header>
-                  <p class="score-doc-copy">设指标值为 v、参考尺度为 r、权重为 w，计算时分母加入极小量 ε 以避免除零；有效配置要求 r &gt; 0、w ≥ 0。</p>
-                  <div class="formula-grid">
-                    <article class="formula-card maximize">
-                      <small>MAXIMIZE · 最大化</small>
-                      <div class="formula-expression">s = (v / (r + ε)) × w</div>
-                      <p>指标越大，基础得分越高。</p>
-                    </article>
-                    <article class="formula-card minimize">
-                      <small>MINIMIZE · 最小化</small>
-                      <div class="formula-expression">s = [1 − v / (r + ε)] × w</div>
-                      <p>将越小越优的指标翻转为正向奖励。</p>
-                    </article>
-                    <article class="formula-card target">
-                      <small>TARGET · 逼近定值</small>
-                      <div class="formula-expression">|v − t| ≤ τ：s = w</div>
-                      <div class="formula-expression secondary">否则：s = [1 − (|v − t| − τ)/(r + ε)] × w</div>
-                      <p>t 为目标值，τ 为允许容差。</p>
-                    </article>
-                  </div>
-                </section>
-
-                <section class="score-doc-section">
-                  <header class="score-doc-heading">
-                    <span>02</span>
-                    <div><small>QUALITY PENALTIES</small><b>波形质量与软惩罚</b></div>
-                  </header>
-                  <div class="penalty-grid">
-                    <article>
-                      <b>时域波动</b>
-                      <p>波动进入 A—B 区间后线性削减该目标基础分，最高削减 95%；超过硬阈值 B 则进入死区。</p>
-                    </article>
-                    <article>
-                      <b>频域杂模</b>
-                      <p>杂模比超过阈值 A 后开始判定；当 B 高于 A 时，A—B 区间最高削减 50%，超过 B 则按频域失效处理。</p>
-                    </article>
-                    <article>
-                      <b>极值点要求</b>
-                      <p>指定频点未满足极值条件时，对该目标施加固定 80% 的软惩罚。</p>
-                    </article>
-                  </div>
-                </section>
-
-                <section class="score-doc-section">
-                  <header class="score-doc-heading">
-                    <span>03</span>
-                    <div><small>HARD GATE</small><b>刚性约束与失败判定</b></div>
-                  </header>
-                  <div class="hard-gate-card">
-                    <p>以下情况会触发死区：越过目标最小值或最大值、超出 Target 最大偏差、频谱主峰提取失败，以及带宽目标未找到有效频段。</p>
-                    <span>Depth 表示越过刚性边界后的归一化深度；多个违规项会累加深度。</span>
-                  </div>
-                </section>
-
-                <section class="score-doc-section">
-                  <header class="score-doc-heading">
-                    <span>04</span>
-                    <div><small>ALGORITHM SETTLEMENT</small><b>算法结算与总分</b></div>
-                  </header>
-                  <div class="settlement-grid">
-                    <article class="settlement-card cliff">
-                      <small>GA / PSO</small>
-                      <b>刚性淘汰</b>
-                      <p>任一计分目标进入死区，总分直接置为 −10,000,000。</p>
-                    </article>
-                    <article class="settlement-card smooth">
-                      <small>BO</small>
-                      <b>连续深度惩罚</b>
-                      <p>单目标结算：s′ = s − 500 × Depth，为高斯过程保留连续梯度。</p>
-                    </article>
-                  </div>
-                  <div class="total-formula">
-                    <small>VALID RESULT</small>
-                    <b>Total Fitness = 100 × Σ s′</b>
-                    <span>CST 失败、指标提取无效或评分配置非法时：BO 返回 −50,000；GA/PSO 返回 −10,000,000。</span>
-                  </div>
-                </section>
-              </div>
-            </n-scrollbar>
-          </n-tab-pane>
-        </n-tabs>
-      </n-drawer-content>
-    </n-drawer>
+        <transition name="sandbox-fade">
+          <div v-if="showBoGuide" class="sandbox-panel">
+            <BoStrategyGuide />
+          </div>
+        </transition>
+      </section>
+    </main>
   </div>
 </template>
 
 <script setup>
 import {
   ref,
-  h,
+  reactive,
+  computed,
+  inject,
+  watch,
+  nextTick,
   onMounted,
   onUnmounted,
-  computed,
-  reactive,
-  inject,
 } from "vue";
-import { useRouter } from "vue-router";
-import { NTag, NProgress, NButton, useMessage } from "naive-ui";
-import {
-  Monitor,
-  RefreshCw,
-  ClipboardList,
-  BookOpen,
-  BrainCircuit,
-  Box,
-  Cpu,
-  Network,
-  ArrowRight,
-} from "lucide-vue-next";
+import { useRoute, useRouter } from "vue-router";
+import { useMessage } from "naive-ui";
+import * as echarts from "echarts";
+import { CHART_THEME } from "../chartTheme";
+import { formatScore } from "../format";
 import axios from "axios";
-import ScoreSandbox from "@/components/ScoreSandbox.vue";
+import {
+  ArrowRight,
+  ArrowUpRight,
+  BookOpen,
+  Box,
+  BrainCircuit,
+  Cpu,
+  Grid3X3,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  Workflow,
+} from "lucide-vue-next";
+import BoStrategyGuide from "@/components/BoStrategyGuide.vue";
 import { STRUCT_OPT_ENABLED } from "@/featureFlags";
-const showDocs = inject("globalDocsVisible", ref(false));
-
-const manualGuideSections = [
-  {
-    id: "runtime",
-    eyebrow: "TASK LIFECYCLE",
-    title: "准备、运行与恢复",
-    icon: Monitor,
-    accent: "#22d3ee",
-    items: [
-      {
-        id: "runtime-ready",
-        title: "启动任务前需要确认什么？",
-        summary: "先排除项目锁定和配置错误，再让 CST 接管计算。",
-        points: [
-          "关闭当前准备优化的 CST 项目；其他不占用该文件的 CST 窗口通常不会影响任务。",
-          "确认系统探针能够访问后端，并检查 CST 项目路径、变量上下界、目标路径和提取方式。",
-          "正式运行前保存配置，尤其要复核参考尺度、权重与刚性约束。",
-        ],
-      },
-      {
-        id: "runtime-browser",
-        title: "关闭或刷新网页会终止任务吗？",
-        summary: "不会直接终止。计算运行在后端进程中，浏览器主要负责配置、展示和控制。",
-        points: [
-          "只要后端 Python 进程和 CST 会话仍在运行，任务会继续计算。",
-          "重新进入联合优化页面后，可重新连接正在运行的任务并恢复进度显示。",
-        ],
-      },
-      {
-        id: "runtime-recovery",
-        title: "异常中断后哪些数据能够找回？",
-        summary: "每个已完成个体的参数、指标和波形会及时写入 SQLite，已完成部分不会因网页关闭而丢失。",
-        points: [
-          "最近任务和数据库页面可以重新读取已落库的趋势、个体与波形。",
-          "当前完整断点续跑能力主要面向 SAEA-GA；PSO 与 BO 应以已落库数据恢复展示为准。",
-        ],
-      },
-    ],
-  },
-  {
-    id: "algorithm",
-    eyebrow: "SEARCH STRATEGY",
-    title: "算法选择与高级参数",
-    icon: BrainCircuit,
-    accent: "#a78bfa",
-    items: [
-      {
-        id: "algorithm-choice",
-        title: "GA、PSO 和 BO 应该怎么选？",
-        summary: "三种算法共用同一套目标与评分入口，但对搜索预算和评分连续性的偏好不同。",
-        points: [
-          "SAEA-GA：适合需要保持种群多样性、问题非线性明显的常规优化任务。",
-          "PSO：适合连续参数空间，希望利用群体速度快速逼近优良区域的任务。",
-          "BO：适合单次 CST 仿真代价高、评估预算较小的任务，评分采用连续深度惩罚。",
-        ],
-      },
-      {
-        id: "algorithm-injection",
-        title: "初始优良基因注入如何使用？",
-        summary: "将一组已验证参数作为第 1 代的首个个体，为 GA 或 PSO 提供可靠起点。",
-        points: [
-          "先生成当前变量模板，再填写所有需要控制的参数值。",
-          "注入参数仍需位于变量边界内；BO 不使用该入口。",
-        ],
-      },
-      {
-        id: "algorithm-mutation",
-        title: "自适应变异具体改变了什么？",
-        summary: "该设置只作用于 SAEA-GA，并按代际进度切换变异策略。",
-        points: [
-          "前期使用均匀变异扩大探索，中期使用高斯变异聚焦优良区域，后期使用 BGA 进行局部压缩。",
-          "阶段边界由算法超参数中的自适应区间决定，并非所有任务都必须开启。",
-        ],
-      },
-      {
-        id: "algorithm-serial",
-        title: "可以并行运行多个 CST 任务吗？",
-        summary: "不建议。平台按单任务串行方式使用 CST COM 接口。",
-        points: [
-          "多个并发 CST 实例可能引发项目锁、许可证冲突或内存压力。",
-          "需要运行多组配置时，请按任务顺序串行执行。",
-        ],
-      },
-    ],
-  },
-  {
-    id: "data",
-    eyebrow: "DATA ACCESS",
-    title: "历史任务与结果读取",
-    icon: ClipboardList,
-    accent: "#f59e0b",
-    items: [
-      {
-        id: "data-hide",
-        title: "“清空显示”会删除数据库吗？",
-        summary: "不会。它只在当前浏览器中隐藏主页任务列表，不修改 SQLite 中的底层记录。",
-        points: ["点击“恢复历史”即可重新显示；真正的数据删除应在数据库管理页面执行。"],
-      },
-      {
-        id: "data-waveform",
-        title: "为什么历史任务先只显示一条波形？",
-        summary: "历史恢复会完整加载趋势、散点和个体索引，但波形数据采用按需加载。",
-        points: [
-          "波形审查台默认请求得分最高的个体。",
-          "切换代数或个体时再读取对应波形，避免一次传输全部曲线导致长时间等待。",
-        ],
-      },
-      {
-        id: "data-export",
-        title: "需要离线分析时从哪里导出？",
-        summary: "数据库管理页面负责历史任务检索、明细查看与 Excel 导出。",
-        points: ["页面图表用于快速审查；需要严谨的原始曲线细节时，仍应回到 CST 工程数据。"],
-      },
-    ],
-  },
-];
-
-const manualChartSections = [
-  {
-    id: "optimization",
-    eyebrow: "CST OPTIMIZATION",
-    title: "联合扫参与优化看板",
-    icon: Cpu,
-    accent: "#3b82f6",
-    items: [
-      {
-        title: "个体散点分布",
-        purpose: "观察目标、参数与综合得分之间的分布关系。",
-        reading: "高分点是否形成稳定区域，以及变量切换后是否出现清晰边界。",
-      },
-      {
-        title: "代际收敛趋势",
-        purpose: "比较每代最优值和关键目标随迭代的变化。",
-        reading: "长期平台期、突然回落和不同目标之间的相互牵制。",
-      },
-      {
-        title: "波形审查台",
-        purpose: "回看指定代数与个体的时域、频域曲线。",
-        reading: "高分是否对应可信波形；历史任务默认先显示最高分个体，其余按需读取。",
-      },
-      {
-        title: "算法遥测",
-        purpose: "显示当前算法独有的搜索状态。",
-        reading: "GA 的多样性与变异阶段、PSO 的群速度与全局极值、BO 的采集函数与不确定度。",
-      },
-    ],
-  },
-  {
-    id: "surrogate",
-    eyebrow: "SURROGATE INSIGHT",
-    title: "代理模型分析图表",
-    icon: Network,
-    accent: "#a78bfa",
-    items: [
-      {
-        title: "全局参数敏感度",
-        purpose: "衡量输入参数对模型输出的总体影响。",
-        reading: "稳定的高敏感参数值得优先分配搜索范围；低敏感不等于可以无条件删除。",
-      },
-      {
-        title: "局部贡献解构",
-        purpose: "解释某一次预测由哪些参数推高或拉低。",
-        reading: "贡献方向、贡献量级，以及是否存在少数参数主导预测。",
-      },
-      {
-        title: "相关性热力图",
-        purpose: "统计优秀个体中参数与指标的线性相关关系。",
-        reading: "强相关只提示联动关系，不能直接当作因果结论。",
-      },
-      {
-        title: "平行坐标",
-        purpose: "同时追踪高维参数组合与结果。",
-        reading: "在目标高值区间框选后，优秀轨迹集中经过哪些参数区间。",
-      },
-      {
-        title: "3D 参数地形",
-        purpose: "固定其他参数后观察两个输入与输出的局部响应面。",
-        reading: "峰谷位置、平坦区、边界效应和可能的参数交互。",
-      },
-      {
-        title: "代际箱线图",
-        purpose: "比较每代种群的中位数、四分位区间与离群点。",
-        reading: "箱体是否整体向优值移动并逐渐收窄，而不是只看单个最优点。",
-      },
-      {
-        title: "在线学习监控",
-        purpose: "跟踪新 CST 样本回灌后的损失与预测误差。",
-        reading: "连续多轮是否趋稳；单次波动不足以判断模型退化。",
-      },
-    ],
-  },
-];
 
 const router = useRouter();
-const isDarkMode = inject("globalTheme");
+const route = useRoute();
 const message = useMessage();
-const restoreTaskDisplay = () => {
-  localStorage.removeItem("zttt_hidden_tasks");
-  fetchRecentTasks(); // 重新向后端拉取一次完整数据
-  message.success("已恢复所有历史任务显示！");
-};
+const isDarkMode = inject("globalTheme", ref(true));
+const showDocs = inject("globalDocsVisible", ref(false));
+const islandState = inject("islandState", null);
+
 const API_BASE = "/api";
-const goToPage = (routeName) => {
-  router.push({ name: routeName });
-};
+const HIDDEN_TASKS_KEY = "zttt_hidden_tasks";
 
-// 液态玻璃：鼠标追踪折射光晕
-const handleCardMouseMove = (e, cardName) => {
-  const rect = e.currentTarget.getBoundingClientRect();
-  const x = ((e.clientX - rect.left) / rect.width) * 100;
-  const y = ((e.clientY - rect.top) / rect.height) * 100;
-  e.currentTarget.style.setProperty('--mouse-x', `${x}%`);
-  e.currentTarget.style.setProperty('--mouse-y', `${y}%`);
-};
-const handleCardMouseLeave = (cardName) => {
-  // 光晕淡出由 CSS transition 处理
-};
+// ================= 模块入口（保留原版三方软件位图 Logo） =================
+const workspaceCards = computed(() => [
+  {
+    route: "CstSweep",
+    title: "CST 联合扫参",
+    description: "多维参数遍历，构建样本空间",
+    logo: "/cst-logo.png",
+    logoAlt: "CST",
+  },
+  {
+    route: "CstOpt",
+    title: "CST 联合仿真优化",
+    description: "电磁仿真与代理辅助多目标演化",
+    logo: "/cst-logo.png",
+    logoAlt: "CST",
+  },
+  {
+    route: "NeuralNet",
+    title: "神经网络预测",
+    description: "代理模型秒级预测与在线微调",
+    logo: "/pycharm-logo.png",
+    logoAlt: "神经网络",
+  },
+  ...(STRUCT_OPT_ENABLED
+    ? [
+        {
+          route: "StructOpt",
+          title: "结构优化规划",
+          description: "几何参数预览与结构优化配置",
+          icon: Box,
+        },
+      ]
+    : []),
+  {
+    route: "DataCenter",
+    title: "数据资产管理",
+    description: "历史任务查询、波形回放与导出",
+    logo: "/datagrip-logo.png",
+    logoAlt: "数据库",
+  },
+]);
 
-// ==========================================
-// 模块 1: 系统探针逻辑
-// ==========================================
+// ================= 系统探针真实状态 =================
 const apiStatus = ref("error");
 const cstStatus = ref("error");
 const cpuUsage = ref(0);
 const ramUsage = ref(0);
-const showScoreSandbox = ref(false);
+const showBoGuide = ref(false);
+
+// 联合优化页的开关旁点了「图解」会带着 ?guide=<页签> 回到首页：直接展开图解、滚到它那儿，页签由图解自己认
+const openGuideFromQuery = () => {
+  if (typeof route.query.guide !== "string" || !route.query.guide) return;
+  showBoGuide.value = true;
+  nextTick(() => {
+    document.querySelector(".bo-guide-card")?.scrollIntoView({ block: "start" });
+  });
+};
+watch(() => route.query.guide, openGuideFromQuery);
 
 const sysEnv = reactive({
-  python: "检测中...",
-  pytorch: "检测中...",
-  cst: "检测中...",
+  python: "检测中",
+  pytorch: "检测中",
+  cst: "检测中",
 });
 
-//2. 定义拉取接口的函数
+const cpuColor = computed(() => {
+  if (cpuUsage.value > 85) return "var(--accent-danger)";
+  if (cpuUsage.value > 65) return "var(--accent-amber)";
+  return "var(--accent-primary)";
+});
+
+const ramColor = computed(() => {
+  if (ramUsage.value > 85) return "var(--accent-danger)";
+  if (ramUsage.value > 70) return "var(--accent-amber)";
+  return "var(--accent-cyan)";
+});
+
+// 数值平时用深色，只在偏高时染色；颜色主要留给进度条和状态
+const cpuNumberColor = computed(() =>
+  cpuUsage.value > 65 ? cpuColor.value : "var(--text-primary)",
+);
+const ramNumberColor = computed(() =>
+  ramUsage.value > 70 ? ramColor.value : "var(--text-primary)",
+);
+
+// CST 版本只显示短名，完整名称放在悬停提示里
+const cstShortName = computed(() => {
+  const full = sysEnv.cst || "";
+  const matched = full.match(/^CST Studio Suite\s+(\d{4}(?:\s+SP\d+)?)(.*)$/i);
+  if (matched) {
+    const rest = matched[2].trim();
+    return `CST ${matched[1]}${rest ? ` ${rest}` : ""}`;
+  }
+  return full.length > 22 ? `${full.slice(0, 20)}…` : full;
+});
+
+const serviceHeadlineText = computed(() => {
+  if (apiStatus.value === "running" && cstStatus.value === "running") return "全部在线";
+  if (apiStatus.value === "running") return "后台在线";
+  return "未连接";
+});
+
+const serviceHeadlineClass = computed(() => {
+  if (apiStatus.value === "running" && cstStatus.value === "running") return "is-online-text";
+  if (apiStatus.value === "running") return "is-warn-text";
+  return "is-offline-text";
+});
+
 const fetchEnvInfo = async () => {
   try {
     const res = await axios.get(`${API_BASE}/env_info`);
@@ -763,43 +558,32 @@ const fetchEnvInfo = async () => {
       sysEnv.pytorch = res.data.data.pytorch;
       sysEnv.cst = res.data.data.cst;
     }
-  } catch (e) {
-    console.error("无法获取系统环境信息", e);
-    sysEnv.python = "获取失败";
-    sysEnv.pytorch = "获取失败";
-    sysEnv.cst = "获取失败";
+  } catch {
+    sysEnv.python = "未连接";
+    sysEnv.pytorch = "未连接";
+    sysEnv.cst = "未连接";
   }
 };
 
-const cpuColor = computed(() =>
-  cpuUsage.value > 80 ? "#ef4444" : cpuUsage.value > 50 ? "#f59e0b" : "#22d3ee",
-);
-const ramColor = computed(() => (ramUsage.value > 85 ? "#ef4444" : "#3b82f6"));
-
-let pollInterval = null;
+// CST 在不在：后端真试一次任务启动时要做的那个导入（import cst.interface），能导入才算在线；鼠标停上去能看到依据。
+// 后端还没试出来时给的是 null，这时保持上一次的显示，不闪成“离线”
+const cstDetail = ref("");
 
 const refreshSystemStatus = async () => {
   try {
     const res = await axios.get(`${API_BASE}/health`);
-    
-    // 1. 只要这个接口没抛出异常（网络能通），说明 FastAPI 后台必定是活的
     apiStatus.value = "running";
-
-    // 2. CST 探针：优先使用后端专门的探针结果，如果没有，借用环境检测的数据兜底
-    if (res.data.cst_alive !== undefined) {
+    if (res.data.cst_alive === true || res.data.cst_alive === false) {
       cstStatus.value = res.data.cst_alive ? "running" : "error";
-    } else {
-      // 兜底：只要路径不是这几个失败词，就当它活着
-      cstStatus.value = (sysEnv.cst && !["检测中...", "获取失败", "未安装"].includes(sysEnv.cst)) 
-        ? "running" : "error";
+      cstDetail.value = res.data.cst_detail || "";
     }
-
-  } catch (e) {
-    // 接口彻底不通（FastAPI 挂了或断网），服务探针统一标记为异常
+  } catch {
     apiStatus.value = "error";
     cstStatus.value = "error";
+    cstDetail.value = "";
   }
 };
+
 const fetchHardwareStatus = async () => {
   try {
     const res = await axios.get(`${API_BASE}/system_status`);
@@ -807,8 +591,8 @@ const fetchHardwareStatus = async () => {
       cpuUsage.value = Math.round(res.data.cpu);
       ramUsage.value = Math.round(res.data.ram);
     }
-  } catch (e) {
-    console.error("无法获取硬件状态", e);
+  } catch {
+    // 离线时维持真实值
   }
 };
 
@@ -816,1226 +600,1532 @@ const reconnectSystemProbe = () => {
   refreshSystemStatus();
   fetchHardwareStatus();
   fetchEnvInfo();
+  fetchRecentTasks();
+  fetchTubeRecords();
 };
 
-// ==========================================
-// 模块 2: 最近任务逻辑 (DataTable)
-// ==========================================
-const taskColumns = [
-  { 
-    title: "任务名称", 
-    key: "name", 
-    width: 170,
-    render(row) {
-      const typeMap = { 
-        opt: { type: 'success', label: '联合优化' }, 
-        sweep: { type: 'info', label: '网格扫参' }, 
-        nn: { type: 'warning', label: '在线学习' } 
-      };
-      const t = typeMap[row.type] || { type: 'default', label: '未知' };
-      
-      return h('div', { style: 'display: flex; flex-direction: column; gap: 6px; align-items: flex-start;' }, [
-        h('span', { style: 'font-weight: 600;' }, row.name),
-        h(NTag, { size: 'tiny', type: t.type, bordered: false }, { default: () => t.label })
-      ]);
-    }
-  },
-  {
-    title: "状态",
-    key: "status",
-    width: 90,
-    render(row) {
-      const typeMap = { running: "info", completed: "success", error: "error", stopped: "warning" };
-      const textMap = { running: "运行中", completed: "已完成", error: "异常中断", stopped: "已停止" };
-      return h(
-        NTag,
-        { type: typeMap[row.status] || "default", bordered: false, size: "small" },
-        { default: () => textMap[row.status] || row.status },
-      );
-    },
-  },
-  {
-    title: "总体进度 (Progress)",
-    key: "progress",
-    render(row) {
-      if (row.status === "error") return h("span", { style: "color: #ef4444; font-size: 14px;" }, "异常中断");
-      if (row.status === "stopped") return h("span", { style: "color: #f59e0b; font-size: 14px;" }, "手动终止");
-      
-      const pct = row.totalGen ? Math.round((row.currentGen / row.totalGen) * 100) : 0;
-      return h(NProgress, {
-        type: "line",
-        percentage: pct > 100 ? 100 : pct,
-        indicatorPlacement: "inside",
-        processing: row.status === "running",
-      });
-    },
-  },
-  {
-    title: "操作",
-    key: "actions",
-    width: 110,
-    render(row) {
-      return h(
-        NButton,
-        {
-          size: "small",
-          secondary: true,
-          type: "primary",
-          onClick: () => {
-            message.info(`正在前往 ${row.name} 工作台...`);
-            // ✨ 核心机制：智能路由分发
-            if (row.type === 'sweep') goToPage("CstSweep");
-            else if (row.type === 'nn') goToPage("NeuralNet");
-            else goToPage("CstOpt");
-          },
-        },
-        { default: () => "进入工作台" },
-      );
-    },
-  },
-];
-
+// ================= 最近几天的任务与状态摘要（100% 真实数据）=================
+// 首页把“最近”定成近 RECENT_DAYS 天：列表和右上角的数字都用它。这个窗口里一个任务都没有时，
+// 后端退回给最新的 5 个（fallback），页面照实注明。数字是窗口里的真实任务数，不受列表的本地隐藏影响
+const RECENT_DAYS = 7;
 const recentTasks = ref([]);
+const windowTasks = ref([]);
+const recentWindow = reactive({ total: 0, fallback: false });
+const hasHiddenTasks = ref(false);
+
+const readHiddenIds = () => {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(HIDDEN_TASKS_KEY) || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const syncHiddenState = () => {
+  hasHiddenTasks.value = readHiddenIds().length > 0;
+};
+
+const taskTypeLabel = (type) => {
+  const map = { opt: "联合优化", sweep: "网格扫参", nn: "在线学习" };
+  return map[type] || "计算任务";
+};
+
+const taskStatusLabel = (status) => {
+  const map = {
+    running: "运行中",
+    completed: "已完成",
+    error: "异常中断",
+    stopped: "已停止",
+  };
+  return map[status] || status || "未知";
+};
+
+const taskProgressPct = (row) => {
+  if (!row || !row.totalGen) return 0;
+  const pct = Math.round((row.currentGen / row.totalGen) * 100);
+  return Math.max(0, Math.min(100, pct));
+};
+
+// 列表里只有一种任务类型时，类型标签是多余的：不显示，把宽度让给任务名
+const showTypePill = computed(
+  () => new Set(recentTasks.value.map((task) => task.type)).size > 1,
+);
+
+// 后端给的是 "Score: 1.98e+00" 这样的字符串，去掉前缀后按统一格式显示
+const formatBestScore = (bestEff) => {
+  if (!bestEff || bestEff === "--") return "—";
+  const raw = String(bestEff).replace(/^Score:\s*/i, "").trim();
+  const num = Number(raw);
+  return Number.isFinite(num) ? formatScore(num) : raw;
+};
+
+// “最近实验”卡下面那一句：这段时间里有几个任务，运行中、已完成、中断各多少；窗口里一个都没有时说显示的是更早的
+const windowCountSummary = (window, tasks, days) => {
+  if (window.fallback) return `近 ${days} 天没有实验，显示的是更早的 ${window.total} 个`;
+  if (!window.total) return `近 ${days} 天还没有实验`;
+  const count = (states) => tasks.filter((t) => states.includes(t.status)).length;
+  const parts = [`运行中 ${count(["running"])}`, `已完成 ${count(["completed"])}`];
+  const broken = count(["error", "stopped"]);
+  if (broken) parts.push(`中断 ${broken}`);
+  return `近 ${days} 天 · ${parts.join(" · ")}`;
+};
+
+const runningTask = computed(() =>
+  recentTasks.value.find((t) => t.status === "running") || null,
+);
+
+const primaryTask = computed(() => runningTask.value || recentTasks.value[0] || null);
+
+const primaryTaskLabel = computed(() =>
+  runningTask.value ? "正在运行" : "最近任务",
+);
+
+const primaryTaskStatusText = computed(() => {
+  if (primaryTask.value) return taskStatusLabel(primaryTask.value.status);
+  if (islandState && Object.values(islandState).some((s) => s.isRunning)) return "运行中";
+  return "空闲";
+});
+
+// 已结束的任务不再显示进度，改显示结果：取该任务趋势数据的最后一个点
+const primaryTaskResult = computed(() => {
+  const task = primaryTask.value;
+  if (!task || runningTask.value) return null;
+  if (latestTrend.taskId !== task.id) return null;
+  const last = (name) => {
+    const series = latestTrend.metrics[name];
+    if (!Array.isArray(series) || series.length === 0) return null;
+    const value = series[series.length - 1];
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  };
+  return {
+    power: last("功率 (GW)"),
+    efficiency: last("效率 (%)"),
+    frequency: last("频率 (GHz)"),
+  };
+});
+
+const primaryTaskBigValue = computed(() => {
+  const task = primaryTask.value;
+  if (!task) return "空闲";
+  if (task.status === "error") return "中断";
+  if (task.status === "stopped") return "已停";
+  if (runningTask.value) return `${taskProgressPct(task)}%`;
+  const result = primaryTaskResult.value;
+  if (result?.power != null) return result.power.toFixed(2);
+  if (result?.efficiency != null) return result.efficiency.toFixed(1);
+  return "—";
+});
+
+const primaryTaskBigUnit = computed(() => {
+  if (runningTask.value) return "";
+  const result = primaryTaskResult.value;
+  if (result?.power != null) return "GW";
+  if (result?.efficiency != null) return "%";
+  return "";
+});
+
+const primaryTaskStats = computed(() => {
+  if (runningTask.value) return [];
+  const result = primaryTaskResult.value;
+  const stats = [];
+  if (result?.power != null && result.efficiency != null) {
+    stats.push(`效率 ${result.efficiency.toFixed(1)}%`);
+  }
+  if (result?.frequency != null) stats.push(`频率 ${result.frequency.toFixed(2)} GHz`);
+  return stats;
+});
+
+const primaryTaskSubtitle = computed(() => {
+  if (!primaryTask.value) return "当前没有运行中或可显示的任务";
+  return `${primaryTask.value.name} · ${primaryTask.value.currentGen}/${primaryTask.value.totalGen}`;
+});
+
+const recentCountSummary = computed(() =>
+  windowCountSummary(recentWindow, windowTasks.value, RECENT_DAYS),
+);
+
+// ================= 这根管子的纪录（后端 /api/tube_records）=================
+// 最近一个任务那根管子上，全部混合 BO 任务的达标点里最高的效率和最大的功率，各记出自哪个任务
+const tubeRecords = ref(null);
+
+const fetchTubeRecords = async () => {
+  try {
+    const res = await axios.get(`${API_BASE}/tube_records`);
+    tubeRecords.value = res.data?.status === "success" ? res.data : null;
+  } catch {
+    // 后端没应答时保持上一次的
+  }
+};
+
+// 纪录卡上显示什么：大字是最高效率（这根管子没有效率目标时是最大功率），下面是另一个纪录和这一点上的频率
+const recordCard = (data) => {
+  const records = data?.records || [];
+  const efficiency = records.find((r) => r.kind === "efficiency");
+  const power = records.find((r) => r.kind === "power");
+  const main = efficiency || power;
+  if (!main) {
+    return {
+      value: "—",
+      unit: "",
+      stats: [],
+      subtitle: "这根管子还没有混合 BO 的达标点",
+      taskId: null,
+      chip: data?.tube ? "暂无纪录" : "暂无任务",
+    };
+  }
+  const shown = (name, record) =>
+    record ? `${name} ${formatScore(record.value)}${record.unit ? ` ${record.unit}` : ""}` : `${name} —`;
+  const frequency = main.with?.frequency;
+  return {
+    value: formatScore(main.value),
+    unit: main.unit,
+    stats: [
+      main === efficiency ? shown("最大功率", power) : shown("最高效率", efficiency),
+      frequency ? `这一点频率 ${formatScore(frequency.value)}${frequency.unit ? ` ${frequency.unit}` : ""}` : null,
+    ].filter(Boolean),
+    // 哪一项、第几点写在前面，任务名放在最后：卡片窄，截掉的是任务名（完整文字在 title 里）
+    subtitle: `${data.tube} · ${main.label}纪录出自第 ${main.index} 点 ·「${main.task_name}」`,
+    taskId: main.task_id,
+    // 角标要短，长了会把标题挤成几行；任务数放到提示里
+    chip: `${data.points} 个达标点`,
+    chipTitle: `${data.tasks} 个混合 BO 任务的达标点里挑出来的`,
+  };
+};
+
+// 联合优化页不支持带着任务号跳转，只能到那一页，再从历史任务里选
+const recordView = computed(() => recordCard(tubeRecords.value));
+
+const openRecordTask = () => router.push({ name: "CstOpt" });
+
+const openTaskWorkspace = (row) => {
+  if (row.type === "sweep") router.push({ name: "CstSweep" });
+  else if (row.type === "nn") router.push({ name: "NeuralNet" });
+  else router.push({ name: "CstOpt" });
+};
+
+// ================= 真实最近优化任务收敛曲线（无真实数据时不显示） =================
+const convergenceChartRef = ref(null);
+let convergenceChart = null;
+let loadedConvergenceTaskId = null;
+
+const convergenceMeta = reactive({
+  taskId: "",
+  taskName: "",
+  seriesName: "",
+  axis: [],
+  values: [],
+});
+
+// 最近一次优化任务的完整趋势，供状态卡显示结果用
+const latestTrend = reactive({ taskId: "", metrics: {} });
+
+const hasRealConvergence = computed(
+  () => convergenceMeta.axis.length > 1 && convergenceMeta.values.length > 1,
+);
+
+const renderConvergenceChart = () => {
+  if (!hasRealConvergence.value || !convergenceChartRef.value) return;
+  if (!convergenceChart) {
+    convergenceChart = echarts.init(convergenceChartRef.value, CHART_THEME);
+  }
+  const styles = window.getComputedStyle(document.documentElement);
+  const accent = styles.getPropertyValue("--accent-primary").trim() || "#2563eb";
+  const textMuted = styles.getPropertyValue("--text-muted").trim() || "#5b6475";
+  const divider = styles.getPropertyValue("--table-divider").trim() || "rgba(31,36,58,0.08)";
+  const surface = styles.getPropertyValue("--surface-card").trim() || "#ffffff";
+  const textPrimary = styles.getPropertyValue("--text-primary").trim() || "#1a1c22";
+
+  convergenceChart.setOption({
+    animation: false,
+    grid: { top: 18, right: 16, bottom: 26, left: 48 },
+    tooltip: {
+      trigger: "axis",
+      backgroundColor: surface,
+      borderWidth: 0,
+      textStyle: { color: textPrimary, fontSize: 13 },
+    },
+    xAxis: {
+      type: "category",
+      data: convergenceMeta.axis,
+      axisLine: { lineStyle: { color: divider } },
+      axisTick: { show: false },
+      axisLabel: { color: textMuted, fontSize: 13, interval: 0 },
+    },
+    yAxis: {
+      type: "value",
+      splitLine: { lineStyle: { color: divider } },
+      axisLabel: { color: textMuted, fontSize: 13 },
+    },
+    series: [
+      {
+        name: convergenceMeta.seriesName,
+        type: "line",
+        smooth: 0.25,
+        showSymbol: convergenceMeta.axis.length <= 16,
+        symbolSize: 6,
+        lineStyle: { width: 2.2, color: accent },
+        itemStyle: { color: accent },
+        areaStyle: {
+          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+            { offset: 0, color: isDarkMode.value ? "rgba(96, 165, 250, 0.22)" : "rgba(37, 99, 235, 0.16)" },
+            { offset: 1, color: "rgba(37, 99, 235, 0)" },
+          ]),
+        },
+        data: convergenceMeta.values,
+      },
+    ],
+  });
+};
+
+const fetchLatestConvergence = async () => {
+  const targetTask = recentTasks.value.find((t) => t.type === "opt" || t.type === "nn");
+  if (!targetTask) {
+    loadedConvergenceTaskId = null;
+    latestTrend.taskId = "";
+    latestTrend.metrics = {};
+    convergenceMeta.axis = [];
+    convergenceMeta.values = [];
+    if (convergenceChart) {
+      convergenceChart.dispose();
+      convergenceChart = null;
+    }
+    return;
+  }
+  if (loadedConvergenceTaskId === targetTask.id && targetTask.status !== "running") {
+    return;
+  }
+  try {
+    const res = await axios.get(`${API_BASE}/get_task_data/${encodeURIComponent(targetTask.id)}`, {
+      params: { include_waveforms: false },
+    });
+    if (res.data?.status !== "success") return;
+
+    const trend = res.data.trend_data || {};
+    latestTrend.taskId = targetTask.id;
+    latestTrend.metrics = Object.fromEntries(
+      Object.entries(trend).filter(([key, value]) => key !== "axis" && Array.isArray(value)),
+    );
+
+    // 收敛曲线画“截至每一步的最优得分”：先取每步最高分，再逐步取历史最大值，曲线单调不降。
+    // 没有逐点得分时才退回趋势数据，并把画的指标写进标题。
+    const scatter = Array.isArray(res.data.scatter_data) ? res.data.scatter_data : [];
+    const bestPerStep = new Map();
+    for (const item of scatter) {
+      if (typeof item?.score !== "number" || !Number.isFinite(item.score)) continue;
+      const step = item.gen ?? 0;
+      const prev = bestPerStep.get(step);
+      if (prev === undefined || item.score > prev) bestPerStep.set(step, item.score);
+    }
+    const steps = [...bestPerStep.keys()].sort((a, b) => a - b);
+
+    let axis = [];
+    let seriesName = "最优得分";
+    let values = [];
+    if (steps.length > 1) {
+      let best = -Infinity;
+      const running = new Map();
+      for (const step of steps) {
+        best = Math.max(best, bestPerStep.get(step));
+        running.set(step, best);
+      }
+      const first = steps[0];
+      const last = steps[steps.length - 1];
+      // 中间没有有效得分的步（死点）也占一格，得分沿用上一步，横轴不会被压缩
+      const continuous = Number.isInteger(first) && Number.isInteger(last) && last - first <= 500;
+      axis = continuous
+        ? Array.from({ length: last - first + 1 }, (_, index) => first + index)
+        : steps;
+      let carried = -Infinity;
+      values = axis.map((step) => {
+        carried = Math.max(carried, running.get(step) ?? -Infinity);
+        return carried;
+      });
+    } else {
+      axis = Array.isArray(trend.axis) ? trend.axis : [];
+      const metricKeys = Object.keys(latestTrend.metrics);
+      seriesName = metricKeys.length > 0 ? metricKeys[0] : "";
+      values = metricKeys.length > 0 ? latestTrend.metrics[seriesName] : [];
+    }
+
+    if (axis.length > 1 && values.length > 1) {
+      convergenceMeta.taskId = targetTask.id;
+      convergenceMeta.taskName = targetTask.name;
+      convergenceMeta.seriesName = seriesName;
+      convergenceMeta.axis = axis;
+      convergenceMeta.values = values;
+      loadedConvergenceTaskId = targetTask.id;
+      await nextTick();
+      renderConvergenceChart();
+    } else {
+      convergenceMeta.axis = [];
+      convergenceMeta.values = [];
+    }
+  } catch {
+    // 接口不可达时不渲染假曲线
+  }
+};
 
 const fetchRecentTasks = async () => {
+  syncHiddenState();
   try {
-    const res = await axios.get(`${API_BASE}/recent_tasks?task_type=all`);
+    const res = await axios.get(`${API_BASE}/recent_tasks`, {
+      params: { task_type: "all", days: RECENT_DAYS, limit: 0 },
+    });
     if (res.data.status === "success") {
-      const hiddenTaskIds = JSON.parse(
-        localStorage.getItem("zttt_hidden_tasks") || "[]",
-      );
-      recentTasks.value = res.data.tasks.filter(
-        (t) => !hiddenTaskIds.includes(t.id),
-      );
+      const all = res.data.tasks || [];
+      windowTasks.value = all;
+      recentWindow.total = res.data.total ?? all.length;
+      recentWindow.fallback = !!res.data.fallback;
+      const hiddenTaskIds = readHiddenIds();
+      recentTasks.value = all.filter((t) => !hiddenTaskIds.includes(t.id));
+      fetchLatestConvergence();
     }
-  } catch (e) {
-    console.error("获取最近任务失败", e);
+  } catch {
+    // 后端未启动时保持空态
   }
+};
+
+const restoreTaskDisplay = () => {
+  localStorage.removeItem(HIDDEN_TASKS_KEY);
+  syncHiddenState();
+  fetchRecentTasks();
+  message.success("已恢复历史任务显示");
 };
 
 const clearTaskDisplay = () => {
   if (recentTasks.value.length === 0) {
-    message.info("当前列表已经为空啦");
+    message.info("当前任务列表为空");
     return;
   }
-
-  // 1. 获取已有的黑名单
-  const hiddenTaskIds = JSON.parse(
-    localStorage.getItem("zttt_hidden_tasks") || "[]",
-  );
-
-  // 2. 提取当前正在显示的所有任务 ID
+  const hiddenTaskIds = readHiddenIds();
   const currentIds = recentTasks.value.map((t) => t.id);
-
-  // 3. 合并去重，生成新的黑名单并存入浏览器缓存
   const newHidden = [...new Set([...hiddenTaskIds, ...currentIds])];
-  localStorage.setItem("zttt_hidden_tasks", JSON.stringify(newHidden));
-
-  // 4. 瞬间清空当前界面的表格
+  localStorage.setItem(HIDDEN_TASKS_KEY, JSON.stringify(newHidden));
+  syncHiddenState();
   recentTasks.value = [];
-  message.success("已清空列表显示（后台仿真数据安全保留）");
+  convergenceMeta.axis = [];
+  convergenceMeta.values = [];
+  message.success("已清空列表显示，后台数据仍保留");
 };
-// ==========================================
-// 初始化与定时轮询 (真实对接)
-// ==========================================
-onMounted(() => {
-  reconnectSystemProbe();
-  fetchRecentTasks();
 
-  // 每 2.5 秒静默刷新一次系统探针和任务列表
-  pollInterval = setInterval(() => {
+// ================= 生命周期 =================
+let pollInterval = null;
+
+const handleResize = () => {
+  convergenceChart?.resize();
+};
+
+watch(isDarkMode, () => {
+  nextTick(renderConvergenceChart);
+});
+
+onMounted(() => {
+  syncHiddenState();
+  reconnectSystemProbe();
+  openGuideFromQuery();
+  window.addEventListener("resize", handleResize, { passive: true });
+
+  pollInterval = window.setInterval(() => {
     refreshSystemStatus();
     fetchHardwareStatus();
     fetchRecentTasks();
-    if (["检测中...", "获取失败"].includes(sysEnv.python)) {
+    if (["检测中", "未连接", "获取失败"].includes(sysEnv.python)) {
       fetchEnvInfo();
     }
   }, 2500);
 });
 
 onUnmounted(() => {
-  if (pollInterval) clearInterval(pollInterval);
+  if (pollInterval) window.clearInterval(pollInterval);
+  window.removeEventListener("resize", handleResize);
+  if (convergenceChart) {
+    convergenceChart.dispose();
+    convergenceChart = null;
+  }
 });
-
 </script>
 
 <style scoped>
-.home-container {
-  padding: 32px;
-  max-width: 1400px;
+/* 首页容器透明，带色晕的底面画在不滚动的外壳（.app-shell）上 */
+.home-page {
+  min-height: 100%;
+  color: var(--text-primary);
+}
+
+/* 首页是全站信息密度最低的一页，浅色下整页用“首页档”的光影（值在 tokens.css）：
+   卡片左上一圈白柔光、右下一片蓝灰影，信息块是两头都凹的槽。深色下这几个值等于全站默认 */
+.home-page {
+  --shadow-card: var(--home-shadow-card);
+  --shadow-card-hover: var(--home-shadow-card-hover);
+  --shadow-raised: var(--home-shadow-raised);
+  --shadow-subtle: var(--home-shadow-subtle);
+  --tray-shadow: var(--home-tray-shadow);
+  --grad-cool-shadow: var(--home-grad-cool-shadow);
+  --grad-warm-shadow: var(--home-grad-warm-shadow);
+}
+
+.home-wrap {
+  max-width: var(--page-max-width);
   margin: 0 auto;
-  min-height: 100vh;
-  background-color: transparent;
-  position: relative;
-  isolation: isolate;
+  padding: var(--pad-page-y) var(--pad-page-x) 64px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-card);
+  box-sizing: border-box;
 }
 
-/* 整页缓慢漂移的环境光，底层仍保持纯黑 */
-.home-container::before {
-  content: '';
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 0;
-  background:
-    radial-gradient(ellipse 720px 520px at 12% 12%, rgba(59, 130, 246, 0.11) 0%, transparent 70%),
-    radial-gradient(ellipse 620px 430px at 86% 18%, rgba(34, 211, 238, 0.075) 0%, transparent 70%),
-    radial-gradient(ellipse 560px 440px at 34% 48%, rgba(139, 92, 246, 0.075) 0%, transparent 70%),
-    radial-gradient(ellipse 500px 380px at 82% 62%, rgba(245, 158, 11, 0.06) 0%, transparent 70%),
-    radial-gradient(ellipse 460px 340px at 18% 88%, rgba(59, 130, 246, 0.055) 0%, transparent 70%);
-  animation: mesh-drift 20s ease-in-out infinite alternate;
-}
-.home-container > * {
-  position: relative;
-  z-index: 1;
-}
-.card-grid-wrap {
-  position: relative;
-}
-@keyframes mesh-drift {
-  0% { transform: translate(0, 0) scale(1); }
-  33% { transform: translate(18px, -12px) scale(1.025); }
-  66% { transform: translate(-14px, 10px) scale(0.985); }
-  100% { transform: translate(8px, -6px) scale(1.01); }
-}
-
-/* 欢迎区样式 */
-.welcome-header {
-  text-align: center;
-  margin-bottom: 12px;
-}
-.welcome-eyebrow {
-  display: block;
-  margin-bottom: 8px;
-  color: #22d3ee;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 2.4px;
-}
-.glow-text {
-  font-size: 36px;
-  font-weight: 900;
-  margin: 0;
-  font-family: 'Outfit', 'MiSans', sans-serif;
-  background: linear-gradient(90deg, #22d3ee, #3b82f6 52%, #a78bfa);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  letter-spacing: 2px;
-}
-.sub-title {
-  color: var(--n-text-color-3);
-  font-size: 16px;
-  margin-top: 8px;
-}
-
-/* 导航大卡片 — 液态玻璃基础 */
-.nav-card {
-  --card-color: #9ca3af;
-  --card-color-faint: rgba(156, 163, 175, 0.08);
-  position: relative;
-  height: 100%;
-  min-height: 172px;
-  border-radius: 18px;
-  cursor: pointer;
-  border: 1px solid rgba(148, 163, 184, 0.16) !important;
-  border-left: 3px solid var(--card-color) !important;
-  background: rgba(255, 255, 255, 0.025) !important;
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  box-shadow:
-    0 14px 38px rgba(0, 0, 0, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
-  overflow: hidden;
-  transition: border-left-width 0.3s, all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-}
-/* 伪透射光晕：跟随鼠标，hover 时显著提亮 */
-.nav-card::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: radial-gradient(
-    circle 180px at var(--mouse-x, 50%) var(--mouse-y, 50%),
-    color-mix(in srgb, var(--card-color) 18%, transparent) 0%,
-    transparent 70%
-  );
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.4s;
-}
-/* 静态时的微光漂移：即使没有鼠标悬停，卡片也有缓慢的呼吸感 */
-@keyframes card-shimmer {
-  0%   { opacity: 0.12; }
-  50%  { opacity: 0.22; }
-  100% { opacity: 0.12; }
-}
-.nav-card:not(:hover)::after {
-  animation: card-shimmer 8s ease-in-out infinite;
-  /* 静态光晕固定在卡片中心 */
-  background: radial-gradient(
-    circle 200px at 50% 50%,
-    color-mix(in srgb, var(--card-color) 10%, transparent) 0%,
-    transparent 70%
-  ) !important;
-}
-.nav-card:hover::after {
-  animation: none;
-  opacity: 1;
-}
-
-/* 顶部折射高光边缘：模拟玻璃上沿入射光 */
-.nav-card::before {
-  content: '';
-  position: absolute;
-  top: 0; left: 0; right: 0;
-  height: 1px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.18) 30%,
-    rgba(255, 255, 255, 0.25) 50%,
-    rgba(255, 255, 255, 0.18) 70%,
-    transparent 100%
-  );
-  border-radius: inherit;
-  opacity: 0;
-  transition: opacity 0.4s;
-  pointer-events: none;
-  z-index: 1;
-}
-.nav-card:hover::before {
-  opacity: 1;
-}
-/* 左侧折射色条 + hover 状态 */
-.nav-card:hover {
-  border-color: rgba(255, 255, 255, 0.12) !important;
-  border-left-color: var(--card-color) !important;
-  border-left-width: 4px !important;
-  backdrop-filter: blur(28px) saturate(200%);
-  -webkit-backdrop-filter: blur(28px) saturate(200%);
-  box-shadow:
-    0 8px 32px rgba(0, 0, 0, 0.2),
-    0 0 0 1px rgba(255, 255, 255, 0.06) inset,
-    0 0 32px color-mix(in srgb, var(--card-color) 15%, transparent) !important;
-  transform: translateY(-2px);
-}
-
-/* 各卡片颜色配置 */
-.nav-card.sweep-card { --card-color: #3b82f6; --card-color-faint: rgba(59, 130, 246, 0.1); }
-.nav-card.cst-card { --card-color: #22a87a; --card-color-faint: rgba(34, 168, 122, 0.1); }
-.nav-card.nn-card { --card-color: #8b5cf6; --card-color-faint: rgba(139, 92, 246, 0.1); }
-.nav-card.struct-card { --card-color: #22d3ee; --card-color-faint: rgba(34, 211, 238, 0.1); }
-.nav-card.db-card { --card-color: #f59e0b; --card-color-faint: rgba(245, 158, 11, 0.1); }
-.nav-content {
+/* ================= 页头 ================= */
+.page-head {
   display: flex;
   align-items: center;
-  gap: 20px;
-  padding: 10px;
-}
-
-.custom-icon-box {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  width: 72px;
-  height: 72px;
-  background: var(--n-action-color);
-  border-radius: 12px;
-  padding: 8px;
-  flex-shrink: 0;
-}
-/* 液态玻璃：图标容器做第二层玻璃 */
-.nav-card .custom-icon-box {
-  background: linear-gradient(
-    135deg,
-    rgba(255, 255, 255, 0.10) 0%,
-    rgba(255, 255, 255, 0.04) 50%,
-    rgba(255, 255, 255, 0.08) 100%
-  );
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 14px;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.18),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.06),
-    0 2px 8px rgba(0, 0, 0, 0.08);
-  transition: box-shadow 0.3s, transform 0.3s;
-}
-.nav-card:hover .custom-icon-box {
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.25),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.08),
-    0 4px 16px rgba(0, 0, 0, 0.15),
-    0 0 20px color-mix(in srgb, var(--card-color) 12%, transparent);
-  transform: translateY(-1px);
-}
-.custom-logo-img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  filter: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.3));
-}
-
-.nav-text h3 {
-  margin: 0 0 8px 0;
-  font-size: 20px;
-  font-weight: 800;
-  color: var(--n-text-color);
-}
-.nav-text p {
-  margin: 0;
-  color: var(--n-text-color-2);
-  font-size: 14px;
-  line-height: 1.6;
-}
-.nav-action {
-  margin-top: 20px;
-  text-align: right;
-  font-weight: 750;
-  color: var(--n-text-color-3);
-}
-
-.struct-card-icon {
-  color: var(--card-color);
-}
-/* ============================
-   模块卡片 — 液态玻璃（亮暗自适应）
-   ============================ */
-.module-card {
-  --module-accent: #22d3ee;
-  border-radius: 18px;
-  height: 100%;
-  position: relative;
-  overflow: hidden;
-  background: rgba(255, 255, 255, 0.025) !important;
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  border: 1px solid rgba(148, 163, 184, 0.16) !important;
-  box-shadow:
-    0 14px 38px rgba(0, 0, 0, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
-  transition: border-color 0.3s, box-shadow 0.3s;
-}
-.module-card:hover {
-  border-color: rgba(255, 255, 255, 0.12) !important;
-  box-shadow:
-    0 16px 42px rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.07) !important;
-}
-/* 顶部折射高光 */
-.module-card::before {
-  content: '';
-  position: absolute;
-  top: 0; left: 0; right: 0;
-  height: 1px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.15) 30%,
-    rgba(255, 255, 255, 0.22) 50%,
-    rgba(255, 255, 255, 0.15) 70%,
-    transparent 100%
-  );
-  opacity: 0;
-  transition: opacity 0.4s;
-  pointer-events: none;
-  z-index: 1;
-}
-.module-card:hover::before {
-  opacity: 1;
-}
-
-/* ---- 亮色模式适配 ---- */
-.light-mode .module-card {
-  background: rgba(255, 255, 255, 0.55) !important;
-  border: 1px solid rgba(0, 0, 0, 0.06) !important;
-  box-shadow:
-    0 4px 24px rgba(0, 0, 0, 0.06),
-    inset 0 1px 0 rgba(255, 255, 255, 0.6),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.02) !important;
-}
-.light-mode .module-card:hover {
-  border-color: rgba(0, 0, 0, 0.1) !important;
-  box-shadow:
-    0 8px 40px rgba(0, 0, 0, 0.1),
-    inset 0 1px 0 rgba(255, 255, 255, 0.7),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.03) !important;
-}
-.light-mode .module-card::before {
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.7) 30%,
-    rgba(255, 255, 255, 0.85) 50%,
-    rgba(255, 255, 255, 0.7) 70%,
-    transparent 100%
-  );
-}
-
-/* 标题与内容共用同一层玻璃表面 */
-.module-card :deep(.n-card-header) {
-  padding: 18px 20px 10px;
-  border-bottom: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
-}
-.light-mode .module-card :deep(.n-card-header) {
-  border-bottom: 0 !important;
-  background: transparent !important;
-}
-.module-card :deep(.n-card-header__main) {
-  color: var(--module-accent);
-  font-size: 17px;
-  font-weight: 800;
-}
-.module-card :deep(.n-card-content) {
-  padding: 10px 20px 20px;
-  background: transparent !important;
-}
-.system-probe-card { --module-accent: #22d3ee; }
-.recent-tasks-card { --module-accent: #a78bfa; }
-.system-probe-card :deep(.n-card-content) {
-  font-family: "MiSans", "Outfit", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-}
-.system-probe-card .status-row {
-  display: flex;
   justify-content: space-between;
-  align-items: center;
-  font-size: 14px;
-  font-weight: 650;
-  letter-spacing: 0;
-  color: var(--n-text-color-2);
-  line-height: 1.6;
-}
-.system-probe-card .probe-label {
-  margin-top: 6px;
-  color: var(--n-text-color-2);
-  font-size: 14px;
-  font-weight: 650;
-  letter-spacing: 0;
-}
-/* 系统探针进度环: 加深轨道让填充弧线更突出 */
-.system-probe-card :deep(.n-progress-graph-line .n-progress-graph-line__rail) {
-  opacity: 0.12;
-}
-.system-probe-card :deep(.n-progress-graph-line .n-progress-graph-line__fill) {
-  filter: brightness(1.1);
+  gap: 16px;
+  flex-wrap: wrap;
 }
 
-/* 探针正文统一使用界面字体，数值仅通过对齐和字重建立层级 */
-.system-probe-card :deep(.n-progress-text) {
-  font-family: "Outfit", "MiSans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  font-size: 23px;
-  font-weight: 750;
-  font-variant-numeric: tabular-nums;
-}
-.system-probe-card :deep(.n-descriptions-table-content) {
-  padding: 7px 0;
-}
-.system-probe-card :deep(.n-descriptions-table-content__label) {
-  color: var(--n-text-color-3);
-  font-family: "MiSans", "Outfit", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0;
-}
-.system-probe-card :deep(.n-descriptions-table-content__content) {
-  color: var(--n-text-color-2);
-  font-family: "Outfit", "MiSans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  font-size: 14px;
-  font-weight: 650;
-  letter-spacing: 0;
-  font-variant-numeric: tabular-nums;
+.page-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
-.nav-action {
-  transition: color 0.3s ease;
+.page-head-copy h1 {
+  margin: 0;
+  font-size: var(--fs-page);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
 }
 
-/* hover: 箭头跟随卡片主色 */
-.nav-card.sweep-card:hover .nav-action { color: #3b82f6; }
-.nav-card.cst-card:hover .nav-action { color: #22a87a; }
-.nav-card.nn-card:hover .nav-action { color: #8b5cf6; }
-.nav-card.struct-card:hover .nav-action { color: #22d3ee; }
-.nav-card.db-card:hover .nav-action { color: #f59e0b; }
+.page-head-copy p {
+  margin: 0;
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+}
 
-/* 最近任务表格保持透明，只用轻量分隔表达层级 */
-.recent-tasks-card :deep(.n-data-table),
-.recent-tasks-card :deep(.n-data-table-wrapper),
-.recent-tasks-card :deep(.n-data-table-base-table),
-.recent-tasks-card :deep(.n-data-table-table),
-.recent-tasks-card :deep(.n-data-table-tbody),
-.recent-tasks-card :deep(.n-data-table-tr) {
-  background: transparent !important;
-}
-.recent-tasks-card :deep(.n-data-table) {
-  --n-th-color: transparent !important;
-  --n-td-color: transparent !important;
-  --n-td-color-striped: transparent !important;
-}
-.recent-tasks-card :deep(.n-data-table-thead) {
-  background: transparent !important;
-}
-.recent-tasks-card :deep(.n-data-table-th) {
-  color: var(--n-text-color-2);
-  font-size: 13px;
-  font-weight: 750;
-  background: transparent !important;
-  border-bottom: 1px solid rgba(167, 139, 250, 0.16) !important;
-}
-.recent-tasks-card :deep(.n-data-table-td) {
-  background: transparent !important;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.065) !important;
-}
-.recent-tasks-card :deep(.n-data-table-tr:hover .n-data-table-td) {
-  background: rgba(148, 163, 184, 0.055) !important;
-}
-.recent-tasks-card :deep(.n-button) {
-  border-radius: 10px;
-}
-.result-panel.error {
-  background-color: rgba(244, 63, 94, 0.1);
-  border-color: #f43f5e;
-  color: #f43f5e;
-}
-.result-panel.warning {
-  background-color: rgba(245, 158, 11, 0.1);
-  border-color: #f59e0b;
-  color: #f59e0b;
-}
-.result-panel.success {
-  background-color: rgba(34, 168, 122, 0.1);
-  border-color: #22a87a;
-  color: #22a87a;
-}
-/* ==========================================
-   平台手册：科研文档面板
-   ========================================== */
-.manual-drawer-heading {
+.page-head-actions {
   display: flex;
   align-items: center;
+  gap: 12px;
+}
+
+.pill-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  font-family: inherit;
+  font-size: var(--fs-label);
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.pill-btn.is-primary {
+  background-color: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  box-shadow: var(--shadow-raised);
+}
+
+.pill-btn.is-secondary {
+  background-color: var(--surface-raised);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-raised);
+}
+
+.pill-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* ================= 第 1 行：4 张状态摘要卡 ================= */
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--gap-card);
+}
+
+/* 卡片里的块从上往下等间距排：四张卡的大数字落在同一高度，不会因为谁多一行胶囊就上下错开 */
+.kpi-card {
+  display: flex;
+  flex-direction: column;
   gap: 14px;
+  min-height: 176px;
+  padding: var(--pad-card);
+  border-radius: var(--radius-card-lg);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-card);
+  box-sizing: border-box;
+}
+
+/* 最后一块（说明文字、状态芯片）贴着卡片底边，多出来的高度都留给它上面 */
+.kpi-card > :last-child {
+  margin-top: auto;
+}
+
+.kpi-card.is-grad-cool {
+  background: var(--grad-cool);
+  box-shadow: var(--grad-cool-shadow);
+  color: var(--on-gradient);
+}
+
+.kpi-card.is-grad-warm {
+  background: var(--grad-warm);
+  box-shadow: var(--grad-warm-shadow);
+  color: var(--on-gradient);
+}
+
+.kpi-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kpi-label {
+  font-size: var(--fs-label);
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.is-grad-cool .kpi-label,
+.is-grad-warm .kpi-label {
+  color: var(--on-gradient-muted);
+}
+
+.kpi-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* 渐变卡上的状态标签用黑色胶囊，是全页最重的一笔 */
+.kpi-chip.is-on-grad {
+  background-color: var(--chip-on-grad-bg);
+  color: var(--chip-on-grad-text);
+}
+
+.kpi-value {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--fs-kpi);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.is-grad-cool .kpi-value,
+.is-grad-warm .kpi-value {
+  color: var(--on-gradient);
+}
+
+.kpi-value.is-online-text {
+  color: var(--text-primary);
+}
+
+.kpi-value.is-warn-text {
+  color: var(--accent-amber);
+}
+
+.kpi-value.is-offline-text {
+  color: var(--accent-danger);
+}
+
+.kpi-unit {
+  font-size: var(--fs-label);
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--text-muted);
+}
+
+.is-grad-cool .kpi-unit,
+.is-grad-warm .kpi-unit {
+  color: var(--on-gradient-muted);
+}
+
+.kpi-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.kpi-stats span {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  background-color: var(--stat-on-grad-bg);
+  color: var(--stat-on-grad-text);
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.kpi-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   min-width: 0;
 }
-.manual-drawer-icon {
+
+/* 说明文字不截成两行：写不下就换行，卡片跟着长高；最多四行（大约 85 个汉字），再长的留悬停提示。
+   长文件名在任何位置都能断开，不会撑出卡片 */
+.kpi-sub {
+  min-width: 0;
+  font-size: var(--fs-caption);
+  line-height: 1.45;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* 重点卡的进入按钮：放在大数字这一行的右端，不占下面说明文字的宽度 */
+.kpi-go {
+  margin-left: auto;
+  align-self: center;
+}
+
+.is-grad-cool .kpi-sub,
+.is-grad-warm .kpi-sub {
+  color: var(--on-gradient-muted);
+}
+
+.circle-arrow {
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 50%;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.circle-arrow.is-on-grad {
+  background-color: var(--arrow-on-grad-bg);
+  box-shadow: var(--shadow-subtle);
+  color: var(--on-gradient);
+}
+
+.circle-arrow.is-subtle {
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-subtle);
+  color: var(--text-primary);
+}
+
+.circle-arrow:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.inline-chip-btn,
+.inline-chip-link {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-subtle);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.inline-chip-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.inline-chip-btn:focus-visible,
+.inline-chip-link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.service-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+/* 不用操作的信息块是凹槽：比卡片深一档、带内阴影 */
+.mini-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: var(--radius-chip);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.mini-chip-name {
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.status-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.status-tag .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: currentColor;
+  flex-shrink: 0;
+}
+
+.status-tag.is-online,
+.status-tag.status-running {
+  color: var(--accent-primary);
+}
+
+.status-tag.status-completed {
+  color: var(--accent-success);
+}
+
+.status-tag.status-stopped {
+  color: var(--accent-amber);
+}
+
+.status-tag.is-offline,
+.status-tag.status-error {
+  color: var(--accent-danger);
+}
+
+/* ================= 第 2 行：遥测条（分量轻，用磨砂面透出底面颜色） ================= */
+.telemetry-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 24px;
+  padding: 20px 24px;
+  border-radius: var(--radius-card);
+  background-color: var(--surface-veil);
+  -webkit-backdrop-filter: var(--veil-blur);
+  backdrop-filter: var(--veil-blur);
+  box-shadow: var(--shadow-card);
+}
+
+.telemetry-meters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+}
+
+.meter-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.meter-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.meter-label {
+  font-size: var(--fs-label);
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.meter-number {
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--text-primary);
+}
+
+.meter-number small {
+  margin-left: 2px;
+  font-size: var(--fs-label);
+  font-weight: 500;
+}
+
+.meter-rail {
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background-color: var(--track-bg);
+  /* 底座是一道凹槽（深色下是 none，保持平面） */
+  box-shadow: var(--home-rail-shadow);
+  overflow: hidden;
+}
+
+.meter-fill {
+  height: 100%;
+  border-radius: inherit;
+  transition: width var(--dur-base) var(--ease-out);
+}
+
+.env-chips {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.env-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 14px;
+  border-radius: var(--radius-chip);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.env-chip dt {
+  margin: 0;
+  font-size: var(--fs-caption);
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.env-chip dd {
+  margin: 0;
+  font-size: var(--fs-label);
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ================= 第 3 行：最近实验记录 + 真实收敛曲线 ================= */
+.records-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gap-card);
+}
+
+.records-layout.has-chart {
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+}
+
+.section-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: var(--pad-card);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.card-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.card-head h2 {
+  margin: 0;
+  font-size: var(--fs-title);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background-color: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  font-size: var(--fs-caption);
+  font-weight: 500;
+}
+
+.card-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 近 7 天的任务可能不少：列表在卡片里滚动（大约八行一屏），右侧的迭代曲线不受影响；表头吸顶 */
+.table-scroll {
+  width: 100%;
+  max-height: 384px;
+  overflow: auto;
+}
+
+/* border-collapse 下吸顶的表头会丢掉下边线，用阴影补一条 */
+.records-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background-color: var(--surface-card);
+  box-shadow: 0 1px 0 var(--table-divider);
+}
+
+.count-note {
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+}
+
+/* 固定列宽：名称列吃掉剩余空间，其余列收窄，表格不再出现横向滚动条 */
+.records-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.records-table th {
+  padding: 8px 12px;
+  text-align: left;
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--table-divider);
+  white-space: nowrap;
+}
+
+/* th 是 content-box：写的是内容宽，左右各 12px 内边距另算 */
+.records-table th:nth-child(2) {
+  width: 88px;
+}
+
+.records-table th:nth-child(3) {
+  width: 126px;
+}
+
+.records-table th:nth-child(4) {
+  width: 66px;
+}
+
+.records-table th:nth-child(5) {
+  width: 34px;
+}
+
+.records-table td {
+  padding: 12px;
+  font-size: var(--fs-body);
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--table-divider);
+  vertical-align: middle;
+}
+
+.records-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.records-table .col-right {
+  text-align: right;
+}
+
+.task-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.task-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.type-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+/* 表格里的状态用浅色胶囊：浅底色配同色文字 */
+.records-table .status-tag {
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+}
+
+.records-table .status-tag.status-running {
+  background-color: var(--accent-primary-soft);
+}
+
+.records-table .status-tag.status-completed {
+  background-color: var(--accent-success-soft);
+}
+
+.records-table .status-tag.status-stopped {
+  background-color: var(--accent-amber-soft);
+}
+
+.records-table .status-tag.status-error {
+  background-color: var(--accent-danger-soft);
+}
+
+.progress-inline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.progress-rail {
+  flex: 1;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--track-bg);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background-color: var(--accent-primary-solid);
+}
+
+.progress-text {
+  min-width: 40px;
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  color: var(--text-secondary);
+  text-align: right;
+}
+
+.state-text {
+  font-size: var(--fs-caption);
+  font-weight: 500;
+}
+
+.state-text.is-danger {
+  color: var(--accent-danger);
+}
+
+.state-text.is-warning {
+  color: var(--accent-amber);
+}
+
+.score-cell {
+  font-size: var(--fs-body);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.row-enter-btn {
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 50%;
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-subtle);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.row-enter-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.empty-bar {
+  padding: 18px 16px;
+  border-radius: var(--radius-chip);
+  background-color: var(--surface-subtle);
+}
+
+.empty-text {
+  font-size: var(--fs-body);
+  color: var(--text-secondary);
+}
+
+.chart-task-name {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.convergence-chart {
+  width: 100%;
+  height: 240px;
+}
+
+/* ================= 第 4 行：模块入口（磨砂面） ================= */
+.block-section {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.block-head h2 {
+  margin: 0;
+  font-size: var(--fs-title);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.modules-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--gap-card);
+}
+
+.modules-row.has-five {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.module-card {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 18px;
+  border-radius: var(--radius-card);
+  background-color: var(--surface-veil);
+  -webkit-backdrop-filter: var(--veil-blur);
+  backdrop-filter: var(--veil-blur);
+  box-shadow: var(--shadow-card);
+  color: inherit;
+  text-decoration: none;
+  transition: box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.module-card:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.module-logo-box {
   display: grid;
   place-items: center;
   width: 44px;
   height: 44px;
-  flex: 0 0 44px;
-  color: #f59e0b;
-  border: 1px solid rgba(245, 158, 11, 0.24);
-  border-radius: 14px;
-  background: linear-gradient(145deg, rgba(245, 158, 11, 0.13), rgba(255, 255, 255, 0.025));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 10px 26px rgba(0, 0, 0, 0.16);
+  padding: 6px;
+  border-radius: 12px;
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-subtle);
+  box-sizing: border-box;
+  color: var(--accent-primary);
 }
-.manual-drawer-title {
-  display: grid;
-  gap: 2px;
+
+.module-logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.module-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
   min-width: 0;
 }
-.manual-drawer-title small,
-.manual-topic-header small,
-.manual-section-heading small,
-.score-doc-heading small {
-  color: var(--n-text-color-3);
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 1.45px;
-}
-.manual-drawer-title strong {
-  color: var(--n-text-color);
-  font-size: 19px;
-  font-weight: 850;
-  line-height: 1.25;
-}
-.manual-drawer-title > span {
-  color: var(--n-text-color-3);
-  font-size: 12px;
-  font-weight: 550;
-}
-.manual-scroll {
-  height: calc(100vh - 182px);
-}
-.manual-pane {
-  display: grid;
-  gap: 18px;
-  padding: 16px 10px 28px 2px;
-}
-.manual-hero {
-  position: relative;
-  overflow: hidden;
-  padding: 24px 26px;
-  border: 1px solid rgba(148, 163, 184, 0.15);
-  border-radius: 20px;
-  background:
-    radial-gradient(circle at 88% 8%, color-mix(in srgb, var(--hero-accent) 17%, transparent), transparent 44%),
-    rgba(255, 255, 255, 0.03);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 16px 34px rgba(0, 0, 0, 0.13);
-  backdrop-filter: blur(22px) saturate(170%);
-}
-.guide-hero { --hero-accent: #22d3ee; }
-.chart-hero { --hero-accent: #a78bfa; }
-.score-hero { --hero-accent: #f59e0b; }
-.manual-hero-kicker {
-  color: var(--hero-accent);
-  font-size: 10px;
-  font-weight: 850;
-  letter-spacing: 1.8px;
-}
-.manual-hero h2 {
-  margin: 8px 0 9px;
-  color: var(--n-text-color);
-  font-size: 24px;
-  font-weight: 900;
-  letter-spacing: -0.3px;
-}
-.manual-hero p {
-  max-width: 650px;
+
+.module-copy h3 {
   margin: 0;
-  color: var(--n-text-color-2);
-  font-size: 14px;
-  font-weight: 520;
-  line-height: 1.75;
-}
-.manual-meta-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 18px;
-}
-.manual-meta-row span {
-  padding: 6px 10px;
-  color: var(--n-text-color-2);
-  font-size: 11px;
-  font-weight: 700;
-  border: 1px solid rgba(34, 211, 238, 0.16);
-  border-radius: 999px;
-  background: rgba(34, 211, 238, 0.055);
-}
-.manual-topic-card,
-.manual-chart-section,
-.score-doc-section {
-  --manual-accent: #22d3ee;
-  padding: 18px;
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  border-radius: 19px;
-  background: rgba(255, 255, 255, 0.025);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 12px 30px rgba(0, 0, 0, 0.1);
-  backdrop-filter: blur(20px) saturate(165%);
-}
-.manual-topic-header,
-.manual-section-heading {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 10px;
-}
-.manual-topic-icon,
-.manual-section-heading > span {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  flex: 0 0 38px;
-  color: var(--manual-accent);
-  border: 1px solid color-mix(in srgb, var(--manual-accent) 22%, transparent);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--manual-accent) 9%, transparent);
-}
-.manual-topic-header > span:last-child,
-.manual-section-heading > div {
-  display: grid;
-  gap: 2px;
-}
-.manual-topic-header b,
-.manual-section-heading b {
-  color: var(--n-text-color);
-  font-size: 16px;
-  font-weight: 820;
-}
-.manual-collapse {
-  background: transparent;
-}
-:deep(.manual-collapse .n-collapse-item) {
-  margin-top: 8px;
-  padding: 0 14px;
-  border: 1px solid rgba(148, 163, 184, 0.11) !important;
-  border-radius: 13px;
-  background: rgba(148, 163, 184, 0.028);
-  transition: border-color 0.22s ease, background 0.22s ease;
-}
-:deep(.manual-collapse .n-collapse-item:hover),
-:deep(.manual-collapse .n-collapse-item--active) {
-  border-color: color-mix(in srgb, var(--manual-accent) 26%, transparent) !important;
-  background: color-mix(in srgb, var(--manual-accent) 4.5%, transparent);
-}
-:deep(.manual-collapse .n-collapse-item__header) {
-  min-height: 48px;
-  padding: 0 !important;
-}
-:deep(.manual-collapse .n-collapse-item__content-inner) {
-  padding: 0 0 14px !important;
-}
-.manual-question {
-  color: var(--n-text-color);
-  font-size: 14px;
-  font-weight: 730;
-}
-.manual-answer {
-  padding: 13px 14px;
-  color: var(--n-text-color-2);
-  border-left: 2px solid var(--manual-accent);
-  border-radius: 0 11px 11px 0;
-  background: rgba(0, 0, 0, 0.1);
-}
-.manual-answer p {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 560;
-  line-height: 1.7;
-}
-.manual-answer ul {
-  display: grid;
-  gap: 7px;
-  margin: 11px 0 0;
-  padding-left: 18px;
-}
-.manual-answer li {
-  padding-left: 2px;
-  font-size: 13px;
-  line-height: 1.65;
-}
-.manual-chart-section {
-  --manual-accent: #a78bfa;
-}
-.manual-chart-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 11px;
-}
-.manual-chart-card {
-  position: relative;
-  min-height: 156px;
-  padding: 17px;
-  overflow: hidden;
-  border: 1px solid rgba(148, 163, 184, 0.12);
-  border-radius: 15px;
-  background: linear-gradient(145deg, color-mix(in srgb, var(--manual-accent) 5%, transparent), rgba(255, 255, 255, 0.018));
-}
-.manual-chart-index {
-  position: absolute;
-  top: 13px;
-  right: 14px;
-  color: color-mix(in srgb, var(--manual-accent) 58%, transparent);
-  font-size: 11px;
-  font-weight: 850;
-}
-.manual-chart-card h3 {
-  margin: 0 30px 7px 0;
-  color: var(--n-text-color);
   font-size: 15px;
-  font-weight: 800;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.manual-chart-card p {
+
+.module-copy p {
   margin: 0;
-  color: var(--n-text-color-3);
-  font-size: 13px;
-  line-height: 1.6;
+  font-size: var(--fs-caption);
+  line-height: 1.45;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
-.manual-readout {
+
+/* ================= 第 5 行：手册与评分沙盒（磨砂面） ================= */
+.tools-row {
   display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 8px;
-  margin-top: 12px;
-  padding-top: 11px;
-  border-top: 1px solid rgba(148, 163, 184, 0.1);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gap-card);
 }
-.manual-readout b {
-  color: var(--manual-accent);
-  font-size: 11px;
-  font-weight: 800;
-}
-.manual-readout span {
-  color: var(--n-text-color-2);
-  font-size: 12px;
-  line-height: 1.55;
-}
-.score-flow {
+
+.tool-card {
+  appearance: none;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 20px;
-}
-.score-flow span {
-  display: grid;
-  gap: 3px;
-  padding: 10px 11px;
-  color: var(--n-text-color-2);
-  font-size: 11px;
-  font-weight: 700;
-  border: 1px solid rgba(245, 158, 11, 0.15);
-  border-radius: 11px;
-  background: rgba(245, 158, 11, 0.045);
-}
-.score-flow i {
-  color: #f59e0b;
-  font-size: 10px;
-  font-style: normal;
-  font-weight: 900;
-}
-.score-doc-section {
-  padding: 20px;
-}
-.score-doc-heading {
-  display: flex;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 12px;
-  margin-bottom: 14px;
+  gap: 14px;
+  width: 100%;
+  padding: 18px 22px;
+  border: 0;
+  border-radius: var(--radius-card);
+  background-color: var(--surface-veil);
+  -webkit-backdrop-filter: var(--veil-blur);
+  backdrop-filter: var(--veil-blur);
+  box-shadow: var(--shadow-card);
+  color: var(--text-primary);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: box-shadow var(--dur-fast) var(--ease-out);
 }
-.score-doc-heading > span {
+
+.tool-card:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.tool-icon {
   display: grid;
   place-items: center;
-  width: 38px;
-  height: 38px;
-  color: #f59e0b;
-  font-size: 12px;
-  font-weight: 900;
-  border: 1px solid rgba(245, 158, 11, 0.22);
+  width: 44px;
+  height: 44px;
   border-radius: 12px;
-  background: rgba(245, 158, 11, 0.075);
-}
-.score-doc-heading > div {
-  display: grid;
-  gap: 2px;
-}
-.score-doc-heading b {
-  font-size: 17px;
-  font-weight: 850;
-}
-.score-doc-copy {
-  margin: -2px 0 14px;
-  color: var(--n-text-color-3);
-  font-size: 13px;
-  line-height: 1.65;
-}
-.formula-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 11px;
-}
-.formula-card,
-.penalty-grid article,
-.settlement-card,
-.hard-gate-card,
-.total-formula {
-  border: 1px solid rgba(148, 163, 184, 0.12);
-  border-radius: 14px;
-  background: rgba(148, 163, 184, 0.03);
-}
-.formula-card {
-  padding: 16px;
-}
-.formula-card.target {
-  grid-column: 1 / -1;
-}
-.formula-card small,
-.settlement-card small,
-.total-formula small {
-  color: var(--formula-accent, #f59e0b);
-  font-size: 10px;
-  font-weight: 850;
-  letter-spacing: 1px;
-}
-.formula-card.maximize { --formula-accent: #3fe0a3; }
-.formula-card.minimize { --formula-accent: #5cadff; }
-.formula-card.target { --formula-accent: #f59e0b; }
-.formula-expression {
-  margin-top: 10px;
-  color: var(--n-text-color);
-  font-family: "Outfit", "MiSans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  font-size: 16px;
-  font-weight: 760;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.55;
-}
-.formula-expression.secondary {
-  margin-top: 4px;
-  font-size: 14px;
-}
-.formula-card p,
-.settlement-card p {
-  margin: 9px 0 0;
-  color: var(--n-text-color-3);
-  font-size: 12px;
-  line-height: 1.55;
-}
-.penalty-grid,
-.settlement-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-.penalty-grid article {
-  padding: 15px;
-}
-.penalty-grid b {
-  color: #f59e0b;
-  font-size: 14px;
-  font-weight: 800;
-}
-.penalty-grid p {
-  margin: 8px 0 0;
-  color: var(--n-text-color-2);
-  font-size: 12px;
-  line-height: 1.6;
-}
-.hard-gate-card {
-  padding: 17px 18px;
-  border-left: 3px solid #ef4444;
-  background: linear-gradient(90deg, rgba(239, 68, 68, 0.055), rgba(255, 255, 255, 0.018));
-}
-.hard-gate-card p {
-  margin: 0;
-  color: var(--n-text-color-2);
-  font-size: 13px;
-  font-weight: 590;
-  line-height: 1.7;
-}
-.hard-gate-card span {
-  display: block;
-  margin-top: 9px;
-  color: var(--n-text-color-3);
-  font-size: 12px;
-}
-.settlement-grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.settlement-card {
-  padding: 17px;
-}
-.settlement-card.cliff { --formula-accent: #ef4444; }
-.settlement-card.smooth { --formula-accent: #a78bfa; }
-.settlement-card b {
-  display: block;
-  margin-top: 5px;
-  font-size: 16px;
-  font-weight: 820;
-}
-.total-formula {
-  display: grid;
-  gap: 6px;
-  margin-top: 11px;
-  padding: 18px;
-  text-align: center;
-  border-color: rgba(34, 211, 238, 0.18);
-  background: linear-gradient(135deg, rgba(34, 211, 238, 0.065), rgba(59, 130, 246, 0.035));
-}
-.total-formula { --formula-accent: #22d3ee; }
-.total-formula b {
-  color: var(--n-text-color);
-  font-family: "Outfit", "MiSans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  font-size: 19px;
-  font-weight: 850;
-  font-variant-numeric: tabular-nums;
-}
-.total-formula span {
-  color: var(--n-text-color-3);
-  font-size: 11px;
-  line-height: 1.55;
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-subtle);
+  color: var(--text-primary);
 }
 
-.home-theme-toggle {
-  position: absolute;
-  top: 32px;
-  right: 40px;
-  z-index: 100;
-}
-
-/* 手册与评分实验室收成轻量入口，避免占用完整内容模块 */
-.manual-section,
-.sandbox-section {
-  display: grid;
-  gap: 16px;
-}
-.resource-launch-card {
-  --resource-accent: #22d3ee;
-  appearance: none;
+.tool-copy {
   display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tool-copy strong {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tool-copy span {
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+}
+
+.pill-tag {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  width: 100%;
-  min-height: 118px;
-  padding: 20px 24px;
-  overflow: hidden;
-  cursor: pointer;
-  text-align: left;
-  color: var(--n-text-color);
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  border-left: 3px solid var(--resource-accent);
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.025);
-  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  transition: border-color 0.3s, box-shadow 0.3s, transform 0.3s;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-subtle);
+  color: var(--text-primary);
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
-.manual-launch-card {
-  --resource-accent: #f59e0b;
-  min-height: 92px;
+
+.pill-tag.is-active {
+  background-color: var(--pill-active-bg);
+  color: var(--pill-active-text);
 }
-.sandbox-launch-card {
-  --resource-accent: #22d3ee;
+
+.sandbox-panel {
+  margin-top: 4px;
 }
-.light-mode .resource-launch-card {
-  background: rgba(255, 255, 255, 0.52);
+
+.sandbox-fade-enter-active,
+.sandbox-fade-leave-active {
+  transition: opacity var(--dur-base) var(--ease-out);
 }
-.resource-launch-card:hover {
-  border-color: color-mix(in srgb, var(--resource-accent) 36%, transparent);
-  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.18), 0 0 28px color-mix(in srgb, var(--resource-accent) 10%, transparent);
-  transform: translateY(-2px);
-}
-.resource-launch-card:focus {
-  outline: none;
-}
-.resource-launch-card:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--resource-accent) 32%, transparent), 0 16px 42px rgba(0, 0, 0, 0.18);
-}
-.resource-launch-copy {
-  display: grid;
-  gap: 5px;
-}
-.resource-launch-copy small {
-  color: var(--resource-accent);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 1.8px;
-}
-.resource-launch-copy b {
-  font-size: 18px;
-  font-weight: 800;
-}
-.resource-launch-copy > span {
-  color: var(--n-text-color-3);
-  font-size: 14px;
-}
-.resource-launch-action {
-  flex-shrink: 0;
-  color: var(--resource-accent);
-  font-size: 14px;
-  font-weight: 750;
-}
-.sandbox-expand-enter-active,
-.sandbox-expand-leave-active {
-  transition: opacity 0.25s ease, transform 0.25s ease;
-}
-.sandbox-expand-enter-from,
-.sandbox-expand-leave-to {
+
+.sandbox-fade-enter-from,
+.sandbox-fade-leave-to {
   opacity: 0;
-  transform: translateY(-8px);
-}
-</style>
-
-<style>
-.acrylic-drawer-dark {
-  background:
-    radial-gradient(circle at 12% 10%, rgba(59, 130, 246, 0.11), transparent 34%),
-    radial-gradient(circle at 92% 42%, rgba(139, 92, 246, 0.085), transparent 38%),
-    radial-gradient(circle at 24% 92%, rgba(245, 158, 11, 0.055), transparent 34%),
-    rgba(7, 8, 12, 0.86) !important;
-  backdrop-filter: blur(30px) saturate(180%) !important;
-  -webkit-backdrop-filter: blur(30px) saturate(180%) !important;
-  border-right: 1px solid rgba(148, 163, 184, 0.16) !important;
-  box-shadow: 26px 0 70px rgba(0, 0, 0, 0.38), inset -1px 0 0 rgba(255, 255, 255, 0.025) !important;
-}
-.acrylic-drawer-light {
-  background:
-    radial-gradient(circle at 12% 10%, rgba(59, 130, 246, 0.09), transparent 34%),
-    radial-gradient(circle at 92% 42%, rgba(139, 92, 246, 0.07), transparent 38%),
-    rgba(248, 249, 252, 0.87) !important;
-  backdrop-filter: blur(30px) saturate(165%) !important;
-  -webkit-backdrop-filter: blur(30px) saturate(165%) !important;
-  border-right: 1px solid rgba(15, 23, 42, 0.08) !important;
-  box-shadow: 24px 0 65px rgba(15, 23, 42, 0.14) !important;
 }
 
-.acrylic-drawer-dark .n-drawer-content,
-.acrylic-drawer-light .n-drawer-content,
-.acrylic-drawer-dark .n-drawer-header,
-.acrylic-drawer-light .n-drawer-header,
-.acrylic-drawer-dark .n-drawer-body-content-wrapper,
-.acrylic-drawer-light .n-drawer-body-content-wrapper {
-  background: transparent !important;
+/* 小按钮做成鼓起的软键：面从左上到右下由白变淡蓝灰，左上一圈白柔光，右下一片蓝灰影。
+   页面标题旁那两颗大按钮不算小，长条形的东西上这层面子会显脏，它们只用双向的柔光 */
+.circle-arrow.is-subtle,
+.inline-chip-btn,
+.inline-chip-link,
+.row-enter-btn,
+.pill-tag,
+.module-logo-box,
+.tool-icon {
+  position: relative;
+  background-image: var(--ctl-key-sheen);
+  box-shadow: var(--ctl-key-shadow);
 }
 
-.manual-drawer-content .n-drawer-header {
-  min-height: 78px;
-  padding: 18px 22px !important;
-  border-bottom: 0 !important;
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0.035), transparent 72%) !important;
+/* 软键的渐变外沿（左上白、右下淡蓝灰）：画在按钮自己的 ::after 上，不动布局。
+   选中的黑胶囊不要这圈沿；深色下 --ctl-key-edge 是 none，画不出东西 */
+@supports ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
+  .circle-arrow.is-subtle::after,
+  .inline-chip-btn::after,
+  .inline-chip-link::after,
+  .row-enter-btn::after,
+  .pill-tag:not(.is-active)::after,
+  .module-logo-box::after,
+  .tool-icon::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    pointer-events: none;
+    background: var(--ctl-key-edge);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: exclude;
+  }
 }
-.manual-drawer-content .n-drawer-body-content-wrapper {
-  padding: 8px 20px 20px !important;
-  overflow: hidden !important;
+
+/* 按下去就凹进去 */
+.circle-arrow:active:not(:disabled),
+.inline-chip-btn:active:not(:disabled),
+.inline-chip-link:active,
+.row-enter-btn:active:not(:disabled) {
+  box-shadow: var(--ctl-pressed);
 }
-.manual-drawer-content .n-drawer-header__close {
-  width: 34px;
-  height: 34px;
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  border-radius: 11px;
-  background: rgba(148, 163, 184, 0.055);
-  transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s ease;
+
+/* ================= Hover（仅指针设备） ================= */
+@media (hover: hover) {
+  .pill-btn.is-primary:hover {
+    background-color: var(--pill-active-hover);
+  }
+
+  .pill-btn.is-secondary:hover,
+  .module-card:hover,
+  .tool-card:hover {
+    box-shadow: var(--shadow-card-hover);
+  }
+
+  .inline-chip-btn:not(:disabled):hover,
+  .inline-chip-link:hover {
+    background-color: var(--surface-subtle-hover);
+    color: var(--text-primary);
+  }
+
+  .row-enter-btn:hover,
+  .module-card:hover .circle-arrow.is-subtle,
+  .tool-card:hover .pill-tag {
+    background-color: var(--pill-active-bg);
+    color: var(--pill-active-text);
+  }
+
+  .circle-arrow.is-on-grad:hover {
+    box-shadow: var(--shadow-raised);
+  }
 }
-.manual-drawer-content .n-drawer-header__close:hover {
-  border-color: rgba(245, 158, 11, 0.28);
-  background: rgba(245, 158, 11, 0.08);
-  transform: rotate(4deg);
+
+/* ================= 响应式 ================= */
+@media (max-width: 1180px) {
+  .summary-grid,
+  .modules-row,
+  .modules-row.has-five {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .telemetry-card,
+  .records-layout.has-chart {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
-.manual-tabs .n-tabs-nav {
-  margin: 0 2px 2px;
-}
-.manual-tabs .n-tabs-rail {
-  padding: 4px !important;
-  border: 1px solid rgba(148, 163, 184, 0.13);
-  border-radius: 14px !important;
-  background: rgba(148, 163, 184, 0.045) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
-}
-.manual-tabs .n-tabs-tab {
-  min-height: 38px;
-  color: rgba(226, 232, 240, 0.58) !important;
-  font-size: 13px;
-  font-weight: 720;
-  border-radius: 10px !important;
-  background: transparent !important;
-  transition: color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
-}
-.manual-tabs .n-tabs-tab:hover {
-  color: rgba(255, 255, 255, 0.88) !important;
-}
-.manual-tabs .n-tabs-tab.n-tabs-tab--active {
-  color: #f8fafc !important;
-  background: linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(139, 92, 246, 0.1)) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 20px rgba(0, 0, 0, 0.13) !important;
-}
-.acrylic-drawer-light .manual-tabs .n-tabs-tab {
-  color: rgba(15, 23, 42, 0.56) !important;
-}
-.acrylic-drawer-light .manual-tabs .n-tabs-tab:hover,
-.acrylic-drawer-light .manual-tabs .n-tabs-tab.n-tabs-tab--active {
-  color: rgba(15, 23, 42, 0.9) !important;
-}
-.manual-tabs .n-tabs-pane-wrapper {
-  margin-top: 2px;
-}
-.manual-tabs .manual-scroll {
-  height: calc(100vh - 190px) !important;
-}
-.manual-scroll .n-scrollbar-rail.n-scrollbar-rail--vertical {
-  right: 0;
+
+@media (max-width: 720px) {
+  .home-wrap {
+    padding: 20px 20px 40px;
+  }
+
+  .summary-grid,
+  .telemetry-meters,
+  .env-chips,
+  .modules-row,
+  .modules-row.has-five,
+  .tools-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 </style>

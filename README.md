@@ -95,4 +95,4 @@ LLM-2 的知识库挂载（`useKb`）默认关闭：开启后候选 prompt 会�
 - **MAGIC 交叉验证**（`engine/magic_bridge.py`）：从 BO 最优点的参数自动生成 MAGIC deck（模板 `F:\magic files\CTX12_pic_1M.m3d`）、运行仿真、解析结果并与 CST 记录对比，用于论文的跨代码可信度论证。结果写入 `backups/bo_runs/<任务 ID>/magic_verify/comparison.json`。
 - **本地知识库**（`engine/rag_local.py`）：chromadb `magnetron_handbook` 集合（设计手册、相对论磁控管论文集、HPM2 教材），Qwen3-Embedding-0.6B 向量检索，供 LLM-5 机制报告与 LLM-2 候选注入引用。检索失败静默降级为无知识库模式。
 
-实验与分析工具在 `tools/`（A/B 实验脚本、离线重放、夜跑接力），实验报告在 `reports/`。
+实验与分析脚本在 `experiments/`（A/B 实验脚本、离线重放、夜跑接力；本地目录，不入库），知识库和规律库的工具脚本在 `tools/`，实验报告在 `reports/`（不入库）。

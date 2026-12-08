@@ -1,13 +1,11 @@
-"""规律库运行时接口：prompt 注入（load_laws）、语义绑定（agent_bind）、配对建议（suggest_pairs）
-与任务收尾回写（writeback_task_outcomes）。
+"""规律库运行时接口：prompt 注入（load_laws）与语义绑定（agent_bind）。
 
 设计约定（2026-11-23 与用户定稿）：
 - 一切操作 try/except 静默降级——规律库不可用绝不影响优化主流程
 - 变量匹配三级：精确名 → 归一化（radius≈r 等）→ agent LLM 绑定（缓存于 law_bindings 表）
 - 退役双轨：失活 dormant=≥5 次使用 0 confirmed 且无 violated；
   证伪 falsified=≥2 个不同任务各自显著反号，注记失效范围不删除，仅人工复活
-- prompt 弱证据永远不能证伪；回写只接受强证据类（配对探针交互项 / 单调符号一致性）
-- 配对建议只认 active 且可信度达标（默认 0.6）的 compensating 律，上限 3 对控预算
+- 运行中不回写（2026-12-05 删）：库的更新只走离线审计，任务跑完不改规律库
 """
 import hashlib
 import json
@@ -20,17 +18,11 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 DB_PATH = Path(__file__).resolve().parents[1] / "knowledge" / "lawlib.db"
-DORMANT_MIN_USES = 5
-FALSIFY_MIN_TASKS = 2
-PAIR_MIN_CRED = 0.6
-PAIR_MAX = 3
 
 BINDING_SYSTEM = (
-    "你是物理仿真优化的变量语义匹配与实验设计专家。给你一个优化任务的变量名列表"
-    "（来自具体器件模型）和规律库条目。做两件事：1) 判断规律变量与任务变量的语义对应"
-    "（如 cathode_r ≈ cathode_radius，Va ≈ anode_voltage）；2) 站在这根器件的物理上"
-    "（同步条件、场分布、模式竞争），提出最多 3 个最值得做联合扰动探测的变量对"
-    "——优先有补偿/强耦合物理的对，给出物理理由。不确定的映射给 null。只输出 JSON。"
+    "你是物理仿真优化的变量语义匹配专家。给你一个优化任务的变量名列表"
+    "（来自具体器件模型）和规律库条目，判断规律变量与任务变量的语义对应"
+    "（如 cathode_r ≈ cathode_radius，Va ≈ anode_voltage）。不确定的映射给 null。只输出 JSON。"
 )
 
 
@@ -42,8 +34,6 @@ def _connect():
     db.execute("CREATE TABLE IF NOT EXISTS law_bindings ("
                "vars_key TEXT, law_id TEXT, mapping TEXT, confidence TEXT, adapted TEXT, ts TEXT,"
                "UNIQUE(vars_key, law_id))")
-    db.execute("CREATE TABLE IF NOT EXISTS pair_proposals ("
-               "vars_key TEXT, pair TEXT, reason TEXT, ts TEXT, UNIQUE(vars_key, pair))")
     return db
 
 
@@ -230,23 +220,6 @@ def _resolve_all(var_names):
     return rows, law_maps, via_agent, bindings
 
 
-def _rejected_roles(var_names, values=None):
-    """被验收闸否决的 (规律变量, 任务变量) 角色对集合，供配对提案过滤使用。
-
-    例如数值闸判定 curr 不是 Bz，则 (Bz, curr) 进入集合——agent 的配对提案若用到 curr，
-    suggest_pairs 不采用。只含真正出问题的变量，不连累同规律其余变量。
-    库不可用/异常返回空集（不过滤）。
-    """
-    try:
-        resolved = _resolve_all(var_names)
-        if resolved is None:
-            return set()
-        _, law_maps, _, _ = resolved
-        return _gate(law_maps, values)[1]
-    except Exception:  # noqa: BLE001 红线：过滤失败不过滤
-        return set()
-
-
 def _pack(rows, law_maps, via_agent, bindings, accepted, min_cred):
     out = []
     for r in rows:
@@ -265,25 +238,24 @@ def _pack(rows, law_maps, via_agent, bindings, accepted, min_cred):
 
 
 def agent_bind(var_names, advisor, values=None):
-    """agent 语义绑定与配对提案：规律变量映射 + 本器件联合扰动配对建议，缓存落库。
+    """agent 语义绑定：规律变量到任务变量的语义映射，缓存落库。
 
     决策权在 agent（读变量名、当前值、模型语义现场判断），规则归一化只是其不可用时的降级。
     values: 任务变量当前值 dict，供 agent 做数值合理性判断（强烈建议传）。
-    返回 (绑定规律数, 提案配对数)；无 advisor/任何失败返回 (0, 0)（降级）。
+    返回绑定规律数；无 advisor/任何失败返回 0（降级）。
     """
     try:
         return _agent_bind(var_names, advisor, values)
     except Exception:  # noqa: BLE001
         logger.warning("规律库语义绑定失败（降级为规则匹配）", exc_info=True)
-        return 0, 0
+        return 0
 
 
-def _agent_bind(var_names, advisor, values=None):
-    if advisor is None:
-        return 0, 0
+def _binding_work(var_names):
+    """规则层的匹配结果：(对不上的规律 todo, 对上了的规律 pre)。库不可用返回 None。"""
     db = _connect()
     if db is None:
-        return 0, 0
+        return None
     rows = db.execute("SELECT law_id, vars, statement FROM laws WHERE status != 'falsified'").fetchall()
     db.close()
     todo, pre = [], []
@@ -297,39 +269,53 @@ def _agent_bind(var_names, advisor, values=None):
             todo.append({"law_id": r["law_id"], "vars": vars_, "statement": r["statement"]})
         else:
             pre.append({"law_id": r["law_id"], "mapping": mapping})
-    if not todo and not pre:
-        return 0, 0
+    return todo, pre
 
-    def show(v):
-        val = values.get(v) if values else None
-        return f"{v}" + (f"={val:g}" if isinstance(val, (int, float)) else "")
 
-    prompt = (f"## 任务优化变量（名称=当前值；单位按 CST 惯例 mm/V/deg/T）\n"
-              + ", ".join(show(v) for v in var_names)
-              + "\n\n## 规则层无法匹配、需你绑定的规律\n"
-              + ("\n".join(f"- {t['law_id']}: 变量 {t['vars']}；{t['statement'][:80]}" for t in todo)
-                 if todo else "（无）")
-              + "\n\n## 规则层已给出的映射（请按数值合理性复核；不合理的在 corrections 里改）\n"
-              + ("\n".join(f"- {p['law_id']}: {p['mapping']}" for p in pre) if pre else "（无）")
-              + "\n\n要求：只做物理上成立的对应，结合变量名与当前值判断（阴极半径应明显小于阳极半径，"
-                "电压量级为 1e5~1e6）；该器件没有的结构不要硬绑，映射给 null。"
-              + '\n\n输出 JSON: {"bindings": [{"law_id": "...", "mapping": {"规律变量": "任务变量或null"}, '
-                '"confidence": "high|medium|low", "adapted_statement": "改写到任务术语的规律一句话"}], '
-                '"corrections": [{"law_id": "...", "mapping": {"规律变量": "任务变量"}, '
-                '"confidence": "high|medium|low"}], '
-                '"pairs": [{"vars": ["变量A", "变量B"], "reason": "一句话物理理由"}]}')
-    result = advisor.ask(BINDING_SYSTEM, prompt, thinking="disabled",
-                         tag="law_binding", want_json=True)
-    if not result:
-        return 0, 0
-    payload = result.get("json") or {}
+BINDING_ASK = ("要求：只做物理上成立的对应，结合变量名与当前值判断（阴极半径应明显小于阳极半径，"
+               "电压量级为 1e5~1e6）；该器件没有的结构不要硬绑，映射给 null。")
+BINDING_OUTPUT = ('输出 JSON: {"bindings": [{"law_id": "...", "mapping": {"规律变量": "任务变量或null"}, '
+                  '"confidence": "high|medium|low", "adapted_statement": "改写到任务术语的规律一句话"}], '
+                  '"corrections": [{"law_id": "...", "mapping": {"规律变量": "任务变量"}, '
+                  '"confidence": "high|medium|low"}]}')
+BINDING_SHAPE = ('"bindings": [{"law_id": "...", "mapping": {"规律变量": "任务变量或null"}, '
+                 '"confidence": "high|medium|low", "adapted_statement": "改写到任务术语的规律一句话"}], '
+                 '"corrections": [{"law_id": "...", "mapping": {"规律变量": "任务变量"}, '
+                 '"confidence": "high|medium|low"}]')
+
+
+def binding_block(var_names, values=None):
+    """规律绑定那一节要问的事（开跑前体检把这件事并进认角色那次调用）。返回 (work, 文本)：
+    文本是两份规律清单和判断要求，前面要自己给出变量名和当前值；没有库、或没有规律可绑时 work 是 None、文本是空串。
+    work 原样交给 store_binding。"""
+    work = _binding_work(var_names)
+    if not work or not (work[0] or work[1]):
+        return None, ""
+    todo, pre = work
+    return work, ("\n\n## 规则层无法匹配、需你绑定的规律\n"
+                  + ("\n".join(f"- {t['law_id']}: 变量 {t['vars']}；{t['statement'][:80]}" for t in todo)
+                     if todo else "（无）")
+                  + "\n\n## 规则层已给出的映射（请按数值合理性复核；不合理的在 corrections 里改）\n"
+                  + ("\n".join(f"- {p['law_id']}: {p['mapping']}" for p in pre) if pre else "（无）")
+                  + "\n\n" + BINDING_ASK)
+
+
+def store_binding(var_names, work, payload):
+    """把 agent 给的绑定和纠正写进 law_bindings（每条规律一行，按变量名集合缓存）。返回写入条数。"""
+    if not work or not isinstance(payload, dict):
+        return 0
+    db = _connect()
+    if db is None:
+        return 0
+    todo, pre = work
     now = datetime.now().isoformat(timespec="seconds")
     key = _vars_key(var_names)
-    n_bind = n_pair = 0
-    db = _connect()
+    n_bind = 0
     try:
         offered = {t["law_id"] for t in todo} | {p["law_id"] for p in pre}
         for b in [*payload.get("bindings", []), *payload.get("corrections", [])]:
+            if not isinstance(b, dict):
+                continue
             law_id, mapping = b.get("law_id"), b.get("mapping") or {}
             if law_id not in offered:
                 continue
@@ -342,183 +328,32 @@ def _agent_bind(var_names, advisor, values=None):
                         b.get("confidence", "low"),
                         str(b.get("adapted_statement") or ""), now))
             n_bind += 1
-        for p in payload.get("pairs", []):
-            pv = p.get("vars") or []
-            if (isinstance(pv, list) and len(pv) == 2
-                    and all(isinstance(v, str) and v in var_names for v in pv) and pv[0] != pv[1]):
-                db.execute("INSERT OR REPLACE INTO pair_proposals VALUES (?,?,?,?)",
-                           (key, json.dumps(pv, ensure_ascii=False),
-                            str(p.get("reason") or "")[:200], now))
-                n_pair += 1
         db.commit()
     finally:
         db.close()
-    if n_bind or n_pair:
-        logger.info("规律库语义绑定: %d 条映射 + %d 条配对提案已缓存（vars_key=%s）",
-                    n_bind, n_pair, key)
-    return n_bind, n_pair
+    if n_bind:
+        logger.info("规律库语义绑定: %d 条映射已缓存（vars_key=%s）", n_bind, key)
+    return n_bind
 
 
-def suggest_pairs(var_names, min_cred=PAIR_MIN_CRED, max_pairs=PAIR_MAX, values=None):
-    """配对建议：规律库可信 compensating 律 + agent 缓存提案 -> 任务变量名对列表。
+def _agent_bind(var_names, advisor, values=None):
+    if advisor is None:
+        return 0
+    work = _binding_work(var_names)
+    if not work or not (work[0] or work[1]):
+        return 0
 
-    规律对优先（已验证知识），agent 提案补位（本器件客制化判断）；去重后截断。
-    values: 任务变量基准值，传给绑定验收闸做数值健全性检查。
-    供 ColdBO 初始设计的联合扰动选择；异常/无匹配返回 []（调用方自行回退）。
-    """
-    out, seen = [], set()
+    def show(v):
+        val = values.get(v) if values else None
+        return f"{v}" + (f"={val:g}" if isinstance(val, (int, float)) else "")
 
-    def add(a, b):
-        k = tuple(sorted((a, b)))
-        if k not in seen and a in var_names and b in var_names and a != b:
-            seen.add(k)
-            out.append((a, b))
-
-    for law in load_laws(var_names, min_cred=min_cred, values=values):
-        if law["relation"] != "compensating" or law["status"] != "active":
-            continue
-        mapping = law.get("mapping")
-        if mapping and len(mapping) == 2:
-            a, b = list(mapping.values())
-            add(a, b)
-        if len(out) >= max_pairs:
-            return out
-    # agent 提案补位：含被验收闸否决过的任务变量的提案不采用
-    rejected_vars = {tv for _, tv in _rejected_roles(var_names, values)}
-    try:
-        db = _connect()
-        if db is None:
-            return out
-        proposals = [r["pair"] for r in db.execute(
-            "SELECT pair FROM pair_proposals WHERE vars_key=?",
-            (_vars_key(var_names),)).fetchall()]
-        db.close()
-    except sqlite3.Error:
-        return out
-    for text in proposals:
-        try:
-            a, b = json.loads(text)
-        except (TypeError, ValueError):
-            continue
-        if a in rejected_vars or b in rejected_vars:
-            logger.info("agent 配对提案 (%s, %s) 含被闸否决的变量，不采用", a, b)
-            continue
-        add(a, b)
-        if len(out) >= max_pairs:
-            break
-        pass
-    return out
+    prompt = (f"## 任务优化变量（名称=当前值；单位按 CST 惯例 mm/V/deg/T）\n"
+              + ", ".join(show(v) for v in var_names)
+              + binding_block(var_names)[1] + "\n\n" + BINDING_OUTPUT)
+    result = advisor.ask(BINDING_SYSTEM, prompt, thinking="disabled",
+                         tag="law_binding", want_json=True)
+    if not result:
+        return 0
+    return store_binding(var_names, work, result.get("json") or {})
 
 
-def record_outcome(law_id, task_id, applied_as, outcome, evidence=None):
-    """写一条用法记录并更新 Beta。confirmed→α+1；violated→β+0.5 且跨任务累计≥2 触发证伪。"""
-    db = _connect()
-    if db is None:
-        return
-    try:
-        now = datetime.now().isoformat(timespec="seconds")
-        db.execute("INSERT INTO law_usage (law_id, ts, task_id, binding, applied_as, outcome, evidence) "
-                   "VALUES (?,?,?,?,?,?,?)",
-                   (law_id, now, task_id, "{}", applied_as, outcome,
-                    json.dumps(evidence or {}, ensure_ascii=False)))
-        d_alpha = 1.0 if outcome == "confirmed" else 0.0
-        d_beta = 0.5 if outcome == "violated" else 0.0
-        if d_alpha or d_beta:
-            db.execute("UPDATE laws SET alpha=alpha+?, beta=beta+? WHERE law_id=?",
-                       (d_alpha, d_beta, law_id))
-        if outcome == "violated":
-            prior = db.execute(
-                "SELECT COUNT(DISTINCT task_id) FROM law_usage "
-                "WHERE law_id=? AND outcome='violated' AND applied_as != 'backtest' AND task_id != ?",
-                (law_id, task_id)).fetchone()[0]
-            if prior + 1 >= FALSIFY_MIN_TASKS:
-                db.execute("UPDATE laws SET status='falsified' WHERE law_id=? AND status!='falsified'",
-                           (law_id,))
-                logger.info("规律 %s 已跨任务证伪（注记范围，保留审计）", law_id)
-        # 失活检查：≥5 次使用 0 confirmed 且无 violated
-        uses = db.execute(
-            "SELECT COUNT(*) c, SUM(CASE WHEN outcome='confirmed' THEN 1 ELSE 0 END) ok, "
-            "SUM(CASE WHEN outcome='violated' THEN 1 ELSE 0 END) bad FROM law_usage WHERE law_id=?",
-            (law_id,)).fetchone()
-        if uses["c"] >= DORMANT_MIN_USES and not uses["ok"] and not uses["bad"]:
-            db.execute("UPDATE laws SET status='dormant' WHERE law_id=? AND status='active'",
-                       (law_id,))
-        db.commit()
-    except Exception:  # noqa: BLE001
-        db.rollback()
-        logger.warning("规律库回写失败（不影响任务）", exc_info=True)
-    finally:
-        db.close()
-
-
-def writeback_task_outcomes(task_id, policy, records):
-    """任务收尾回写：配对探针交互项（强证据）+ 单调律符号一致性（弱权重按强计，判据严格）。
-
-    由 task_bo 在终态调用；policy 需提供 interaction_report() 与 names/metric。
-    """
-    try:
-        _writeback(task_id, policy, records)
-    except Exception:  # noqa: BLE001 红线
-        logger.warning("规律库收尾回写异常（不影响任务）", exc_info=True)
-
-
-def _writeback(task_id, policy, records):
-    db = _connect()
-    if db is None:
-        return
-    laws = db.execute("SELECT law_id, vars, relation, metric, sign_params FROM laws "
-                      "WHERE status IN ('active','candidate')").fetchall()
-    db.close()
-    if not laws:
-        return
-    # 本任务的交互项（来自初始设计配对点）
-    try:
-        inter_all = policy.interaction_report(records)
-    except AttributeError:
-        inter_all = {}
-    # 单调律用的物理值与指标序列
-    phys = [policy.physical(r["x"]) for r in records if r.get("metrics")]
-
-    import numpy as np
-    for law in laws:
-        try:
-            vars_ = json.loads(law["vars"])
-            sign_params = json.loads(law["sign_params"] or "{}")
-        except (TypeError, ValueError):
-            continue
-        metric = law["metric"].split("/")[0].strip()   # "效率/功率" 取主指标
-        if law["relation"] == "compensating" and inter_all:
-            inter_map = inter_all.get(metric) or {}
-            expect = sign_params.get("interaction_sign") or {}
-            for (a, b, s), vals in inter_map.items():
-                key = "(+,+)" if s > 0 else "(-,-)"
-                want = expect.get(key)
-                if want is None or {a, b} != set(vars_):
-                    continue
-                got_pos = vals["interaction"] > 0
-                if vals["ratio"] < 0.3:
-                    continue    # 不显著不计
-                outcome = "confirmed" if got_pos == (want == "positive") else "violated"
-                record_outcome(law["law_id"], task_id, "pair_probe", outcome,
-                               {"pair": [a, b], "dir": key, **vals})
-                break
-        elif law["relation"] == "monotone" and len(phys) >= 10 and len(vars_) == 1:
-            var = vars_[0]
-            xs, ys = [], []
-            for p, r in zip(phys, records):
-                if not r.get("metrics"):
-                    continue
-                y = policy.metric(r["metrics"], metric)
-                if y is not None and p.get(var) is not None:
-                    xs.append(p[var])
-                    ys.append(y)
-            if len(xs) < 10:
-                continue
-            rho = float(np.corrcoef(np.argsort(np.argsort(xs)), np.argsort(np.argsort(ys)))[0, 1]) \
-                if len(set(xs)) > 1 else 0.0
-            want = sign_params.get("sign")
-            if want is None or abs(rho) < 0.3:
-                continue
-            outcome = "confirmed" if (rho > 0) == (want == "positive") else "violated"
-            record_outcome(law["law_id"], task_id, "monotone_check", outcome,
-                           {"spearman": round(rho, 3), "n": len(xs), "expect": want})

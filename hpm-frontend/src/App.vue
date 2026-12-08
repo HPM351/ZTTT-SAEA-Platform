@@ -1,110 +1,171 @@
 ﻿<template>
   <n-config-provider :theme="theme" :theme-overrides="themeOverrides">
     <n-global-style />
-    <n-message-provider :container-style="{ paddingTop: isHome ? '0' : '80px' }">
+    <n-message-provider :container-style="{ paddingTop: '72px' }">
       <n-dialog-provider>
-        <n-layout
-          position="absolute"
-          class="root-layout"
-          style="user-select: none"
-        >
-          <transition name="nav-fade">
-<!-- ================= 模块 1: 全局顶部导航栏 (Logo/发光Pill导航/主题切换) ================= -->
-            <n-layout-header
-              v-if="!isHome"
-              bordered
-              class="global-header"
-              :class="isDarkMode ? 'dark-header' : 'light-header'"
-            >
-              <div class="logo-lockup">
-                <div class="logo">ZTTT SAEA Platform</div>
-                <div class="logo-subtitle">RESEARCH WORKBENCH</div>
-              </div>
-              <div class="nav-underline-wrap" ref="navWrapRef">
-                <div
+        <div class="app-shell">
+          <!-- ================= 全站统一顶部导航栏（非悬浮，不压内容） ================= -->
+          <header class="global-header">
+            <div class="header-inner">
+              <router-link :to="{ name: 'Home' }" class="brand-lockup">
+                <span class="brand-mark" aria-hidden="true"></span>
+                <span class="brand-name">ZTTT SAEA</span>
+              </router-link>
+
+              <nav class="primary-nav" aria-label="主导航">
+                <router-link
                   v-for="pill in navPills"
                   :key="pill.key"
-                  class="underline-tab"
+                  :to="{ name: pill.key }"
+                  class="nav-pill"
                   :class="{ 'is-active': activeKey === pill.key }"
-                  :style="{ '--tab-accent': pill.color }"
-                  :data-key="pill.key"
-                  :title="pill.label"
-                  :aria-label="pill.label"
-                  @click="navigateTo(pill.key)"
+                  :aria-current="activeKey === pill.key ? 'page' : undefined"
                 >
-                  <n-icon :size="17"><component :is="pill.icon" /></n-icon>
-                  <span class="underline-label">{{ pill.label }}</span>
-                  <span v-if="pill.hasPulse && islandState[pill.key]?.isRunning" class="underline-pulse"></span>
-                </div>
-                <div class="track-line" :style="trackStyle"></div>
-              </div>
-              <div class="header-control-cluster">
-                <div class="header-island">
-                <transition name="island-fade">
-                  <div
-                    v-if="isGlobalRunning"
-                    class="dynamic-island"
-                    :class="{ 'is-expanded': isIslandExpanded }"
-                    @mouseenter="isIslandExpanded = true"
-                    @mouseleave="isIslandExpanded = false"
+                  <component :is="pill.icon" :size="15" :stroke-width="1.8" aria-hidden="true" />
+                  <span class="nav-pill-label">{{ pill.label }}</span>
+                  <span
+                    v-if="pill.hasPulse && islandState[pill.key]?.isRunning"
+                    class="nav-running-dot"
+                    aria-label="运行中"
+                  ></span>
+                </router-link>
+              </nav>
+
+              <div class="header-controls">
+                <!-- 实时运行任务状态胶囊（仅存在运行任务时显示） -->
+                <div
+                  v-if="isGlobalRunning"
+                  class="task-status-wrap"
+                  @mouseenter="isIslandExpanded = true"
+                  @mouseleave="isIslandExpanded = false"
+                >
+                  <button
+                    type="button"
+                    class="task-pill"
+                    :aria-expanded="isIslandExpanded"
+                    @click="isIslandExpanded = !isIslandExpanded"
                   >
-                    <div class="island-content-compact" v-show="!isIslandExpanded">
-                      <div class="status-group">
-                        <span class="task-indicator">⚙️</span>
-                        <span class="pulse-dot"></span>
-                      </div>
-                      <span class="compact-text">SAEA 引擎处理中...</span>
-                    </div>
-                    <div class="island-content-detailed" v-if="isIslandExpanded">
-                      <div class="detail-header">实时任务监控</div>
+                    <Activity :size="14" :stroke-width="1.9" class="task-pill-icon" aria-hidden="true" />
+                    <span class="task-pill-text">任务运行中</span>
+                    <span class="task-pill-dot" aria-hidden="true"></span>
+                  </button>
+
+                  <transition name="popover-fade">
+                    <div v-if="isIslandExpanded" class="task-popover" role="region" aria-label="实时任务监控">
+                      <div class="task-popover-header">实时任务监控</div>
                       <template v-for="(state, routeKey) in islandState" :key="routeKey">
-                        <div class="task-row dynamic-task-row" v-if="state.isRunning">
-                          <div class="task-info">
+                        <div v-if="state.isRunning" class="task-popover-row">
+                          <div class="task-popover-info">
                             <template v-if="routeKey === 'CstSweep' || routeKey === 'CstOpt'">
-                              <span class="task-label">⚙️ {{ state.taskName || routeKey }}</span>
-                              <span class="task-subtext" :title="state.filePath">{{ state.filePath || state.taskId }}</span>
-                              <n-progress type="line" :percentage="state.progress" indicator-placement="inside" processing status="success" />
+                              <span class="task-popover-title">
+                                <Cpu :size="14" :stroke-width="1.8" aria-hidden="true" />
+                                <span>{{ state.taskName || routeKey }}</span>
+                              </span>
+                              <span class="task-popover-sub" :title="state.filePath">
+                                {{ state.filePath || state.taskId }}
+                              </span>
+                              <n-progress
+                                type="line"
+                                :percentage="state.progress"
+                                indicator-placement="inside"
+                                processing
+                              />
                             </template>
                             <template v-if="routeKey === 'NeuralNet'">
-                              <span class="task-label">{{ state.modelName || "神经网络进程" }}</span>
-                              <span class="task-subtext" v-if="state.isOnlineLearning" :title="state.filePath">微调路径: {{ state.filePath }}</span>
-                              <span class="task-subtext" v-else>在线微调: 未启用</span>
-                              <n-progress type="line" :percentage="state.progress" indicator-placement="inside" processing color="#3b82f6" />
+                              <span class="task-popover-title">
+                                <BrainCircuit :size="14" :stroke-width="1.8" aria-hidden="true" />
+                                <span>{{ state.modelName || "神经网络进程" }}</span>
+                              </span>
+                              <span v-if="state.isOnlineLearning" class="task-popover-sub" :title="state.filePath">
+                                微调路径：{{ state.filePath }}
+                              </span>
+                              <span v-else class="task-popover-sub">在线微调：未启用</span>
+                              <n-progress
+                                type="line"
+                                :percentage="state.progress"
+                                indicator-placement="inside"
+                                processing
+                              />
                             </template>
                           </div>
-                          <n-button size="tiny" type="error" quaternary :disabled="!state.taskId" @click="stopTaskById(state.taskId)">终止</n-button>
-                          <span v-if="stopFeedback?.id === state.taskId" role="status">{{ stopFeedback.text }}</span>
+                          <div class="task-popover-actions">
+                            <n-button
+                              size="tiny"
+                              type="error"
+                              quaternary
+                              :disabled="!state.taskId"
+                              @click="stopTaskById(state.taskId)"
+                            >
+                              终止
+                            </n-button>
+                            <span
+                              v-if="stopFeedback?.id === state.taskId"
+                              class="stop-feedback"
+                              role="status"
+                            >
+                              {{ stopFeedback.text }}
+                            </span>
+                          </div>
                         </div>
                       </template>
                     </div>
-                  </div>
-                </transition>
+                  </transition>
                 </div>
-                <div class="header-actions">
-                  <div class="theme-control" :title="isDarkMode ? '切换至浅色模式' : '切换至深色模式'">
-                    <span class="theme-label">{{ isDarkMode ? "DARK" : "LIGHT" }}</span>
-                    <n-switch v-model:value="isDarkMode" size="medium">
-                      <template #checked-icon>🌙</template>
-                      <template #unchecked-icon>☀️</template>
-                    </n-switch>
-                  </div>
+
+                <!-- 平台手册入口：抽屉挂在 App 里，在当前页打开，不用先跳回首页 -->
+                <button
+                  type="button"
+                  class="header-icon-btn"
+                  title="打开平台使用手册"
+                  @click="openManual()"
+                >
+                  <BookOpen :size="15" :stroke-width="1.8" aria-hidden="true" />
+                  <span class="header-btn-text">手册</span>
+                </button>
+
+                <!-- 全站唯一深浅主题切换 -->
+                <div class="theme-segmented" role="group" aria-label="深浅主题切换">
+                  <button
+                    type="button"
+                    class="theme-option"
+                    :class="{ 'is-selected': !isDarkMode }"
+                    :aria-pressed="!isDarkMode"
+                    aria-label="浅色主题"
+                    title="切换至浅色模式"
+                    @click="setTheme(false)"
+                  >
+                    <Sun :size="14" :stroke-width="1.85" aria-hidden="true" />
+                    <span class="theme-label">浅色</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="theme-option"
+                    :class="{ 'is-selected': isDarkMode }"
+                    :aria-pressed="isDarkMode"
+                    aria-label="深色主题"
+                    title="切换至深色模式"
+                    @click="setTheme(true)"
+                  >
+                    <Moon :size="14" :stroke-width="1.85" aria-hidden="true" />
+                    <span class="theme-label">深色</span>
+                  </button>
                 </div>
               </div>
-            </n-layout-header>
-          </transition>
+            </div>
+          </header>
 
-          <n-layout-content
-            class="global-content"
-            :class="{ 'is-home': isHome }"
-          >
+          <!-- ================= 主视图容器（独立滚动，绝不被顶栏压住） ================= -->
+          <div class="app-main" :class="{ 'is-home': isHome }">
             <router-view v-slot="{ Component }">
-              <transition name="fade" mode="out-in">
+              <transition name="view-fade" mode="out-in">
                 <component :is="Component" />
               </transition>
             </router-view>
-          </n-layout-content>
-        </n-layout> </n-dialog-provider
-    ></n-message-provider>
+          </div>
+        </div>
+        <PlatformManual />
+      </n-dialog-provider>
+    </n-message-provider>
   </n-config-provider>
 </template>
 
@@ -118,104 +179,218 @@ import {
   onMounted,
   onUnmounted,
 } from "vue";
-import { useRoute, useRouter } from "vue-router";
+import { useRoute } from "vue-router";
 import { darkTheme } from "naive-ui";
+import PlatformManual from "./components/PlatformManual.vue";
 import { STRUCT_OPT_ENABLED } from "./featureFlags";
 import {
-  Grid3X3,
-  Cpu,
-  BrainCircuit,
+  Activity,
+  BookOpen,
   Box,
+  BrainCircuit,
+  Cpu,
   Database,
+  Grid3X3,
   Home,
+  Moon,
+  Sun,
 } from "lucide-vue-next";
 
 const route = useRoute();
-const router = useRouter();
 
-// ================= 模块 1: 主题配置与 UI 引擎 (Naive UI Provider) =================
-const isDarkMode = ref(true);
+// ================= 主题状态（默认浅色，记住上次选择；双主题严格对齐 tokens.css） =================
+const THEME_STORAGE_KEY = "zttt_theme";
+const readStoredTheme = () => {
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) === "dark";
+  } catch {
+    return false;
+  }
+};
+const isDarkMode = ref(readStoredTheme());
 provide("globalTheme", isDarkMode);
 const theme = computed(() => (isDarkMode.value ? darkTheme : null));
+
+const setTheme = (nextDark) => {
+  if (isDarkMode.value === nextDark) return;
+  const root = document.documentElement;
+  root.classList.add("theme-switching");
+  isDarkMode.value = nextDark;
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, nextDark ? "dark" : "light");
+  } catch {
+    // 存储不可用时只在本次会话内保持主题
+  }
+  void root.offsetWidth;
+  window.requestAnimationFrame(() => {
+    window.requestAnimationFrame(() => {
+      root.classList.remove("theme-switching");
+    });
+  });
+};
+
 watch(
   isDarkMode,
   (isDark) => {
-    if (isDark) {
-      document.body.classList.add("dark-mode");
-      document.body.classList.remove("light-mode");
-    } else {
-      document.body.classList.add("light-mode");
-      document.body.classList.remove("dark-mode");
-    }
+    const targets = [document.documentElement, document.body];
+    targets.forEach((el) => {
+      if (isDark) {
+        el.classList.add("dark-mode");
+        el.classList.remove("light-mode");
+      } else {
+        el.classList.add("light-mode");
+        el.classList.remove("dark-mode");
+      }
+    });
   },
   { immediate: true },
 );
 
-// 导航配置: 扩展路由只需在此数组追加一项
+// 导航配置
 const navPills = [
-  { key: "Home", label: "主页", icon: Home, color: "#c4c4c4", hasPulse: false },
-  { key: "CstSweep", label: "联合扫参", icon: Grid3X3, color: "#5cadff", hasPulse: true },
-  { key: "CstOpt", label: "联合优化", icon: Cpu, color: "#3fe0a3", hasPulse: true },
+  { key: "Home", label: "首页", icon: Home, hasPulse: false },
+  { key: "CstSweep", label: "联合扫参", icon: Grid3X3, hasPulse: true },
+  { key: "CstOpt", label: "联合优化", icon: Cpu, hasPulse: true },
   ...(STRUCT_OPT_ENABLED
-    ? [{ key: "StructOpt", label: "结构优化", icon: Box, color: "#22d3ee", hasPulse: false }]
+    ? [{ key: "StructOpt", label: "结构优化", icon: Box, hasPulse: false }]
     : []),
-  { key: "NeuralNet", label: "神经网络", icon: BrainCircuit, color: "#b38fff", hasPulse: true },
-  { key: "DataCenter", label: "数据库", icon: Database, color: "#ffbd30", hasPulse: false },
+  { key: "NeuralNet", label: "神经网络", icon: BrainCircuit, hasPulse: true },
+  { key: "DataCenter", label: "数据库", icon: Database, hasPulse: false },
 ];
 
-// 滑动底线追踪
-const navWrapRef = ref(null);
-
-const trackStyle = computed(() => {
-  const wrapEl = navWrapRef.value;
-  if (!wrapEl) return { opacity: 0, width: 0 };
-  const activeTab = wrapEl.querySelector(`[data-key="${activeKey.value}"]`);
-  if (!activeTab) return { opacity: 0, width: 0 };
-  const wrapRect = wrapEl.getBoundingClientRect();
-  const tabRect = activeTab.getBoundingClientRect();
-  const activePill = navPills.find(p => p.key === activeKey.value);
-  return {
-    left: `${tabRect.left - wrapRect.left + tabRect.width * 0.1}px`,
-    width: `${tabRect.width * 0.8}px`,
-    opacity: 1,
-    '--track-color': activePill?.color || '#fff',
-  };
-});
-
+// Naive UI 全局主题变量覆盖（全部无边框卡片 + 系统字体栈 + 语义克制色）
 const themeOverrides = computed(() => {
-  const acrylicBg = isDarkMode.value
-    ? "rgba(30, 30, 34, 0.65)"
-    : "rgba(255, 255, 255, 0.75)";
+  const dark = isDarkMode.value;
+  const fontStack =
+    '"PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif';
+  const monoStack =
+    '"Cascadia Mono", "SF Mono", "Consolas", ui-monospace, monospace';
 
   return {
     common: {
-      primaryColor: "#22a87a",
-      primaryColorHover: "#1a8a62",
-      borderRadius: "12px",
-      color: isDarkMode.value ? "#0e0e12" : "#f5f5f7",
-      cardColor: isDarkMode.value ? "rgba(255, 255, 255, 0.04)" : "rgba(255, 255, 255, 0.85)",
+      fontFamily: fontStack,
+      fontFamilyMono: monoStack,
+      primaryColor: dark ? "#3b82f6" : "#2563eb",
+      primaryColorHover: dark ? "#60a5fa" : "#1d4ed8",
+      primaryColorPressed: dark ? "#2563eb" : "#1e40af",
+      primaryColorSuppl: dark ? "#60a5fa" : "#2563eb",
+      infoColor: dark ? "#38bdf8" : "#0e7490",
+      infoColorHover: dark ? "#7dd3fc" : "#0891b2",
+      successColor: dark ? "#34d399" : "#157347",
+      warningColor: dark ? "#fbbf24" : "#b45309",
+      errorColor: dark ? "#f87171" : "#c81e1e",
+      borderRadius: "10px",
+      // 组件库最小一档文字默认 12px，全站正文和标签不小于 13px
+      fontSizeMini: "13px",
+      fontSizeTiny: "13px",
+      // 输入框占位文字：组件库默认的浅灰在浅色下只有 1.65:1
+      placeholderColor: dark ? "#9199a8" : "#5b6475",
+      bodyColor: dark ? "#090a0c" : "#eaecf4",
+      cardColor: dark ? "#15171b" : "#ffffff",
+      modalColor: dark ? "#15171b" : "#ffffff",
+      popoverColor: dark ? "#15171b" : "#ffffff",
+      tableColor: dark ? "#15171b" : "#ffffff",
+      inputColor: dark ? "#20232a" : "#f5f6f9",
+      textColorBase: dark ? "#eceef2" : "#1a1c22",
+      textColor1: dark ? "#eceef2" : "#1a1c22",
+      textColor2: dark ? "#a7adba" : "#4b5568",
+      textColor3: dark ? "#9199a8" : "#5b6475",
+      borderColor: dark ? "rgba(236, 238, 242, 0.14)" : "rgba(31, 36, 58, 0.14)",
+      dividerColor: dark ? "rgba(236, 238, 242, 0.08)" : "rgba(31, 36, 58, 0.07)",
+    },
+    Card: {
+      color: dark ? "#15171b" : "#ffffff",
+      borderColor: "transparent",
+      borderRadius: "16px",
+      titleTextColor: dark ? "#eceef2" : "#1a1c22",
+      titleFontWeight: "600",
+      titleFontSizeSmall: "15px",
+      titleFontSizeMedium: "16px",
+    },
+    Button: {
+      borderRadiusSmall: "8px",
+      borderRadiusMedium: "10px",
+      borderRadiusLarge: "12px",
+      fontWeight: "500",
+    },
+    Switch: {
+      railColorActive: "#2563eb",
+    },
+    Input: {
+      borderRadius: "10px",
+      color: dark ? "#20232a" : "#f5f6f9",
+      colorFocus: dark ? "#20232a" : "#ffffff",
+    },
+    Select: {
+      peers: {
+        InternalSelection: {
+          borderRadius: "10px",
+          color: dark ? "#20232a" : "#f5f6f9",
+          colorActive: dark ? "#20232a" : "#ffffff",
+        },
+      },
     },
     Message: {
-      color: acrylicBg,
-      colorInfo: acrylicBg,
-      colorSuccess: acrylicBg,
-      colorWarning: acrylicBg,
-      colorError: acrylicBg,
-      colorLoading: acrylicBg,
-      boxShadow: isDarkMode.value
-        ? "0 8px 32px rgba(0, 0, 0, 0.4)"
-        : "0 8px 32px rgba(0, 0, 0, 0.2)",
+      color: dark ? "rgba(21, 23, 27, 0.92)" : "rgba(255, 255, 255, 0.9)",
+      colorInfo: dark ? "rgba(21, 23, 27, 0.92)" : "rgba(255, 255, 255, 0.9)",
+      colorSuccess: dark ? "rgba(21, 23, 27, 0.92)" : "rgba(255, 255, 255, 0.9)",
+      colorWarning: dark ? "rgba(21, 23, 27, 0.92)" : "rgba(255, 255, 255, 0.9)",
+      colorError: dark ? "rgba(21, 23, 27, 0.92)" : "rgba(255, 255, 255, 0.9)",
+      colorLoading: dark ? "rgba(21, 23, 27, 0.92)" : "rgba(255, 255, 255, 0.9)",
+      borderRadius: "12px",
     },
     Dialog: {
-      color: acrylicBg,
+      color: dark ? "rgba(21, 23, 27, 0.96)" : "rgba(255, 255, 255, 0.94)",
+      borderRadius: "16px",
     },
   };
 });
 
-
+// 平台手册：抽屉挂在 App 里，任何页面点顶栏“手册”都在当前页打开。
+// manualTarget 是“打开后落到哪一节”（{ tab, section, item }），各页的“帮助”入口经 openManual 带目标打开
 const isDocsVisible = ref(false);
+const manualTarget = ref(null);
 provide("globalDocsVisible", isDocsVisible);
-// ================= 模块 2: 全局状态注入与灵动岛数据核心 =================
+provide("manualTarget", manualTarget);
+
+const openManual = (target = null) => {
+  manualTarget.value = target || null;
+  isDocsVisible.value = true;
+};
+provide("openManual", openManual);
+
+// 从手册“去看这张图”过来：页面带着 ?focus=<id> 打开（或同一页上直接调用）时，滚到那张图并闪一下。
+// 页面切换有淡入、图表要等数据，所以找几次再放弃
+const focusPageElement = async (id) => {
+  const selector = `[data-focus-id="${CSS.escape(String(id))}"]`;
+  let el = null;
+  for (let left = 8; left >= 0 && !el; left--) {
+    el = document.querySelector(selector);
+    if (!el && left) await new Promise((resolve) => window.setTimeout(resolve, 250));
+  }
+  if (!el) return false;
+  el.scrollIntoView({ block: "center", behavior: "smooth" });
+  el.classList.remove("is-focus-flash");
+  void el.offsetWidth;
+  el.classList.add("is-focus-flash");
+  window.setTimeout(() => el.classList.remove("is-focus-flash"), 1800);
+  return true;
+};
+provide("focusPageElement", focusPageElement);
+
+let focusTimer = null;
+watch(
+  () => route.fullPath,
+  () => {
+    const id = route.query.focus;
+    if (!id || typeof id !== "string") return;
+    if (focusTimer) window.clearTimeout(focusTimer);
+    focusTimer = window.setTimeout(() => focusPageElement(id), 300);
+  },
+  { immediate: true },
+);
+
+// ================= 全局运行任务状态同步 =================
 const islandState = reactive({
   CstSweep: {
     isRunning: false,
@@ -242,12 +417,12 @@ const islandState = reactive({
 });
 provide("islandState", islandState);
 
-// 兼容旧逻辑，只要有一个在跑，导航栏就亮灯
 const isGlobalRunning = computed(() => {
   return Object.values(islandState).some((state) => state.isRunning);
 });
 provide("isGlobalRunning", isGlobalRunning);
-const isIslandExpanded = ref(false); // 控制岛屿是否展开
+
+const isIslandExpanded = ref(false);
 
 const getRouteKeyForTask = (taskId) => {
   if (taskId?.startsWith("sweep_")) return "CstSweep";
@@ -262,7 +437,9 @@ const stopTaskById = async (taskId) => {
   try {
     const response = await fetch(`/api/stop_optimization/${taskId}`, { method: "POST" });
     const data = await response.json();
-    if (!response.ok || data.status !== "success") throw new Error(data.message || "停止请求失败");
+    if (!response.ok || data.status !== "success") {
+      throw new Error(data.message || "停止请求失败");
+    }
     stopFeedback.value = { id: taskId, text: data.message || "已发送停止请求" };
   } catch (error) {
     stopFeedback.value = { id: taskId, text: error.message };
@@ -273,12 +450,14 @@ let pollInFlight = false;
 const syncGlobalTaskState = async () => {
   if (pollInFlight) return;
   pollInFlight = true;
-  const previousIds = Object.values(islandState).map(state => state.taskId);
+  const previousIds = Object.values(islandState).map((state) => state.taskId);
   try {
     const response = await fetch("/api/get_running_task");
     if (!response.ok) return;
     const data = await response.json();
-    if (Object.values(islandState).some((state, index) => state.taskId !== previousIds[index])) return;
+    if (Object.values(islandState).some((state, index) => state.taskId !== previousIds[index])) {
+      return;
+    }
     const activeTaskId = data.status === "success" ? data.task_id : null;
 
     Object.values(islandState).forEach((state) => {
@@ -293,7 +472,8 @@ const syncGlobalTaskState = async () => {
     if (!routeKey) return;
 
     const state = islandState[routeKey];
-    if (state.taskId !== activeTaskId) {
+    const isNew = state.taskId !== activeTaskId;
+    if (isNew) {
       state.filePath = "";
       if (routeKey === "NeuralNet") {
         state.modelName = data.model_id || activeTaskId;
@@ -303,10 +483,22 @@ const syncGlobalTaskState = async () => {
         state.taskName = activeTaskId;
       }
     }
+    // 顶栏只有这一处看得到全部运行中的任务。任务自己的页面不在前台时（切到别的页、刷新后还没接管）
+    // 没有人往胶囊里写进度，所以任务名、工程路径和进度都用后端报的补上
+    if (routeKey !== "NeuralNet") {
+      if (data.task_name) state.taskName = data.task_name;
+      if (data.cst_path) state.filePath = data.cst_path;
+    }
     state.isRunning = true;
     state.taskId = activeTaskId;
+    const total = Number(data.totalGen);
+    if (total > 0) {
+      const percent = Math.round(((Number(data.currentGen) || 0) / total) * 100);
+      // 轮询到的可能比页面刚收到的消息旧一点：同一个任务内只往前走，不往回退
+      state.progress = isNew ? percent : Math.max(state.progress, percent);
+    }
   } catch {
-    // 后端暂时不可达时保留当前显示，避免短暂网络波动误清任务状态。
+    // 后端暂时不可达时保留当前状态
   } finally {
     pollInFlight = false;
   }
@@ -319,9 +511,9 @@ onMounted(() => {
 });
 onUnmounted(() => {
   if (taskStatusPoll) window.clearInterval(taskStatusPoll);
+  if (focusTimer) window.clearTimeout(focusTimer);
 });
 
-// 导航跳转
 const isHome = computed(() => {
   return (
     route.path === "/" ||
@@ -332,13 +524,6 @@ const isHome = computed(() => {
 });
 
 const activeKey = ref("Home");
-
-const navigateTo = (name) => {
-  activeKey.value = name;
-  router.push({ name });
-};
-
-// 路由变化时同步激活态
 watch(
   () => route.name,
   (name) => {
@@ -349,823 +534,407 @@ watch(
 </script>
 
 <style scoped>
-/* ===== 导航栏框架 — 磨砂玻璃 ===== */
+/* ================= 全站基础骨架：带色晕的底面 + 磨砂顶栏 + 独立滚动内容区 ================= */
+/* 底面画在这个不滚动的外壳上，页面容器一律透明，滚动时色晕不会跟着内容走 */
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100%;
+  background-color: var(--bg-base);
+  background-image: var(--bg-canvas);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
 .global-header {
-  display: grid;
-  grid-template-columns: minmax(190px, 1fr) auto minmax(190px, 1fr);
-  align-items: center;
-  gap: 18px;
-  padding: 0 32px;
+  flex: 0 0 var(--app-header-height);
   height: var(--app-header-height);
-  position: absolute;
-  top: 0; left: 0; right: 0;
-  z-index: 1000;
-  background: rgba(14, 14, 18, 0.66) !important;
-  backdrop-filter: blur(24px) saturate(185%);
-  -webkit-backdrop-filter: blur(24px) saturate(185%);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
-  box-shadow:
-    0 10px 34px rgba(0, 0, 0, 0.14),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.025);
-}
-.global-header::before {
-  content: '';
-  position: absolute;
-  top: 0; left: 0; right: 0;
-  height: 1px;
-  background: linear-gradient(90deg,
-    transparent 0%, rgba(255,255,255,0.1) 20%,
-    rgba(255,255,255,0.18) 50%, rgba(255,255,255,0.1) 80%,
-    transparent 100%);
-  pointer-events: none; z-index: 1;
-}
-.light-header.global-header {
-  background: rgba(245, 245, 247, 0.76) !important;
-  border-bottom-color: rgba(0, 0, 0, 0.06) !important;
-  box-shadow:
-    0 10px 30px rgba(15, 23, 42, 0.07),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.7);
+  background-color: var(--surface-veil);
+  -webkit-backdrop-filter: var(--veil-blur);
+  backdrop-filter: var(--veil-blur);
+  box-shadow: var(--shadow-header);
+  position: relative;
+  z-index: 50;
 }
 
-.logo-lockup {
+.header-inner {
   display: grid;
-  justify-self: start;
-  gap: 2px;
-  min-width: 176px;
-  max-width: 240px;
-}
-
-.logo {
-  font-size: 21px;
-  font-weight: 900;
-  letter-spacing: 1px;
-  white-space: nowrap;
-  flex-shrink: 0;
-  font-family:
-    "Montserrat",
-    "SF Pro Display",
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    Roboto,
-    sans-serif;
-  background: linear-gradient(90deg, #22a87a, #3b82f6);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-
-.logo-subtitle {
-  padding-left: 1px;
-  color: rgba(255, 255, 255, 0.38);
-  font-family: "Outfit", sans-serif;
-  font-size: 9px;
-  font-weight: 750;
-  letter-spacing: 2.25px;
-  line-height: 1;
-}
-
-.light-header .logo-subtitle {
-  color: rgba(15, 23, 42, 0.38);
-}
-
-/* ===== 液态水滴胶囊导航 ===== */
-.nav-underline-wrap {
-  display: flex;
+  grid-template-columns: minmax(150px, 1fr) auto minmax(150px, 1fr);
   align-items: center;
-  flex-wrap: nowrap;
-  gap: 4px;
-  position: relative;
-  white-space: nowrap;
-  min-width: 0;
-  flex: 0 1 auto;
-  justify-self: center;
-  padding: 5px;
-  border: 1px solid rgba(148, 163, 184, 0.13);
-  border-radius: 17px;
-  background: rgba(255, 255, 255, 0.032);
-  box-shadow:
-    0 10px 28px rgba(0, 0, 0, 0.13),
-    inset 0 1px 0 rgba(255, 255, 255, 0.045);
-  backdrop-filter: blur(18px) saturate(170%);
-  -webkit-backdrop-filter: blur(18px) saturate(170%);
-}
-
-.light-header .nav-underline-wrap {
-  border-color: rgba(15, 23, 42, 0.09);
-  background: rgba(255, 255, 255, 0.48);
-  box-shadow:
-    0 8px 24px rgba(15, 23, 42, 0.06),
-    inset 0 1px 0 rgba(255, 255, 255, 0.8);
-}
-
-/* 单个标签 */
-.underline-tab {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 40px;
-  padding: 0 16px;
+  gap: 16px;
+  height: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 0 24px;
   box-sizing: border-box;
-  border: 1px solid transparent;
-  border-radius: 12px;
-  cursor: pointer;
-  position: relative;
-  z-index: 2;
-  user-select: none;
-  color: rgba(255, 255, 255, 0.45);
-  flex: 0 0 auto;
-  transition:
-    color 0.24s ease,
-    background 0.24s ease,
-    border-color 0.24s ease,
-    box-shadow 0.24s ease,
-    transform 0.24s ease;
-  background: transparent;
 }
-.underline-tab:hover {
-  color: rgba(255, 255, 255, 0.9);
-  border-color: color-mix(in srgb, var(--tab-accent) 18%, transparent);
-  background: color-mix(in srgb, var(--tab-accent) 6%, rgba(255, 255, 255, 0.025));
-  transform: translateY(-1px);
+
+.brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  justify-self: start;
+  text-decoration: none;
+  color: var(--text-primary);
+  border-radius: 8px;
+  padding: 4px 6px 4px 2px;
 }
-.underline-tab.is-active {
-  color: #fff;
+
+.brand-lockup:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.brand-mark {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--accent-primary-solid);
+  flex-shrink: 0;
+}
+
+.brand-name {
+  font-size: 16px;
   font-weight: 700;
-  border-color: color-mix(in srgb, var(--tab-accent) 25%, transparent);
-  background:
-    linear-gradient(135deg, color-mix(in srgb, var(--tab-accent) 13%, transparent), transparent 78%),
-    rgba(255, 255, 255, 0.035);
-  box-shadow:
-    0 8px 20px color-mix(in srgb, var(--tab-accent) 9%, transparent),
-    inset 0 1px 0 rgba(255, 255, 255, 0.055);
-}
-
-.underline-tab :deep(.n-icon) {
-  color: color-mix(in srgb, var(--tab-accent) 78%, rgba(255, 255, 255, 0.52));
-  transition: color 0.24s ease, filter 0.24s ease, transform 0.24s ease;
-}
-
-.underline-tab:hover :deep(.n-icon),
-.underline-tab.is-active :deep(.n-icon) {
-  color: var(--tab-accent);
-  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--tab-accent) 48%, transparent));
-  transform: scale(1.06);
-}
-
-.light-header .underline-tab {
-  color: rgba(0, 0, 0, 0.45);
-}
-.light-header .underline-tab:hover {
-  color: rgba(0, 0, 0, 0.75);
-}
-.light-header .underline-tab.is-active {
-  color: rgba(0, 0, 0, 0.9);
-}
-
-/* ==== 底线追踪 (霓虹) ==== */
-.track-line {
-  position: absolute;
-  bottom: 4px;
-  height: 2px;
-  border-radius: 999px;
-  z-index: 1;
-  pointer-events: none;
-  background: var(--track-color, #fff);
-  box-shadow:
-    0 0 6px color-mix(in srgb, var(--track-color, #fff) 60%, transparent),
-    0 0 12px color-mix(in srgb, var(--track-color, #fff) 25%, transparent);
-  transition:
-    left 0.35s cubic-bezier(0.25, 0.8, 0.25, 1.2),
-    width 0.35s cubic-bezier(0.25, 0.8, 0.25, 1.2),
-    opacity 0.2s ease;
-}
-
-/* 运行脉冲点 */
-.underline-pulse {
-  position: absolute;
-  top: 3px;
-  right: 6px;
-  width: 5px;
-  height: 5px;
-  background: #3fe0a3;
-  border-radius: 50%;
-  box-shadow: 0 0 6px #3fe0a3;
-  animation: pill-pulse 1.2s infinite ease-in-out;
-  z-index: 2;
-}
-
-@keyframes pill-pulse {
-  0%, 100% { transform: scale(0.7); opacity: 0.5; }
-  50% { transform: scale(1.3); opacity: 1; box-shadow: 0 0 10px #3fe0a3; }
-}
-.underline-label {
-  font-size: 14px;
-  font-weight: 620;
-  letter-spacing: 0.5px;
+  letter-spacing: -0.02em;
   white-space: nowrap;
 }
 
-/* 脉冲点：定位到胶囊右上角 */
-.underline-pulse {
-  position: absolute;
-  top: 6px;
-  right: 8px;
+/* 居中导航胶囊条（浮起的白色胶囊；黑底白字选中态 / 深色下白底黑字） */
+.primary-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-raised);
+}
+
+.nav-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  text-decoration: none;
+  color: var(--text-secondary);
+  font-size: var(--fs-label);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.nav-pill:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.nav-pill.is-active {
+  background-color: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  font-weight: 600;
+}
+
+.nav-running-dot {
   width: 6px;
   height: 6px;
-  background: #22a87a;
   border-radius: 50%;
-  box-shadow: 0 0 8px #22a87a;
-  animation: pill-pulse 1.2s infinite ease-in-out;
-  z-index: 2;
+  background-color: var(--accent-cyan);
+  flex-shrink: 0;
 }
 
-@keyframes pill-pulse {
-  0%, 100% { transform: scale(0.8); opacity: 0.5; }
-  50% { transform: scale(1.4); opacity: 1; box-shadow: 0 0 12px #22a87a; }
+.nav-pill.is-active .nav-running-dot {
+  background-color: var(--accent-amber);
 }
 
-@keyframes island-pulse {
-  0% {
-    transform: scale(0.8);
-    opacity: 0.5;
-  }
-  50% {
-    transform: scale(1.3);
-    opacity: 1;
-    box-shadow: 0 0 16px #22a87a;
-  }
-  100% {
-    transform: scale(0.8);
-    opacity: 0.5;
-  }
-}
-
-/* 灵动岛内部任务行 */
-.dynamic-task-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding-bottom: 8px;
-}
-.dynamic-task-row:not(:last-child) {
-  border-bottom: 1px solid var(--border-subtle);
-  margin-bottom: 8px;
-}
-.dynamic-task-row:last-child {
-  padding-bottom: 0;
-}
-
-/* ===== 页面内容区域适配 ===== */
-.global-content {
-  padding-top: var(--app-header-height);
-  min-height: 100vh;
-  box-sizing: border-box;
-  transition: padding-top 0.4s ease;
-  background-color: var(--bg-base);
-  position: relative;
-}
-
-.header-control-cluster {
+/* 右侧控制区 */
+.header-controls {
   display: flex;
   align-items: center;
   justify-self: end;
-  gap: 10px;
-  min-width: 0;
-}
-
-.global-header .header-actions {
   gap: 8px;
 }
 
-.theme-control {
+.task-status-wrap {
+  position: relative;
+}
+
+.task-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent-primary-soft);
+  color: var(--accent-primary);
+  font-family: inherit;
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.task-pill:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.task-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--accent-primary);
+}
+
+.task-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 310px;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  background-color: var(--surface-overlay);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  box-shadow: var(--shadow-overlay);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  z-index: 120;
+}
+
+.task-popover-header {
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.task-popover-row {
   display: flex;
   align-items: center;
-  gap: 9px;
-  min-height: 42px;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--table-divider);
+}
+
+.task-popover-row:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.task-popover-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.task-popover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.task-popover-sub {
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.task-popover-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.stop-feedback {
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+}
+
+.header-icon-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-raised);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--fs-label);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.header-icon-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.theme-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-raised);
+}
+
+.theme-option {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
   padding: 0 11px;
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.032);
-  box-shadow:
-    0 9px 24px rgba(0, 0, 0, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.045);
-  backdrop-filter: blur(18px) saturate(165%);
-  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
 
-.light-header .theme-control {
-  border-color: rgba(15, 23, 42, 0.09);
-  background: rgba(255, 255, 255, 0.5);
-  box-shadow:
-    0 8px 22px rgba(15, 23, 42, 0.055),
-    inset 0 1px 0 rgba(255, 255, 255, 0.8);
+.theme-option.is-selected {
+  background-color: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  font-weight: 600;
 }
 
-.theme-label {
-  color: rgba(255, 255, 255, 0.42);
-  font-family: "Outfit", sans-serif;
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: 1.3px;
+.theme-option:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
-.light-header .theme-label {
-  color: rgba(15, 23, 42, 0.43);
+/* 主视图内容区（在顶栏下方独立滚动，无遮挡） */
+.app-main {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  background-color: var(--bg-page);
 }
 
-@media (max-width: 1180px) {
-  .global-header {
-    gap: 12px;
-    padding-inline: 20px;
+/* 状态过渡 <= 200ms */
+.view-fade-enter-active,
+.view-fade-leave-active {
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+.view-fade-enter-from,
+.view-fade-leave-to {
+  opacity: 0;
+}
+
+.popover-fade-enter-active,
+.popover-fade-leave-active {
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+.popover-fade-enter-from,
+.popover-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+@media (hover: hover) {
+  .nav-pill:not(.is-active):hover {
+    color: var(--text-primary);
+    background-color: var(--surface-subtle-hover);
   }
 
-  .logo-lockup {
-    min-width: 158px;
+  .header-icon-btn:hover {
+    color: var(--text-primary);
+    background-color: var(--surface-subtle-hover);
   }
 
-  .logo {
-    font-size: 18px;
+  .theme-option:not(.is-selected):hover {
+    color: var(--text-primary);
+  }
+}
+
+@media (max-width: 1120px) {
+  .header-inner {
+    padding: 0 16px;
+    gap: 10px;
   }
 
-  .logo-subtitle,
-  .theme-label {
-    display: none;
-  }
-
-  .underline-tab {
-    gap: 5px;
-    padding-inline: 12px;
-  }
-
-  .underline-label {
+  .nav-pill {
+    padding: 0 10px;
     font-size: 13px;
   }
 
-  .theme-control {
-    padding-inline: 9px;
-  }
-
-  .dynamic-island {
-    min-width: 44px !important;
-  }
-
-  .dynamic-island .compact-text {
-    display: none;
-  }
-
-  .island-content-compact {
-    padding-inline: 13px;
-  }
-}
-
-@media (max-width: 900px) {
-  .global-header {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 8px;
-    padding-inline: 12px;
-  }
-
-  .logo-lockup {
-    display: none;
-  }
-
-  .nav-underline-wrap {
-    justify-self: start;
-    max-width: calc(100vw - 98px);
-    overflow: hidden;
-  }
-}
-
-@media (max-width: 620px) {
-  .nav-underline-wrap {
-    gap: 2px;
-  }
-
-  .underline-tab {
-    width: 42px;
-    padding-inline: 0;
-    justify-content: center;
-  }
-
-  .underline-label {
+  .theme-label,
+  .header-btn-text {
     display: none;
   }
 }
 
-.global-content.is-home {
-  padding-top: 0;
-  isolation: isolate;
-  overflow-x: clip;
-}
-/* 动态 mesh gradient 背景 — 跟随页面滚动 */
+@media (max-width: 820px) {
+  .header-inner {
+    grid-template-columns: auto 1fr auto;
+  }
 
-/* ===== 动画 ===== */
-.nav-fade-enter-active,
-.nav-fade-leave-active {
-  transition:
-    opacity 0.4s ease,
-    transform 0.4s ease;
-}
-.nav-fade-enter-from,
-.nav-fade-leave-to {
-  opacity: 0;
-  transform: translateY(-20px);
-}
-.fade-enter-active,
-.fade-leave-active {
-  transition:
-    opacity 0.3s ease,
-    transform 0.3s ease;
-}
-.fade-enter-from {
-  opacity: 0;
-  transform: translateX(20px);
-}
-.fade-leave-to {
-  opacity: 0;
-  transform: translateX(-20px);
+  .brand-name,
+  .nav-pill-label {
+    display: none;
+  }
 }
 </style>
 
 <style>
-@import url('https://cdn.jsdelivr.net/npm/misans@4.1/lib/Normal/MiSans-Regular.min.css');
-@import url('https://cdn.jsdelivr.net/npm/misans@4.1/lib/Normal/MiSans-Medium.min.css');
-@import url('https://cdn.jsdelivr.net/npm/misans@4.1/lib/Normal/MiSans-Semibold.min.css');
-@import url('https://cdn.jsdelivr.net/npm/misans@4.1/lib/Normal/MiSans-Bold.min.css');
-@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;700;800;900&display=swap');
-
-/* ===== Design Tokens ===== */
-:root {
-  --app-header-height: 72px;
-
-  /* 颜色 */
-  --color-primary: #22a87a;
-  --color-blue: #3b82f6;
-  --color-purple: #8b5cf6;
-  --color-amber: #f59e0b;
-  --color-pink: #ec4899;
-  --color-gray: #9ca3af;
-  --color-danger: #ef4444;
-
-  /* 背景 */
-  --bg-base: #0e0e12;
-  --bg-surface: rgba(255, 255, 255, 0.04);
-  --bg-surface-hover: rgba(255, 255, 255, 0.06);
-
-  /* 边框 */
-  --border-subtle: rgba(255, 255, 255, 0.06);
-  --border-default: rgba(255, 255, 255, 0.1);
-
-  /* 文字 */
-  --text-primary: rgba(255, 255, 255, 0.9);
-  --text-secondary: rgba(255, 255, 255, 0.6);
-  --text-tertiary: rgba(255, 255, 255, 0.4);
-
-  /* 字号 */
-  --fs-xs: 12px;
-  --fs-sm: 14px;
-  --fs-base: 16px;
-  --fs-lg: 20px;
-  --fs-xl: 28px;
-
-  /* 间距 */
-  --sp-xs: 4px;
-  --sp-sm: 8px;
-  --sp-md: 12px;
-  --sp-lg: 16px;
-  --sp-xl: 24px;
-
-  /* 等宽字体 */
-  --font-mono: "JetBrains Mono", "Fira Code", Consolas, monospace;
+/* 手册“去看这张图”定位到的那块：描边闪一下告诉人看这里。只动描边颜色，不碰卡片自己的阴影 */
+[data-focus-id].is-focus-flash {
+  outline: 3px solid transparent;
+  outline-offset: 6px;
+  border-radius: var(--radius-card);
+  animation: focus-flash 1.6s var(--ease-out);
 }
 
-.light-mode {
-  --bg-base: #f5f5f7;
-  --bg-surface: rgba(0, 0, 0, 0.02);
-  --bg-surface-hover: rgba(0, 0, 0, 0.04);
-  --border-subtle: rgba(0, 0, 0, 0.06);
-  --border-default: rgba(0, 0, 0, 0.1);
-  --text-primary: rgba(0, 0, 0, 0.9);
-  --text-secondary: rgba(0, 0, 0, 0.6);
-  --text-tertiary: rgba(0, 0, 0, 0.4);
-}
-
-html, body {
-  margin: 0;
-  padding: 0;
-  font-family: 'MiSans', 'Outfit', system-ui, -apple-system, sans-serif;
-  background-color: var(--bg-base);
-}
-.dark-mode, .dark-mode html, .dark-mode body {
-  background-color: var(--bg-base) !important;
-}
-.light-mode, .light-mode html, .light-mode body {
-  background-color: var(--bg-base) !important;
-}
-.dark-mode .root-layout, .dark-mode .root-layout .n-layout-content {
-  background-color: var(--bg-base) !important;
-}
-.light-mode .root-layout, .light-mode .root-layout .n-layout-content {
-  background-color: var(--bg-base) !important;
-}
-
-/* ===== Shared route ambience and liquid-glass surfaces ===== */
-.global-content:not(.is-home) {
-  isolation: isolate;
-  overflow-x: clip;
-}
-
-.global-content:not(.is-home)::before {
-  content: "";
-  position: absolute;
-  top: -300px;
-  right: -400px;
-  bottom: -300px;
-  left: -400px;
-  z-index: 0;
-  pointer-events: none;
-  background:
-    radial-gradient(ellipse 700px 500px at 15% 30%, rgba(59, 130, 246, 0.12) 0%, transparent 70%),
-    radial-gradient(ellipse 600px 400px at 80% 25%, rgba(34, 168, 122, 0.10) 0%, transparent 70%),
-    radial-gradient(ellipse 500px 400px at 45% 75%, rgba(139, 92, 246, 0.09) 0%, transparent 70%),
-    radial-gradient(ellipse 450px 350px at 85% 80%, rgba(245, 158, 11, 0.08) 0%, transparent 70%),
-    radial-gradient(ellipse 400px 300px at 25% 85%, rgba(236, 72, 153, 0.08) 0%, transparent 70%);
-  animation: global-mesh-drift 16s ease-in-out infinite alternate;
-}
-
-.light-mode .global-content:not(.is-home)::before {
-  opacity: 0.30;
-}
-
-.dark-mode .global-content:not(.is-home) :is(
-  .cst-container,
-  .struct-page,
-  .data-center-container,
-  .main-content
-) {
-  background: transparent !important;
-  background-color: transparent !important;
-}
-
-.dark-mode .global-content:not(.is-home) :is(
-  .n-card,
-  .sidebar,
-  .hero-bar,
-  .kpi-card,
-  .config-launch-card,
-  .target-summary-card,
-  .inner-panel,
-  .param-bound-box
-) {
-  border-color: rgba(255, 255, 255, 0.07) !important;
-  background: rgba(255, 255, 255, 0.025) !important;
-  background-color: rgba(255, 255, 255, 0.025) !important;
-  box-shadow:
-    0 2px 10px rgba(0, 0, 0, 0.16),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-}
-
-.dark-mode .global-content:not(.is-home) .n-card-header {
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0.035), transparent 68%);
-}
-
-body.dark-mode .config-workspace-drawer.workspace-drawer-dark {
-  isolation: isolate;
-  overflow: hidden;
-  background: #0e0e12 !important;
-}
-
-body.dark-mode .config-workspace-drawer.workspace-drawer-dark::before {
-  content: "";
-  position: absolute;
-  top: -300px;
-  right: -400px;
-  bottom: -300px;
-  left: -400px;
-  z-index: 0;
-  pointer-events: none;
-  background:
-    radial-gradient(ellipse 700px 500px at 15% 30%, rgba(59, 130, 246, 0.12) 0%, transparent 70%),
-    radial-gradient(ellipse 600px 400px at 80% 25%, rgba(34, 168, 122, 0.10) 0%, transparent 70%),
-    radial-gradient(ellipse 500px 400px at 45% 75%, rgba(139, 92, 246, 0.09) 0%, transparent 70%),
-    radial-gradient(ellipse 450px 350px at 85% 80%, rgba(245, 158, 11, 0.08) 0%, transparent 70%),
-    radial-gradient(ellipse 400px 300px at 25% 85%, rgba(236, 72, 153, 0.08) 0%, transparent 70%);
-  animation: global-mesh-drift 16s ease-in-out infinite alternate;
-}
-
-body.dark-mode .config-workspace-drawer.workspace-drawer-dark .n-drawer-content {
-  position: relative !important;
-  z-index: 1 !important;
-  background: transparent !important;
-}
-
-body.dark-mode .config-workspace-drawer.workspace-drawer-dark :is(
-  .n-card,
-  .workspace-intro,
-  .var-item,
-  .inner-panel,
-  .targets-workspace-pane,
-  .algorithm-workspace-pane
-) {
-  border-color: rgba(255, 255, 255, 0.07) !important;
-  background: rgba(255, 255, 255, 0.025) !important;
-  box-shadow:
-    0 2px 10px rgba(0, 0, 0, 0.16),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-}
-
-@keyframes global-mesh-drift {
-  0% { transform: translate(0, 0) scale(1); }
-  33% { transform: translate(30px, -20px) scale(1.04); }
-  66% { transform: translate(-20px, 15px) scale(0.97); }
-  100% { transform: translate(10px, -8px) scale(1.01); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .global-content:not(.is-home)::before,
-  body.dark-mode .config-workspace-drawer.workspace-drawer-dark::before {
-    animation: none;
+@keyframes focus-flash {
+  0% {
+    outline-color: transparent;
   }
-}
-
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: var(--border-subtle);
-  border-radius: 4px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--border-default);
-}
-
-
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-subtle) transparent;
-}
-
-.n-message-container {
-  pointer-events: none !important;
-}
-.n-message,
-.n-dialog {
-  pointer-events: auto !important;
-  backdrop-filter: blur(20px) saturate(180%) !important;
-  -webkit-backdrop-filter: blur(20px) saturate(180%) !important;
-  border: 1px solid var(--border-default) !important;
-}
-
-/* 提升大弹窗的阴影层级，增加悬浮感 */
-.n-dialog {
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.3) !important;
-}
-
-.header-island {
-  position: relative;
-  flex-shrink: 0;
-  z-index: 100;
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-shrink: 0;
-}
-
-.dynamic-island {
-  cursor: pointer;
-  background: v-bind(
-    'isDarkMode ? "rgba(0, 0, 0, 0.45)" : "rgba(255, 255, 255, 0.5)"'
-  );
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  border: 1px solid var(--border-default);
-  border-radius: 22px;
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
-
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  overflow: visible;
-
-  height: 36px;
-  min-width: 180px;
-  transition: all 0.6s cubic-bezier(0.32, 1.15, 0.38, 1);
-}
-
-/* 展开: 面板从下方弹出 */
-.dynamic-island.is-expanded {
-  overflow: visible;
-}
-
-.island-content-compact {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 36px;
-  padding: 0 16px;
-}
-
-.status-group {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-.task-indicator {
-  font-size: 14px;
-}
-.pulse-dot {
-  position: absolute;
-  top: -2px;
-  right: -4px;
-  width: 6px;
-  height: 6px;
-  background: #22a87a;
-  border-radius: 50%;
-  animation: island-pulse 1.5s infinite;
-}
-
-.compact-text {
-  font-size: 12px;
-  font-weight: bold;
-  opacity: 0.8;
-  white-space: nowrap;
-}
-
-/* 展开面板: 绝对定位下沉到导航栏下方 */
-.island-content-detailed {
-  position: absolute;
-  top: calc(100% + 8px);
-  left: 50%;
-  transform: translateX(-50%);
-  width: 300px;
-  padding: 16px;
-  border-radius: 16px;
-
-  background: v-bind(
-    'isDarkMode ? "rgba(0, 0, 0, 0.5)" : "rgba(255, 255, 255, 0.55)"'
-  );
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  border: 1px solid var(--border-default);
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
-
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.detail-header {
-  font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 1px;
-  opacity: 0.5;
-  font-weight: bold;
-  margin-bottom: 4px;
-}
-
-.task-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-.task-info {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.task-label {
-  font-size: 14px;
-  font-weight: 600;
-}
-
-/* 岛屿显隐动画 */
-.island-fade-enter-active,
-.island-fade-leave-active {
-  transition: all 0.4s cubic-bezier(0.32, 1.15, 0.38, 1);
-}
-.island-fade-enter-from,
-.island-fade-leave-to {
-  opacity: 0;
-  transform: scale(0.85);
-}
-
-.task-subtext {
-  font-size: 12px;
-  opacity: 0.6;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 200px;
+  18%,
+  62% {
+    outline-color: var(--accent-primary);
+  }
+  100% {
+    outline-color: transparent;
+  }
 }
 </style>

@@ -1,0 +1,431 @@
+/* ==========================================================================
+   ZTTT SAEA Platform — Unified Design Tokens (Light & Dark)
+   Single Source of Truth for surfaces, elevation, typography, radii & accents.
+   ========================================================================== */
+
+:root,
+.light-mode {
+  /* Typography — pure local system font stack (zero external requests) */
+  --font-sans: "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "SF Mono", "Consolas", ui-monospace, monospace;
+
+  /* Type scale — these are defaults, not minimums.
+     Semibold (600) is reserved for titles and numbers; labels stay at 400 / 500. */
+  --fs-caption: 13px;   /* 辅助说明、时间、单位 */
+  --fs-label: 14px;     /* 字段名、表头、按钮、标签 */
+  --fs-body: 14px;      /* 正文、表格内容 */
+  --fs-title: 18px;     /* 卡片标题 */
+  --fs-page: 22px;      /* 页面标题 */
+  --fs-kpi: 40px;       /* 关键数字 */
+
+  /* Layout */
+  --app-header-height: 64px;
+  --page-max-width: 1400px;
+  --gap-card: 24px;
+  --gap-section: 40px;
+  --pad-card: 24px;
+  --pad-card-lg: 28px;
+  --pad-page-x: 48px;
+  --pad-page-y: 32px;
+
+  /* Radii */
+  --radius-chip: 10px;
+  --radius-control: 10px;
+  --radius-card: 16px;
+  --radius-card-lg: 20px;
+  --radius-pill: 999px;
+
+  /* Motion (state transitions only, <= 200ms) */
+  --dur-fast: 150ms;
+  --dur-base: 180ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Light canvas — page containers stay transparent; the tinted canvas is painted
+     once on the non-scrolling .app-shell. Three large blurred colour fields
+     (lavender / sky / peach) over a cool base, with no visible edges. */
+  --bg-base: #eaecf4;
+  --bg-page: transparent;
+  --bg-canvas:
+    radial-gradient(820px 520px at 6% -4%, rgba(182, 194, 245, 0.62) 0%, rgba(182, 194, 245, 0) 68%),
+    radial-gradient(760px 480px at 98% 4%, rgba(176, 222, 243, 0.55) 0%, rgba(176, 222, 243, 0) 68%),
+    radial-gradient(900px 620px at 90% 104%, rgba(247, 209, 206, 0.55) 0%, rgba(247, 209, 206, 0) 70%),
+    linear-gradient(180deg, #eef0f7 0%, #e7eaf3 100%);
+
+  /* Light Surfaces — opaque white for data cards, frosted veil for light-weight
+     panels, white "raised" chips with a soft shadow for everything in between */
+  --surface-card: #ffffff;
+  --surface-card-hover: #ffffff;
+  --surface-veil: rgba(255, 255, 255, 0.7);
+  --veil-blur: blur(18px) saturate(1.25);
+  --surface-raised: #ffffff;
+  --surface-subtle: #f5f6f9;
+  --surface-subtle-hover: #ebedf3;
+  --surface-overlay: rgba(255, 255, 255, 0.86);
+  --surface-code: #f5f6f9;
+  --card-sheen: none;   /* 卡片面的受光渐变；只有深色“受光面”用 */
+
+  /* Three-layer depth: card -> tray (recessed container) -> control (the only thing
+     that stands up). First used on the joint-optimization page (12-07), now site-wide.
+     Light takes its light model from a neumorphism reference: light comes from the
+     top-left, so whatever stands up has a white glow on that side and a blue-grey shade
+     on the other, and whatever is recessed has the two swapped. It is used at two
+     strengths. The site default is the middle ground between neumorphic and flat, for
+     the dense config pages: faces stay flat and white, only the shadows follow that
+     light, and the outline becomes an edge that is white at the top-left and blue-grey
+     at the bottom-right. Small buttons (chips, icon buttons) go the whole way, with a
+     face shaded from the top-left to the bottom-right; on anything long or large that
+     face reads as a smear. Cards stay flat white. The "home" set is the full-strength
+     version for the one low-density page, where the cards take the two-sided light too.
+     The sheens are translucent overlays, so they also work on a tinted face. */
+  --tray-bg: #f3f4f8;
+  --tray-shadow:
+    inset 3px 3px 6px rgba(72, 92, 128, 0.09),
+    inset -2px -2px 5px rgba(255, 255, 255, 0.9),
+    inset 0 0 0 1px rgba(31, 36, 58, 0.025);
+  --ctl-bg: #ffffff;
+  --ctl-ring: rgba(31, 36, 58, 0.06);
+  --ctl-shadow:
+    -3px -3px 7px rgba(255, 255, 255, 0.95),
+    2px 3px 5px rgba(72, 92, 128, 0.13),
+    5px 7px 12px -2px rgba(72, 92, 128, 0.12);
+  --ctl-edge: linear-gradient(135deg, rgba(255, 255, 255, 0.98) 0%, rgba(195, 211, 226, 0.95) 100%);
+  --ctl-lift: 0 6px 14px -5px rgba(66, 70, 112, 0.45);
+  --ctl-sheen: none;
+  --ctl-pressed:
+    inset 3px 3px 6px rgba(72, 92, 128, 0.16),
+    inset -2px -2px 4px rgba(255, 255, 255, 0.9);
+  /* Small buttons only (chips, icon buttons): the shaded face, a lighter edge and a
+     deeper shade on the bottom-right */
+  --ctl-key-sheen: linear-gradient(135deg, rgba(255, 255, 255, 0) 0%, rgba(211, 224, 236, 0.22) 48%, rgba(199, 211, 226, 0.60) 100%);
+  --ctl-key-shadow:
+    -3px -3px 7px rgba(255, 255, 255, 0.95),
+    2px 3px 5px rgba(72, 92, 128, 0.17),
+    5px 7px 14px rgba(72, 92, 128, 0.12);
+  --ctl-key-edge: linear-gradient(135deg, rgba(255, 255, 255, 0.96) 0%, rgba(199, 213, 228, 0.80) 100%);
+  --btn-glow-primary: 0 8px 18px -6px rgba(37, 99, 235, 0.55);
+  --btn-glow-error: 0 8px 18px -6px rgba(200, 30, 30, 0.5);
+  /* Home level (full strength): what the Home page maps its card, raised-pill and
+     recessed-tile names onto */
+  --home-shadow-card:
+    -7px -6px 14px rgba(255, 255, 255, 0.9),
+    6px 7px 14px -2px rgba(72, 92, 128, 0.16),
+    2px 3px 6px rgba(72, 92, 128, 0.05);
+  --home-shadow-card-hover:
+    -7px -6px 16px rgba(255, 255, 255, 0.95),
+    8px 9px 18px -2px rgba(72, 92, 128, 0.19),
+    2px 3px 6px rgba(72, 92, 128, 0.06);
+  --home-shadow-raised:
+    -3px -3px 7px rgba(255, 255, 255, 0.9),
+    2px 3px 6px rgba(72, 92, 128, 0.14),
+    5px 7px 12px -2px rgba(72, 92, 128, 0.10);
+  /* On the Home page everything small that stood up takes the two-sided light */
+  --home-shadow-subtle: var(--home-shadow-raised);
+  --home-tray-shadow:
+    inset 3px 3px 6px rgba(72, 92, 128, 0.10),
+    inset -2px -2px 5px rgba(255, 255, 255, 0.9),
+    inset 0 0 0 1px rgba(31, 36, 58, 0.025);
+  --home-rail-shadow:
+    inset 1px 1px 2px rgba(72, 92, 128, 0.16),
+    inset -1px -1px 1px rgba(255, 255, 255, 0.9);
+  --home-grad-cool-shadow:
+    -7px -6px 14px rgba(255, 255, 255, 0.6),
+    6px 7px 16px -2px rgba(102, 112, 180, 0.30),
+    2px 3px 6px rgba(102, 112, 180, 0.10);
+  --home-grad-warm-shadow:
+    -7px -6px 14px rgba(255, 255, 255, 0.6),
+    6px 7px 16px -2px rgba(226, 138, 110, 0.30),
+    2px 3px 6px rgba(226, 138, 110, 0.10);
+
+  /* Light Shadows — downward soft elevation, NO 1px border ring.
+     Card shadows use a negative spread so they stay under the card instead of
+     leaking sideways into the gaps between cards. */
+  --shadow-card:
+    0 18px 36px -8px rgba(66, 70, 112, 0.14),
+    0 2px 6px -2px rgba(66, 70, 112, 0.08);
+  --shadow-card-hover:
+    0 22px 42px -8px rgba(66, 70, 112, 0.17),
+    0 4px 8px -2px rgba(66, 70, 112, 0.09);
+  --shadow-raised:
+    0 6px 16px -4px rgba(66, 70, 112, 0.1),
+    0 2px 6px -2px rgba(66, 70, 112, 0.06);
+  --shadow-subtle:
+    0 2px 6px rgba(66, 70, 112, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow-header: 0 8px 24px rgba(66, 70, 112, 0.07);
+  --shadow-overlay:
+    0 20px 48px rgba(66, 70, 112, 0.16),
+    0 4px 10px rgba(66, 70, 112, 0.06);
+
+  /* Hairlines — only for form inputs, focus rings & table rows */
+  --input-border: rgba(31, 36, 58, 0.14);
+  --input-border-hover: rgba(31, 36, 58, 0.26);
+  --table-divider: rgba(31, 36, 58, 0.07);
+  --border-subtle: rgba(31, 36, 58, 0.07);
+  --border-default: rgba(31, 36, 58, 0.14);
+
+  /* Light Typography — all >= 4.5:1 WCAG AA */
+  --text-primary: #1a1c22;
+  --text-secondary: #4b5568;
+  --text-muted: #5b6475;
+  --text-tertiary: #5b6475;
+
+  /* Active Pill (Black pill with white text in Light mode) */
+  --pill-active-bg: #14161c;
+  --pill-active-text: #ffffff;
+  --pill-active-hover: #242834;
+
+  /* Semantic Accents (Restrained, >= 5:1 on white) */
+  --accent-primary: #1d4ed8;
+  --accent-primary-solid: #2563eb;
+  --accent-primary-hover: #1d4ed8;
+  --accent-primary-soft: rgba(37, 99, 235, 0.1);
+
+  --accent-cyan: #0e7490;
+  --accent-cyan-soft: rgba(14, 116, 144, 0.1);
+
+  --accent-amber: #b45309;
+  --accent-amber-soft: rgba(180, 83, 9, 0.11);
+
+  --accent-success: #157347;
+  --accent-success-soft: rgba(21, 115, 71, 0.1);
+
+  --accent-danger: #c81e1e;
+  --accent-danger-soft: rgba(200, 30, 30, 0.1);
+
+  /* Focal Gradient Accent Cards — soft pastel gradients with dark text, so the
+     cards stay light and airy without sacrificing contrast (dark text >= 12:1). */
+  --grad-cool: linear-gradient(135deg, #cfe0fa 0%, #d6f0ea 100%);
+  --grad-cool-shadow: 0 16px 34px -10px rgba(102, 112, 180, 0.18);
+  --grad-warm: linear-gradient(135deg, #fbd9c2 0%, #f9dde2 100%);
+  --grad-warm-shadow: 0 16px 34px -10px rgba(226, 138, 110, 0.18);
+  --on-gradient: #1a1c22;
+  --on-gradient-muted: #4b5568;
+  --chip-on-grad-bg: #14161c;
+  --chip-on-grad-text: #ffffff;
+  --arrow-on-grad-bg: rgba(255, 255, 255, 0.78);
+  --stat-on-grad-bg: rgba(255, 255, 255, 0.58);
+  --stat-on-grad-text: #1a1c22;
+
+  /* Track & Focus */
+  --track-bg: rgba(31, 36, 58, 0.08);
+  --focus-ring: #2563eb;
+}
+
+.dark-mode {
+  /* Dark canvas — neutral and close to black. The first version (12-07) lifted the whole
+     ladder and tinted it blue so that black shadows had somewhere to land; on real
+     monitors that read as large grey-blue areas. Now the ladder stays dark and neutral,
+     and depth comes from light rather than lightness: a soft white glow towards the
+     top-left, a black shadow towards the bottom-right, and an edge that is light at the
+     top-left and dark at the bottom-right (the dark variant of the neumorphism reference,
+     taken a step blacker). */
+  --bg-base: #090a0c;
+  --bg-page: transparent;
+  --bg-canvas: linear-gradient(180deg, #0e0f12 0%, #090a0c 100%);
+
+  /* Dark Surfaces — cards sit one step above the canvas, overlays one step above the cards.
+     Nothing scrolls under the cards, so they carry no blur of their own; the veil (top
+     bar, floating strips) is frosted. */
+  --surface-card: #15171b;
+  --surface-card-hover: #191b20;
+  --surface-veil: rgba(21, 23, 27, 0.86);
+  --veil-blur: blur(18px) saturate(1.3);
+  --surface-raised: #1b1d22;
+  --surface-subtle: #101114;
+  --surface-subtle-hover: #17191d;
+  --surface-overlay: #191b20;
+  --surface-code: #0c0d0f;
+  --card-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.02) 0%, rgba(255, 255, 255, 0) 42%);
+
+  /* Three-layer depth in the dark, the same two levels as light: the tray is darker than
+     the card and inset on both sides; the control is lighter with a flat face, a white
+     glow towards the top-left, a black shadow towards the bottom-right and the edge in
+     place of a ring; a small button also gets the shaded face */
+  --tray-bg: #101114;
+  --tray-shadow:
+    inset 3px 3px 6px rgba(0, 0, 0, 0.6),
+    inset -2px -2px 5px rgba(255, 255, 255, 0.04),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.02);
+  --ctl-bg: #20232a;
+  --ctl-ring: rgba(255, 255, 255, 0.09);
+  --ctl-shadow:
+    -3px -3px 7px rgba(255, 255, 255, 0.06),
+    2px 3px 5px rgba(0, 0, 0, 0.5),
+    5px 7px 12px -2px rgba(0, 0, 0, 0.4);
+  --ctl-lift: 0 8px 16px -6px rgba(0, 0, 0, 0.75);
+  --ctl-sheen: none;
+  --ctl-pressed:
+    inset 3px 3px 6px rgba(0, 0, 0, 0.6),
+    inset -2px -2px 4px rgba(255, 255, 255, 0.05);
+  --ctl-edge: linear-gradient(135deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.05) 50%, rgba(0, 0, 0, 0.45) 100%);
+  /* Small buttons only: the shaded face, a lighter edge and a stronger glow. Near black
+     a highlight reads stronger than on white, so this stops short of the light values */
+  --ctl-key-sheen: linear-gradient(135deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.01) 46%, rgba(0, 0, 0, 0.32) 100%);
+  --ctl-key-shadow:
+    -3px -3px 7px rgba(255, 255, 255, 0.09),
+    2px 3px 5px rgba(0, 0, 0, 0.55),
+    5px 7px 14px rgba(0, 0, 0, 0.45);
+  --ctl-key-edge: linear-gradient(135deg, rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0.06) 50%, rgba(0, 0, 0, 0.5) 100%);
+  /* The home level equals the site default (the Home page maps its names onto these);
+     only the progress rail gains its groove */
+  --home-rail-shadow:
+    inset 1px 1px 2px rgba(0, 0, 0, 0.6),
+    inset -1px -1px 1px rgba(255, 255, 255, 0.06);
+  --home-shadow-card: var(--shadow-card);
+  --home-shadow-card-hover: var(--shadow-card-hover);
+  --home-shadow-raised: var(--shadow-raised);
+  --home-shadow-subtle: var(--shadow-subtle);
+  --home-tray-shadow: var(--tray-shadow);
+  --home-grad-cool-shadow: var(--grad-cool-shadow);
+  --home-grad-warm-shadow: var(--grad-warm-shadow);
+  --btn-glow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 10px 24px -10px rgba(64, 124, 246, 0.9);
+  --btn-glow-error: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 10px 24px -10px rgba(248, 113, 113, 0.85);
+
+  /* Dark Shadows — a white glow towards the top-left, then the lit top edge, the dark
+     bottom edge and the soft drop shadow. Near black, a black shadow only shows on the
+     lighter canvas or card around it, so the light does most of the work */
+  --shadow-card:
+    -7px -6px 14px rgba(255, 255, 255, 0.035),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.4),
+    6px 8px 18px -4px rgba(0, 0, 0, 0.6);
+  --shadow-card-hover:
+    -7px -6px 16px rgba(255, 255, 255, 0.045),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.4),
+    8px 10px 22px -4px rgba(0, 0, 0, 0.6);
+  --shadow-raised:
+    -3px -3px 7px rgba(255, 255, 255, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
+    2px 3px 6px rgba(0, 0, 0, 0.5);
+  /* Small things that stand up on a card (chips, icon tiles, the active tab).
+     Recessed containers use --tray-shadow instead. */
+  --shadow-subtle:
+    -3px -3px 7px rgba(255, 255, 255, 0.04),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    2px 3px 6px rgba(0, 0, 0, 0.55);
+  --shadow-header:
+    0 1px 0 rgba(255, 255, 255, 0.04),
+    0 10px 24px -8px rgba(0, 0, 0, 0.7);
+  --shadow-overlay:
+    -7px -6px 18px rgba(255, 255, 255, 0.04),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 24px 56px rgba(0, 0, 0, 0.8);
+
+  /* Hairlines for form inputs & table rows */
+  --input-border: rgba(236, 238, 242, 0.14);
+  --input-border-hover: rgba(236, 238, 242, 0.24);
+  --table-divider: rgba(236, 238, 242, 0.08);
+  --border-subtle: rgba(236, 238, 242, 0.08);
+  --border-default: rgba(236, 238, 242, 0.14);
+
+  /* Dark Typography — >= 5.1:1 on cards & subtle chips */
+  --text-primary: #eceef2;
+  --text-secondary: #a7adba;
+  --text-muted: #9199a8;
+  --text-tertiary: #9199a8;
+
+  /* Active Pill (Inverted: light surface with dark text) */
+  --pill-active-bg: #eceef2;
+  --pill-active-text: #14161c;
+  --pill-active-hover: #ffffff;
+
+  /* Semantic Accents (Stepped brighter for Dark mode, >= 6:1 on #15171B) */
+  --accent-primary: #60a5fa;
+  --accent-primary-solid: #3b82f6;
+  --accent-primary-hover: #60a5fa;
+  --accent-primary-soft: rgba(96, 165, 250, 0.16);
+
+  --accent-cyan: #38bdf8;
+  --accent-cyan-soft: rgba(56, 189, 248, 0.16);
+
+  --accent-amber: #fbbf24;
+  --accent-amber-soft: rgba(251, 191, 36, 0.16);
+
+  --accent-success: #34d399;
+  --accent-success-soft: rgba(52, 211, 153, 0.15);
+
+  --accent-danger: #f87171;
+  --accent-danger-soft: rgba(248, 113, 113, 0.16);
+
+  /* Focal Gradient Accent Cards — deeper gradients with white text in dark mode */
+  --grad-cool: linear-gradient(135deg, #2f63c4 0%, #1f7a90 100%);
+  --grad-cool-shadow: 0 14px 30px -8px rgba(37, 99, 235, 0.3);
+  --grad-warm: linear-gradient(135deg, #c2551a 0%, #a85a12 100%);
+  --grad-warm-shadow: 0 14px 30px -8px rgba(194, 65, 12, 0.3);
+  --on-gradient: #ffffff;
+  --on-gradient-muted: rgba(255, 255, 255, 0.94);
+  --chip-on-grad-bg: rgba(255, 255, 255, 0.16);
+  --chip-on-grad-text: #ffffff;
+  --arrow-on-grad-bg: rgba(255, 255, 255, 0.14);
+  --stat-on-grad-bg: rgba(255, 255, 255, 0.12);
+  --stat-on-grad-text: #ffffff;
+
+  /* Track & Focus */
+  --track-bg: rgba(236, 238, 242, 0.11);
+  --focus-ring: #60a5fa;
+}
+
+/* ==========================================================================
+   Global Base Rules
+   ========================================================================== */
+html {
+  background-color: var(--bg-base);
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  overflow-x: clip;
+  font-family: var(--font-sans);
+  font-size: var(--fs-body);
+  line-height: 1.5;
+  color: var(--text-primary);
+  background-color: var(--bg-base);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Theme switch 1-frame transition suppression */
+.theme-switching,
+.theme-switching *,
+.theme-switching *::before,
+.theme-switching *::after {
+  transition: none !important;
+}
+
+/* Scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--input-border-hover);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-default) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
