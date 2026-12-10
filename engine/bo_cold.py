@@ -184,6 +184,10 @@ class ColdBO:
         if not isinstance(self.joint_perturbation, bool):
             raise ValueError("联合扰动开关须为布尔值")
         self.warm_points = []   # 归一化坐标的开局建议点，由任务运行器在首次读取 initial 之前设置
+        # 建议点排在哪：默认占前几个铺开槽位（基准点之后紧接着出）；warm_last 时占最后几个、排在联合扰动点之后，
+        # 那就先仿真铺开点和联合扰动点、轮到了再请 LLM，建议点到手之前先给最后 warm_reserve 个槽位留位。都由任务运行器设置
+        self.warm_last = False
+        self.warm_reserve = 0
         # 物理约束（12-03 起，数字只来自公式和归档统计，不含本管的经验值）：
         #   workingRatio  候选的工作比 = 电压 ÷ π 模 Buneman-Hartree 阈值，阈值按目标中心频率和候选自己的阴极半径算；
         #                 窗口 [low, high] 之外的候选分数乘 multiplier（对数相加）。默认开、默认全程（throughout 为 False 时
@@ -192,15 +196,21 @@ class ColdBO:
         #                 不经采集函数裁决、不计信赖域
         self.physics = self._physics_options(options.get("physics"))
         self.quota = self.physics.get("quota")
-        # 信赖域修法（12-04）：challengers，默认开。有可行点后中心一直是最佳可行点，功率更高但差一点就可行的设计从不被
-        # 当作起点。开启后：起振、主目标比最佳可行点高 margin 以上、被不超过两条约束挡住的点，在信赖域缩到 0.175 以下时把
-        # 中心切过去搜 steps 步（半径 0.175，采集函数以它的主目标为参照），每个点只试一次，两会话之间至少隔 2 个普通步。
+        # 信赖域（12-10 改）：主搜索的半径固定 RADIUS，成功、失败都不改它。连续 stall 个 GP 步没刷新最佳可行点算卡住，
+        # 卡住就开会话换中心（challengers，默认开）：中心先找现成的被挡高价值点（起振、主目标比最佳可行点高 margin 以上、
+        # 被不超过两条约束挡住，每个点只试一次），没有就由任务运行器请 LLM 给一个换片区的落点（见 jump_wanted）。
+        # 换片区是最后一招（12-10 用户定）：还没有可行点时，进带模块有可拉、可救的近带点就先走它（一次仿真，不调大模型）；
+        # 进带模块的步成了离可行最近的点，卡住的计数照样清零（见 observe）。
+        # 会话围着中心走 steps 步（被挡点为中心半径 0.175，大模型换片区的落点为中心半径 0.0875），会话里的步不计卡住的计数；
+        # 一场会话没刷新最佳就接着换下一个中心，连着 maxFailed 场没刷新才先让常规搜索走满 stall 步。
+        # shrink（默认关）：开着 = 12-10 之前的半径规则（连续 2 步有进步放大 1.5 倍、连续 4 步没进步减半、
+        # 缩到 0.035 以下放回 0.35 并把下一步设成重启步），用来回放和对照老的运行。
         # margin（默认 0.2，即 20%）和 steps（默认 3）可以改（bo.trust.margin / bo.trust.steps），都不写就是上面的数
         # 老配置里的 deadCenters、llmUnblock 已删，读到了也不报错
         trust = options.get("trust") or {}
-        if not isinstance(trust, dict) or set(trust) - {"challengers", "deadCenters", "llmUnblock", "margin", "steps"}:
-            raise ValueError("信赖域选项只能是 challengers、margin、steps")
-        self.trust = {"challengers": bool(trust.get("challengers", True))}
+        if not isinstance(trust, dict) or set(trust) - {"challengers", "deadCenters", "llmUnblock", "margin", "steps", "shrink"}:
+            raise ValueError("信赖域选项只能是 challengers、margin、steps、shrink")
+        self.trust = {"challengers": bool(trust.get("challengers", True)), "shrink": bool(trust.get("shrink", False))}
         self.challenger = dict(self.CHALLENGER)
         if trust.get("margin") is not None:
             self.challenger["margin"] = required_number(trust["margin"], "挑战者的功率门槛")
@@ -446,8 +456,9 @@ class ColdBO:
 
     def rebuild_initial(self):
         """按当前的 warm_points 重建初始点表并重算预算，返回 (重建前的点数, 重建后的点数)。
-        给“基准点先仿真、之后再请 LLM 给建议点”的流程用：第 1 个点（基准）已经评估过，重建后它仍在第 1 位，
-        建议点从第 2 位起；没有建议点时就是纯铺开开局。"""
+        给“基准点先仿真、之后再请 LLM 给建议点”的流程用：第 1 个点（基准）已经评估过，重建后它仍在第 1 位；
+        默认建议点从第 2 位起，warm_last 时建议点占最后几个槽位、它前面的点原地不动（那时已经评估到建议点槽位了）；
+        没有建议点时就是纯铺开开局。"""
         before = len(self.initial)
         self._initial, self._max_calls = None, None
         return before, len(self.initial)
@@ -602,25 +613,13 @@ class ColdBO:
         return {"x": np.asarray(x).tolist(), "phase": phase, "label": label, **metadata}
 
     def _initial_points(self):
-        """混合开局：基准点 1 个、铺开点（拉丁超立方，前几个换成 LLM 的开局建议点）、基准点附近的联合扰动 4 个
-        （jointPerturbation 关了就不加，是纯铺开）。没有轴向扰动点，搜索阶段的敏感方向只来自联合扰动和归档的轴向斜率。"""
+        """混合开局：基准点 1 个、铺开点（拉丁超立方，占建议点槽位的换成 LLM 的开局建议点）、基准点附近的联合扰动
+        （jointPerturbation 关了就不加，是纯铺开）。没有轴向扰动点，搜索阶段的敏感方向只来自联合扰动和归档的轴向斜率。
+        建议点默认占前几个铺开槽位（基准点之后紧接着出）；warm_last 时占最后几个、排在联合扰动点之后：建议点到手之前
+        这几个槽位先放铺开点占位并标上 warm_slot，轮到它们时任务运行器才去请 LLM。"""
         points = [self._point(self.anchor, "baseline", "基准")]
         design = qmc.LatinHypercube(len(self.names), scramble=True, seed=self.seed).random(self.hybrid_random)
         seen = {self._point_key(self.anchor)}
-        for k in range(self.hybrid_random):
-            if k < len(self.warm_points):
-                x = self._snap(np.clip(np.asarray(self.warm_points[k], dtype=float), 0.0, 1.0))
-                label = "开局建议"
-                if self._point_key(x) in seen:
-                    x = self._snap(design[k])
-                    label = "铺开"
-            else:
-                x = self._snap(design[k])
-                label = "铺开"
-            if self._point_key(x) in seen:
-                continue
-            seen.add(self._point_key(x))
-            points.append(self._point(x, "sensitivity", label))
         # 联合扰动默认两对：腔尺寸配缝角、阴极配电压（按物理角色取名，不写死参数名）；jointPerturbation 关了不加
         pairs = []
         if self.joint_perturbation:
@@ -629,6 +628,7 @@ class ColdBO:
                      if (a := self.variable(role_a)) and (b := self.variable(role_b))]
             if not pairs and len(self.names) > 1:
                 pairs = [(0, 1)]
+        joint = []
         for i, j in pairs:
             for d in (-1, 1):
                 x = self.anchor.copy()
@@ -638,12 +638,52 @@ class ColdBO:
                 if (np.isclose(x[i], self.anchor[i], atol=1e-9, rtol=0)
                         or np.isclose(x[j], self.anchor[j], atol=1e-9, rtol=0)):
                     continue
-                points.append(self._point(x, "sensitivity", f"联合扰动 {self.names[i]} / {self.names[j]}", pair=[i, j]))
-        return points
+                joint.append(self._point(x, "sensitivity", f"联合扰动 {self.names[i]} / {self.names[j]}", pair=[i, j]))
+        # 建议点占哪几个铺开槽位：默认前几个，数量就是已有的建议点；排在最后时是最后 warm_reserve 个（到手之前先留位）
+        offered = len(self.warm_points)
+        if self.warm_last:
+            offered = min(self.hybrid_random, max(self.warm_reserve, offered))
+        first_warm = self.hybrid_random - offered if self.warm_last else 0
+
+        def take(k):
+            """第 k 个铺开槽位上的点。建议点槽位上放着建议点就用它，它和前面已列的点重复时换回这个槽位的铺开点；
+            换回来的也重复就没有点（返回 None）。"""
+            is_warm = first_warm <= k < first_warm + offered
+            if is_warm and k - first_warm < len(self.warm_points):
+                x = self._snap(np.clip(np.asarray(self.warm_points[k - first_warm], dtype=float), 0.0, 1.0))
+                label = "开局建议"
+                if self._point_key(x) in seen:
+                    x = self._snap(design[k])
+                    label = "铺开"
+            else:
+                x = self._snap(design[k])
+                label = "铺开"
+            if self._point_key(x) in seen:
+                return None
+            seen.add(self._point_key(x))
+            point = self._point(x, "sensitivity", label)
+            if is_warm and self.warm_last:
+                point["warm_slot"] = True       # 这个位置留给开局建议点（现在放着占位的铺开点或建议点本身）
+            return point
+
+        if not self.warm_last:
+            return points + [p for k in range(self.hybrid_random) if (p := take(k)) is not None] + joint
+        spread = [p for k in range(first_warm) if (p := take(k)) is not None]
+        seen.update(self._point_key(p["x"]) for p in joint)      # 建议点排在联合扰动点之后，不能和它们重复
+        return points + spread + joint + [p for k in range(first_warm, self.hybrid_random) if (p := take(k)) is not None]
+
+    def warm_pending(self, count):
+        """现在该不该请 LLM 给开局建议点：下一个要评估的点落在建议点槽位上。默认顺序下就是基准点落地之后；
+        建议点排在最后时，要等它前面的铺开点和联合扰动点都评估完。"""
+        if not self.warm_last:
+            return count >= 1
+        initial = self.initial
+        return count < len(initial) and bool(initial[count].get("warm_slot"))
 
     @staticmethod
     def new_state():
-        return {"records": [], "pending": None, "radius": 0.35, "successes": 0, "failures": 0, "restart": False}
+        return {"records": [], "pending": None, "radius": 0.35, "successes": 0, "failures": 0, "restart": False,
+                "sessions_failed": 0}
 
     def best(self, records):
         return max((r for r in records if r["feasible"]),
@@ -657,7 +697,18 @@ class ColdBO:
         return np.array(nearest["x"]) if nearest else self.anchor
 
     ALIVE_SHARE = 0.05
-    CHALLENGER = {"margin": 0.2, "maxBlocked": 2, "stallRadius": 0.175, "steps": 3, "radius": 0.175, "cooldown": 2}
+    RADIUS = 0.35          # 主搜索的信赖域半径：固定，不随成败变
+    # 卡住后换中心（会话）：
+    #   stall       连续多少个 GP 步没刷新最佳可行点算卡住
+    #   steps       一场会话围着中心走几步
+    #   radius      以被挡的高价值点为中心时会话的半径（真机接力验证过的取值）
+    #   jumpRadius  以大模型换片区的落点为中心时会话的半径。刚落到的片区里 GP 预测偏低、专挑方框边上的点，
+    #               半径大了三步全跑到边上；这片的好点离落点只有 0.04–0.06，所以取小一半
+    #   margin      被挡的高价值点：主目标读数比最佳可行点高多少（小数）才算；maxBlocked 它最多被几条约束挡住
+    #   minJump     LLM 换片区的落点离当前中心、离之前每个落点至少多远（归一化）
+    #   maxFailed   连着多少场会话（含没给出落点的换片区）没刷新最佳后，先让常规搜索走满 stall 步
+    CHALLENGER = {"margin": 0.2, "maxBlocked": 2, "steps": 3, "radius": 0.175, "jumpRadius": 0.0875, "stall": 4,
+                  "maxFailed": 3, "minJump": 0.2}
 
     def _value(self, record):
         """主目标的原始读数（不受“可用于目标”的判定影响）：死点、波动超限的点也有读数。"""
@@ -972,33 +1023,81 @@ class ColdBO:
         return sorted(out, key=lambda item: -self.sign * self._value(item[0]))
 
     def _challenger(self, state):
-        """当前的挑战者会话（state["challenger"]）；没有会话而信赖域已缩到停滞、冷却期已过、还有没试过的被挡点时开一个。"""
+        """当前的会话（state["challenger"]）；没有会话、已经卡住（连续 stall 个 GP 步没刷新最佳）、还有没试过的被挡高价值点时开一个。
+        没有现成的点时由任务运行器请 LLM 给换片区的落点（jump_wanted），落点回来在 observe 里开会话。"""
         session = state.get("challenger")
-        if session is None and self.trust["challengers"] and state["radius"] <= self.challenger["stallRadius"] \
-                and not state["restart"] and not state.get("challenger_cooldown"):
+        if session is None and self.trust["challengers"] and state["failures"] >= self.challenger["stall"] \
+                and not state["restart"]:
             tried = state.setdefault("challengers_tried", [])
             pick = next(((r, b) for r, b in self.blocked_high_value(state["records"]) if r["index"] not in tried), None)
             if pick is not None:
                 record, blocked = pick
                 tried.append(record["index"])
-                session = state["challenger"] = {
-                    "index": record["index"], "objective": self._value(record),
-                    "blocked": [b.metric for b in blocked], "left": self.challenger["steps"],
-                    "best_before": self.best(state["records"])["objective"], "radius_before": state["radius"],
-                    "successes_before": state["successes"], "failures_before": state["failures"]}
+                session = state["challenger"] = self._session(record, "blocked", [b.metric for b in blocked], state["records"])
         return session
 
-    def _close_challenger(self, state, session):
-        """会话结束：最佳可行点被刷新就从 0.35 重新开始，否则恢复会话前的半径和计数；两次会话之间留冷却步。"""
-        best = self.best(state["records"])
-        improved = best is not None and self.sign * best["objective"] > session["best_before"] * self.sign + 1e-12
-        state.pop("challenger", None)
-        if improved:
-            state["radius"], state["successes"], state["failures"] = 0.35, 0, 0
+    def _session(self, record, source, blocked, records):
+        """开一场以 record 为中心的会话。source："blocked"（现成的被挡高价值点）或 "llm"（换片区的落点）。"""
+        best = self.best(records)
+        return {"source": source, "index": record["index"], "objective": self._value(record), "blocked": blocked,
+                "left": self.challenger["steps"], "best_before": best["objective"] if best else None}
+
+    def jump_wanted(self, state):
+        """下一步要不要请 LLM 给换片区的落点：卡住了、没有进行中的会话、手头又没有现成的事——有被挡的高价值点就在选点时
+        直接围着它开会话；还没有可行点时，进带模块有可拉、可救的近带点就先走它（一次仿真，不调大模型）。
+        调 LLM 的是任务运行器。"""
+        step = len(state["records"]) - len(self.initial) + 1
+        tried = state.get("challengers_tried") or []
+        return (self.trust["challengers"] and state.get("challenger") is None and not state["restart"]
+                and state["failures"] >= self.challenger["stall"] and 1 <= step <= self.search_calls
+                and not any(r["index"] not in tried for r, _ in self.blocked_high_value(state["records"]))
+                and not self.band_ready(state))
+
+    def band_ready(self, state):
+        """进带模块这一步走不走得动：还没有可行点、没连走到上限、有可拉或可救的出发点，并且拉得动、救得动。
+        只问不改：在一份只复制了 band_tried 的状态上问 _band_step（它只往 band_tried 里追加）。"""
+        probe = {**state, "band_tried": list(state.get("band_tried") or [])}
+        return self._band_step(probe) is not None
+
+    def jump_far(self, state, x):
+        """换片区的落点够不够远：离当前中心、离之前每个落点（归一化切比雪夫距离）都不小于 minJump。"""
+        x = np.asarray(x, dtype=float)
+        away = [self._center(state["records"])] + [
+            r["x"] for r in state["records"] if (r.get("quota") or {}).get("role") == "jump"]
+        return all(float(np.max(np.abs(x - np.asarray(point, dtype=float)))) >= self.challenger["minJump"] for point in away)
+
+    def jump_failed(self, state):
+        """LLM 没给出能用的换片区落点：算一场没换成的。"""
+        self._session_failed(state)
+
+    def _session_failed(self, state):
+        """一场会话没换来更好的可行点。连着 maxFailed 场就把卡住的计数清零：先让常规搜索走满 stall 步再开下一批，
+        不把剩下的步全花在换中心上。"""
+        state["sessions_failed"] = state.get("sessions_failed", 0) + 1
+        if state["sessions_failed"] >= self.challenger["maxFailed"]:
+            state["failures"] = state["sessions_failed"] = 0
+
+    def landing_ok(self, record, records):
+        """换片区的落点站没站住：起振、并且在带内（没有频率带时不看这一条）。开不开会话、下一个名额按什么问都看它。"""
+        band = next((b for b in self.limits if b.metric == self.frequency), None) if self.frequency is not None else None
+        frequency = (record.get("constraints") or {}).get(self.frequency)
+        return bool(self.is_alive(record, records)
+                    and (band is None or frequency is None or band.violation(frequency) == 0))
+
+    def _land(self, state, observation):
+        """LLM 换片区的落点回来了：起振、在带内就以它为中心开会话，不然算一场没换成的。"""
+        if self.landing_ok(observation, state["records"]):
+            state["challenger"] = self._session(observation, "llm", [], state["records"])
         else:
-            state["radius"] = session["radius_before"]
-            state["successes"], state["failures"] = session["successes_before"], session["failures_before"]
-        state["challenger_cooldown"] = self.challenger["cooldown"]
+            self._session_failed(state)
+
+    def _close_challenger(self, state, session):
+        """会话结束。期间刷新了最佳可行点的，计数在刷新的那一步已经清零；没刷新算一场没换成的。"""
+        state.pop("challenger", None)
+        best = self.best(state["records"])
+        if best is None or not (session["best_before"] is None
+                                or self.sign * best["objective"] > self.sign * session["best_before"] + 1e-12):
+            self._session_failed(state)
 
     def _nearest_constraints(self, records):
         if not self.limits:
@@ -1138,14 +1237,15 @@ class ColdBO:
         """搜索阶段选点。候选池（覆盖点 + 敏感方向点，先过模块 2 的锁频投影）里逐个打分：没有可行点时分数是可行概率，
         有了可行点之后是期望改进 × 可行概率，再加上工作比约束的乘子；平局先比可行概率，再比离已评估点的距离。
         extra_candidates / judge / extra_labels 给名额点用（见 forced_point）：把它的坐标放进池里，换一份“GP 当时怎么判”的记录。
-        挑战者会话期间（见 _challenger）：中心是被挡的高价值点、半径固定，采集函数以它的主目标为参照，找“可行且功率不低于它”的点。"""
+        会话期间（见 _challenger）：中心是被挡的高价值点或 LLM 换片区的落点、半径固定（两种中心各一个取值），采集函数以它的主目标
+        为参照，找“可行且主目标不低于它”的点。"""
         records = state["records"]
         radius = state["radius"]
         session = self._challenger(state)
         center = None
         if session is not None:
             center = next(r["x"] for r in records if r["index"] == session["index"])
-            radius = self.challenger["radius"]
+            radius = self.challenger["jumpRadius"] if session.get("source") == "llm" else self.challenger["radius"]
         pool, labels, seen = self._candidate_pool(state, center, radius)
         resampled = []                  # 重采样的频率 GP：锁频投影和锚定预测共用，用到才拟合
         # 重启步豁免（lock.restartFree）开着时，重启那一步的候选池是全域的，不砍也不投影
@@ -1281,18 +1381,26 @@ class ColdBO:
                                       else np.log(wr["multiplier"]) for r in ratios])
 
     def quota_step(self, state):
-        """下一个搜索步的名额序号（1 起）；不在搜索阶段、不是名额步或名额已用完时返回 None。"""
+        """下一个搜索步的名额序号（1 起）；不在搜索阶段、这一步轮不到名额或名额已用完时返回 None。
+        轮不轮得到，从最近一次 LLM 设计的搜索步数起（周期名额、卡住后的换片区都算，12-10）：每隔 every 步一个，
+        一次都还没有过就从开局算起。LLM 没给出点、退回了采集函数的那一步不算。"""
         if not self.quota:
             return None
         step = len(state["records"]) - len(self.initial) + 1
-        if not 1 <= step <= self.search_calls or step % self.quota["every"]:
+        if not 1 <= step <= self.search_calls:
             return None
-        ordinal = step // self.quota["every"]
+        done = [r["index"] - len(self.initial) for r in state["records"]
+                if r.get("phase") == "search" and (r.get("quota") or {}).get("proposer") == "llm"]
+        gap = step - (max(done) if done else 0)
+        every = self.quota["every"]
+        if gap < every or gap % every:
+            return None
+        ordinal = step // every
         return ordinal if ordinal <= self.quota["count"] else None
 
     def forced_point(self, state, x, label, quota):
-        """名额点：直接送去仿真，不经采集函数裁决。顺手让 GP 给它打一份裁判记录（当时的预测、可行概率、在候选池里的名次、
-        GP 本来会选谁），事后用来区分是提议者错还是 GP 错。"""
+        """名额点、换片区的落点：直接送去仿真，不经采集函数裁决。顺手让 GP 给它打一份裁判记录（当时的预测、可行概率、
+        在候选池里的名次、GP 本来会选谁），事后用来区分是提议者错还是 GP 错。"""
         judge = []
         try:
             self._search(state, [np.asarray(x, dtype=float)], judge, extra_labels=[label])
@@ -1300,7 +1408,8 @@ class ColdBO:
             judge = []
         record = judge[0] if judge else None
         scored = bool(record) and not record.get("duplicate")
-        return self._point(x, "search", label, strategy="名额", model="GP" if scored else "—",
+        return self._point(x, "search", label, strategy="换片区" if (quota or {}).get("role") == "jump" else "名额",
+                           model="GP" if scored else "—",
                            radius=state["radius"], restart=state["restart"],
                            acquisition=float(np.exp(record["log_score"])) if scored else 0.0,
                            feasibility=record["feasible_prob"] if scored else 0.0,
@@ -1310,7 +1419,8 @@ class ColdBO:
 
     def propose(self, state, forced=None):
         """forced 是 (x, 标签, 名额信息) 时，这一步直接返回名额点（见 forced_point）。
-        名额之后、采集函数之前，模块 1 有话要说就先走它（还没有可行点时的拉进带 / 救活）。"""
+        名额之后、采集函数之前，模块 1 有话要说就先走它（还没有可行点时的拉进带 / 救活）。
+        卡住后请不请 LLM 换片区由任务运行器问 jump_wanted：进带模块走得动时它先走，换片区是最后一招。"""
         records = state["records"]
         count = len(records)
         if count < len(self.initial):
@@ -1364,37 +1474,56 @@ class ColdBO:
         state["pending"] = None
         if proposal["phase"] == "search":
             if proposal.get("band"):
-                return observation       # 进带模块的步不由信赖域产生：不改成败计数和半径，也不取消排队中的重启
-            state["restart"] = False
-            if proposal.get("quota"):
-                return observation       # 名额点不由信赖域产生，也不计入它的成败计数（半径不变）
-            session = state.get("challenger")
-            if proposal.get("challenger") and session is not None:
-                # 挑战者会话里的点：不改信赖域的成败计数；3 步用完或中途刷出更好的可行点就结束会话
-                session["left"] -= 1
-                best_now = self.best(records)
-                if session["left"] <= 0 or (best_now is not None and best_now["index"] == observation["index"]):
-                    self._close_challenger(state, session)
+                # 进带模块的步不由信赖域产生：不改成败计数，也不取消排队中的重启。
+                # 但它和 GP 步一样算进展（12-10）：还没有可行点时，它成了离可行最近的点，卡住的计数清零——
+                # 不然刚被拉进带、进带模块一没得做就被判卡住去换片区；直接刷出可行点时连着没换成的场数也清零
+                if before is None and self._nearest_constraints(records) is observation:
+                    state["failures"] = 0
+                    if observation["feasible"]:
+                        state["sessions_failed"] = 0
                 return observation
-            if state.get("challenger_cooldown"):
-                state["challenger_cooldown"] -= 1
+            state["restart"] = False
             improved = observation["feasible"] and (before is None or
                 self.sign * (observation["objective"] - before["objective"]) > 1e-8 * max(1, abs(before["objective"])))
-            if before is None and not observation["feasible"]:
-                improved = self._nearest_constraints(records) is observation
             if improved:
-                state["successes"] += 1
-                state["failures"] = 0
-                if state["successes"] >= 2:
-                    state["radius"] = min(0.85, state["radius"] * 1.5)
-                    state["successes"] = 0
-            else:
-                state["successes"] = 0
-                state["failures"] += 1
-                if state["failures"] >= 4:
-                    state["radius"] *= 0.5
-                    state["failures"] = 0
-                    if state["radius"] < MIN_RADIUS:
-                        state["radius"] = 0.35
-                        state["restart"] = True
+                # 刷新了最佳可行点，谁刷的都算（GP、名额点、换片区的落点、会话里的点）：卡住的计数从头来
+                state["failures"] = state["sessions_failed"] = 0
+            if (proposal.get("quota") or {}).get("role") == "jump":
+                self._land(state, observation)  # 换片区的落点：起振且带内就以它为中心开会话，不然算一场没换成的
+                return observation
+            if proposal.get("quota"):
+                return observation       # 名额点不由信赖域产生，也不计卡住的计数
+            session = state.get("challenger")
+            if proposal.get("challenger") and session is not None:
+                # 会话里的点不计成败；步数用完就结束，以被挡点为中心的会话中途刷出更好的可行点也结束
+                session["left"] -= 1
+                if session["left"] <= 0 or (session.get("source") != "llm" and improved):
+                    self._close_challenger(state, session)
+                return observation
+            self._count(state, improved or (before is None and not observation["feasible"]
+                                             and self._nearest_constraints(records) is observation))
         return observation
+
+    def _count(self, state, hit):
+        """常规搜索的一个 GP 步回来了。刷新了最佳可行点（还没有可行点时：更接近可行）就把卡住的计数清零，不然加一；
+        主搜索的半径不变。bo.trust.shrink 开着时另外按 12-10 之前的规则改半径。"""
+        if hit:
+            state["failures"] = 0
+        else:
+            state["failures"] += 1
+        if not self.trust["shrink"]:
+            return
+        if hit:
+            state["shrink_failures"], state["successes"] = 0, state["successes"] + 1
+            if state["successes"] >= 2:
+                state["radius"] = min(0.85, state["radius"] * 1.5)
+                state["successes"] = 0
+        else:
+            state["successes"] = 0
+            state["shrink_failures"] = state.get("shrink_failures", 0) + 1
+            if state["shrink_failures"] >= 4:
+                state["radius"] *= 0.5
+                state["shrink_failures"] = 0
+                if state["radius"] < MIN_RADIUS:
+                    state["radius"] = self.RADIUS
+                    state["restart"] = True

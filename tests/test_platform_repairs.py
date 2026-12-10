@@ -127,7 +127,8 @@ class ConversationTests(unittest.TestCase):
 
         async def requests():
             import httpx
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+            # 后端只听本机时会拒绝非本机的 Host，假主机名用 testserver（和 TestClient 一致）
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://testserver") as client:
                 req = asyncio.create_task(client.post("/api/llm/discuss", json={"task_id":"synthetic","message":"进度"}))
                 try:
                     self.assertTrue(await asyncio.to_thread(started.wait, 2))

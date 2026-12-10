@@ -1,0 +1,38 @@
+# HPM-OPT Lab 桌面端框架 (`desktop/`)
+
+基于 **Tauri 2 (Rust + Edge WebView2)** 构建的 Windows 桌面外壳，保留现有 PyCharm 全栈开发工作流 100% 不变。
+
+## 两种日常使用方式
+
+### 1. 热重载开发模式（边看独立桌面窗口，边改代码实时生效）
+
+```powershell
+.\desktop\dev.ps1
+```
+
+- **Vue / CSS / Naive UI / ECharts**：保存即热更新（Vite HMR），无需重启桌面窗口。
+- **Python / FastAPI 后端**：代码保存自动热重载；如果 PyCharm 里已经跑了 `8000` 端口后端，脚本会自动复用且退出时不会关闭它。
+- **Rust 外壳 / 启动画面 (`desktop/src-tauri` 或 `desktop/splash`)**：修改后关闭桌面窗口重新执行 `.\desktop\dev.ps1`（增量编译仅需数秒）。
+
+### 2. 独立隔离沙盒预览（模拟全新安装的 `.exe`，零污染原项目数据）
+
+```powershell
+.\desktop\run_sandbox.ps1
+```
+
+常用参数：
+- `-KeepData`：退出后保留 `%TEMP%\hpm_desktop_sandbox_*` 目录，方便检查 `settings.json` 与 `logs\backend.log`。
+- `-RebuildFrontend`：强制重新 `npm run build` 更新 `dist/` 后再启动。
+- `-RebuildShell`：强制重新编译 Rust 桌面壳后再启动。
+
+> 注意：桌面壳内置单实例锁（防止双击启动多个重复主窗口）。在启动沙盒预览前，请先通过系统托盘“彻底退出”正在运行的热重载桌面窗口。
+
+## 内置桌面体验特性
+
+- **莱茵生命几何线条启动页** (`desktop/splash/index.html`)：无边框圆角、双色逆向环轨与标尺进度，主界面首屏绘制完成后无缝淡出切换（零白屏闪烁），异常时原地展示“打开日志 / 重试 / 退出”。
+- **多分辨率与多 DPI 自适应窗口** (`desktop/src-tauri/src/window_layout.rs`)：
+  - 小屏 / 高缩放笔记本自动最大化；标准 1080p / 2K / 4K 按逻辑工作区约 84% 居中打开；
+  - 记住上次位置、尺寸、最大化状态与深浅主题；拔掉外接显示器后自动拉回主屏可见区域；
+  - 原生 Windows 标题栏随深浅色主题自动同步，保留 Win11 分屏贴靠。
+- **系统托盘与任务守护**：关闭窗口遵循“设置 → 桌面与托盘”中的最小化到托盘选项；彻底退出前若检测到仿真任务仍在运行会弹窗确认；内置 Windows Job Object 防止遗留孤儿 Python 进程。
+- **桌面增强交互**：支持 `Ctrl+` / `Ctrl-` / `Ctrl0` 缩放、任务完成系统原生通知、直接把 `.cst` 文件拖进“联合优化 / 联合扫参”窗口自动载入路径。

@@ -10,7 +10,8 @@ const routes = [
   ...(STRUCT_OPT_ENABLED
     ? [{ path: '/struct-opt', component: () => import('../views/StructOpt.vue'), name: 'StructOpt' }]
     : [{ path: '/struct-opt', redirect: '/home' }]),
-  { path: '/data-center', component: () => import('../views/DataCenter.vue'), name: 'DataCenter' }
+  { path: '/data-center', component: () => import('../views/DataCenter.vue'), name: 'DataCenter' },
+  { path: '/settings', component: () => import('../views/Settings.vue'), name: 'Settings' }
 ]
 
 const router = createRouter({

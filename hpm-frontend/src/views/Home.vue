@@ -11,15 +11,11 @@
           <button
             type="button"
             class="pill-btn is-secondary"
-            @click="reconnectSystemProbe"
+            @click="refreshHomePage"
           >
             <RefreshCw :size="14" :stroke-width="1.85" aria-hidden="true" />
             <span>刷新状态</span>
           </button>
-          <router-link :to="{ name: 'CstOpt' }" class="pill-btn is-primary">
-            <span>发起联合优化</span>
-            <ArrowRight :size="14" :stroke-width="1.9" aria-hidden="true" />
-          </router-link>
         </div>
       </header>
 
@@ -98,11 +94,12 @@
             <button
               type="button"
               class="inline-chip-btn"
-              title="重新检测服务"
-              @click="reconnectSystemProbe"
+              title="现在重新试一次 CST 的调用，等它给出新结果（平时显示的是 5 秒内的检测结果）"
+              :disabled="cstProbing"
+              @click="recheckService"
             >
               <RefreshCw :size="12" :stroke-width="1.85" aria-hidden="true" />
-              <span>重连</span>
+              <span>{{ cstProbing ? "检测中" : "重新检测" }}</span>
             </button>
           </div>
           <div class="kpi-value" :class="serviceHeadlineClass">{{ serviceHeadlineText }}</div>
@@ -278,9 +275,9 @@
                     <button
                       type="button"
                       class="row-enter-btn"
-                      title="进入该任务工作台"
-                      aria-label="进入该任务工作台"
-                      @click="openTaskWorkspace(row)"
+                      title="在数据库中查看该实验数据"
+                      aria-label="在数据库中查看该实验数据"
+                      @click="openTaskData(row)"
                     >
                       <ArrowRight :size="15" :stroke-width="1.9" aria-hidden="true" />
                     </button>
@@ -569,9 +566,10 @@ const fetchEnvInfo = async () => {
 // 后端还没试出来时给的是 null，这时保持上一次的显示，不闪成“离线”
 const cstDetail = ref("");
 
-const refreshSystemStatus = async () => {
+// force 为真时让后端跳过缓存、现在就真试一次（用户点了“重新检测”）；平时轮询拿的是 5 秒内的结论
+const refreshSystemStatus = async (force = false) => {
   try {
-    const res = await axios.get(`${API_BASE}/health`);
+    const res = await axios.get(`${API_BASE}/health`, { params: force ? { force: 1 } : {} });
     apiStatus.value = "running";
     if (res.data.cst_alive === true || res.data.cst_alive === false) {
       cstStatus.value = res.data.cst_alive ? "running" : "error";
@@ -596,12 +594,25 @@ const fetchHardwareStatus = async () => {
   }
 };
 
-const reconnectSystemProbe = () => {
+// 页头的“刷新状态”：把这一页的数据各取一遍（CST 状态照常取 5 秒内的结论）
+const refreshHomePage = () => {
   refreshSystemStatus();
   fetchHardwareStatus();
   fetchEnvInfo();
   fetchRecentTasks();
   fetchTubeRecords();
+};
+
+// “重新检测”：等后端真试一次再回来。后端第一次导入 cst.interface 可能要好几秒，所以按钮在等的时候显示“检测中”
+const cstProbing = ref(false);
+const recheckService = async () => {
+  if (cstProbing.value) return;
+  cstProbing.value = true;
+  try {
+    await refreshSystemStatus(true);
+  } finally {
+    cstProbing.value = false;
+  }
 };
 
 // ================= 最近几天的任务与状态摘要（100% 真实数据）=================
@@ -804,6 +815,14 @@ const openTaskWorkspace = (row) => {
   else router.push({ name: "CstOpt" });
 };
 
+const openTaskData = (row) => {
+  if (row?.id) {
+    router.push({ name: "DataCenter", query: { taskId: row.id } });
+  } else {
+    router.push({ name: "DataCenter" });
+  }
+};
+
 // ================= 真实最近优化任务收敛曲线（无真实数据时不显示） =================
 const convergenceChartRef = ref(null);
 let convergenceChart = null;
@@ -850,7 +869,9 @@ const renderConvergenceChart = () => {
       data: convergenceMeta.axis,
       axisLine: { lineStyle: { color: divider } },
       axisTick: { show: false },
-      axisLabel: { color: textMuted, fontSize: 13, interval: 0 },
+      // 刻度间隔交给图表库自己定：卡片窄、点数多时自动隔几个标一个，和联合优化页的趋势图一致。
+      // 不写 interval: 0（每个点都标）：两栏布局下这张图只有 450 px 左右宽，48 个点的序号会叠成一串
+      axisLabel: { color: textMuted, fontSize: 13 },
     },
     yAxis: {
       type: "value",
@@ -1022,7 +1043,7 @@ watch(isDarkMode, () => {
 
 onMounted(() => {
   syncHiddenState();
-  reconnectSystemProbe();
+  refreshHomePage();
   openGuideFromQuery();
   window.addEventListener("resize", handleResize, { passive: true });
 
@@ -1053,17 +1074,8 @@ onUnmounted(() => {
   color: var(--text-primary);
 }
 
-/* 首页是全站信息密度最低的一页，浅色下整页用“首页档”的光影（值在 tokens.css）：
-   卡片左上一圈白柔光、右下一片蓝灰影，信息块是两头都凹的槽。深色下这几个值等于全站默认 */
-.home-page {
-  --shadow-card: var(--home-shadow-card);
-  --shadow-card-hover: var(--home-shadow-card-hover);
-  --shadow-raised: var(--home-shadow-raised);
-  --shadow-subtle: var(--home-shadow-subtle);
-  --tray-shadow: var(--home-tray-shadow);
-  --grad-cool-shadow: var(--home-grad-cool-shadow);
-  --grad-warm-shadow: var(--home-grad-warm-shadow);
-}
+/* 卡片阴影、凹槽、小按钮的镜片材质 12-10 起是全站浅色的默认值（见 tokens.css 的 Lens Tokens），
+   首页不再单独改名；深色下这组名字指回原来的深色值，首页和全站一致 */
 
 .home-wrap {
   max-width: var(--page-max-width);
@@ -1138,9 +1150,10 @@ onUnmounted(() => {
 }
 
 .pill-btn.is-secondary {
-  background-color: var(--surface-raised);
+  position: relative;
+  background: var(--prism-lens-bg);
   color: var(--text-primary);
-  box-shadow: var(--shadow-raised);
+  box-shadow: var(--prism-lens-shadow);
 }
 
 .pill-btn:focus-visible {
@@ -1150,6 +1163,8 @@ onUnmounted(() => {
 
 /* ================= 第 1 行：4 张状态摘要卡 ================= */
 .summary-grid {
+  position: relative;
+  isolation: isolate;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--gap-card);
@@ -1157,15 +1172,17 @@ onUnmounted(() => {
 
 /* 卡片里的块从上往下等间距排：四张卡的大数字落在同一高度，不会因为谁多一行胶囊就上下错开 */
 .kpi-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 14px;
   min-height: 176px;
   padding: var(--pad-card);
   border-radius: var(--radius-card-lg);
-  background-color: var(--surface-card);
+  background: var(--prism-card-bg);
   box-shadow: var(--shadow-card);
   box-sizing: border-box;
+  transition: box-shadow 200ms var(--ease-out), transform 200ms var(--ease-out);
 }
 
 /* 最后一块（说明文字、状态芯片）贴着卡片底边，多出来的高度都留给它上面 */
@@ -1174,13 +1191,13 @@ onUnmounted(() => {
 }
 
 .kpi-card.is-grad-cool {
-  background: var(--grad-cool);
+  background: var(--prism-cool-bg);
   box-shadow: var(--grad-cool-shadow);
   color: var(--on-gradient);
 }
 
 .kpi-card.is-grad-warm {
-  background: var(--grad-warm);
+  background: var(--prism-warm-bg);
   box-shadow: var(--grad-warm-shadow);
   color: var(--on-gradient);
 }
@@ -1214,10 +1231,12 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-/* 渐变卡上的状态标签用黑色胶囊，是全页最重的一笔 */
+/* 重点卡上的状态标签恢复原有深色高对比胶囊 */
 .kpi-chip.is-on-grad {
   background-color: var(--chip-on-grad-bg);
   color: var(--chip-on-grad-text);
+  box-shadow: 0 3px 8px -2px rgba(20, 22, 28, 0.24);
+  font-weight: 600;
 }
 
 .kpi-value {
@@ -1273,8 +1292,9 @@ onUnmounted(() => {
   height: 26px;
   padding: 0 10px;
   border-radius: var(--radius-pill);
-  background-color: var(--stat-on-grad-bg);
-  color: var(--stat-on-grad-text);
+  background: var(--prism-chip-bg);
+  box-shadow: var(--prism-chip-shadow);
+  color: var(--prism-chip-text);
   font-size: var(--fs-caption);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
@@ -1330,15 +1350,21 @@ onUnmounted(() => {
 }
 
 .circle-arrow.is-on-grad {
-  background-color: var(--arrow-on-grad-bg);
-  box-shadow: var(--shadow-subtle);
-  color: var(--on-gradient);
+  position: relative;
+  background: var(--prism-lens-bg);
+  box-shadow: var(--prism-lens-shadow);
+  color: var(--prism-lens-icon);
+}
+
+.kpi-card.is-grad-warm .circle-arrow.is-on-grad {
+  background: var(--prism-lens-warm-bg);
 }
 
 .circle-arrow.is-subtle {
-  background-color: var(--surface-raised);
-  box-shadow: var(--shadow-subtle);
-  color: var(--text-primary);
+  position: relative;
+  background: var(--prism-lens-bg);
+  box-shadow: var(--prism-lens-shadow);
+  color: var(--prism-lens-icon);
 }
 
 .circle-arrow:focus-visible {
@@ -1440,17 +1466,16 @@ onUnmounted(() => {
   color: var(--accent-danger);
 }
 
-/* ================= 第 2 行：遥测条（分量轻，用磨砂面透出底面颜色） ================= */
+/* ================= 第 2 行：遥测条（镜片卡） ================= */
 .telemetry-card {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
   align-items: center;
   gap: 24px;
   padding: 20px 24px;
   border-radius: var(--radius-card);
-  background-color: var(--surface-veil);
-  -webkit-backdrop-filter: var(--veil-blur);
-  backdrop-filter: var(--veil-blur);
+  background: var(--prism-card-bg);
   box-shadow: var(--shadow-card);
 }
 
@@ -1554,12 +1579,13 @@ onUnmounted(() => {
 }
 
 .section-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 16px;
   padding: var(--pad-card);
   border-radius: var(--radius-card);
-  background-color: var(--surface-card);
+  background: var(--prism-card-bg);
   box-shadow: var(--shadow-card);
   min-width: 0;
 }
@@ -1591,12 +1617,13 @@ onUnmounted(() => {
   justify-content: center;
   min-width: 26px;
   height: 24px;
-  padding: 0 8px;
+  padding: 0 9px;
   border-radius: var(--radius-pill);
-  background-color: var(--pill-active-bg);
-  color: var(--pill-active-text);
+  background: var(--prism-chip-bg);
+  box-shadow: var(--prism-chip-shadow);
+  color: var(--prism-chip-text);
   font-size: var(--fs-caption);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .card-head-actions {
@@ -1617,7 +1644,9 @@ onUnmounted(() => {
   position: sticky;
   top: 0;
   z-index: 1;
-  background-color: var(--surface-card);
+  background-color: var(--prism-table-head-bg);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
   box-shadow: 0 1px 0 var(--table-divider);
 }
 
@@ -1854,19 +1883,18 @@ onUnmounted(() => {
 }
 
 .module-card {
+  position: relative;
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
   padding: 18px;
   border-radius: var(--radius-card);
-  background-color: var(--surface-veil);
-  -webkit-backdrop-filter: var(--veil-blur);
-  backdrop-filter: var(--veil-blur);
+  background: var(--prism-card-bg);
   box-shadow: var(--shadow-card);
   color: inherit;
   text-decoration: none;
-  transition: box-shadow var(--dur-fast) var(--ease-out);
+  transition: box-shadow 200ms var(--ease-out), transform 200ms var(--ease-out);
 }
 
 .module-card:focus-visible {
@@ -1922,7 +1950,7 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
-/* ================= 第 5 行：手册与评分沙盒（磨砂面） ================= */
+/* ================= 第 5 行：手册与评分沙盒（镜片卡） ================= */
 .tools-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1930,6 +1958,7 @@ onUnmounted(() => {
 }
 
 .tool-card {
+  position: relative;
   appearance: none;
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr) auto;
@@ -1939,15 +1968,13 @@ onUnmounted(() => {
   padding: 18px 22px;
   border: 0;
   border-radius: var(--radius-card);
-  background-color: var(--surface-veil);
-  -webkit-backdrop-filter: var(--veil-blur);
-  backdrop-filter: var(--veil-blur);
+  background: var(--prism-card-bg);
   box-shadow: var(--shadow-card);
   color: var(--text-primary);
   font-family: inherit;
   text-align: left;
   cursor: pointer;
-  transition: box-shadow var(--dur-fast) var(--ease-out);
+  transition: box-shadow 200ms var(--ease-out), transform 200ms var(--ease-out);
 }
 
 .tool-card:focus-visible {
@@ -2020,24 +2047,41 @@ onUnmounted(() => {
   opacity: 0;
 }
 
-/* 小按钮做成鼓起的软键：面从左上到右下由白变淡蓝灰，左上一圈白柔光，右下一片蓝灰影。
-   页面标题旁那两颗大按钮不算小，长条形的东西上这层面子会显脏，它们只用双向的柔光 */
+/* 小按钮做成厚亚克力镜片键：左上微凸柔光 + 清晰白切面描边 + 轻盈接触影 */
 .circle-arrow.is-subtle,
+.circle-arrow.is-on-grad,
 .inline-chip-btn,
 .inline-chip-link,
 .row-enter-btn,
-.pill-tag,
+.pill-tag:not(.is-active),
 .module-logo-box,
 .tool-icon {
   position: relative;
-  background-image: var(--ctl-key-sheen);
-  box-shadow: var(--ctl-key-shadow);
+  background: var(--prism-lens-bg);
+  box-shadow: var(--prism-lens-shadow);
+  color: var(--prism-lens-icon);
+  transition:
+    transform 160ms var(--ease-out),
+    box-shadow 180ms var(--ease-out),
+    color 150ms var(--ease-out),
+    background 160ms var(--ease-out);
 }
 
-/* 软键的渐变外沿（左上白、右下淡蓝灰）：画在按钮自己的 ::after 上，不动布局。
-   选中的黑胶囊不要这圈沿；深色下 --ctl-key-edge 是 none，画不出东西 */
+.kpi-card.is-grad-warm .circle-arrow.is-on-grad {
+  background: var(--prism-lens-warm-bg);
+}
+
+/* 厚玻璃切面描边（左上 100% 迎光 -> 中间 20% 过渡 -> 右下 96% 反光）：
+   仅浅色启用；深色下 --prism-card-edge 为 none，自动静默 */
 @supports ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
+  .kpi-card::after,
+  .telemetry-card::after,
+  .section-card::after,
+  .module-card::after,
+  .tool-card::after,
+  .pill-btn.is-secondary::after,
   .circle-arrow.is-subtle::after,
+  .circle-arrow.is-on-grad::after,
   .inline-chip-btn::after,
   .inline-chip-link::after,
   .row-enter-btn::after,
@@ -2048,9 +2092,9 @@ onUnmounted(() => {
     position: absolute;
     inset: 0;
     border-radius: inherit;
-    padding: 1px;
+    padding: 1.5px;
     pointer-events: none;
-    background: var(--ctl-key-edge);
+    background: var(--prism-card-edge);
     -webkit-mask:
       linear-gradient(#000 0 0) content-box,
       linear-gradient(#000 0 0);
@@ -2063,10 +2107,12 @@ onUnmounted(() => {
 }
 
 /* 按下去就凹进去 */
+.pill-btn.is-secondary:active:not(:disabled),
 .circle-arrow:active:not(:disabled),
 .inline-chip-btn:active:not(:disabled),
 .inline-chip-link:active,
 .row-enter-btn:active:not(:disabled) {
+  transform: scale(0.96);
   box-shadow: var(--ctl-pressed);
 }
 
@@ -2076,27 +2122,26 @@ onUnmounted(() => {
     background-color: var(--pill-active-hover);
   }
 
-  .pill-btn.is-secondary:hover,
+  .pill-btn.is-secondary:hover {
+    transform: translateY(-1px);
+    box-shadow: var(--prism-lens-hover-shadow);
+  }
+
   .module-card:hover,
   .tool-card:hover {
+    transform: translateY(-2px);
     box-shadow: var(--shadow-card-hover);
   }
 
   .inline-chip-btn:not(:disabled):hover,
-  .inline-chip-link:hover {
-    background-color: var(--surface-subtle-hover);
-    color: var(--text-primary);
-  }
-
+  .inline-chip-link:hover,
   .row-enter-btn:hover,
+  .circle-arrow.is-on-grad:hover,
   .module-card:hover .circle-arrow.is-subtle,
-  .tool-card:hover .pill-tag {
-    background-color: var(--pill-active-bg);
-    color: var(--pill-active-text);
-  }
-
-  .circle-arrow.is-on-grad:hover {
-    box-shadow: var(--shadow-raised);
+  .tool-card:hover .pill-tag:not(.is-active) {
+    transform: translateY(-1px);
+    box-shadow: var(--prism-lens-hover-shadow);
+    color: var(--text-primary);
   }
 }
 

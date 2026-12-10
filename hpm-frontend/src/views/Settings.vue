@@ -1,0 +1,1972 @@
+<template>
+  <div class="settings-page">
+    <div class="settings-container">
+      <!-- 顶部标题栏 -->
+      <header class="page-head">
+        <div class="head-left">
+          <div class="head-title-row">
+            <h1 class="page-title">系统设置</h1>
+            <n-tag
+              :type="runtime.is_desktop_mode ? 'info' : 'default'"
+              size="small"
+              round
+              :bordered="false"
+            >
+              {{ runtime.is_desktop_mode ? "桌面生产模式" : "PyCharm 开发模式" }}
+            </n-tag>
+            <n-tag
+              :type="runtime.cst_alive ? 'success' : 'warning'"
+              size="small"
+              round
+              :bordered="false"
+            >
+              {{ runtime.cst_alive ? `CST 在线 · ${shortCstVersion}` : "CST 未识别" }}
+            </n-tag>
+          </div>
+          <p class="page-subtitle">
+            统一管理仿真软件安装路径、数据库与工作目录、大模型凭据、可选扩展组件及桌面更新偏好。
+          </p>
+        </div>
+
+        <div class="head-actions">
+          <n-button secondary :loading="loading" @click="fetchSettings">
+            <template #icon><RefreshCw :size="15" /></template>
+            刷新状态
+          </n-button>
+          <n-button type="primary" :loading="saving" @click="saveAllSettings">
+            <template #icon><Save :size="15" /></template>
+            保存设置
+          </n-button>
+        </div>
+      </header>
+
+      <!-- 重启提示条（修改数据库或数据根目录后显示） -->
+      <div v-if="restartRequired" class="notice-banner is-warn" role="status">
+        <AlertTriangle :size="16" class="notice-icon" />
+        <span>
+          已保存新的数据目录或数据库路径配置，<strong>重启应用</strong>后将切换到新路径生效。
+        </span>
+      </div>
+
+      <div class="settings-layout">
+        <!-- 左侧分组导航 -->
+        <aside class="settings-nav" aria-label="设置分区">
+          <button
+            v-for="sec in sections"
+            :key="sec.id"
+            type="button"
+            class="sec-nav-btn"
+            :class="{ 'is-active': activeSection === sec.id }"
+            @click="scrollToSection(sec.id)"
+          >
+            <component :is="sec.icon" :size="16" :stroke-width="1.8" aria-hidden="true" />
+            <span>{{ sec.label }}</span>
+          </button>
+        </aside>
+
+        <!-- 右侧设置卡片列 -->
+        <main class="settings-content">
+          <!-- ==================== 1. 仿真软件路径 ==================== -->
+          <section id="sec-sim" class="settings-card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">仿真软件路径</h2>
+                <p class="card-desc">配置本机 CST Studio Suite 与可选的 MAGIC 3D 路径，支持自动探测与实时连通校验。</p>
+              </div>
+              <n-button size="small" quaternary @click="openCstWizard">
+                重新打开首次引导
+              </n-button>
+            </div>
+
+            <div class="field-block">
+              <div class="field-label-row">
+                <label class="field-label">CST Studio Suite 安装目录或 Python 库路径</label>
+                <div class="inline-actions">
+                  <n-button size="tiny" quaternary :loading="scanningCst" @click="scanCstPaths">
+                    <template #icon><Search :size="13" /></template>
+                    自动扫描本机
+                  </n-button>
+                  <n-button
+                    size="tiny"
+                    secondary
+                    type="primary"
+                    :loading="verifyingCst"
+                    :disabled="!form.cst_install_dir.trim()"
+                    @click="verifyCurrentCst"
+                  >
+                    验证识别
+                  </n-button>
+                </div>
+              </div>
+
+              <div class="path-row">
+                <n-input
+                  v-model:value="form.cst_install_dir"
+                  placeholder="例如：D:\CST Studio Suite 2024 或其 AMD64\python_cst_libraries"
+                  clearable
+                  @update:value="cstPathEdited"
+                />
+                <n-button secondary @click="pickDir('cst_install_dir', '选择 CST Studio Suite 安装目录')">
+                  <template #icon><FolderOpen :size="15" /></template>
+                  浏览
+                </n-button>
+              </div>
+
+              <!-- 扫描出的候选列表 -->
+              <div v-if="detectedCst.length > 0" class="chip-list">
+                <button
+                  v-for="item in detectedCst"
+                  :key="item.python_path"
+                  type="button"
+                  class="path-chip"
+                  @click="selectDetectedCst(item)"
+                >
+                  <span class="chip-ver">{{ item.version }}</span>
+                  <span class="chip-path">{{ item.install_dir }}</span>
+                </button>
+              </div>
+
+              <div class="status-note" :class="cstCheckState.ok ? 'is-ok' : 'is-muted'">
+                <CheckCircle2 v-if="cstCheckState.ok" :size="14" />
+                <AlertCircle v-else :size="14" />
+                <span>{{ cstCheckState.text }}</span>
+              </div>
+              <div v-if="cstNeedsUnverifiedConfirm" class="unverified-confirm-row">
+                <n-checkbox :checked="Boolean(cstTrustPath)" size="small" @update:checked="onCstTrustToggled">
+                  我确认该目录为本机真实 CST，跳过离线签名校验仍然信任并使用
+                </n-checkbox>
+                <n-button size="tiny" secondary type="warning" :loading="verifyingCst" @click="verifyCurrentCst">
+                  以手动信任重新验证
+                </n-button>
+              </div>
+              <div v-if="runtime.cst_python_path" class="mono-meta">
+                已解析 Python 接口库：{{ runtime.cst_python_path }}
+              </div>
+            </div>
+
+            <div class="card-divider"></div>
+
+            <div class="field-grid-2">
+              <div class="field-block">
+                <label class="field-label">MAGIC 3D 可执行文件（可选）</label>
+                <div class="path-row">
+                  <n-input
+                    v-model:value="form.magic_exe_path"
+                    placeholder="例如：C:\Magic\magic3d_Dbl.exe"
+                    clearable
+                  />
+                  <n-button secondary @click="pickFile('magic_exe_path', '选择 MAGIC 可执行文件', ['exe'])">
+                    <template #icon><FolderOpen :size="15" /></template>
+                    浏览
+                  </n-button>
+                </div>
+              </div>
+
+              <div class="field-block">
+                <label class="field-label">MAGIC 模板目录（可选）</label>
+                <div class="path-row">
+                  <n-input
+                    v-model:value="form.magic_template_dir"
+                    placeholder="存放 .m3d 模板文件的目录"
+                    clearable
+                  />
+                  <n-button secondary @click="pickDir('magic_template_dir', '选择 MAGIC 模板目录')">
+                    <template #icon><FolderOpen :size="15" /></template>
+                    浏览
+                  </n-button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== 2. 数据与存储路径 ==================== -->
+          <section id="sec-storage" class="settings-card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">数据与存储路径</h2>
+                <p class="card-desc">
+                  程序本体与用户仿真数据分离存放，软件更新不会覆盖您的实验记录。
+                  在 PyCharm 开发模式下留空将自动使用项目根目录。
+                </p>
+              </div>
+              <span class="db-size-pill">当前库体积：{{ runtime.db_size_mb }} MB</span>
+            </div>
+
+            <div class="field-block">
+              <label class="field-label">数据库文件路径（<code>saea_data.db</code>）</label>
+              <div class="path-row">
+                <n-input
+                  v-model:value="form.db_path"
+                  :placeholder="runtime.db_path || '留空则默认存放在数据根目录下的 saea_data.db'"
+                  clearable
+                />
+                <n-button secondary @click="pickFile('db_path', '选择已有数据库文件 (.db)', ['db'])">
+                  选文件
+                </n-button>
+                <n-button secondary @click="pickDbFolder">
+                  选目录
+                </n-button>
+              </div>
+              <span class="field-hint">
+                首次启动会自动建表；支持指向已有的 <code>saea_data.db</code> 迁移历史数据（修改后需重启生效）。
+              </span>
+            </div>
+
+            <div class="field-block">
+              <label class="field-label">用户数据根目录（配置、归档、日志、错误包）</label>
+              <div class="path-row">
+                <n-input
+                  v-model:value="form.data_dir"
+                  :placeholder="runtime.data_dir || '留空使用默认数据目录'"
+                  clearable
+                />
+                <n-button secondary @click="pickDir('data_dir', '选择用户数据根目录')">
+                  <template #icon><FolderOpen :size="15" /></template>
+                  浏览
+                </n-button>
+              </div>
+              <span class="field-hint">桌面安装版默认使用安装包选定的数据路径，修改后需重启生效。</span>
+            </div>
+
+            <div class="field-block">
+              <label class="field-label">CST 任务工作副本目录（建议大容量磁盘）</label>
+              <div class="path-row">
+                <n-input
+                  v-model:value="form.work_dir"
+                  :placeholder="runtime.work_dir || '默认位于数据目录下的 task_projects'"
+                  clearable
+                />
+                <n-button secondary @click="pickDir('work_dir', '选择 CST 任务工作副本目录')">
+                  <template #icon><FolderOpen :size="15" /></template>
+                  浏览
+                </n-button>
+              </div>
+              <span class="field-hint">每次运行扫参或优化会在此目录复制独立 `.cst` 工程副本，保存后立即生效。</span>
+            </div>
+
+            <div class="card-divider"></div>
+
+            <!-- 一键导入旧项目全部数据（saea_data.db + bo_runs + configs + lawlib.db） -->
+            <div class="field-block">
+              <div class="field-label-row">
+                <label class="field-label">从已有项目一键导入全部历史数据（数据库 + 归档 + 配置）</label>
+              </div>
+              <div class="path-row">
+                <n-input
+                  v-model:value="importSourcePath"
+                  placeholder="选择旧项目根目录（如 F:\HPM_opt_Web）或旧的 saea_data.db 文件"
+                  clearable
+                />
+                <n-button secondary @click="pickImportSourceDir">选项目目录</n-button>
+                <n-button secondary :loading="previewingImport" :disabled="!importSourcePath.trim()" @click="previewWorkspaceImport">
+                  预览清单
+                </n-button>
+              </div>
+              <span class="field-hint">
+                安全使用 SQLite 在线备份 API 复制数据库，并同步迁入 <code>backups/bo_runs</code>、<code>configs</code> 和规律库，避免只拷单库导致历史记录缺失。
+              </span>
+              <span v-if="runtime.import_backups?.count > 0" class="field-hint">
+                数据目录里已有 {{ runtime.import_backups.count }} 个导入备份，共 {{ formatMb(runtime.import_backups.size_mb) }}。备份不会自动清理，确认不再需要后可手动删除：<code>{{ runtime.data_dir }}</code>
+              </span>
+
+              <div v-if="importPreview" class="import-preview-box">
+                <div class="import-preview-summary">
+                  <div>
+                    将从 <code>{{ importPreview.source.base_dir }}</code> 导入到 <code>{{ importPreview.target_data_dir }}</code>：
+                    数据库 <strong>{{ importPreview.source.size_mb }} MB</strong>（{{ importPreview.source.task_count }} 个任务 / {{ importPreview.source.individual_count }} 条样本）
+                    <span v-if="importPreview.source.sibling_bo_runs">
+                      、BO 归档 <strong>{{ importPreview.source.sibling_bo_runs_count }}</strong> 份（{{ importPreview.source.sibling_bo_runs_mb }} MB）
+                    </span>
+                    <span v-if="importPreview.source.sibling_configs">
+                      、页面配置 <strong>{{ importPreview.source.sibling_configs_count }}</strong> 份
+                    </span>
+                  </div>
+                  <div v-if="importPreview.target_existing?.has_data && !importPreview.same_db" class="backup-warn-note">
+                    注意：目标目录已有数据库（{{ importPreview.target_existing.size_mb }} MB / {{ importPreview.target_existing.task_count }} 个任务），导入前将自动把旧库完整备份为 <code>saea_data.db.bak_时间戳</code>，不会丢失旧数据。
+                  </div>
+                </div>
+                <div class="import-preview-actions">
+                  <n-button
+                    type="primary"
+                    size="small"
+                    :loading="importingWorkspace"
+                    :disabled="importPreview.same_db"
+                    @click="executeWorkspaceImport"
+                  >
+                    {{ importPreview.same_db ? "源与目标为同一数据库" : "确认导入并立即生效" }}
+                  </n-button>
+                </div>
+              </div>
+            </div>
+
+            <div class="readonly-paths-box">
+              <div class="readonly-title">当前生效运行路径（只读参考）</div>
+              <div class="readonly-grid">
+                <div class="ro-item"><span>程序目录</span><code :title="runtime.app_root">{{ runtime.app_root }}</code></div>
+                <div class="ro-item"><span>生效数据库</span><code :title="runtime.db_path">{{ runtime.db_path }}</code></div>
+                <div class="ro-item"><span>工作副本目录</span><code :title="runtime.work_dir">{{ runtime.work_dir }}</code></div>
+                <div class="ro-item"><span>归档与 LLM 记录</span><code :title="runtime.bo_runs_dir">{{ runtime.bo_runs_dir }}</code></div>
+                <div class="ro-item"><span>设置文件</span><code :title="runtime.settings_file">{{ runtime.settings_file }}</code></div>
+                <div class="ro-item"><span>日志目录</span><code :title="runtime.logs_dir">{{ runtime.logs_dir }}</code></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== 3. 大模型 (LLM) 助手 ==================== -->
+          <section id="sec-llm" class="settings-card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">大模型（LLM）助手</h2>
+                <p class="card-desc">用于混合 BO 开局设计、参数物理体检、动态名额建议与复盘对话（OpenAI 兼容协议）。</p>
+              </div>
+              <div class="inline-actions">
+                <n-tag size="small" round :bordered="false" :type="llmSourceMeta.type">
+                  {{ llmSourceMeta.label }}
+                </n-tag>
+                <n-button size="small" secondary :loading="testingLlm" @click="testLlmConnection">
+                  测试连通性
+                </n-button>
+              </div>
+            </div>
+
+            <div class="field-grid-2">
+              <div class="field-block">
+                <label class="field-label">厂商</label>
+                <n-select
+                  v-model:value="llmProvider"
+                  :options="llmProviderOptions"
+                  placeholder="选一家厂商，或填自定义地址"
+                />
+                <span class="field-hint">选好后填这家厂商的 API Key，模型列表会自动从厂商接口拉取。</span>
+              </div>
+
+              <div class="field-block">
+                <label class="field-label">API Base URL</label>
+                <n-input
+                  v-model:value="form.llm.base_url"
+                  placeholder="例如：https://api.deepseek.com/v1"
+                  clearable
+                  @blur="onLlmUrlEdited"
+                />
+                <span class="field-hint">改了地址要重新填这个地址的 API Key，旧密钥不会发往新地址。</span>
+              </div>
+            </div>
+
+            <div class="field-grid-2">
+              <div class="field-block">
+                <div class="field-label-row">
+                  <label class="field-label">API Key</label>
+                  <button
+                    v-if="llmKeyMeta.hasKey"
+                    type="button"
+                    class="text-danger-btn"
+                    @click="clearSavedApiKey"
+                  >
+                    清空已存密钥
+                  </button>
+                </div>
+                <n-input
+                  v-model:value="form.llm.api_key"
+                  type="password"
+                  show-password-on="click"
+                  :placeholder="llmKeyMeta.hasKey ? `已保存（${llmKeyMeta.masked}），留空则保持不变` : '请输入 API Key'"
+                  @blur="onLlmKeyEdited"
+                />
+              </div>
+
+              <div class="field-block">
+                <div class="field-label-row">
+                  <label class="field-label">主模型</label>
+                  <n-button
+                    text
+                    size="tiny"
+                    :loading="llmModelState.loading"
+                    @click="fetchLlmModels(true)"
+                  >
+                    刷新列表
+                  </n-button>
+                </div>
+                <n-select
+                  v-model:value="form.llm.model"
+                  :options="llmModelOptions"
+                  filterable
+                  tag
+                  clearable
+                  :loading="llmModelState.loading"
+                  placeholder="先选厂商；列表里没有的可以直接输入模型名"
+                />
+                <span class="field-hint">{{ llmModelHint }}</span>
+              </div>
+            </div>
+
+            <div class="field-grid-2">
+              <div class="field-block">
+                <label class="field-label">限流备用模型（可选）</label>
+                <n-select
+                  v-model:value="fallbackModel"
+                  :options="llmModelOptions"
+                  filterable
+                  tag
+                  clearable
+                  placeholder="不使用"
+                />
+                <span class="field-hint">主模型被限流时改用它，只留一个；不选就不留备用。</span>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== 4. 可选功能组件 ==================== -->
+          <section id="sec-addons" class="settings-card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">可选功能组件（选装）</h2>
+                <p class="card-desc">
+                  重型深度学习依赖默认拆分选装，未安装时不影响 CST 扫参、混合 BO、数据库与 LLM 助手核心功能。
+                </p>
+              </div>
+              <span class="mono-meta">扩展目录：{{ addons.addons_dir || "—" }}</span>
+            </div>
+
+            <!-- PyTorch 卡片 -->
+            <div class="addon-row">
+              <div class="addon-info">
+                <div class="addon-title-row">
+                  <span class="addon-name">PyTorch 神经网络代理模型</span>
+                  <n-tag
+                    size="small"
+                    round
+                    :bordered="false"
+                    :type="addons.pytorch.ready ? 'success' : addons.pytorch.installed ? 'warning' : 'default'"
+                  >
+                    {{
+                      addons.pytorch.ready
+                        ? `已就绪 · ${addons.pytorch.version}${addons.pytorch.cuda ? " (CUDA)" : " (CPU)"}`
+                        : addons.pytorch.installed
+                          ? "已安装（已禁用）"
+                          : "未安装"
+                    }}
+                  </n-tag>
+                </div>
+                <p class="addon-desc">
+                  用于「神经网络」页面的代理模型加载、快速正演预测、3D 参数地形扫描与在线微调演化。
+                  未安装时可在安装包中勾选安装，或后续通过扩展包按需安装。
+                </p>
+                <div v-if="addons.pytorch.location" class="mono-meta">
+                  组件路径：{{ addons.pytorch.location }}
+                </div>
+              </div>
+              <div class="addon-control">
+                <span class="switch-label">启用</span>
+                <n-switch v-model:value="form.addons.pytorch_enabled" />
+              </div>
+            </div>
+
+            <!-- Embedding 卡片 -->
+            <div class="addon-row">
+              <div class="addon-info">
+                <div class="addon-title-row">
+                  <span class="addon-name">本地 Embedding 知识库（RAG）</span>
+                  <n-tag
+                    size="small"
+                    round
+                    :bordered="false"
+                    :type="addons.embedding.ready ? 'success' : addons.embedding.installed ? 'warning' : 'default'"
+                  >
+                    {{
+                      addons.embedding.ready
+                        ? "已就绪"
+                        : !form.addons.embedding_enabled
+                          ? "已禁用"
+                          : addons.embedding.installed
+                            ? "缺少向量库数据"
+                            : "未安装"
+                    }}
+                  </n-tag>
+                </div>
+                <p class="addon-desc">
+                  为大模型助手提供本地磁控管手册与论文集语义检索（Qwen3-Embedding-0.6B + ChromaDB）。
+                  未安装或禁用时自动静默降级，不阻塞优化主流程。
+                </p>
+                <div class="addon-pills">
+                  <span class="mini-pill" :class="{ 'is-ok': addons.embedding.packages_ready }">
+                    运行库 {{ addons.embedding.packages_ready ? "✓" : "✗" }}
+                  </span>
+                  <span class="mini-pill" :class="{ 'is-ok': addons.embedding.model_ready }">
+                    向量模型 {{ addons.embedding.model_ready ? "✓" : "✗" }}
+                  </span>
+                  <span class="mini-pill" :class="{ 'is-ok': addons.embedding.kb_ready }">
+                    知识库索引 {{ addons.embedding.kb_ready ? "✓" : "✗" }}
+                  </span>
+                </div>
+              </div>
+              <div class="addon-control">
+                <span class="switch-label">启用</span>
+                <n-switch v-model:value="form.addons.embedding_enabled" />
+              </div>
+            </div>
+
+            <div class="field-grid-2" style="margin-top: 4px">
+              <div class="field-block">
+                <label class="field-label">自定义 Embedding 模型目录（可选）</label>
+                <div class="path-row">
+                  <n-input
+                    v-model:value="form.embedding_model_dir"
+                    :placeholder="addons.embedding.model_dir || '留空自动从扩展目录查找'"
+                    clearable
+                  />
+                  <n-button secondary @click="pickDir('embedding_model_dir', '选择本地 Embedding 模型目录')">
+                    <template #icon><FolderOpen :size="15" /></template>
+                    浏览
+                  </n-button>
+                </div>
+              </div>
+
+              <div class="field-block">
+                <label class="field-label">自定义向量知识库目录（可选）</label>
+                <div class="path-row">
+                  <n-input
+                    v-model:value="form.embedding_kb_dir"
+                    :placeholder="addons.embedding.kb_dir || '留空自动从扩展或数据目录查找'"
+                    clearable
+                  />
+                  <n-button secondary @click="pickDir('embedding_kb_dir', '选择向量知识库 kb_data 目录')">
+                    <template #icon><FolderOpen :size="15" /></template>
+                    浏览
+                  </n-button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== 5. 桌面行为与更新推送 ==================== -->
+          <section id="sec-desktop" class="settings-card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">桌面行为与更新推送</h2>
+                <p class="card-desc">
+                  配置界面外观、托盘挂机、任务通知与整包更新源。默认使用 GitHub 官方源，无代理环境下可切换为
+                  Gitee 国内源（下载前强制校验可信域名与 SHA256）。
+                </p>
+              </div>
+              <n-tag size="small" round :bordered="false">
+                当前版本 v{{ runtime.app_version || "0.5.1" }}
+              </n-tag>
+            </div>
+
+            <div class="toggle-list">
+              <div class="toggle-item">
+                <div>
+                  <div class="toggle-title">界面外观主题</div>
+                  <div class="toggle-sub">与顶部导航栏主题开关实时同步。</div>
+                </div>
+                <SegmentedToggle
+                  :model-value="isDarkMode"
+                  :options="THEME_MODE_OPTIONS"
+                  size="small"
+                  aria-label="界面外观主题"
+                  @update:model-value="switchTheme"
+                />
+              </div>
+
+              <div class="toggle-item">
+                <div>
+                  <div class="toggle-title">关闭窗口时最小化到系统托盘</div>
+                  <div class="toggle-sub">适合夜间后台挂机运行 CST 优化任务，避免误关打断仿真。</div>
+                </div>
+                <n-switch v-model:value="form.desktop.minimize_to_tray" />
+              </div>
+
+              <div class="toggle-item">
+                <div>
+                  <div class="toggle-title">任务完成或异常时推送系统通知</div>
+                  <div class="toggle-sub">CST 扫参 / 混合 BO 结束或出错时在 Windows 右下角弹出提示。</div>
+                </div>
+                <n-switch v-model:value="form.desktop.notify_on_finish" />
+              </div>
+
+              <div class="toggle-item">
+                <div>
+                  <div class="toggle-title">启动时自动检查更新</div>
+                  <div class="toggle-sub">启动后静默比对远端版本清单，发现新版时提示下载完整安装包覆盖更新（保留个人数据与配置）。</div>
+                </div>
+                <n-switch v-model:value="form.desktop.auto_check_update" />
+              </div>
+            </div>
+
+            <div class="update-source-row">
+              <div class="field-block" style="flex: 1">
+                <label class="field-label">更新源地址（默认 GitHub，无代理环境请选择 Gitee）</label>
+                <div class="update-source-controls">
+                  <n-select
+                    v-model:value="form.desktop.update_url"
+                    :options="updateSourceOptions"
+                    placeholder="选择更新源"
+                    style="flex: 1"
+                  />
+                  <n-button
+                    secondary
+                    :loading="checkingUpdate"
+                    @click="checkForUpdates"
+                  >
+                    立即检查更新
+                  </n-button>
+                </div>
+                <div class="field-hint mono-hint">
+                  当前清单：{{ form.desktop.update_url || DEFAULT_GITHUB_UPDATE_URL }}
+                </div>
+              </div>
+            </div>
+
+            <div v-if="updateResult" class="update-result-box" :class="{ 'is-has-update': updateResult.has_update, 'is-err': updateResult.status === 'error' }">
+              <div class="update-result-head">
+                <span class="update-result-title">
+                  {{ updateResult.message }}
+                </span>
+                <n-tag v-if="updateResult.source_label" size="tiny" round :bordered="false">
+                  {{ updateResult.fallback_used ? `${updateResult.source_label}（自动回退）` : updateResult.source_label }}
+                </n-tag>
+              </div>
+              <pre v-if="updateResult.has_update && updateResult.notes" class="update-notes">{{ updateResult.notes }}</pre>
+              <div v-if="updateResult.has_update" class="update-actions">
+                <n-button
+                  v-if="updateResult.download_url"
+                  type="primary"
+                  size="small"
+                  :loading="installingUpdate"
+                  @click="installAvailableUpdate"
+                >
+                  下载并安装 v{{ updateResult.latest_version }}
+                </n-button>
+                <n-button
+                  v-if="updateResult.release_page_url"
+                  size="small"
+                  secondary
+                  tag="a"
+                  :href="updateResult.release_page_url"
+                  target="_blank"
+                  rel="noopener"
+                >
+                  打开发布页
+                </n-button>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, inject, onMounted, reactive, ref } from "vue";
+import axios from "axios";
+import { useMessage } from "naive-ui";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  Cpu,
+  FolderOpen,
+  HardDrive,
+  Monitor,
+  Puzzle,
+  RefreshCw,
+  Save,
+  Search,
+} from "lucide-vue-next";
+import { browseDirectory, browseFile, isTauriDesktop, quitDesktopApp } from "../utils/desktopBridge";
+import SegmentedToggle from "../components/SegmentedToggle.vue";
+
+const THEME_MODE_OPTIONS = [
+  { label: "浅色模式", value: false },
+  { label: "深色模式", value: true },
+];
+
+const DEFAULT_GITHUB_UPDATE_URL =
+  "https://github.com/HPM351/ZTTT-SAEA-Platform/releases/latest/download/latest.json";
+const DEFAULT_GITEE_UPDATE_URL =
+  "https://gitee.com/api/v5/repos/HPM-ZTTT/ZTTT-SAEA-Platform/releases/latest";
+
+const DEFAULT_UPDATE_SOURCES = [
+  {
+    id: "github",
+    label: "GitHub 官方源（默认 · 需代理环境）",
+    url: DEFAULT_GITHUB_UPDATE_URL,
+  },
+  {
+    id: "gitee",
+    label: "Gitee 国内源（无代理推荐）",
+    url: DEFAULT_GITEE_UPDATE_URL,
+  },
+];
+
+const message = useMessage();
+const isDarkMode = inject("globalTheme", ref(false));
+const setGlobalTheme = inject("setGlobalTheme", null);
+const openCstSetupModal = inject("openCstSetupModal", null);
+
+const sections = [
+  { id: "sec-sim", label: "仿真软件路径", icon: Cpu },
+  { id: "sec-storage", label: "数据与存储", icon: HardDrive },
+  { id: "sec-llm", label: "大模型助手", icon: Bot },
+  { id: "sec-addons", label: "可选功能组件", icon: Puzzle },
+  { id: "sec-desktop", label: "桌面与更新", icon: Monitor },
+];
+const activeSection = ref("sec-sim");
+
+const loading = ref(false);
+const saving = ref(false);
+const scanningCst = ref(false);
+const verifyingCst = ref(false);
+const testingLlm = ref(false);
+const restartRequired = ref(false);
+const detectedCst = ref([]);
+const clearKeyPending = ref(false);
+const importSourcePath = ref("");
+const importPreview = ref(null);
+const previewingImport = ref(false);
+const importingWorkspace = ref(false);
+const cstNeedsUnverifiedConfirm = ref(false);
+// 手动信任只对勾选时填的那个目录有效；目录一改就得重新勾，后端也按目录核对
+const cstTrustPath = ref("");
+
+const form = reactive({
+  cst_install_dir: "",
+  cst_python_path: "",
+  magic_exe_path: "",
+  magic_template_dir: "",
+  data_dir: "",
+  db_path: "",
+  work_dir: "",
+  embedding_model_dir: "",
+  embedding_kb_dir: "",
+  llm: {
+    base_url: "",
+    api_key: "",
+    model: "",
+    fallback_models: [],
+  },
+  desktop: {
+    minimize_to_tray: true,
+    notify_on_finish: true,
+    auto_check_update: true,
+    update_url: DEFAULT_GITHUB_UPDATE_URL,
+  },
+  addons: {
+    pytorch_enabled: true,
+    embedding_enabled: true,
+  },
+});
+
+const llmKeyMeta = reactive({
+  hasKey: false,
+  masked: "",
+  source: "none",
+});
+
+const runtime = reactive({
+  app_version: "0.5.1",
+  is_desktop_mode: false,
+  is_production_mode: false,
+  app_root: "",
+  data_dir: "",
+  db_path: "",
+  db_size_mb: 0,
+  import_backups: { count: 0, size_mb: 0 },
+  work_dir: "",
+  bo_runs_dir: "",
+  configs_dir: "",
+  logs_dir: "",
+  error_packages_dir: "",
+  models_dir: "",
+  addons_dir: "",
+  settings_file: "",
+  bootstrap_file: "",
+  cst_alive: false,
+  cst_version: "",
+  cst_detail: "",
+  cst_python_path: "",
+  cst_install_dir: "",
+});
+
+const addons = reactive({
+  addons_dir: "",
+  pytorch: {
+    installed: false,
+    enabled: true,
+    ready: false,
+    version: "",
+    cuda: false,
+    location: "",
+  },
+  embedding: {
+    installed: false,
+    enabled: true,
+    ready: false,
+    packages_ready: false,
+    model_ready: false,
+    kb_ready: false,
+    model_dir: "",
+    kb_dir: "",
+  },
+});
+
+const cstCheckState = reactive({
+  ok: false,
+  text: "等待检测 CST 环境...",
+});
+
+// ---- 大模型：厂商下拉 + 从厂商接口拉模型列表 ----
+// 厂商表（地址和内置的常用型号）由后端给；选“自定义地址”时手填
+const CUSTOM_PROVIDER = "__custom__";
+const updateSources = ref([...DEFAULT_UPDATE_SOURCES]);
+const checkingUpdate = ref(false);
+const installingUpdate = ref(false);
+const updateResult = ref(null);
+
+const updateSourceOptions = computed(() => {
+  const base = (updateSources.value.length ? updateSources.value : DEFAULT_UPDATE_SOURCES).map((item) => ({
+    label: item.label,
+    value: item.url,
+  }));
+  const current = String(form.desktop.update_url || "").trim();
+  if (current && !base.some((opt) => opt.value === current)) {
+    base.push({ label: `自定义源（${current}）`, value: current });
+  }
+  return base;
+});
+
+const checkForUpdates = async () => {
+  checkingUpdate.value = true;
+  try {
+    const res = await axios.post("/api/desktop/check_update", {
+      update_url: form.desktop.update_url || DEFAULT_GITHUB_UPDATE_URL,
+      allow_fallback: true,
+    });
+    updateResult.value = res.data;
+    if (res.data.status === "success") {
+      if (res.data.has_update) {
+        message.info(`发现新版本 v${res.data.latest_version}（来源：${res.data.source_label}）`);
+      } else {
+        message.success(res.data.message || "当前已是最新版本");
+      }
+    } else {
+      message.warning(res.data.message || "检查更新失败");
+    }
+  } catch (err) {
+    const msg = err.response?.data?.message || err.message || "检查更新失败";
+    updateResult.value = { status: "error", has_update: false, message: msg };
+    message.error(msg);
+  } finally {
+    checkingUpdate.value = false;
+  }
+};
+
+const installAvailableUpdate = async () => {
+  const info = updateResult.value;
+  if (!info?.download_url) return;
+  installingUpdate.value = true;
+  try {
+    const res = await axios.post("/api/desktop/install_update", {
+      download_url: info.download_url,
+      version: info.latest_version,
+      sha256: info.sha256 || "",
+    });
+    message.success(res.data.message || "安装程序已启动");
+    if (isTauriDesktop()) {
+      window.setTimeout(() => {
+        quitDesktopApp();
+      }, 900);
+    }
+  } catch (err) {
+    message.error(err.response?.data?.message || err.message || "下载安装更新失败");
+  } finally {
+    installingUpdate.value = false;
+  }
+};
+
+const llmProviders = ref([]);
+// 下拉里的模型：当前填着的排最前，后面是厂商接口实时返回的，再后面是内置的常用型号
+const llmModelList = ref([]);
+const llmModelState = reactive({ loading: false, remote: false, total: 0, reason: "" });
+// 上次是按哪个地址、哪把密钥拉的：地址和密钥都没变就不重复请求厂商
+let llmModelsFetchedFor = "";
+let llmModelRequest = 0;
+
+const trimUrl = (url) => String(url || "").trim().replace(/\/+$/, "").toLowerCase();
+const providerOf = (url) => llmProviders.value.find((item) => trimUrl(item.base_url) === trimUrl(url));
+
+const llmProviderOptions = computed(() => [
+  ...llmProviders.value.map((item) => ({ label: item.label, value: item.base_url })),
+  { label: "自定义地址", value: CUSTOM_PROVIDER },
+]);
+
+const llmProvider = computed({
+  get: () => {
+    const url = form.llm.base_url.trim();
+    if (!url) return null;
+    return providerOf(url) ? providerOf(url).base_url : CUSTOM_PROVIDER;
+  },
+  set: (val) => {
+    // 选“自定义地址”时不动输入框里已有的地址
+    if (!val || val === CUSTOM_PROVIDER || trimUrl(val) === trimUrl(form.llm.base_url)) return;
+    form.llm.base_url = val;
+    // 换了厂商：上一个地址的模型和刚输入的密钥都不能带过去
+    form.llm.api_key = "";
+    form.llm.model = "";
+    form.llm.fallback_models = [];
+    fetchLlmModels();
+  },
+});
+
+// 备用模型只选一个；后端那边的格式还是列表
+const fallbackModel = computed({
+  get: () => (form.llm.fallback_models || [])[0] || null,
+  set: (val) => {
+    form.llm.fallback_models = val ? [val] : [];
+  },
+});
+
+const uniqueModels = (...groups) => {
+  const seen = new Set();
+  const out = [];
+  for (const group of groups) {
+    for (const name of group || []) {
+      const value = String(name || "").trim();
+      if (value && !seen.has(value)) {
+        seen.add(value);
+        out.push(value);
+      }
+    }
+  }
+  return out;
+};
+const llmModelOptions = computed(() =>
+  uniqueModels([form.llm.model, fallbackModel.value], llmModelList.value).map((value) => ({ label: value, value }))
+);
+
+const llmModelHint = computed(() => {
+  if (!form.llm.base_url.trim()) return "先选厂商或填地址";
+  if (llmModelState.loading) return "正在向厂商获取模型列表…";
+  if (llmModelState.remote) return `已从厂商接口获取 ${llmModelState.total} 个模型；列表里没有的可以直接输入模型名`;
+  return llmModelState.reason ? `${llmModelState.reason}。下面是内置的常用型号，也可以直接输入模型名` : "";
+});
+
+const fetchLlmModels = async (force = false) => {
+  const base_url = form.llm.base_url.trim();
+  if (!base_url) return;
+  const fetchedFor = `${trimUrl(base_url)}|${form.llm.api_key.trim() ? "typed" : "saved"}`;
+  if (!force && fetchedFor === llmModelsFetchedFor) return;
+  llmModelsFetchedFor = fetchedFor;
+  llmModelList.value = [];
+  Object.assign(llmModelState, { loading: true, remote: false, total: 0, reason: "" });
+  const request = ++llmModelRequest;
+  try {
+    const res = await axios.post("/api/settings/list_models", { base_url, api_key: form.llm.api_key.trim() });
+    if (request !== llmModelRequest) return; // 等待期间地址又改了：这次的结果不要
+    llmModelList.value = Array.isArray(res.data.models) ? res.data.models : [];
+    Object.assign(llmModelState, {
+      remote: Boolean(res.data.remote),
+      total: res.data.remote_count || 0,
+      reason: res.data.reason || "",
+    });
+  } catch (err) {
+    if (request !== llmModelRequest) return;
+    llmModelState.reason = err.response?.data?.message || err.message || "获取失败";
+  } finally {
+    if (request === llmModelRequest) llmModelState.loading = false;
+  }
+};
+
+const onLlmUrlEdited = () => {
+  fetchLlmModels();
+};
+
+const onLlmKeyEdited = () => {
+  if (form.llm.api_key.trim()) fetchLlmModels();
+};
+
+const shortCstVersion = computed(() => {
+  const m = String(runtime.cst_version || "").match(/(\d{4})/);
+  return m ? m[1] : "已就绪";
+});
+
+const llmSourceMeta = computed(() => {
+  const map = {
+    settings: { label: "来源：设置页", type: "success" },
+    env: { label: "来源：.env / 环境变量", type: "info" },
+    HPM_LLM_CONFIG: { label: "来源：HPM_LLM_CONFIG", type: "info" },
+    home_json: { label: "来源：~/.hpm_llm.json", type: "info" },
+    none: { label: "未配置", type: "default" },
+  };
+  return map[llmKeyMeta.source] || map.none;
+});
+
+const scrollToSection = (id) => {
+  activeSection.value = id;
+  const el = document.getElementById(id);
+  if (el) {
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+};
+
+const switchTheme = (nextDark) => {
+  if (typeof setGlobalTheme === "function") {
+    setGlobalTheme(nextDark);
+  } else {
+    isDarkMode.value = nextDark;
+  }
+};
+
+const openCstWizard = () => {
+  if (typeof openCstSetupModal === "function") {
+    openCstSetupModal();
+  }
+};
+
+const applyResponse = (data) => {
+  const s = data.settings || {};
+  const r = data.runtime || {};
+  const a = data.addons || {};
+
+  form.cst_install_dir = s.cst_install_dir || r.cst_install_dir || "";
+  form.cst_python_path = s.cst_python_path || r.cst_python_path || "";
+  resetCstTrust();
+  form.magic_exe_path = s.magic_exe_path || "";
+  form.magic_template_dir = s.magic_template_dir || "";
+  form.data_dir = s.data_dir || "";
+  form.db_path = s.db_path || "";
+  form.work_dir = s.work_dir || "";
+  form.embedding_model_dir = s.embedding_model_dir || "";
+  form.embedding_kb_dir = s.embedding_kb_dir || "";
+
+  const llm = s.llm || {};
+  form.llm.base_url = llm.base_url || "";
+  form.llm.model = llm.model || "";
+  form.llm.api_key = "";
+  form.llm.fallback_models = Array.isArray(llm.fallback_models) ? [...llm.fallback_models] : [];
+  llmKeyMeta.hasKey = Boolean(llm.has_api_key);
+  llmKeyMeta.masked = llm.api_key_masked || "";
+  llmKeyMeta.source = llm.source || "none";
+  clearKeyPending.value = false;
+
+  llmProviders.value = data.llm_providers || [];
+  // 地址已经配好：一进页面就把厂商的模型列表拉下来，厂商新出的型号会自动出现在下拉里
+  llmModelsFetchedFor = "";
+  fetchLlmModels();
+
+  if (Array.isArray(data.update_sources) && data.update_sources.length) {
+    updateSources.value = data.update_sources;
+  }
+  Object.assign(form.desktop, s.desktop || {});
+  if (!String(form.desktop.update_url || "").trim()) {
+    form.desktop.update_url = DEFAULT_GITHUB_UPDATE_URL;
+  }
+  Object.assign(form.addons, s.addons || {});
+  Object.assign(runtime, r);
+
+  addons.addons_dir = a.addons_dir || "";
+  Object.assign(addons.pytorch, a.pytorch || {});
+  Object.assign(addons.embedding, a.embedding || {});
+
+  cstCheckState.ok = Boolean(r.cst_alive);
+  cstCheckState.text = r.cst_detail || (r.cst_alive ? "CST 接口已就绪" : "尚未识别到可用 CST 路径");
+};
+
+const fetchSettings = async () => {
+  loading.value = true;
+  try {
+    const res = await axios.get("/api/settings");
+    if (res.data.status === "success") {
+      applyResponse(res.data);
+    }
+  } catch (err) {
+    message.error(`加载设置失败：${err.response?.data?.message || err.message}`);
+  } finally {
+    loading.value = false;
+  }
+};
+
+const scanCstPaths = async () => {
+  scanningCst.value = true;
+  try {
+    const res = await axios.post("/api/setup/detect_cst");
+    detectedCst.value = res.data.detected_cst || [];
+    if (detectedCst.value.length > 0) {
+      message.success(`扫描到 ${detectedCst.value.length} 个 CST 安装目录`);
+    } else {
+      message.warning("未自动扫描到 CST 安装目录，请手动点击「浏览」选择");
+    }
+  } catch (err) {
+    message.error(`扫描失败：${err.message}`);
+  } finally {
+    scanningCst.value = false;
+  }
+};
+
+const selectDetectedCst = (item) => {
+  form.cst_install_dir = item.install_dir;
+  form.cst_python_path = item.python_path;
+  resetCstTrust();
+  verifyCurrentCst();
+};
+
+const resetCstTrust = () => {
+  cstTrustPath.value = "";
+  cstNeedsUnverifiedConfirm.value = false;
+};
+
+// 绑在目录输入框上：用户一改目录，上次解析出的库路径和上次勾的信任都不算数了。
+// 库路径不清掉的话，保存时后端会优先用它，改过的新目录就被悄悄换回旧的。
+const cstPathEdited = () => {
+  form.cst_python_path = "";
+  resetCstTrust();
+};
+
+const onCstTrustToggled = (checked) => {
+  cstTrustPath.value = checked ? (form.cst_install_dir.trim() || form.cst_python_path.trim()) : "";
+};
+
+const formatMb = (mb) => {
+  const value = Number(mb) || 0;
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} GB`;
+  if (value >= 10) return `${Math.round(value)} MB`;
+  return `${value.toFixed(1)} MB`;
+};
+
+const verifyCurrentCst = async () => {
+  const target = form.cst_install_dir.trim() || form.cst_python_path.trim();
+  if (!target) return;
+  verifyingCst.value = true;
+  try {
+    const res = await axios.post("/api/setup/verify_cst", {
+      path: target,
+      allow_unverified: Boolean(cstTrustPath.value),
+      trust_path: cstTrustPath.value,
+    });
+    cstCheckState.ok = Boolean(res.data.valid);
+    cstCheckState.text = res.data.detail || "";
+    cstNeedsUnverifiedConfirm.value = Boolean(res.data.requires_confirm && !res.data.valid);
+    if (res.data.valid) {
+      form.cst_install_dir = res.data.install_dir || form.cst_install_dir;
+      form.cst_python_path = res.data.python_path || "";
+      runtime.cst_python_path = res.data.python_path || "";
+      message.success(res.data.detail || "CST 路径验证通过");
+    } else {
+      message.warning(res.data.detail || "CST 路径验证失败");
+    }
+  } catch (err) {
+    cstCheckState.ok = false;
+    cstNeedsUnverifiedConfirm.value = Boolean(err.response?.data?.requires_confirm);
+    cstCheckState.text = err.response?.data?.message || err.message;
+  } finally {
+    verifyingCst.value = false;
+  }
+};
+
+const pickDir = async (field, title) => {
+  try {
+    const res = await browseDirectory({ title, initialDir: form[field] || "" });
+    if (res.status === "success" && res.path) {
+      form[field] = res.path;
+      if (field === "cst_install_dir") {
+        form.cst_python_path = "";
+        resetCstTrust();
+        verifyCurrentCst();
+      }
+    } else if (res.status === "error") {
+      message.warning(res.message || "无法打开目录选择框，请手动输入路径");
+    }
+  } catch (err) {
+    message.warning(`浏览目录失败：${err.message}`);
+  }
+};
+
+const pickDbFolder = async () => {
+  try {
+    const res = await browseDirectory({
+      title: "选择数据库存放文件夹（将使用该目录下的 saea_data.db）",
+      initialDir: form.data_dir || runtime.data_dir || "",
+    });
+    if (res.status === "success" && res.path) {
+      const sep = res.path.includes("\\") ? "\\" : "/";
+      form.db_path = `${res.path.replace(/[\\/]+$/, "")}${sep}saea_data.db`;
+    } else if (res.status === "error") {
+      message.warning(res.message || "无法打开目录选择框");
+    }
+  } catch (err) {
+    message.warning(`浏览目录失败：${err.message}`);
+  }
+};
+
+const pickFile = async (field, title, extensions) => {
+  try {
+    const res = await browseFile({ title, extensions });
+    if (res.status === "success" && res.path) {
+      form[field] = res.path;
+    } else if (res.status === "error") {
+      message.warning(res.message || "无法打开文件选择框，请手动输入路径");
+    }
+  } catch (err) {
+    message.warning(`浏览文件失败：${err.message}`);
+  }
+};
+
+const pickImportSourceDir = async () => {
+  try {
+    const res = await browseDirectory({ title: "选择旧项目根目录（含 saea_data.db）" });
+    if (res.status === "success" && res.path) {
+      importSourcePath.value = res.path;
+      await previewWorkspaceImport();
+    } else if (res.status === "error") {
+      message.warning(res.message || "无法打开目录选择框");
+    }
+  } catch (err) {
+    message.warning(`浏览目录失败：${err.message}`);
+  }
+};
+
+const previewWorkspaceImport = async () => {
+  const src = importSourcePath.value.trim();
+  if (!src) return;
+  previewingImport.value = true;
+  importPreview.value = null;
+  try {
+    const res = await axios.post("/api/settings/import_workspace", {
+      source_path: src,
+      dry_run: true,
+    });
+    importPreview.value = res.data;
+  } catch (err) {
+    message.error(err.response?.data?.message || err.response?.data?.detail || err.message);
+  } finally {
+    previewingImport.value = false;
+  }
+};
+
+const executeWorkspaceImport = async () => {
+  const src = importSourcePath.value.trim();
+  if (!src) return;
+  importingWorkspace.value = true;
+  try {
+    const res = await axios.post("/api/settings/import_workspace", {
+      source_path: src,
+      dry_run: false,
+    });
+    message.success(res.data.message || "历史数据导入成功");
+    importPreview.value = null;
+    await fetchSettings();
+  } catch (err) {
+    message.error(err.response?.data?.message || err.response?.data?.detail || err.message);
+  } finally {
+    importingWorkspace.value = false;
+  }
+};
+
+const clearSavedApiKey = () => {
+  form.llm.api_key = "";
+  clearKeyPending.value = true;
+  llmKeyMeta.hasKey = false;
+  llmKeyMeta.masked = "";
+  message.info("已标记清空密钥，点击右上角「保存设置」后生效");
+};
+
+const testLlmConnection = async () => {
+  testingLlm.value = true;
+  try {
+    const res = await axios.post("/api/settings/test_llm", {
+      base_url: form.llm.base_url.trim(),
+      api_key: form.llm.api_key.trim(),
+      model: String(form.llm.model || "").trim(),
+    });
+    message.success(res.data.message || "LLM 接口连通正常");
+  } catch (err) {
+    message.error(err.response?.data?.message || err.message);
+  } finally {
+    testingLlm.value = false;
+  }
+};
+
+const saveAllSettings = async () => {
+  saving.value = true;
+  try {
+    // 更新通道在页面上不列了（只留一个更新源）；后端里那个字段不碰
+    const desktop = { ...form.desktop };
+    delete desktop.update_channel;
+    const payload = {
+      cst_install_dir: form.cst_install_dir.trim(),
+      cst_python_path: form.cst_python_path.trim(),
+      cst_allow_unverified: Boolean(cstTrustPath.value),
+      cst_trust_path: cstTrustPath.value,
+      magic_exe_path: form.magic_exe_path.trim(),
+      magic_template_dir: form.magic_template_dir.trim(),
+      data_dir: form.data_dir.trim(),
+      db_path: form.db_path.trim(),
+      work_dir: form.work_dir.trim(),
+      embedding_model_dir: form.embedding_model_dir.trim(),
+      embedding_kb_dir: form.embedding_kb_dir.trim(),
+      llm: {
+        base_url: form.llm.base_url.trim(),
+        // 下拉清空后是 null，按空字符串存
+        model: String(form.llm.model || "").trim(),
+        // 备用模型只留一个；后端的格式是列表
+        fallback_models: form.llm.fallback_models.slice(0, 1),
+        api_key: form.llm.api_key.trim(),
+        clear_api_key: clearKeyPending.value,
+      },
+      desktop,
+      addons: { ...form.addons },
+    };
+
+    const res = await axios.post("/api/settings", payload);
+    restartRequired.value = Boolean(res.data.restart_required);
+    if (res.data.cst_verification && !res.data.cst_verification.valid && form.cst_install_dir.trim()) {
+      message.warning(`设置已保存，但 CST 路径未验证通过：${res.data.cst_verification.detail}`);
+    } else {
+      message.success(res.data.message || "设置已保存");
+    }
+    await fetchSettings();
+  } catch (err) {
+    if (err.response?.data?.requires_confirm) {
+      cstNeedsUnverifiedConfirm.value = true;
+      cstCheckState.ok = false;
+      cstCheckState.text = err.response.data.message || "CST 离线签名未通过，请确认后勾选信任再保存。";
+    }
+    message.error(`保存设置失败：${err.response?.data?.message || err.message}`);
+  } finally {
+    saving.value = false;
+  }
+};
+
+onMounted(() => {
+  fetchSettings();
+});
+</script>
+
+<style scoped>
+.settings-page {
+  height: calc(100vh - var(--app-header-height));
+  overflow-y: auto;
+  padding: 28px 36px 48px;
+  box-sizing: border-box;
+}
+
+.settings-container {
+  max-width: 1140px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.head-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.page-title {
+  margin: 0;
+  font-size: var(--fs-page);
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.02em;
+}
+
+.page-subtitle {
+  margin: 6px 0 0;
+  font-size: var(--fs-body);
+  color: var(--text-secondary);
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.notice-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-radius: var(--radius-card);
+  font-size: var(--fs-body);
+}
+
+.notice-banner.is-warn {
+  background-color: rgba(180, 83, 9, 0.12);
+  color: #b45309;
+}
+
+:global(.dark-mode) .notice-banner.is-warn {
+  background-color: rgba(251, 191, 36, 0.14);
+  color: #fbbf24;
+}
+
+.notice-icon {
+  flex-shrink: 0;
+}
+
+.settings-layout {
+  display: grid;
+  grid-template-columns: 204px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.settings-nav {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  border-radius: var(--radius-card);
+  background-color: var(--surface-card);
+  background-image: var(--card-face-tint);
+  box-shadow: var(--shadow-card);
+}
+
+.sec-nav-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--fs-label);
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.sec-nav-btn:hover {
+  background-color: var(--surface-subtle);
+  color: var(--text-primary);
+}
+
+.sec-nav-btn.is-active {
+  background-color: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  font-weight: 600;
+}
+
+.settings-content {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+
+.settings-card {
+  padding: var(--pad-card);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-card);
+  background-image: var(--card-face-tint);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.card-title {
+  margin: 0;
+  font-size: var(--fs-title);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.card-desc {
+  margin: 4px 0 0;
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.card-divider {
+  height: 1px;
+  background-color: var(--table-divider);
+}
+
+.field-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.field-label {
+  font-size: var(--fs-label);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.field-label code,
+.field-hint code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background-color: var(--surface-subtle);
+}
+
+.field-hint {
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.field-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.path-chip {
+  appearance: none;
+  border: 1px solid var(--border-default);
+  background-color: var(--surface-subtle);
+  color: var(--text-primary);
+  border-radius: var(--radius-control);
+  padding: 6px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: var(--fs-caption);
+  max-width: 100%;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.path-chip:hover {
+  background-color: var(--surface-subtle-hover);
+}
+
+.chip-ver {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.chip-path {
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-caption);
+  line-height: 1.5;
+}
+
+.status-note.is-ok {
+  color: #157347;
+}
+
+:global(.dark-mode) .status-note.is-ok {
+  color: #34d399;
+}
+
+.status-note.is-muted {
+  color: var(--text-secondary);
+}
+
+.mono-meta {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.db-size-pill {
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+
+.readonly-paths-box {
+  padding: 14px 16px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.import-preview-box {
+  margin-top: 6px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.import-preview-summary {
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+  line-height: 1.55;
+  flex: 1;
+  min-width: 220px;
+}
+
+.import-preview-summary code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.import-preview-actions {
+  flex-shrink: 0;
+}
+
+.backup-warn-note {
+  margin-top: 6px;
+  color: #b45309;
+  font-weight: 500;
+}
+
+:global(.dark-mode) .backup-warn-note {
+  color: #fbbf24;
+}
+
+.unverified-confirm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background-color: rgba(180, 83, 9, 0.1);
+}
+
+.readonly-title {
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.readonly-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+}
+
+.ro-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ro-item span {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.ro-item code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.text-danger-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-family: inherit;
+  font-size: var(--fs-caption);
+  color: #c81e1e;
+  cursor: pointer;
+}
+
+:global(.dark-mode) .text-danger-btn {
+  color: #f87171;
+}
+
+.text-danger-btn:hover {
+  text-decoration: underline;
+}
+
+.addon-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.addon-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.addon-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.addon-name {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.addon-desc {
+  margin: 0;
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.addon-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.mini-pill {
+  font-size: 12.5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-card);
+  color: var(--text-muted);
+}
+
+.mini-pill.is-ok {
+  color: #157347;
+  font-weight: 500;
+}
+
+:global(.dark-mode) .mini-pill.is-ok {
+  color: #34d399;
+}
+
+.addon-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding-top: 2px;
+}
+
+.switch-label {
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+}
+
+.toggle-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.toggle-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--table-divider);
+}
+
+.toggle-item:first-child {
+  padding-top: 0;
+}
+
+.toggle-item:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.toggle-title {
+  font-size: var(--fs-body);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.toggle-sub {
+  margin-top: 2px;
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+}
+
+.theme-pills {
+  display: inline-flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.update-source-row {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--table-divider);
+}
+
+.update-source-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mono-hint {
+  margin-top: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.update-result-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  background: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.update-result-box.is-has-update {
+  border-left: 3px solid var(--accent-primary);
+}
+
+.update-result-box.is-err {
+  border-left: 3px solid var(--accent-amber);
+}
+
+.update-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.update-result-title {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.update-notes {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.update-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+@media (max-width: 900px) {
+  .settings-page {
+    padding: 20px 16px 36px;
+  }
+
+  .settings-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .settings-nav {
+    position: static;
+    flex-direction: row;
+    overflow-x: auto;
+  }
+
+  .sec-nav-btn {
+    white-space: nowrap;
+  }
+
+  .field-grid-2,
+  .readonly-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

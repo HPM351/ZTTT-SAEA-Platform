@@ -8,20 +8,21 @@ import shutil
 from time import monotonic
 
 from database import Checkpoint, Generation, Individual, SessionLocal, Task, Waveform
-from . import llm_hooks, lawlib, precheck, tube_describe
+from . import llm_hooks, llm_store, lawlib, precheck, tube_describe
 from .bo_cold import ColdBO, number
 from .cst_wrapper import run_single_simulation
 from .llm_advisor import LLMAdvisor
 
 try:
     from .optimization_agent import run_agent, get_agent
-    _AGENT_AVAILABLE = get_agent()[0] is not None
-except ImportError:
-    _AGENT_AVAILABLE = False
+except ImportError:                 # LangGraph / LangChain 没装：复盘只走不带工具的那一条
+    run_agent = get_agent = None
 
+
+from project_config import get_bo_runs_dir
 
 logger = logging.getLogger(__name__)
-ARCHIVE_ROOT = Path(__file__).resolve().parents[1] / "backups" / "bo_runs"
+ARCHIVE_ROOT = get_bo_runs_dir()
 # sensitivity 是键名，沿用；这个阶段现在跑的是铺开点、LLM 开局设计和联合扰动，所以对外叫“开局设计”
 PHASES = {"baseline": "基准", "sensitivity": "开局设计", "search": "BO 选点", "confirmation": "复核"}
 STATUSES = {"feasible": "达标", "infeasible": "未达标", "unavailable": "指标缺失",
@@ -79,9 +80,10 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
         "radius": proposal.get("radius"), "restart": bool(proposal.get("restart")),
     }}
     if proposal.get("challenger"):
-        # 挑战者会话的步：记下以哪个点为中心
+        # 会话的步：记下以哪个点为中心、中心是现成的被挡高价值点还是大模型换片区的落点
         metrics["_bo"]["challenger"] = {"index": int(proposal["challenger"]["index"]),
-                                        "objective": float(proposal["challenger"]["objective"])}
+                                        "objective": float(proposal["challenger"]["objective"]),
+                                        "source": proposal["challenger"].get("source", "blocked")}
     if "selection_audit" in observed:
         metrics["_bo"]["selection_audit"] = observed["selection_audit"]
     if observed.get("quota"):
@@ -126,7 +128,7 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
             # 名额点：不经采集函数裁决。裁判记录 = GP 当时对它的看法（可行概率、名次）和它本来会选谁
             quota = proposal.get("quota") or {}
             judge = (proposal.get("selection_audit") or {}).get("gp_judge") or {}
-            role = f" · {quota['role']}" if quota.get("role") else ""
+            role = f" · {llm_hooks.ROLE_CN.get(quota['role'], quota['role'])}" if quota.get("role") else ""
             telemetry.update({"名额": f"第 {quota.get('ordinal')} 个 · {quota.get('proposer')}{role}",
                               "GP 裁判 可行概率": judge.get("feasible_prob"),
                               "GP 裁判 名次/池": f"{judge.get('rank')}/{judge.get('pool')}" if judge.get("rank") else None,
@@ -134,10 +136,23 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
             if proposal["label"].startswith("名额·LLM") and quota.get("item"):
                 item = quota["item"]
                 telemetry["LLM 预期 频率/效率/功率"] = (item.get("expected_freq"), item.get("expected_eff"), item.get("expected_power"))
+        elif proposal["strategy"] == "换片区":
+            # 卡住后换片区的落点：大模型给的新片区的点，直接仿真，不经采集函数裁决。裁判记录同名额点
+            quota = proposal["quota"]
+            judge = (proposal.get("selection_audit") or {}).get("gp_judge") or {}
+            telemetry.update({"换片区": (f"连续 {quota.get('stuck')} 个 GP 步没刷新最佳，第 {quota.get('attempt')} 次换片区"
+                                        + (f"；同时是第 {quota['ordinal']} 个名额" if quota.get("ordinal") else "")),
+                              "GP 裁判 可行概率": judge.get("feasible_prob"),
+                              "GP 裁判 名次/池": f"{judge.get('rank')}/{judge.get('pool')}" if judge.get("rank") else None,
+                              "GP 本来会选": judge.get("selected_label")})
+            if quota.get("item"):
+                item = quota["item"]
+                telemetry["LLM 预期 频率/效率/功率"] = (item.get("expected_freq"), item.get("expected_eff"), item.get("expected_power"))
         if proposal.get("challenger"):
-            # 挑战者会话：以被挡的高功率点为中心，找可行且主目标不低于它的点
+            # 会话：以被挡的高读数点或大模型换片区的落点为中心，找可行且主目标不低于它的点
             session = proposal["challenger"]
-            telemetry["挑战者"] = (f"以 #{session['index']}（主目标读数 {session['objective']:.4g}）为中心，"
+            origin = "大模型换片区的落点" if session.get("source") == "llm" else "读数更高但差一点可行"
+            telemetry["挑战者"] = (f"以 #{session['index']}（{origin}，主目标读数 {session['objective']:.4g}）为中心，"
                                  f"第 {policy.challenger['steps'] - session['left'] + 1}/{policy.challenger['steps']} 步")
     return {
         "type": "progress", "gen": index, "total_gen": policy.max_calls,
@@ -254,13 +269,20 @@ def apply_warm_points(policy, state, warm_points):
 
 
 def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
-    """基准点（本次运行的第 1 次仿真）落地后才请 LLM 给开局建议点。
-    实测只取这一个点、不查归档；建议点写入 state 并立刻存盘。LLM 任何失败都按纯铺开开局。"""
+    """轮到开局建议点了才请 LLM 给。默认是基准点（本次运行的第 1 次仿真）落地之后，实测只取这一个点；
+    建议点排在铺开点和联合扰动点之后时（policy.warm_last），实测是到这时为止已评估的全部点。都不查归档；
+    建议点写入 state 并立刻存盘。LLM 任何失败都按纯铺开开局。"""
     info = {}
     cfg = dict(warm_cfg)
-    record = next((r for r in state["records"] if r.get("label") == "基准"), state["records"][0])
-    cfg["context"] = llm_hooks.baseline_context_text(policy, record)
-    cfg["contextTitle"] = "基准点实测（本次优化的第 1 次仿真，计在本臂预算里）"
+    records = state["records"]
+    if policy.warm_last:
+        cfg["context"] = llm_hooks.opening_context_text(policy, records)
+        cfg["contextTitle"] = f"开局已评估的点（本次优化的第 1–{len(records)} 次仿真，计在本臂预算里）"
+        cfg["evaluated"] = True
+    else:
+        record = next((r for r in records if r.get("label") == "基准"), records[0])
+        cfg["context"] = llm_hooks.baseline_context_text(policy, record)
+        cfg["contextTitle"] = "基准点实测（本次优化的第 1 次仿真，计在本臂预算里）"
     try:
         warm_points = llm_hooks.run_warm_start(policy, advisor, cfg, info)
     except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
@@ -269,6 +291,9 @@ def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
     apply_warm_points(policy, state, warm_points)
     state["warm_start"] = {k: info.get(k) for k in ("model", "fell_back", "prompt_chars", "designs", "error")}
     _persist_proposal(task_id, policy, state)
+    # 结果怎么被采用（哪个设计排进了第几个点、哪个被丢弃或换回了铺开点）补到任务库里这次调用的记录上
+    text, point, meta = llm_hooks.warm_start_explanation(policy, info, policy.initial)
+    llm_store.explain(info.get("call_id"), point, text, meta)
     logger.info("[%s] 开局建议点 %d 个（模型 %s%s）", task_id, len(policy.warm_points), info.get("model"),
                 "，回退自备用模型" if info.get("fell_back") else "")
     joint = sum(1 for p in policy.initial if p.get("pair"))       # 联合扰动关了是 0 个
@@ -281,25 +306,43 @@ def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
 
 
 def quota_proposal(policy, state, advisor, inrun_cfg):
-    """搜索阶段的名额（每 every 个搜索步 1 个）：这一步不经采集函数裁决，直接仿真 LLM 给的点——
-    LLM 读完已评估表和成绩单后给的三个候选里，按 quota_target_role 的规则取一个。
-    返回 (forced, 名额记录)；不是名额步时都是 None。LLM 给不出点（LLM 不可用、失败、全部落不了地）时 forced 为 None，
-    这一步退回采集函数选点，名额记录里写明原因。"""
+    """搜索阶段由 LLM 直接设计的步，不经采集函数裁决：
+      周期名额  每 every 个搜索步 1 个：LLM 读完已评估表和成绩单后给的三个候选里，按 quota_target_role 的规则取一个；
+      换片区    卡住时（policy.jump_wanted）请 LLM 换一片区域，取它“探索”候选里离当前中心和之前的落点都够远的那一个。
+    两者落在同一步时只调一次：按换片区问，没有够远的候选再按这一步原本的名额角色取。换片区的落点也算一次 LLM 设计，
+    周期名额的间隔从它重新数（policy.quota_step）。
+    返回 (forced, 记录)；这一步轮不到时都是 None。LLM 给不出点（LLM 不可用、失败、全部落不了地）时 forced 为 None，
+    这一步退回采集函数选点，记录里写明原因。"""
     step = policy.quota_step(state)
-    if step is None:
+    jump = policy.jump_wanted(state) and advisor is not None and advisor.available
+    if step is None and not jump:
         return None, None
-    proposer = policy.quota["proposer"]
-    entry = {"ordinal": step, "proposer": proposer, "index": len(state["records"]) + 1}
+    entry = {"ordinal": step, "proposer": "llm", "index": len(state["records"]) + 1}
+    periodic = llm_hooks.quota_target_role(policy, state, step) if step is not None else None
+    if jump:
+        entry.update(trigger="stuck", stuck=int(policy.challenger["stall"]),
+                     attempt=int(state.get("sessions_failed") or 0) + 1)
     if advisor is not None and advisor.available:
         try:
-            pick = llm_hooks.run_quota_proposal(policy, state, advisor, inrun_cfg, step, entry)
+            pick = llm_hooks.run_quota_proposal(policy, state, advisor, inrun_cfg, step, entry,
+                                                role="jump" if jump else None, fallback=periodic)
         except Exception:  # noqa: BLE001 红线：LLM 失败绝不阻塞选点
             logger.exception("[%s] LLM quota proposal failed, degrading", entry["index"])
             pick = None
+        if not pick:
+            entry.setdefault("fallback", "LLM 没有给出可用的候选，这一步退回采集函数选点")
+        if jump and (not pick or pick["role"] != "jump"):
+            # 没换成片区（LLM 没给点，或者候选都不够远、改按这一步的周期名额取了）：算一场没换成的
+            policy.jump_failed(state)
+        # 结果怎么被采用（采纳了哪个角色的候选、落到了第几个点；没采纳的原因）补到任务库里这次调用的记录上
+        text, point, meta = llm_hooks.quota_explanation(
+            policy, {**entry, "target_role": (pick or {}).get("target_role") or ("jump" if jump else periodic)}, pick, step)
+        llm_store.explain(entry.pop("call_id", None), point, text, meta)
         if pick:
             entry.update(role=pick["role"], target_role=pick["target_role"], item=pick["item"])
-            return (pick["x"], pick["label"], {k: entry[k] for k in ("ordinal", "proposer", "role", "target_role", "item")}), entry
-        entry.setdefault("fallback", "LLM 没有给出可用的候选，这一步退回采集函数选点")
+            info = {k: entry[k] for k in ("ordinal", "proposer", "role", "target_role", "item", "trigger", "stuck", "attempt")
+                    if k in entry}
+            return (pick["x"], pick["label"], info), entry
     else:
         entry["fallback"] = "LLM 不可用，这一步退回采集函数选点"
     return None, entry
@@ -335,8 +378,9 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
                   "batch_logs": [], "waves_dict": {}})
             logger.info("[%s] Soft pause released, radius=%.3f", task_id, state["radius"])
 
-        if deferred_warm is not None and state["records"] and not state.get("warm_done"):
-            # 基准点已经落地：现在才请 LLM 给开局建议点（实测取本次运行的第 1 个点）。失败按纯铺开开局，不重试
+        if deferred_warm is not None and not state.get("warm_done") and policy.warm_pending(len(state["records"])):
+            # 轮到开局建议点了：现在才请 LLM。默认在基准点落地之后，实测取本次运行的第 1 个点；建议点排在最后时在铺开点和
+            # 联合扰动点之后，实测取到这时为止的全部点。失败按纯铺开开局，不重试
             try:
                 deferred_warm()
             except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
@@ -345,14 +389,19 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
         forced, quota_entry = quota_proposal(policy, state, advisor, inrun_cfg)
         if quota_entry is not None:
             state.setdefault("quota_log", []).append(quota_entry)
-            logger.info("[%s] 名额 %s：%s", task_id, quota_entry["ordinal"],
-                        "退回采集函数（" + quota_entry["fallback"] + "）" if "fallback" in quota_entry
-                        else forced[1])
+            if quota_entry.get("trigger") == "stuck":
+                logger.info("[%s] 换片区：%s", task_id, forced[1] if forced else
+                            "没换成，退回采集函数（" + quota_entry.get("fallback", "") + "）")
+            else:
+                logger.info("[%s] 名额 %s：%s", task_id, quota_entry["ordinal"],
+                            "退回采集函数（" + quota_entry["fallback"] + "）" if "fallback" in quota_entry
+                            else forced[1])
             if "fallback" in quota_entry:
-                # 提醒：这一步的名额没拿到大模型的点，照常由采集函数选（只提醒，不改流程）
+                # 提醒：这一步没拿到大模型的点，照常由采集函数选（只提醒，不改流程）
+                what = "卡住后的换片区" if quota_entry.get("trigger") == "stuck" else f"第 {quota_entry['ordinal']} 个名额"
                 emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
                       "best_metrics": {},
-                      "message": f"提醒：第 {quota_entry['ordinal']} 个名额没生效（{quota_entry['fallback']}）",
+                      "message": f"提醒：{what}没生效（{quota_entry['fallback']}）",
                       "batch_logs": [], "waves_dict": {}})
         proposal = policy.propose(state, forced=forced)
         if proposal is None:
@@ -426,6 +475,15 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
         else:
             llm_cfg = (config_dict.get("algo", {}).get("bo") or {}).get("llmAssist") or {}
             advisor = LLMAdvisor(task_id=task_id, run_root=ARCHIVE_ROOT) if llm_cfg.get("enabled") else None
+            warm_cfg = dict(llm_cfg.get("warmStart") or {})
+            # 开局建议点排在铺开点和联合扰动点之后（warmStart.afterSpread，12-09）：先给最后几个铺开槽位留位，轮到时再请 LLM，
+            # 那时它能看到这些点的实测。仿真次数和调用次数都不变。要在第一次读开局点表之前定下来
+            if advisor is not None and advisor.available and warm_cfg.get("afterSpread"):
+                policy.warm_last = True
+                try:
+                    policy.warm_reserve = max(1, int(warm_cfg.get("count", 4)))
+                except (TypeError, ValueError):
+                    policy.warm_reserve = 4
             # 这次启动之前做过开跑前体检、用户确认过角色对应表：角色表按工程存下来，结果和用户的选择记进任务记录
             # （开跑前的体检本身在建任务之前跑，见 engine/precheck.py）
             decision = (config_dict.get("algo", {}).get("bo") or {}).get("precheckDecision")
@@ -482,7 +540,6 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                 holder["env"] = new_env
                 holder["project"] = new_env.open_project(str(work))
 
-            warm_cfg = dict(llm_cfg.get("warmStart") or {})
             if advisor is not None and advisor.available and not warm_cfg.get("laws") and not decision:
                 # agent 语义绑定（规律里说的参数是哪一个，缓存在规律库；初始设计惰性求值会读到）。
                 # 规律由配置显式给出的试验不做绑定：那些规律不来自库，也不让库的 agent 改写它们。
@@ -495,9 +552,10 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             # 需要组装提示词上下文的情形：全新任务，或者续跑时建议点还没定（基准点落地后的 LLM 还没问）；
             # 或者名额的提议者是 LLM 而提示词上下文还没组装（续跑时 warm_cfg 是空的）。
             # 不带 LLM 的任务也要读一次管型：救活和工作比约束等着管型描述里的管子参数
-            quota_llm = bool(policy.quota and policy.quota["proposer"] == "llm" and advisor is not None and advisor.available)
+            # LLM 可用时，搜索阶段有两种步由它直接设计：周期名额（配了的话）和卡住后的换片区，共用开局的提示词上下文
+            llm_designs = advisor is not None and advisor.available
             needs_warm = wants_warm and (not state["records"] or not state.get("warm_done"))
-            needs_inrun = quota_llm and warm_cfg.get("structure") == "geometry" and not warm_cfg.get("tube")
+            needs_inrun = llm_designs and warm_cfg.get("structure") == "geometry" and not warm_cfg.get("tube")
             if needs_warm or needs_inrun or policy.needs_tube_parameters():
                 prepare_warm_start(policy, work, warm_cfg, task_id)
             reminder = startup_reminder(policy, advisor, warm_cfg)
@@ -505,8 +563,8 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                 emit({"type": "progress", "gen": 0, "total_gen": policy.max_calls, "best_metrics": {},
                       "message": reminder, "batch_logs": [], "waves_dict": {}})
             deferred_warm = None
-            # 名额的 LLM 提议者复用开局的提示词上下文（管型节、规律）；固定要三个角色的候选，思考预算由 llmAssist.quota 给
-            inrun_cfg = ({**warm_cfg, "count": 3, **(llm_cfg.get("quota") or {})} if quota_llm else None)
+            # LLM 直接设计的步复用开局的提示词上下文（管型节、规律）；固定要三个角色的候选，思考预算由 llmAssist.quota 给
+            inrun_cfg = {**warm_cfg, "count": 3, **(llm_cfg.get("quota") or {})} if llm_designs else None
             if needs_warm:
                 # 基准点仿真之后再问 LLM：真正的调用在 execute_cold_bo 的循环里，基准点落地后。
                 # 实测只取本次运行的第 1 个点；不查归档，也不用配置里手写的
@@ -556,49 +614,69 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             payload["total_gen"] = len(state["records"])
         emit(payload)
         # LLM-5 复盘与机制报告：任务终态后运行，产物落归档目录，不阻塞任务状态
-        if (advisor is not None and advisor.available and state is not None and policy is not None
-                and llm_cfg.get("report", True) and status in {"completed", "stopped"}
-                and policy.best(state["records"]) is not None
-                and len(state["records"]) > len(policy.initial)):
-            # 优先走 LangGraph agent（能查知识库+引用出处），降级走旧路径
-            agent_review = None
-            if _AGENT_AVAILABLE:
-                try:
-                    agent_review = run_agent(
-                        task_id, policy, state,
-                        "优化任务已完成。请用工具查看最终任务状态和灵敏度数据，"
-                        "然后生成一份复盘报告，重点从物理机制上解释："
-                        "(1)优化是否成功，在哪些参数方向上成功 "
-                        "(2)为什么这些参数变化带来了指标提升（谐振/场分布/电子群聚/模式竞争角度）"
-                        "(3)失败模式与下一轮建议。请查询知识库获取手册公式支撑你的解释。",
-                        permission=llm_cfg.get("permission", "report_only"))
-                except Exception:
-                    logger.exception("[%s] Agent review failed, falling back", task_id)
+        if status in {"completed", "stopped"}:
+            try:
+                closing_review(task_id, policy, state, advisor, llm_cfg, folder, emit)
+            except Exception:  # noqa: BLE001 红线：复盘只是报告，写不出来也不能从收尾里抛出去
+                logger.exception("[%s] closing review failed", task_id)
 
-            if agent_review and not agent_review.get("error"):
-                review_text = agent_review["reply"]
-                (folder / "llm").mkdir(parents=True, exist_ok=True)
-                (folder / "llm" / "review.json").write_text(
-                    json.dumps({"agent_reply": review_text,
-                                "tool_calls": agent_review.get("actions", [])},
-                               ensure_ascii=False, indent=2), encoding="utf-8")
-                emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
-                      "best_metrics": {}, "telemetry": {"阶段": "AI 复盘报告",
-                      "工具调用": [a["tool"] for a in agent_review.get("actions", [])]},
-                      "message": f"AI 复盘报告已生成（在“任务记录”里看）：{review_text[:150]}",
-                      "batch_logs": [], "waves_dict": {}})
-            else:
-                try:
-                    review = llm_hooks.run_review(policy, state, advisor)
-                except Exception:  # noqa: BLE001
-                    logger.exception("[%s] LLM review failed", task_id)
-                    review = None
-                if review:
-                    summary = str(review["json"].get("summary") or "")[:120]
-                    (folder / "llm").mkdir(parents=True, exist_ok=True)
-                    (folder / "llm" / "review.json").write_text(
-                        json.dumps(review["json"], ensure_ascii=False, indent=2), encoding="utf-8")
-                    emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
-                          "best_metrics": {}, "telemetry": {"阶段": "LLM 复盘报告"},
-                          "message": f"LLM 复盘与机制报告已生成：{summary}（在“任务记录”里看）",
-                          "batch_logs": [], "waves_dict": {}})
+
+REVIEW_REQUEST = (
+    "优化任务已完成。先用工具查最终任务状态和灵敏度数据（每个工具一次调用就返回全部内容），"
+    "然后生成一份复盘报告，重点从物理机制上解释："
+    "(1)优化是否成功，在哪些参数方向上成功 "
+    "(2)为什么这些参数变化带来了指标提升（谐振/场分布/电子群聚/模式竞争角度）"
+    "(3)失败模式与下一轮建议。解释机制时查询知识库，用手册公式支撑你的解释。"
+    "这次运行已经结束，只写报告：不要提议或执行调整信赖域这类操作。"
+)
+
+
+def closing_review(task_id, policy, state, advisor, llm_cfg, folder, emit):
+    """收尾复盘：任务终态后运行，产物落归档目录，不阻塞任务状态。
+    优先走带工具的 agent（查得到这次运行的状态、灵敏度和知识库）；它不可用、出错、或者没写出回复时，
+    走不带工具的复盘（llm_hooks.run_review：手册检索片段进提示词、深思考出 JSON）。两条都不出报告时什么都不写。"""
+    if not (advisor is not None and advisor.available and policy is not None and state is not None
+            and llm_cfg.get("report", True) and policy.best(state["records"]) is not None
+            and len(state["records"]) > len(policy.initial)):
+        return
+    agent_review = None
+    try:
+        # agent 现在用不用得上现在才判断：后端启动时还没配置大模型的话，导入时判断会一直是“不可用”
+        if get_agent is not None and get_agent()[0] is not None:
+            agent_review = run_agent(task_id, policy, state, REVIEW_REQUEST,
+                                     permission=llm_cfg.get("permission", "report_only"))
+    except Exception:  # noqa: BLE001
+        logger.exception("[%s] Agent review failed, falling back", task_id)
+
+    if agent_review and not agent_review.get("error"):
+        review_text = agent_review["reply"]
+        (folder / "llm").mkdir(parents=True, exist_ok=True)
+        (folder / "llm" / "review.json").write_text(
+            json.dumps({"agent_reply": review_text,
+                        "tool_calls": agent_review.get("actions", [])},
+                       ensure_ascii=False, indent=2), encoding="utf-8")
+        # 这次复盘里模型的调用（我们发了什么、它怎么想、调了什么工具、工具返回了什么）记进任务库
+        llm_store.record_agent_turn(task_id, agent_review.get("messages"), agent_review.get("actions"))
+        emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
+              "best_metrics": {}, "telemetry": {"阶段": "AI 复盘报告",
+              "工具调用": [a["tool"] for a in agent_review.get("actions", [])]},
+              "message": f"AI 复盘报告已生成（在“任务记录”里看）：{review_text[:150]}",
+              "batch_logs": [], "waves_dict": {}})
+        return
+    try:
+        review = llm_hooks.run_review(policy, state, advisor)
+    except Exception:  # noqa: BLE001
+        logger.exception("[%s] LLM review failed", task_id)
+        review = None
+    if review:
+        summary = str(review["json"].get("summary") or "")[:120]
+        (folder / "llm").mkdir(parents=True, exist_ok=True)
+        (folder / "llm" / "review.json").write_text(
+            json.dumps(review["json"], ensure_ascii=False, indent=2), encoding="utf-8")
+        llm_store.explain((review.get("meta") or {}).get("call_id"), None,
+                          "收尾复盘报告：任务结束后生成，只出报告、不改配置。",
+                          {"summary": review["json"].get("summary")})
+        emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
+              "best_metrics": {}, "telemetry": {"阶段": "LLM 复盘报告"},
+              "message": f"LLM 复盘与机制报告已生成：{summary}（在“任务记录”里看）",
+              "batch_logs": [], "waves_dict": {}})

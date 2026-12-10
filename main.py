@@ -1,10 +1,29 @@
+import argparse
 import os
+import sys
+
+
+def _bootstrap_cli_mode():
+    """Parse --desktop / --production before importing project_config, database, or engine.*."""
+    argv0 = os.path.basename(sys.argv[0]).lower() if sys.argv else ""
+    if __name__ == "__main__" or argv0 in {"main.py", "main"}:
+        if "--desktop" in sys.argv[1:]:
+            os.environ.setdefault("HPM_DESKTOP_MODE", "1")
+            os.environ.setdefault("HPM_PRODUCTION", "1")
+        elif "--production" in sys.argv[1:]:
+            os.environ.setdefault("HPM_PRODUCTION", "1")
+
+
+_bootstrap_cli_mode()
+
 import io
 import asyncio
 import hashlib
 import json
 import logging
-import sys
+from logging.handlers import RotatingFileHandler
+import socket
+import threading
 import re
 import time
 import uuid
@@ -12,16 +31,31 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 import psutil
 from database import init_db
-import platform # 引入系统判断库
+import platform  # 引入系统判断库
 from PIL import Image
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response, JSONResponse
 from pydantic import BaseModel
+from project_config import (
+    get_addons_status,
+    get_configs_dir,
+    get_data_dir,
+    get_logs_dir,
+    is_desktop_mode,
+    is_production_mode,
+)
 from engine.nn_service import get_nn_task_metadata, nn_router
 from engine.api_data_center import router as data_center_router
-import tkinter as tk
-from tkinter import filedialog
+from engine.api_settings import (
+    CST_PROBE_EVERY,
+    _cst_probe,
+    _open_tk_dialog,
+    _run_cst_probe_sync,
+    get_cst_probe,
+    is_trusted_host,
+    settings_router,
+)
 from database import SessionLocal, Task, Generation, Individual
 from schemas import OptimizationConfig
 from engine.task_saea import run_optimization_task
@@ -29,34 +63,238 @@ from engine.bo_cold import COLD_BO_TYPES, ColdBO
 from engine.task_bo import ARCHIVE_ROOT, run_cold_bo_task
 from engine.checkpoint_manager import load_checkpoint
 from engine.precheck import advisor as precheck_advisor, run as run_precheck, with_saved_roles
-from engine import home_summary
+from engine import home_summary, llm_store
 from typing import Dict, Any, List, Optional
 from engine.task_sweep import run_sweep_task
 from engine.task_runtime import get_running_task_id, task_status_flags
 from fastapi import Query
+
+
+class _TeeStream:
+    """Mirror stdout/stderr (including print() calls) into the rotating file logger safely."""
+
+    _ERR_PREFIXES = ("ERROR:", "CRITICAL:", "FATAL:", "TRACEBACK", "EXCEPTION:")
+    _WARN_PREFIXES = ("WARNING:", "WARN:")
+    _EXC_LINE_RE = re.compile(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt)\b")
+    _WARN_LINE_RE = re.compile(r"^[A-Za-z_][\w.]*Warning\b")
+    # 连着抛两次异常时，两段回溯之间由 Python 插入的说明行（不缩进）
+    _CHAIN_LINE_RE = re.compile(
+        r"^(During handling of the above exception, another exception occurred"
+        r"|The above exception was the direct cause of the following exception)"
+    )
+
+    def __init__(self, wrapped, file_logger: logging.Logger, default_level: int, classify_stderr: bool = False):
+        self._wrapped = wrapped
+        self._logger = file_logger
+        self._default_level = default_level
+        self._classify_stderr = classify_stderr
+        self._in_traceback = False
+        self._buf = ""
+        self._lock = threading.Lock()
+
+    def _level_for_line(self, line: str) -> int:
+        if not self._classify_stderr:
+            return self._default_level
+        stripped = line.lstrip()
+        upper = stripped.upper()
+
+        if "TRACEBACK (MOST RECENT CALL LAST)" in upper:
+            self._in_traceback = True
+            return logging.ERROR
+
+        # 连着抛第二次时两段回溯之间的说明行：前一段刚结束、后一段还没开始
+        if self._CHAIN_LINE_RE.match(stripped):
+            return logging.ERROR
+
+        if self._in_traceback:
+            # Indented stack frames ("  File ...", source line, caret pointers) stay inside traceback
+            if line[:1] in (" ", "\t"):
+                return logging.ERROR
+            # Non-indented line immediately after frames is the exception summary (e.g. "ValueError: ...")
+            self._in_traceback = False
+            return logging.ERROR
+
+        if upper.startswith(self._ERR_PREFIXES) or self._EXC_LINE_RE.match(stripped):
+            return logging.ERROR
+        if upper.startswith(self._WARN_PREFIXES) or self._WARN_LINE_RE.match(stripped):
+            return logging.WARNING
+        return logging.INFO
+
+    @property
+    def encoding(self):
+        return getattr(self._wrapped, "encoding", "utf-8")
+
+    def isatty(self):
+        return bool(self._wrapped and hasattr(self._wrapped, "isatty") and self._wrapped.isatty())
+
+    def fileno(self):
+        if self._wrapped and hasattr(self._wrapped, "fileno"):
+            return self._wrapped.fileno()
+        raise io.UnsupportedOperation("fileno")
+
+    def write(self, text):
+        if not text:
+            return 0
+        written = 0
+        if self._wrapped is not None:
+            try:
+                written = self._wrapped.write(text)
+            except Exception:
+                written = len(text)
+        else:
+            written = len(text)
+
+        lines_to_log = []
+        with self._lock:
+            self._buf += str(text)
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                cleaned = line.rstrip("\r")
+                if cleaned:
+                    lines_to_log.append(cleaned)
+        for line in lines_to_log:
+            try:
+                self._logger.log(self._level_for_line(line), "%s", line)
+            except Exception:
+                pass
+        return written
+
+    def flush(self):
+        if self._wrapped is not None:
+            try:
+                self._wrapped.flush()
+            except Exception:
+                pass
+        remaining = ""
+        with self._lock:
+            if self._buf.strip():
+                remaining = self._buf.rstrip("\r\n")
+                self._buf = ""
+        if remaining:
+            try:
+                self._logger.log(self._level_for_line(remaining), "%s", remaining)
+            except Exception:
+                pass
+
+
+def _configure_runtime_io():
+    """Prevent Windows GBK console encoding crashes and capture both logging and print() into backend.log."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    if is_desktop_mode() or os.getenv("HPM_LOG_FILE", "").strip().lower() in {"1", "true", "yes"}:
+        try:
+            logs_dir = get_logs_dir()
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_file = logs_dir / "backend.log"
+            root_logger = logging.getLogger()
+            handler = next(
+                (
+                    h
+                    for h in root_logger.handlers
+                    if isinstance(h, RotatingFileHandler)
+                    and getattr(h, "baseFilename", "") == str(log_file)
+                ),
+                None,
+            )
+            if handler is None:
+                handler = RotatingFileHandler(
+                    log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+                )
+                handler.setFormatter(
+                    logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+                )
+                root_logger.addHandler(handler)
+                if root_logger.level == logging.NOTSET:
+                    root_logger.setLevel(logging.INFO)
+
+            # Non-propagating loggers dedicated to print()/stderr mirroring (avoids recursive loops)
+            stdout_logger = logging.getLogger("hpm.stdout")
+            stdout_logger.setLevel(logging.INFO)
+            stdout_logger.propagate = False
+            if handler not in stdout_logger.handlers:
+                stdout_logger.addHandler(handler)
+
+            stderr_logger = logging.getLogger("hpm.stderr")
+            stderr_logger.setLevel(logging.INFO)
+            stderr_logger.propagate = False
+            if handler not in stderr_logger.handlers:
+                stderr_logger.addHandler(handler)
+
+            if not isinstance(sys.stdout, _TeeStream):
+                sys.stdout = _TeeStream(sys.stdout, stdout_logger, logging.INFO, classify_stderr=False)
+            if not isinstance(sys.stderr, _TeeStream):
+                sys.stderr = _TeeStream(sys.stderr, stderr_logger, logging.INFO, classify_stderr=True)
+        except OSError:
+            pass
+
+
+_configure_runtime_io()
+
+
+def _is_loopback_bind(host: str) -> bool:
+    return str(host or "").strip().lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+# 只听本机回环时，所有接口（含 WebSocket）都拒绝非本机的 Host，防域名重绑定。
+# 显式 --host 0.0.0.0 等对外监听时不启用，否则局域网里按 IP 访问会被拦。
+# 开发模式带热重载时工作进程靠 HPM_EFFECTIVE_HOST 知道监听地址。
+ENFORCE_LOOPBACK_HOST = _is_loopback_bind(
+    os.getenv("HPM_EFFECTIVE_HOST") or os.getenv("HPM_HOST") or "127.0.0.1"
+)
+
+
+class _LoopbackHostGuard:
+    """见 ENFORCE_LOOPBACK_HOST。没带 Host 的请求（个别本机工具）放行。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if ENFORCE_LOOPBACK_HOST and scope["type"] in ("http", "websocket"):
+            raw_host = dict(scope.get("headers") or []).get(b"host") or b""
+            host = raw_host.decode("latin-1").strip()
+            if host and not is_trusted_host(host):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await JSONResponse(
+                        status_code=403,
+                        content={"detail": "拒绝来自不受信任 Host 的请求（防 DNS 重绑定）。"},
+                    )(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(title="ZTTT SAEA Backend Engine")
-CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs")
+CONFIG_DIR = str(get_configs_dir())
 # ==========================================
 # 🌐 环境切换开关
 # ==========================================
-# 开发时设为 False (配合 npm run dev)
-# 映射公网/打包部署时设为 True (先运行 npm run build)
-IS_PRODUCTION_MODE = False
+# 开发时默认 False (PyCharm + npm run dev)
+# 桌面端/打包部署时通过 HPM_PRODUCTION=1 或 HPM_DESKTOP_MODE=1 自动切为 True
+IS_PRODUCTION_MODE = is_production_mode()
 
 # ==========================================
-# 1. 核心基建与中间件
+# 1. 核心基建与中间件（严格限制为本机回环及桌面 WebView 源，杜绝外网跨站访问本机服务）
 # ==========================================
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origin_regex=r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|tauri://localhost|https?://tauri\.localhost)$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-HPM-Token"],
 )
+app.add_middleware(_LoopbackHostGuard)  # 后加的在最外层，先于跨域处理
 
 # 注册业务模块
 app.include_router(nn_router)
 app.include_router(data_center_router)
+app.include_router(settings_router)
 @app.on_event("startup")
 def on_startup():
     init_db()
@@ -80,41 +318,54 @@ async def get_system_env_info():
         # 1. 侦测 Python 环境
         py_version = sys.version.split(' ')[0]
         is_conda = os.path.exists(os.path.join(sys.prefix, 'conda-meta')) or "conda" in sys.version.lower()
-        env_type = "Conda" if is_conda else "Native"
+        env_type = "Desktop Embedded" if is_desktop_mode() else ("Conda" if is_conda else "Native")
 
-        # 2. 侦测 PyTorch 版本 (修复 CUDA CPU 错误)
-        try:
-            import torch
-            # 严格判断是否真实拥有 CUDA
-            if torch.cuda.is_available() and torch.version.cuda:
-                torch_info = f"{torch.__version__} (CUDA {torch.version.cuda})"
+        # 2. 侦测可选组件（PyTorch / 本地 Embedding）
+        addons = await asyncio.to_thread(get_addons_status)
+        pt = addons["pytorch"]
+        if pt["installed"]:
+            if not pt["enabled"]:
+                torch_info = f"{pt['version']} (Disabled)"
+            elif pt["cuda"]:
+                torch_info = f"{pt['version']} (CUDA)"
             else:
-                clean_version = torch.__version__.split('+')[0]
+                clean_version = pt["version"].split('+')[0]
                 torch_info = f"{clean_version}+cpu (CPU Only)"
-        except ImportError:
+        else:
             torch_info = "Not Installed"
 
-        # 3. 侦测 CST 版本 (改良版：全盘扫描环境变量的 Value 路径)
-        cst_info = "CST Studio Suite (Unknown)"
-        for key, value in os.environ.items():
-            # 只要环境变量的 Key 或 Value 里面包含 CST
-            if "CST" in key.upper() or "CST" in value.upper():
-                # 用正则去抓取紧跟在后面的 4 位年份数字 (例如 C:\Program Files\CST Studio Suite 2024)
-                match = re.search(r'(?:CST Studio Suite|CST).*?(\d{4})', value, re.IGNORECASE)
-                if not match:
-                    # 如果 Value 里没有，再去 Key 里找找看
-                    match = re.search(r'(?:CST Studio Suite|CST).*?(\d{4})', key, re.IGNORECASE)
+        emb = addons["embedding"]
+        if emb["ready"]:
+            embedding_info = "Ready (Qwen3-Embedding)"
+        elif not emb["enabled"]:
+            embedding_info = "Disabled"
+        elif emb["installed"]:
+            embedding_info = "KB Missing"
+        else:
+            embedding_info = "Not Installed"
 
-                if match:
-                    cst_info = f"CST Studio Suite {match.group(1)} (AMD64)"
-                    break
+        # 3. 侦测 CST 版本（与真实 CST 探针与设置页共享单一事实源）
+        probe = await get_cst_probe(force=False)
+        cst_info = probe.get("version") or "CST Studio Suite (Unknown)"
+        if cst_info == "CST Studio Suite (Unknown)":
+            for key, value in os.environ.items():
+                if "CST" in key.upper() or "CST" in value.upper():
+                    match = re.search(r'(?:CST Studio Suite|CST).*?(\d{4})', value, re.IGNORECASE)
+                    if not match:
+                        match = re.search(r'(?:CST Studio Suite|CST).*?(\d{4})', key, re.IGNORECASE)
+                    if match:
+                        cst_info = f"CST Studio Suite {match.group(1)} (AMD64)"
+                        break
 
         return {
             "status": "success",
             "data": {
                 "python": f"{py_version} ({env_type})",
                 "pytorch": torch_info,
-                "cst": cst_info
+                "embedding": embedding_info,
+                "cst": cst_info,
+                "mode": "desktop" if is_desktop_mode() else ("production" if IS_PRODUCTION_MODE else "development"),
+                "data_dir": str(get_data_dir()),
             }
         }
     except Exception as e:
@@ -403,72 +654,54 @@ async def api_parse_cst_params(req: CstPathRequest):
 @app.get("/api/browse_cst")
 def browse_cst_file():
     """
-    唤起 Windows 原生资源管理器，获取绝对路径
+    唤起 Windows 原生资源管理器，获取 .cst 文件绝对路径（延迟加载 tkinter，兼容无 Tk 嵌入式 Python）
     """
-    try:
-        # === 核心修复：强制开启 Windows 高 DPI 适配 ===
-        if platform.system() == 'Windows':
-            import ctypes
-            try:
-                # 针对 Windows 8.1 及以上版本
-                ctypes.windll.shcore.SetProcessDpiAwareness(1)
-            except Exception:
-                try:
-                    # 针对旧版 Windows
-                    ctypes.windll.user32.SetProcessDPIAware()
-                except Exception:
-                    pass
-        # =================================================
+    return _open_tk_dialog(
+        "file",
+        title="请选择 CST 项目文件",
+        filetypes=[("CST Studio Files", "*.cst"), ("All Files", "*.*")],
+    )
 
-        # 初始化隐藏窗口
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes('-topmost', True)
 
-        file_path = filedialog.askopenfilename(
-            title="请选择 CST 项目文件",
-            filetypes=[("CST Studio Files", "*.cst"), ("All Files", "*.*")]
-        )
-
-        root.destroy()
-
-        if file_path:
-            norm_path = os.path.normpath(file_path)
-            return {"status": "success", "path": norm_path}
-        else:
-            return {"status": "cancelled", "message": "用户取消了选择"}
-
-    except Exception as e:
-        return {"status": "error", "message": f"弹窗失败: {str(e)}"}
 # ==========================================
 # 3. HTTP 路由: 任务控制与状态
 # ==========================================
-# CST 探针：真试一次任务启动时要做的那个导入（只导入，不启动工程）。能导入就算在线。
-# 放在线程里做、不挡事件循环；结论缓存 CST_PROBE_EVERY 秒，首页每 2.5 秒轮询一次不会每次都试
-# （新进程里第一次导入实测 0.03 秒，之后走缓存）。原先的判法是看环境变量里有没有带 CST 的，装过就永远“在线”。
-CST_PROBE_EVERY = 5.0
-_cst_probe = {"checked_at": -1e9, "alive": None, "detail": "还没检测"}
-
-
 def _probe_cst():
-    try:
-        import cst.interface  # noqa: F401
-    except Exception as exc:  # noqa: BLE001
-        return False, f"导入 cst.interface 失败（{type(exc).__name__}: {str(exc)[:60]}）"
-    return True, "能调用 cst.interface（任务启动用的是同一个导入）"
+    result = _run_cst_probe_sync()
+    _cst_probe.update(
+        version=result.get("version") or _cst_probe.get("version", ""),
+        python_path=result.get("python_path") or "",
+        install_dir=result.get("install_dir") or "",
+    )
+    return bool(result.get("alive")), str(result.get("detail") or "")
+
+
+# 轮询时最多等探测这么久；用户点了“重新检测”时多等一会儿，也要等到一个真结论
+CST_PROBE_TIMEOUT = 2.0
+CST_RECHECK_TIMEOUT = 15.0
 
 
 @app.get("/api/health")
-async def health_check():
+async def health_check(force: int = 0):
     """健康检查：这个接口能应答就是后台在线；CST 在线指任务启动时要做的那个导入能成。
-    cst_alive 是 true / false；还没试出来（第一次导入超过 2 秒）是 null，前端保持上一次的显示。"""
-    if time.monotonic() - _cst_probe["checked_at"] > CST_PROBE_EVERY:
+    cst_alive 是 true / false；还没试出来（第一次导入超过 2 秒）是 null，前端保持上一次的显示。
+    force=1 是用户点了“重新检测”：不用缓存里的结论，现在就真试一次，多等一会儿也要等到结果。"""
+    forced = bool(force)
+    if forced or time.monotonic() - _cst_probe["checked_at"] > CST_PROBE_EVERY:
         try:
-            alive, detail = await asyncio.wait_for(asyncio.to_thread(_probe_cst), timeout=2.0)
+            alive, detail = await asyncio.wait_for(
+                asyncio.to_thread(_probe_cst),
+                timeout=CST_RECHECK_TIMEOUT if forced else CST_PROBE_TIMEOUT,
+            )
         except Exception:  # noqa: BLE001 这次没试出来：沿用上一次的结论，一次卡顿不等于离线
             alive, detail = _cst_probe["alive"], _cst_probe["detail"]
         _cst_probe.update(checked_at=time.monotonic(), alive=alive, detail=detail)
-    return {"status": "ok", "cst_alive": _cst_probe["alive"], "cst_detail": _cst_probe["detail"]}
+    return {
+        "status": "ok",
+        "cst_alive": _cst_probe["alive"],
+        "cst_detail": _cst_probe["detail"],
+        "cst_version": _cst_probe.get("version") or "",
+    }
 
 
 @app.get("/api/system_status")
@@ -770,6 +1003,106 @@ class LlmDiscussResponse(BaseModel):
     history_count: int = 0
     error: bool = False
 
+def _round_compact_dict(raw, limit: int = 12):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for idx, (k, v) in enumerate(raw.items()):
+        if idx >= limit:
+            break
+        if isinstance(v, float):
+            out[str(k)] = round(v, 5)
+        elif isinstance(v, (int, str, bool)) or v is None:
+            out[str(k)] = v
+    return out
+
+
+def _build_task_chat_snapshot(db, task) -> dict:
+    """Build a compact, factual read-only snapshot of a task for LLM discussion."""
+    all_inds = (
+        db.query(Individual)
+        .filter_by(task_id=task.id)
+        .order_by(Individual.id.asc())
+        .all()
+    )
+    gen_count = db.query(Generation).filter_by(task_id=task.id).count()
+    valid_inds = [ind for ind in all_inds if ind.is_valid]
+
+    snapshot = {
+        "任务 ID": task.id,
+        "名称": task.name,
+        "状态": task_status_flags.get(task.id, task.status),
+        "已保存的样本数": len(all_inds),
+        "有效样本数": len(valid_inds),
+        "已保存的批次数": gen_count,
+    }
+
+    cfg = task.config_json if isinstance(task.config_json, dict) else {}
+    if cfg:
+        algo_cfg = cfg.get("algo") if isinstance(cfg.get("algo"), dict) else {}
+        params_cfg = cfg.get("paramsList") if isinstance(cfg.get("paramsList"), list) else []
+        targets_cfg = cfg.get("targetsList") if isinstance(cfg.get("targetsList"), list) else []
+        opt_params = [
+            {
+                "name": p.get("name"),
+                "min": p.get("min"),
+                "max": p.get("max"),
+                "mode": "opt" if p.get("opt", p.get("isSweep", True)) else "fixed",
+                "val": p.get("val"),
+            }
+            for p in params_cfg[:16]
+            if isinstance(p, dict) and p.get("name")
+        ]
+        targets_summary = [
+            {
+                "name": t.get("name") or t.get("display"),
+                "mode": t.get("mode") or t.get("extractMethod"),
+                "weight": t.get("weight"),
+                "constraints": t.get("constraints") if isinstance(t.get("constraints"), dict) else None,
+            }
+            for t in targets_cfg[:8]
+            if isinstance(t, dict)
+        ]
+        snapshot["算法与配置摘要"] = {
+            "算法": algo_cfg.get("type") or cfg.get("optimizer") or "",
+            "优化变量": opt_params,
+            "目标指标": targets_summary,
+        }
+
+    ranked_pool = [ind for ind in valid_inds if ind.score is not None] or [
+        ind for ind in all_inds if ind.score is not None
+    ]
+    top_inds = sorted(ranked_pool, key=lambda x: x.score, reverse=True)[:5]
+    if top_inds:
+        snapshot["最优样本 Top 5"] = [
+            {
+                "gen": ind.gen_index,
+                "ind": ind.ind_index,
+                "score": round(float(ind.score), 5) if ind.score is not None else None,
+                "valid": bool(ind.is_valid),
+                "params": _round_compact_dict(ind.params_json),
+                "metrics": _round_compact_dict(ind.metrics_json),
+            }
+            for ind in top_inds
+        ]
+
+    recent_inds = all_inds[-5:]
+    if recent_inds:
+        snapshot["最近 5 条评估记录"] = [
+            {
+                "gen": ind.gen_index,
+                "ind": ind.ind_index,
+                "score": round(float(ind.score), 5) if ind.score is not None else None,
+                "valid": bool(ind.is_valid),
+                "params": _round_compact_dict(ind.params_json),
+                "metrics": _round_compact_dict(ind.metrics_json),
+            }
+            for ind in recent_inds
+        ]
+
+    return snapshot
+
+
 @app.post("/api/llm/discuss", response_model=LlmDiscussResponse)
 def llm_discuss(req: LlmDiscussRequest):
     """Run blocking model I/O in FastAPI's worker pool, with this task's saved facts."""
@@ -779,13 +1112,83 @@ def llm_discuss(req: LlmDiscussRequest):
             task = db.get(Task, req.task_id)
             if task is None:
                 return LlmDiscussResponse(reply="任务不存在。", error=True)
-            snapshot = {"任务 ID": task.id, "名称": task.name,
-                        "状态": task_status_flags.get(task.id, task.status),
-                        "已保存的样本数": db.query(Individual).filter_by(task_id=task.id).count(),
-                        "已保存的批次数": db.query(Generation).filter_by(task_id=task.id).count()}
+            snapshot = _build_task_chat_snapshot(db, task)
         return LlmDiscussResponse(**discuss(req.task_id, snapshot, req.message))
     except Exception as e:
         return LlmDiscussResponse(reply=f"内部错误: {str(e)}", error=True)
+
+
+def _format_sse_event(event: str, data: dict) -> str:
+    payload = json.dumps(data, ensure_ascii=False)
+    return f"event: {event}\ndata: {payload}\n\n"
+
+
+@app.post("/api/llm/discuss/stream")
+async def llm_discuss_stream(req: LlmDiscussRequest):
+    """Stream AI task discussion over SSE without blocking the FastAPI event loop."""
+    from engine.task_chat import discuss_stream
+
+    def _load_snapshot():
+        with SessionLocal() as db:
+            task = db.get(Task, req.task_id)
+            if task is None:
+                return None
+            return _build_task_chat_snapshot(db, task)
+
+    try:
+        snapshot = await asyncio.to_thread(_load_snapshot)
+    except Exception as exc:
+        err_stream = iter([_format_sse_event("error", {"message": f"读取任务快照失败：{exc}"})])
+        return StreamingResponse(err_stream, media_type="text/event-stream")
+
+    if snapshot is None:
+        err_stream = iter([_format_sse_event("error", {"message": "任务不存在。"})])
+        return StreamingResponse(err_stream, media_type="text/event-stream")
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    stop_flag = threading.Event()
+    sentinel = object()
+
+    def _producer():
+        try:
+            for item in discuss_stream(req.task_id, snapshot, req.message):
+                if stop_flag.is_set():
+                    break
+                loop.call_soon_threadsafe(queue.put_nowait, item)
+        except Exception as exc:  # noqa: BLE001
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                {"event": "error", "data": {"message": f"内部错误：{exc}"}},
+            )
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, sentinel)
+
+    worker = threading.Thread(target=_producer, daemon=True)
+    worker.start()
+
+    async def _event_generator():
+        try:
+            while True:
+                item = await queue.get()
+                if item is sentinel:
+                    break
+                yield _format_sse_event(item.get("event", "token"), item.get("data") or {})
+        except asyncio.CancelledError:
+            stop_flag.set()
+            raise
+        finally:
+            stop_flag.set()
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/llm/history/{task_id}")
@@ -797,6 +1200,17 @@ async def llm_history(task_id: str):
         return {"status": "success", "messages": messages, "count": len(messages)}
     except Exception as e:
         return {"status": "error", "message": str(e), "messages": []}
+
+
+@app.delete("/api/llm/history/{task_id}")
+async def llm_clear_history(task_id: str):
+    """清空某个任务的 AI 对话历史。"""
+    try:
+        from engine.task_chat import clear_history
+        cleared = clear_history(task_id)
+        return {"status": "success", "cleared": cleared}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
 
 
 def _llm_folder(task_id: str):
@@ -895,6 +1309,24 @@ def llm_record(task_id: str, record_id: str):
             "prompt": str(entry.get("prompt") or "")}
 
 
+@app.get("/api/llm_calls/{task_id}")
+def llm_calls(task_id: str):
+    """任务库里这个任务的大模型调用目录（12-09 起每次调用入库：给了它什么、它怎么想、回了什么、结果怎么被采用）。
+    这里不带提示词、推理、回复的正文，正文按条取。task_id 也可以是体检的暂存编号（_precheck_…）。"""
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", task_id):
+        return JSONResponse(status_code=404, content={"status": "error", "message": "任务编号不合法"})
+    return {"status": "success", "task_id": task_id, "calls": llm_store.calls(task_id)}
+
+
+@app.get("/api/llm_calls/{task_id}/{call_id}")
+def llm_call(task_id: str, call_id: int):
+    """一条调用的全文：系统提示词、用户提示词、推理过程、回复、用量、怎么被采用。"""
+    row = llm_store.call(call_id)
+    if row is None or row["task_id"] != task_id:
+        return JSONResponse(status_code=404, content={"status": "error", "message": "没有这条记录"})
+    return {"status": "success", **row}
+
+
 @app.get("/api/get_model_image")
 async def get_model_image(cst_path: str):
     """
@@ -939,15 +1371,23 @@ async def websocket_endpoint(websocket: WebSocket, task_id: str):
 # 5. 生产环境静态文件托管
 # 必须最后注册，避免 SPA fallback 抢先匹配 /api 的 GET 路由。
 # ==========================================
-if IS_PRODUCTION_MODE:
+_FRONTEND_MOUNTED = False
+
+
+def mount_production_frontend():
+    global _FRONTEND_MOUNTED
+    if _FRONTEND_MOUNTED:
+        return
     dist_path = os.path.join(os.path.dirname(__file__), "dist")
 
     if os.path.exists(dist_path):
-        app.mount(
-            "/assets",
-            StaticFiles(directory=os.path.join(dist_path, "assets")),
-            name="assets",
-        )
+        assets_dir = os.path.join(dist_path, "assets")
+        if os.path.isdir(assets_dir):
+            app.mount(
+                "/assets",
+                StaticFiles(directory=assets_dir),
+                name="assets",
+            )
 
         @app.get("/{catchall:path}", include_in_schema=False)
         async def serve_vue_app(catchall: str):
@@ -964,17 +1404,90 @@ if IS_PRODUCTION_MODE:
             if os.path.exists(full_path) and os.path.isfile(full_path):
                 return FileResponse(full_path)
             return FileResponse(os.path.join(dist_path, "index.html"))
+
+        _FRONTEND_MOUNTED = True
     else:
         print("⚠️ 警告: 未找到 dist 文件夹，请先执行 npm run build")
 
 
+if IS_PRODUCTION_MODE:
+    mount_production_frontend()
+
+
+def _bind_listening_socket(host: str, port: int) -> socket.socket:
+    """Bind and hold the listening socket cleanly (Windows uses SO_EXCLUSIVEADDRUSE to block duplicate binds)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    sock.set_inheritable(True)
+    return sock
+
+
+def _parse_cli_args():
+    parser = argparse.ArgumentParser(description="ZTTT SAEA Backend Engine")
+    parser.add_argument("--host", default=None, help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None, help="Bind port (0 = auto free port)")
+    parser.add_argument("--production", action="store_true", help="Enable production mode (serve dist/)")
+    parser.add_argument("--desktop", action="store_true", help="Enable desktop mode (production + isolated data)")
+    return parser.parse_args()
+
 
 if __name__ == "__main__":
     import uvicorn
-    # 生产模式下关闭 reload 以提高性能并防止 CST 频繁写文件导致进程重启
-    uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=not IS_PRODUCTION_MODE
-    )
+
+    class _ReadyNotifyingServer(uvicorn.Server):
+        """Emit HPM_READY_PORT=<port> only after sockets are listening and FastAPI startup finished."""
+
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if not self.started:
+                return
+            bound_port = None
+            for srv in getattr(self, "servers", []) or []:
+                for sock in getattr(srv, "sockets", []) or []:
+                    try:
+                        bound_port = int(sock.getsockname()[1])
+                        break
+                    except OSError:
+                        continue
+                if bound_port is not None:
+                    break
+            if bound_port is not None:
+                print(f"HPM_READY_PORT={bound_port}", flush=True)
+
+    args = _parse_cli_args()
+    prod = is_production_mode() or args.production or args.desktop
+    IS_PRODUCTION_MODE = prod
+    if prod:
+        mount_production_frontend()
+
+    # Bind loopback by default in both dev and desktop modes so settings/file-browser/LLM
+    # endpoints are never unintentionally exposed on LAN. Pass --host 0.0.0.0 explicitly if needed.
+    host = args.host or os.getenv("HPM_HOST") or "127.0.0.1"
+    os.environ["HPM_EFFECTIVE_HOST"] = host
+    ENFORCE_LOOPBACK_HOST = _is_loopback_bind(host)
+
+    raw_port = args.port
+    if raw_port is None:
+        env_port = os.getenv("HPM_PORT", "").strip()
+        raw_port = int(env_port) if env_port else 8000
+
+    if prod or raw_port == 0:
+        # Hold the bound socket into uvicorn.Server so the port cannot be stolen before listen(),
+        # and print HPM_READY_PORT only after FastAPI startup completes and sockets accept traffic.
+        sock = _bind_listening_socket(host, raw_port)
+        actual_port = int(sock.getsockname()[1])
+        config = uvicorn.Config(app, host=host, port=actual_port, reload=False)
+        server = _ReadyNotifyingServer(config)
+        try:
+            server.run(sockets=[sock])
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    else:
+        uvicorn.run("main:app", host=host, port=raw_port, reload=True)

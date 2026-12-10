@@ -15,9 +15,11 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from project_config import get_lawlib_db_path
+
 logger = logging.getLogger(__name__)
 
-DB_PATH = Path(__file__).resolve().parents[1] / "knowledge" / "lawlib.db"
+DB_PATH = get_lawlib_db_path()
 
 BINDING_SYSTEM = (
     "你是物理仿真优化的变量语义匹配专家。给你一个优化任务的变量名列表"

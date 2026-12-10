@@ -8,10 +8,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from fastapi import BackgroundTasks,WebSocketDisconnect
-import torch
-import torch.nn as nn
-import torch.optim as optim
+from fastapi import BackgroundTasks, WebSocketDisconnect
 import numpy as np
 import pandas as pd
 import geatpy as ea
@@ -24,6 +21,64 @@ from typing import Dict, List
 from database import SessionLocal, Task, NnOnlineLog, Individual, Waveform
 from engine.job_files import working_project
 from engine.task_runtime import get_running_task_id, task_status_flags
+from project_config import (
+    APP_ROOT,
+    get_models_dir,
+    is_addon_enabled,
+    is_desktop_mode,
+    mount_addon_paths,
+)
+
+mount_addon_paths()
+try:
+    import torch
+    import torch.nn as nn
+    import torch.optim as optim
+
+    TORCH_AVAILABLE = True
+except ImportError:
+    torch = None
+    nn = None
+    optim = None
+    TORCH_AVAILABLE = False
+
+
+def _ensure_torch_loaded() -> bool:
+    global torch, nn, optim, TORCH_AVAILABLE
+    if TORCH_AVAILABLE and torch is not None:
+        return True
+    mount_addon_paths()
+    try:
+        import torch as _torch
+        import torch.nn as _nn
+        import torch.optim as _optim
+
+        torch, nn, optim = _torch, _nn, _optim
+        TORCH_AVAILABLE = True
+        return True
+    except ImportError:
+        return False
+
+
+def _is_torch_ready() -> bool:
+    return _ensure_torch_loaded() and is_addon_enabled("pytorch")
+
+
+def _require_torch():
+    if not _ensure_torch_loaded():
+        raise HTTPException(
+            status_code=503,
+            detail="神经网络可选组件（PyTorch）尚未安装，无法使用代理推理与在线演化功能。请在安装器中勾选 PyTorch 组件或在设置页查看状态。",
+        )
+    if not is_addon_enabled("pytorch"):
+        raise HTTPException(
+            status_code=503,
+            detail="PyTorch 可选组件已在设置中禁用，请前往“设置 → 可选功能组件”启用后再试。",
+        )
+
+
+def _active_models_dir() -> Path:
+    return get_models_dir()
 # ==========================================
 # 1. 全局状态与 Pydantic 数据模型
 # ==========================================
@@ -67,7 +122,11 @@ def _monitor_config(config):
     return deepcopy(result)
 
 
-def _save_finetuned_model(model, config, metadata, models_dir=Path("models")):
+def _save_finetuned_model(model, config, metadata, models_dir=None):
+    _require_torch()
+    if models_dir is None:
+        models_dir = _active_models_dir()
+    models_dir = Path(models_dir)
     model_id = f"Finetuned_{uuid.uuid4().hex}"
     manifest = dict(config, model_id=model_id,
                     display_name=f"{config.get('display_name') or config['model_id']} · {model_id}")
@@ -123,28 +182,57 @@ class ScanRequest(BaseModel):
 # ==========================================
 # 2. API 接口实现
 # ==========================================
+@nn_router.get("/status")
+async def get_nn_addon_status():
+    installed = _ensure_torch_loaded()
+    enabled = is_addon_enabled("pytorch")
+    version = ""
+    cuda = False
+    if installed and torch is not None:
+        version = str(getattr(torch, "__version__", ""))
+        cuda = bool(torch.cuda.is_available() and getattr(torch.version, "cuda", None))
+    return {
+        "status": "success",
+        "available": bool(installed and enabled),
+        "installed": installed,
+        "enabled": enabled,
+        "version": version,
+        "cuda": cuda,
+        "models_dir": str(_active_models_dir()),
+    }
+
+
 @nn_router.get("/models_list")
 async def get_models_list():
     """
     动态扫描 models/ 目录下的所有 JSON 配置文件，
     为前端提供可用的模型清单和界面渲染元数据。
     """
-    models_dir = "models"
+    models_dir = _active_models_dir()
     available_models = []
+    seen_ids = set()
 
-    # 如果目录不存在，返回空列表防崩
-    if not os.path.exists(models_dir):
-        return {"status": "success", "models": []}
+    search_dirs = [models_dir]
+    if is_desktop_mode():
+        bundled = APP_ROOT / "models"
+        if bundled != models_dir and bundled.is_dir():
+            search_dirs.append(bundled)
 
-    # 遍历并解析所有 .json 文件
-    for filename in os.listdir(models_dir):
-        if filename.endswith(".json"):
-            filepath = os.path.join(models_dir, filename)
+    for folder in search_dirs:
+        if not folder.exists():
+            continue
+        for filename in os.listdir(folder):
+            if not filename.endswith(".json"):
+                continue
+            filepath = folder / filename
             try:
-                # 必须指定 utf-8，否则 Windows 环境下读取中文容易乱码
                 with open(filepath, 'r', encoding='utf-8') as f:
                     model_config = json.load(f)
-                    available_models.append(model_config)
+                model_id = model_config.get("model_id") or filepath.stem
+                if model_id in seen_ids:
+                    continue
+                seen_ids.add(model_id)
+                available_models.append(model_config)
             except json.JSONDecodeError:
                 print(f"⚠️ 警告: 无法解析 JSON 文件 {filename}，请检查语法格式。")
             except Exception as e:
@@ -153,7 +241,10 @@ async def get_models_list():
     return {
         "status": "success",
         "count": len(available_models),
-        "models": available_models
+        "models": available_models,
+        "torch_available": _is_torch_ready(),
+        "torch_installed": _ensure_torch_loaded(),
+        "torch_enabled": is_addon_enabled("pytorch"),
     }
 
 
@@ -208,6 +299,7 @@ async def nn_monitor_ws(websocket: WebSocket, task_id: str):
 # ==========================================
 @nn_router.post("/start_evolve")
 async def start_nn_evolve(config: dict, background_tasks: BackgroundTasks):
+    _require_torch()
     if NN_STATE["model"] is None or NN_STATE["scaler_X"] is None:
         raise HTTPException(status_code=409, detail="请先加载代理模型")
     if not config.get("bounds") or not config.get("param_names"):
@@ -238,6 +330,7 @@ async def start_nn_evolve(config: dict, background_tasks: BackgroundTasks):
 @nn_router.post("/load")
 async def load_model(req: LoadModelRequest):
     """终极进化版：JSON 确立配置主权，TorchScript 免解耦加载"""
+    _require_torch()
     running_task_id = get_running_task_id()
     if running_task_id and running_task_id.startswith("nn_"):
         raise HTTPException(
@@ -245,19 +338,24 @@ async def load_model(req: LoadModelRequest):
             detail=f"神经网络任务 {running_task_id} 正在运行，暂不能切换代理模型",
         )
 
-    # 按照规范，寻找“三剑客”文件
-    model_path = os.path.join("models", f"{req.model_name}_traced.pt")
-    meta_path = os.path.join("models", f"{req.model_name}_meta.pth")
-    json_path = os.path.join("models", f"{req.model_name}.json")
+    # 按照规范，寻找“三剑客”文件（优先用户数据目录，其次桌面内置目录，不依赖进程 cwd）
+    search_bases = [_active_models_dir()]
+    if is_desktop_mode():
+        bundled = APP_ROOT / "models"
+        if bundled not in search_bases:
+            search_bases.append(bundled)
 
-    # 兼容根目录直接测试的情况
-    if not os.path.exists(model_path):
-        model_path = f"{req.model_name}_traced.pt"
-        meta_path = f"{req.model_name}_meta.pth"
-        json_path = f"{req.model_name}.json"
+    model_path = meta_path = json_path = ""
+    for base in search_bases:
+        cand_model = str(base / f"{req.model_name}_traced.pt")
+        cand_meta = str(base / f"{req.model_name}_meta.pth")
+        cand_json = str(base / f"{req.model_name}.json")
+        if os.path.exists(cand_model) and os.path.exists(cand_meta) and os.path.exists(cand_json):
+            model_path, meta_path, json_path = cand_model, cand_meta, cand_json
+            break
 
     # 严格校验三文件必须同时存在
-    if not os.path.exists(model_path) or not os.path.exists(meta_path) or not os.path.exists(json_path):
+    if not model_path:
         raise HTTPException(status_code=404, detail=f"找不到配套的模型(.pt)、元数据(.pth)或配置文件(.json)！")
 
     try:
@@ -300,6 +398,7 @@ async def load_model(req: LoadModelRequest):
 @nn_router.post("/predict")
 async def predict_single(data: PredictRequest):
     """多维正向推演 (完全动态版)"""
+    _require_torch()
     if NN_STATE["model"] is None: raise HTTPException(status_code=400, detail="请先加载模型")
 
     try:
@@ -389,6 +488,7 @@ async def predict_single(data: PredictRequest):
 @nn_router.post("/scan3d")
 async def generate_3d_scan(data: ScanRequest):
     """自适应 3D 地形矩阵生成"""
+    _require_torch()
     if NN_STATE["model"] is None: raise HTTPException(status_code=400, detail="请先加载模型")
 
     try:
@@ -536,7 +636,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             criterion = nn.MSELoss()
 
             # 3. 读取历史训练集
-            dataset_path = "models/dataset.json"
+            dataset_path = str(_active_models_dir() / "dataset.json")
             try:
                 if os.path.exists(dataset_path):
                     with open(dataset_path, 'r', encoding='utf-8') as f:
@@ -1126,6 +1226,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
 @nn_router.get("/global_importance")
 async def get_global_importance():
     """使用 PyTorch Autograd 计算全局参数敏感度 (Global Sensitivity)"""
+    _require_torch()
     if NN_STATE["model"] is None:
         raise HTTPException(status_code=400, detail="请先加载模型")
 

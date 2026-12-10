@@ -119,26 +119,26 @@
 
             <button
               type="button"
-              class="config-launch-card target-launch-card"
-              @click="openConfigWorkspace('targets')"
+              class="config-launch-card algorithm-launch-card"
+              @click="openConfigWorkspace('algorithm')"
             >
               <span class="config-launch-index">02</span>
               <span class="config-launch-copy">
-                <b>演化寻优目标</b>
-                <span>{{ config.targetsList.length }} 个目标 · 评分、约束与提取规则</span>
+                <b>算法与超参数</b>
+                <span>{{ config.algo.type }} · {{ isColdBo ? `${config.algo.nGen} 次逐点选点` : `${config.algo.nPop} × ${config.algo.nGen}` }}</span>
               </span>
               <span class="config-launch-action">配置 →</span>
             </button>
 
             <button
               type="button"
-              class="config-launch-card algorithm-launch-card"
-              @click="openConfigWorkspace('algorithm')"
+              class="config-launch-card target-launch-card"
+              @click="openConfigWorkspace('targets')"
             >
               <span class="config-launch-index">03</span>
               <span class="config-launch-copy">
-                <b>算法与超参数</b>
-                <span>{{ config.algo.type }} · {{ isColdBo ? `${config.algo.nGen} 次逐点选点` : `${config.algo.nPop} × ${config.algo.nGen}` }}</span>
+                <b>演化寻优目标</b>
+                <span>{{ config.targetsList.length }} 个目标 · 评分、约束与提取规则</span>
               </span>
               <span class="config-launch-action">配置 →</span>
             </button>
@@ -152,10 +152,20 @@
             :class="isDarkMode ? 'workspace-drawer-dark' : 'workspace-drawer-light'"
           >
             <n-drawer-content
-              title="联合优化配置工作台"
               closable
               body-content-style="padding: 20px 24px 32px;"
             >
+              <template #header>
+                <div class="workspace-drawer-header">
+                  <span>联合优化配置工作台</span>
+                  <n-button
+                    type="primary"
+                    secondary
+                    size="small"
+                    @click="saveConfig"
+                  >保存配置</n-button>
+                </div>
+              </template>
               <div
                 class="config-workspace-surface"
                 :class="isDarkMode ? 'workspace-dark' : 'workspace-light'"
@@ -184,22 +194,13 @@
                 "
               >
                 <span class="card-title">变量管理</span>
-                <n-space>
-                  <n-button
-                    type="info"
-                    secondary
-                    size="small"
-                    @click="readFromCST"
-                    >从CST导入</n-button
-                  >
-                  <n-button
-                    type="primary"
-                    secondary
-                    size="small"
-                    @click="saveConfig"
-                    >保存配置</n-button
-                  >
-                </n-space>
+                <n-button
+                  type="info"
+                  secondary
+                  size="small"
+                  @click="readFromCST"
+                  >从CST导入</n-button
+                >
               </div>
             </template>
             <n-button
@@ -220,6 +221,7 @@
                 v-for="item in config.paramsList"
                 :key="item.id"
                 class="var-item"
+                :class="{ 'is-reordering': movingVarId === item.id }"
               >
                 <n-grid
                   :x-gap="12"
@@ -234,23 +236,36 @@
                       clearable
                     />
                   </n-gi>
-                  <n-gi :span="5">
-                    <n-input-number
-                      v-model:value="item.min"
-                      :show-button="false"
-                    >
-                      <template #prefix
-                        ><span class="inner-label">Min</span></template
+                  <template v-if="item.opt">
+                    <n-gi :span="5">
+                      <n-input-number
+                        v-model:value="item.min"
+                        :show-button="false"
                       >
-                    </n-input-number>
-                  </n-gi>
-                  <n-gi :span="5">
+                        <template #prefix
+                          ><span class="inner-label">Min</span></template
+                        >
+                      </n-input-number>
+                    </n-gi>
+                    <n-gi :span="5">
+                      <n-input-number
+                        v-model:value="item.max"
+                        :show-button="false"
+                      >
+                        <template #prefix
+                          ><span class="inner-label">Max</span></template
+                        >
+                      </n-input-number>
+                    </n-gi>
+                  </template>
+                  <n-gi v-else :span="10">
                     <n-input-number
-                      v-model:value="item.max"
+                      v-model:value="item.val"
                       :show-button="false"
+                      placeholder="输入固定数值"
                     >
                       <template #prefix
-                        ><span class="inner-label">Max</span></template
+                        ><span class="inner-label">固定值</span></template
                       >
                     </n-input-number>
                   </n-gi>
@@ -258,14 +273,12 @@
                     :span="5"
                     style="display: flex; justify-content: center"
                   >
-                    <n-switch
-                      v-model:value="item.opt"
-                      size="medium"
-                      @update:value="sortVariables"
-                    >
-                      <template #checked>Opt (优化)</template>
-                      <template #unchecked>Fix (固定)</template>
-                    </n-switch>
+                    <SegmentedToggle
+                      v-model="item.opt"
+                      :options="OPT_MODE_OPTIONS"
+                      aria-label="变量优化或固定模式"
+                      @change="handleVarModeChange(item)"
+                    />
                   </n-gi>
                   <n-gi :span="2" style="text-align: right">
                     <n-button
@@ -280,420 +293,9 @@
                     </n-button>
                   </n-gi>
                 </n-grid>
-
-                <div v-if="!item.opt" class="var-fix-row">
-                  <span class="fix-label">固定调节:</span>
-                  <n-slider
-                    v-model:value="item.val"
-                    :min="item.min"
-                    :max="item.max"
-                    :step="0.01"
-                    style="flex: 1; margin: 0 20px"
-                  />
-                  <n-input-number
-                    v-model:value="item.val"
-                    style="width: 100px"
-                    :show-button="false"
-                    size="small"
-                  />
-                </div>
               </div>
             </transition-group>
           </n-card>
-                  </n-tab-pane>
-                  <n-tab-pane
-                    name="targets"
-                    tab="目标与环境"
-                    class="targets-workspace-pane"
-                  >
-<!-- ================= 模块 3: 全局环境配置与多目标函数设定 ================= -->
-          <n-collapse :default-expanded-names="['env', 'targets']">
-            <n-collapse-item title="全局变量设置" name="env">
-              <div class="inner-panel env-panel">
-                <!-- 只有一项设置：字段名放在左边，和输入框同一行 -->
-                <n-form-item
-                  label-placement="left"
-                  label-align="left"
-                  :label-width="236"
-                  class="env-item"
-                >
-                  <template #label>
-                    时域稳态起始时间 (ns)
-                    <n-tooltip trigger="hover">
-                      <template #trigger>
-                        <n-icon size="14" class="help-tip-icon"><HelpCircle /></n-icon>
-                      </template>
-                      非时域仿真(如频域天线)请关闭此项
-                    </n-tooltip>
-                  </template>
-                  <n-input-group class="env-control">
-                    <n-button
-                      :type="
-                        config.env.useStableTime ? 'primary' : 'default'
-                      "
-                      @click="
-                        config.env.useStableTime = !config.env.useStableTime
-                      "
-                    >
-                      {{
-                        config.env.useStableTime ? "提取: 开" : "提取: 关"
-                      }}
-                    </n-button>
-                    <n-input-number
-                      v-model:value="config.env.stableTime"
-                      :step="1.0"
-                      :disabled="!config.env.useStableTime"
-                      style="flex: 1"
-                    />
-                  </n-input-group>
-                </n-form-item>
-              </div>
-            </n-collapse-item>
-
-            <n-collapse-item title="演化寻优目标" name="targets">
-              <template #header-extra>
-                <n-button
-                  type="primary"
-                  size="small"
-                  dashed
-                  @click.stop="addTarget"
-                >
-                  + 新增目标
-                </n-button>
-              </template>
-
-              <transition-group
-                name="list-anim"
-                tag="div"
-                class="params-list-container"
-              >
-                <div
-                  v-for="(target, index) in config.targetsList"
-                  :key="target.id"
-                  class="var-item target-card"
-                >
-                  <div class="target-head">
-                    <n-input
-                      v-model:value="target.name"
-                      placeholder="目标名称 (如 VSWR, 效率)"
-                      class="target-name"
-                    >
-                      <template #prefix>
-                        <span class="target-index">目标 {{ index + 1 }}</span>
-                      </template>
-                    </n-input>
-                    <n-button
-                      type="error"
-                      quaternary
-                      circle
-                      @click="removeTarget(target.id)"
-                      title="删除目标"
-                    >
-                      <template #icon><n-icon><Trash2 /></n-icon></template>
-                    </n-button>
-                  </div>
-
-                  <n-grid
-                    :x-gap="16"
-                    :y-gap="14"
-                    :cols="2"
-                    class="target-fields"
-                  >
-                    <n-gi :span="2">
-                      <n-input-group>
-                        <n-input-group-label>路径</n-input-group-label>
-                        <n-input
-                          v-model:value="target.path"
-                          placeholder="CST 结果树路径 (例如: Tables\1D Results\EFF)"
-                        />
-                      </n-input-group>
-                    </n-gi>
-
-                    <n-gi>
-                      <n-input-group>
-                        <n-input-group-label>优化模式</n-input-group-label>
-                        <n-select
-                          v-model:value="target.mode"
-                          :options="[
-                            { label: '最大化 (Maximize)', value: 'maximize' },
-                            { label: '最小化 (Minimize)', value: 'minimize' },
-                            { label: '逼近定值 (Target)', value: 'target' },
-                            {
-                              label: '仅波形展示 (Display Only)',
-                              value: 'display_only',
-                            },
-                          ]"
-                        />
-                      </n-input-group>
-                    </n-gi>
-                    <n-gi>
-                      <n-input-group>
-                        <n-input-group-label>提取规则</n-input-group-label>
-                        <n-select
-                          v-model:value="target.extractMethod"
-                          :options="[
-                            { label: '稳态后求均值', value: 'time_mean' },
-                            { label: '寻找最大主峰', value: 'freq_peak' },
-                            { label: '稳态端口 FFT (时间 ns / 频率 GHz)', value: 'time_fft' },
-                            { label: '读取单值标量', value: '0d_scalar' },
-                            { label: '带宽计算', value: 'bandwidth' },
-                            { label: '指定频率读取', value: 'freq_point' },
-                          ]"
-                        />
-                      </n-input-group>
-                    </n-gi>
-
-                    <n-gi>
-                      <n-input-group>
-                        <n-input-group-label>量纲预处理</n-input-group-label>
-                        <n-select
-                          v-model:value="target.multiplier"
-                          filterable
-                          tag
-                          :options="[
-                            { label: '保持原值 (× 1.0)', value: 1.0 },
-                            { label: 'W → MW (× 1e-6)', value: 1e-6 },
-                            { label: '小数 → % (× 100)', value: 100.0 },
-                          ]"
-                          placeholder="仅限纯数字 (如: 0.5 或 1e-3)"
-                        />
-                      </n-input-group>
-                    </n-gi>
-                  </n-grid>
-
-                  <!-- 基准尺和权重只有遗传算法、粒子群的打分读；混合 BO 不读，选它时不显示这一格 -->
-                  <div
-                    v-if="target.mode !== 'display_only' && (!isColdBo || target.mode === 'target')"
-                    class="target-box target-box-soft"
-                  >
-                    <div class="target-box-title">
-                      {{ isColdBo ? "目标值与容差" : "柔性归一化与加权" }}
-                    </div>
-                    <n-grid v-if="!isColdBo" :x-gap="20" :cols="2">
-                      <n-gi>
-                        <n-input-number
-                          v-model:value="target.reference_scale"
-                          :step="1"
-                        >
-                          <template #prefix
-                            ><span class="text-sub" style="font-size: 14px"
-                              >基准尺 (Scale)</span
-                            ></template
-                          >
-                        </n-input-number>
-                      </n-gi>
-                      <n-gi>
-                        <n-input-number
-                          v-model:value="target.weight"
-                          :step="0.5"
-                        >
-                          <template #prefix
-                            ><span class="text-sub" style="font-size: 14px"
-                              >权重 (Weight)</span
-                            ></template
-                          >
-                        </n-input-number>
-                      </n-gi>
-                    </n-grid>
-
-                    <n-grid
-                      v-if="target.mode === 'target'"
-                      :x-gap="20"
-                      :cols="2"
-                      :class="{ 'target-box-row': !isColdBo }"
-                    >
-                      <n-gi>
-                        <n-input-number v-model:value="target.target_val">
-                          <template #prefix
-                            ><span class="text-sub" style="font-size: 14px"
-                              >靶心值 (Target)</span
-                            ></template
-                          >
-                        </n-input-number>
-                      </n-gi>
-                      <n-gi>
-                        <n-input-number
-                          v-model:value="target.tolerance"
-                          :step="0.01"
-                        >
-                          <template #prefix
-                            ><span class="text-sub" style="font-size: 14px"
-                              >完美容差 ±</span
-                            ></template
-                          >
-                        </n-input-number>
-                      </n-gi>
-                    </n-grid>
-                  </div>
-
-                  <!-- 带宽计算参数面板 -->
-                  <div v-if="target.extractMethod === 'bandwidth'" class="target-box target-box-info">
-                    <div class="target-box-title">带宽计算参数</div>
-                    <n-grid :x-gap="20" :cols="2">
-                      <n-gi>
-                        <n-input-number v-model:value="target.bw_threshold" :step="1">
-                          <template #prefix
-                            ><span class="text-sub" style="font-size: 14px"
-                              >阈值 (dB)</span
-                            ></template
-                          >
-                        </n-input-number>
-                      </n-gi>
-                      <n-gi>
-                        <n-input-group>
-                          <n-input-group-label>比较方向</n-input-group-label>
-                          <n-select
-                            v-model:value="target.bw_compare"
-                            :options="[
-                              { label: '小于阈值 (如S11 < -10dB)', value: 'less' },
-                              { label: '大于阈值 (如S21 > -3dB)', value: 'greater' },
-                            ]"
-                          />
-                        </n-input-group>
-                      </n-gi>
-                    </n-grid>
-                  </div>
-
-                  <!-- 指定频率读取参数面板 -->
-                  <div v-if="target.extractMethod === 'freq_point'" class="target-box target-box-warn">
-                    <div class="target-box-title">指定频率读取参数</div>
-                    <n-grid :x-gap="20" :cols="2">
-                      <n-gi>
-                        <n-input-number v-model:value="target.target_freq" :step="0.01">
-                          <template #prefix
-                            ><span class="text-sub" style="font-size: 14px"
-                              >目标频率 (GHz)</span
-                            ></template
-                          >
-                        </n-input-number>
-                      </n-gi>
-                      <n-gi>
-                        <div style="display: flex; align-items: center; gap: 8px">
-                          <n-switch v-model:value="target.freq_interp" size="small" />
-                          <span class="text-sub" style="font-size: 14px">启用插值</span>
-                        </div>
-                      </n-gi>
-                    </n-grid>
-
-                    <!-- 极值约束选项 -->
-                    <n-grid :x-gap="20" :cols="2" class="target-box-row">
-                      <n-gi>
-                        <div style="display: flex; align-items: center; gap: 8px">
-                          <n-switch v-model:value="target.require_extremum" size="small" />
-                          <span class="text-sub" style="font-size: 14px">要求该点为极值点</span>
-                        </div>
-                      </n-gi>
-                      <n-gi v-if="target.require_extremum">
-                        <n-input-group>
-                          <n-input-group-label>极值类型</n-input-group-label>
-                          <n-select
-                            v-model:value="target.extremum_type"
-                            :options="[
-                              { label: '最小值 (如S11谐振点)', value: 'min' },
-                              { label: '最大值', value: 'max' },
-                            ]"
-                          />
-                        </n-input-group>
-                      </n-gi>
-                    </n-grid>
-                  </div>
-
-                  <div v-if="target.mode !== 'display_only'" class="target-box target-box-hard" :class="{ 'is-off': !target.constraints.enable }">
-                    <div class="target-box-head">
-                      <span class="target-box-title">刚性拦截</span>
-                      <n-switch v-model:value="target.constraints.enable" />
-                    </div>
-
-                    <div v-if="target.constraints.enable">
-                      <n-grid :x-gap="16" :cols="2" :y-gap="12">
-                        <template v-if="target.mode !== 'target'">
-                          <n-gi>
-                            <n-input-number
-                              v-model:value="target.constraints.min"
-                              placeholder="无"
-                            >
-                              <template #prefix
-                                ><span class="text-sub" style="font-size: 14px"
-                                  >下限 (Min)</span
-                                ></template
-                              >
-                            </n-input-number>
-                          </n-gi>
-                          <n-gi>
-                            <n-input-number
-                              v-model:value="target.constraints.max"
-                              placeholder="无"
-                            >
-                              <template #prefix
-                                ><span class="text-sub" style="font-size: 14px"
-                                  >上限 (Max)</span
-                                ></template
-                              >
-                            </n-input-number>
-                          </n-gi>
-                        </template>
-                        <template v-else>
-                          <n-gi>
-                            <n-input-number
-                              v-model:value="target.constraints.max_diff"
-                              placeholder="无"
-                            >
-                              <template #prefix
-                                ><span class="text-sub" style="font-size: 14px"
-                                  >最大偏离容差 (Max Diff ±)</span
-                                ></template
-                              >
-                            </n-input-number>
-                          </n-gi>
-                        </template>
-
-                        <n-gi v-if="target.extractMethod === 'time_mean'">
-                          <div class="target-inline">
-                            <span class="text-sub" style="font-size: 14px">波动容差模式</span>
-                            <n-switch
-                              v-model:value="target.constraints.fluc_type"
-                              checked-value="relative"
-                              unchecked-value="absolute"
-                              size="small"
-                            >
-                              <template #checked>百分比(相对)</template>
-                              <template #unchecked>物理量(绝对)</template>
-                            </n-switch>
-                          </div>
-                          <n-input-number
-                            v-model:value="target.constraints.max_fluc"
-                            placeholder="无(默认不限)"
-                          >
-                            <template #prefix>
-                              <span class="text-sub" style="font-size: 14px">
-                                {{
-                                  target.constraints.fluc_type === "absolute"
-                                    ? "最大波动 (绝对值)"
-                                    : "最大波动 (±%)"
-                                }}
-                              </span>
-                            </template>
-                          </n-input-number>
-                        </n-gi>
-                        <n-gi v-if="['freq_peak', 'time_fft'].includes(target.extractMethod)">
-                          <n-input-number
-                            v-model:value="target.constraints.max_side_ratio"
-                            :placeholder="isColdBo ? '无(不限)' : '无(默认10%)'"
-                          >
-                            <template #prefix
-                              ><span class="text-sub" style="font-size: 14px"
-                                >带外峰值幅度比 (%)</span
-                              ></template
-                            >
-                          </n-input-number>
-                        </n-gi>
-                      </n-grid>
-                    </div>
-                  </div>
-                </div>
-              </transition-group>
-            </n-collapse-item>
-          </n-collapse>
                   </n-tab-pane>
                   <n-tab-pane
                     name="algorithm"
@@ -910,7 +512,7 @@
                       <div class="switch-row is-sub">
                         <span class="switch-copy">
                           <b>重启步不锁频</b>
-                          <span>信赖域缩到底、重新铺开全域的那一步不砍也不投影。归档 8 个重启步 0 可行，默认关</span>
+                          <span>半径缩到底、重新铺开全域的那一步不砍也不投影。归档 8 个重启步 0 可行，默认关；现在半径不收缩，默认没有重启步</span>
                         </span>
                         <n-switch v-model:value="config.algo.bo.lock.restartFree" />
                       </div>
@@ -918,7 +520,7 @@
                     <div class="switch-row">
                       <span class="switch-copy">
                         <b>挑战者<a class="switch-guide" :href="guideLink('challenger')" target="_blank" rel="noopener">图解</a></b>
-                        <span>搜索停滞时，以“读数更高但差一点就可行”的点为中心搜几步</span>
+                        <span>连续 4 个常规步没刷新最佳时换中心搜几步：有“读数更高但差一点就可行”的点就围着它，没有就请大模型换片区</span>
                       </span>
                       <n-switch v-model:value="config.algo.bo.trust.challengers" />
                     </div>
@@ -987,6 +589,11 @@
                         <n-form-item label="LLM 开局设计数">
                           <n-input-number v-model:value="config.algo.bo.llmAssist.warmStart.count" :min="1"
                             :max="config.algo.bo.hybridRandom" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.llmAssist.enabled">
+                        <n-form-item label="LLM 开局设计排到铺开点之后">
+                          <n-switch v-model:value="config.algo.bo.llmAssist.warmStart.afterSpread" />
                         </n-form-item>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.llmAssist.enabled">
@@ -1064,10 +671,11 @@
                       </n-gi>
                       <n-gi v-if="config.algo.bo.physics.workingRatio.enabled">
                         <n-form-item label="工作比约束生效范围">
-                          <n-radio-group v-model:value="config.algo.bo.physics.workingRatio.throughout">
-                            <n-radio-button :value="true">全程</n-radio-button>
-                            <n-radio-button :value="false">只在有可行点之前</n-radio-button>
-                          </n-radio-group>
+                          <SegmentedToggle
+                            v-model="config.algo.bo.physics.workingRatio.throughout"
+                            :options="WR_SCOPE_OPTIONS"
+                            aria-label="工作比约束生效范围"
+                          />
                         </n-form-item>
                       </n-gi>
                     </n-grid>
@@ -1131,17 +739,12 @@
                                 gap: 12px;
                               "
                             >
-                              <n-radio-group
-                                v-model:value="config.algo.ga.useAutoMut"
+                              <SegmentedToggle
+                                v-model="config.algo.ga.useAutoMut"
+                                :options="GA_MUT_OPTIONS"
                                 size="small"
-                              >
-                                <n-radio-button :value="true"
-                                  >自适应</n-radio-button
-                                >
-                                <n-radio-button :value="false"
-                                  >固定</n-radio-button
-                                >
-                              </n-radio-group>
+                                aria-label="变异策略"
+                              />
                               <div v-if="config.algo.ga.useAutoMut" class="mut-box">
                                 <div
                                   style="
@@ -1257,17 +860,12 @@
                                 gap: 12px;
                               "
                             >
-                              <n-radio-group
-                                v-model:value="config.algo.bo.useAutoAcq"
+                              <SegmentedToggle
+                                v-model="config.algo.bo.useAutoAcq"
+                                :options="BO_ACQ_OPTIONS"
                                 size="small"
-                              >
-                                <n-radio-button :value="true"
-                                  >自适应切换 (推荐)</n-radio-button
-                                >
-                                <n-radio-button :value="false"
-                                  >固定策略</n-radio-button
-                                >
-                              </n-radio-group>
+                                aria-label="采集函数策略"
+                              />
 
                               <div v-if="config.algo.bo.useAutoAcq" class="acq-hint">
                                 <b>智能两段式:</b> 前 50% 强制使用 LCB(高kappa)
@@ -1359,6 +957,405 @@
                   </n-collapse-item>
                 </n-collapse>
               </div>
+            </n-collapse-item>
+          </n-collapse>
+                  </n-tab-pane>
+                  <n-tab-pane
+                    name="targets"
+                    tab="目标与环境"
+                    class="targets-workspace-pane"
+                  >
+<!-- ================= 模块 3: 全局环境配置与多目标函数设定 ================= -->
+          <n-collapse :default-expanded-names="['env', 'targets']">
+            <n-collapse-item title="全局变量设置" name="env">
+              <div class="inner-panel env-panel">
+                <!-- 只有一项设置：字段名放在左边，和输入框同一行 -->
+                <n-form-item
+                  label-placement="left"
+                  label-align="left"
+                  :label-width="236"
+                  class="env-item"
+                >
+                  <template #label>
+                    时域稳态起始时间 (ns)
+                    <n-tooltip trigger="hover">
+                      <template #trigger>
+                        <n-icon size="14" class="help-tip-icon"><HelpCircle /></n-icon>
+                      </template>
+                      非时域仿真(如频域天线)请关闭此项
+                    </n-tooltip>
+                  </template>
+                  <n-input-group class="env-control">
+                    <n-button
+                      :type="
+                        config.env.useStableTime ? 'primary' : 'default'
+                      "
+                      @click="
+                        config.env.useStableTime = !config.env.useStableTime
+                      "
+                    >
+                      {{
+                        config.env.useStableTime ? "提取: 开" : "提取: 关"
+                      }}
+                    </n-button>
+                    <n-input-number
+                      v-model:value="config.env.stableTime"
+                      :step="1.0"
+                      :disabled="!config.env.useStableTime"
+                      style="flex: 1"
+                    />
+                  </n-input-group>
+                </n-form-item>
+              </div>
+            </n-collapse-item>
+
+            <n-collapse-item title="演化寻优目标" name="targets">
+              <template #header-extra>
+                <n-button
+                  type="primary"
+                  size="small"
+                  dashed
+                  @click.stop="addTarget"
+                >
+                  + 新增目标
+                </n-button>
+              </template>
+
+              <transition-group
+                name="list-anim"
+                tag="div"
+                class="params-list-container"
+              >
+                <div
+                  v-for="(target, index) in config.targetsList"
+                  :key="target.id"
+                  class="var-item target-card"
+                >
+                  <div class="target-head">
+                    <n-input
+                      v-model:value="target.name"
+                      placeholder="目标名称 (如 VSWR, 效率)"
+                      class="target-name"
+                    >
+                      <template #prefix>
+                        <span class="target-index">目标 {{ index + 1 }}</span>
+                      </template>
+                    </n-input>
+                    <n-button
+                      type="error"
+                      quaternary
+                      circle
+                      @click="removeTarget(target.id)"
+                      title="删除目标"
+                    >
+                      <template #icon><n-icon><Trash2 /></n-icon></template>
+                    </n-button>
+                  </div>
+
+                  <n-grid
+                    :x-gap="16"
+                    :y-gap="14"
+                    :cols="2"
+                    class="target-fields"
+                  >
+                    <n-gi :span="2">
+                      <n-input-group>
+                        <n-input-group-label>路径</n-input-group-label>
+                        <n-input
+                          v-model:value="target.path"
+                          placeholder="CST 结果树路径 (例如: Tables\1D Results\EFF)"
+                        />
+                      </n-input-group>
+                    </n-gi>
+
+                    <n-gi>
+                      <n-input-group>
+                        <n-input-group-label>优化模式</n-input-group-label>
+                        <n-select
+                          :value="target.mode"
+                          @update:value="(val) => handleTargetModeChange(target, val)"
+                          :options="[
+                            { label: '最大化 (Maximize)', value: 'maximize' },
+                            { label: '最小化 (Minimize)', value: 'minimize' },
+                            { label: '逼近定值 (Target)', value: 'target' },
+                            {
+                              label: '仅波形展示 (Display Only)',
+                              value: 'display_only',
+                            },
+                          ]"
+                        />
+                      </n-input-group>
+                    </n-gi>
+                    <n-gi>
+                      <n-input-group>
+                        <n-input-group-label>提取规则</n-input-group-label>
+                        <div
+                          v-if="target.mode === 'target'"
+                          class="fixed-extract-rule"
+                        >
+                          寻找最大主峰（默认）
+                        </div>
+                        <n-select
+                          v-else
+                          v-model:value="target.extractMethod"
+                          :options="getTargetExtractOptions(target.mode)"
+                        />
+                      </n-input-group>
+                    </n-gi>
+
+                    <n-gi>
+                      <n-input-group>
+                        <n-input-group-label>量纲预处理</n-input-group-label>
+                        <n-select
+                          v-model:value="target.multiplier"
+                          filterable
+                          tag
+                          :options="[
+                            { label: '保持原值 (× 1.0)', value: 1.0 },
+                            { label: 'W → MW (× 1e-6)', value: 1e-6 },
+                            { label: '小数 → % (× 100)', value: 100.0 },
+                          ]"
+                          placeholder="仅限纯数字 (如: 0.5 或 1e-3)"
+                        />
+                      </n-input-group>
+                    </n-gi>
+                  </n-grid>
+
+                  <!-- 基准尺和权重只有遗传算法、粒子群的打分读；混合 BO 不读，选它时不显示这一格 -->
+                  <div
+                    v-if="target.mode !== 'display_only' && (!isColdBo || target.mode === 'target')"
+                    class="target-box target-box-soft"
+                  >
+                    <div class="target-box-title">
+                      {{ isColdBo ? "目标值与容差" : "柔性归一化与加权" }}
+                    </div>
+                    <n-grid v-if="!isColdBo" :x-gap="20" :cols="2">
+                      <n-gi>
+                        <n-input-number
+                          v-model:value="target.reference_scale"
+                          :step="1"
+                        >
+                          <template #prefix
+                            ><span class="text-sub" style="font-size: 14px"
+                              >基准尺 (Scale)</span
+                            ></template
+                          >
+                        </n-input-number>
+                      </n-gi>
+                      <n-gi>
+                        <n-input-number
+                          v-model:value="target.weight"
+                          :step="0.5"
+                        >
+                          <template #prefix
+                            ><span class="text-sub" style="font-size: 14px"
+                              >权重 (Weight)</span
+                            ></template
+                          >
+                        </n-input-number>
+                      </n-gi>
+                    </n-grid>
+
+                    <n-grid
+                      v-if="target.mode === 'target'"
+                      :x-gap="20"
+                      :cols="2"
+                      :class="{ 'target-box-row': !isColdBo }"
+                    >
+                      <n-gi>
+                        <n-input-number v-model:value="target.target_val">
+                          <template #prefix
+                            ><span class="text-sub" style="font-size: 14px"
+                              >靶心值 (Target)</span
+                            ></template
+                          >
+                        </n-input-number>
+                      </n-gi>
+                      <n-gi>
+                        <n-input-number
+                          v-model:value="target.tolerance"
+                          :step="0.01"
+                        >
+                          <template #prefix
+                            ><span class="text-sub" style="font-size: 14px"
+                              >完美容差 ±</span
+                            ></template
+                          >
+                        </n-input-number>
+                      </n-gi>
+                    </n-grid>
+                  </div>
+
+                  <!-- 带宽计算参数面板 -->
+                  <div v-if="target.extractMethod === 'bandwidth'" class="target-box target-box-info">
+                    <div class="target-box-title">带宽计算参数</div>
+                    <n-grid :x-gap="20" :cols="2">
+                      <n-gi>
+                        <n-input-number v-model:value="target.bw_threshold" :step="1">
+                          <template #prefix
+                            ><span class="text-sub" style="font-size: 14px"
+                              >阈值 (dB)</span
+                            ></template
+                          >
+                        </n-input-number>
+                      </n-gi>
+                      <n-gi>
+                        <n-input-group>
+                          <n-input-group-label>比较方向</n-input-group-label>
+                          <n-select
+                            v-model:value="target.bw_compare"
+                            :options="[
+                              { label: '小于阈值 (如S11 < -10dB)', value: 'less' },
+                              { label: '大于阈值 (如S21 > -3dB)', value: 'greater' },
+                            ]"
+                          />
+                        </n-input-group>
+                      </n-gi>
+                    </n-grid>
+                  </div>
+
+                  <!-- 指定频率读取参数面板 -->
+                  <div v-if="target.extractMethod === 'freq_point'" class="target-box target-box-warn">
+                    <div class="target-box-title">指定频率读取参数</div>
+                    <n-grid :x-gap="20" :cols="2">
+                      <n-gi>
+                        <n-input-number v-model:value="target.target_freq" :step="0.01">
+                          <template #prefix
+                            ><span class="text-sub" style="font-size: 14px"
+                              >目标频率 (GHz)</span
+                            ></template
+                          >
+                        </n-input-number>
+                      </n-gi>
+                      <n-gi>
+                        <div style="display: flex; align-items: center; gap: 8px">
+                          <n-switch v-model:value="target.freq_interp" size="small" />
+                          <span class="text-sub" style="font-size: 14px">启用插值</span>
+                        </div>
+                      </n-gi>
+                    </n-grid>
+
+                    <!-- 极值约束选项 -->
+                    <n-grid :x-gap="20" :cols="2" class="target-box-row">
+                      <n-gi>
+                        <div style="display: flex; align-items: center; gap: 8px">
+                          <n-switch v-model:value="target.require_extremum" size="small" />
+                          <span class="text-sub" style="font-size: 14px">要求该点为极值点</span>
+                        </div>
+                      </n-gi>
+                      <n-gi v-if="target.require_extremum">
+                        <n-input-group>
+                          <n-input-group-label>极值类型</n-input-group-label>
+                          <n-select
+                            v-model:value="target.extremum_type"
+                            :options="[
+                              { label: '最小值 (如S11谐振点)', value: 'min' },
+                              { label: '最大值', value: 'max' },
+                            ]"
+                          />
+                        </n-input-group>
+                      </n-gi>
+                    </n-grid>
+                  </div>
+
+                  <div v-if="target.mode !== 'display_only'" class="target-box target-box-hard" :class="{ 'is-off': !target.constraints.enable }">
+                    <div class="target-box-head">
+                      <span class="target-box-title">刚性拦截</span>
+                      <n-switch v-model:value="target.constraints.enable" />
+                    </div>
+
+                    <div v-if="target.constraints.enable" class="hard-constraint-grid">
+                      <template v-if="target.mode !== 'target'">
+                        <div class="hard-constraint-cell">
+                          <n-input-number
+                            v-model:value="target.constraints.min"
+                            placeholder="无"
+                            style="width: 100%"
+                          >
+                            <template #prefix
+                              ><span class="text-sub" style="font-size: 14px"
+                                >下限 (Min)</span
+                              ></template
+                            >
+                          </n-input-number>
+                        </div>
+                        <div class="hard-constraint-cell">
+                          <n-input-number
+                            v-model:value="target.constraints.max"
+                            placeholder="无"
+                            style="width: 100%"
+                          >
+                            <template #prefix
+                              ><span class="text-sub" style="font-size: 14px"
+                                >上限 (Max)</span
+                              ></template
+                            >
+                          </n-input-number>
+                        </div>
+                      </template>
+                      <div v-else class="hard-constraint-cell">
+                        <n-input-number
+                          v-model:value="target.constraints.max_diff"
+                          placeholder="无"
+                          style="width: 100%"
+                        >
+                          <template #prefix
+                            ><span class="text-sub" style="font-size: 14px"
+                              >最大偏离容差 (Max Diff ±)</span
+                            ></template
+                          >
+                        </n-input-number>
+                      </div>
+
+                      <div
+                        v-if="target.extractMethod === 'time_mean'"
+                        class="hard-constraint-cell hard-constraint-cell--fluc"
+                      >
+                        <div class="target-inline">
+                          <span class="text-sub" style="font-size: 14px">波动容差模式</span>
+                          <SegmentedToggle
+                            v-model="target.constraints.fluc_type"
+                            :options="FLUC_TYPE_OPTIONS"
+                            size="small"
+                            aria-label="波动容差模式"
+                          />
+                        </div>
+                        <n-input-number
+                          v-model:value="target.constraints.max_fluc"
+                          placeholder="无(默认不限)"
+                          style="width: 100%"
+                        >
+                          <template #prefix>
+                            <span class="text-sub" style="font-size: 14px">
+                              {{
+                                target.constraints.fluc_type === "absolute"
+                                  ? "最大波动 (绝对值)"
+                                  : "最大波动 (±%)"
+                              }}
+                            </span>
+                          </template>
+                        </n-input-number>
+                      </div>
+                      <div
+                        v-if="['freq_peak', 'time_fft'].includes(target.extractMethod)"
+                        class="hard-constraint-cell"
+                      >
+                        <n-input-number
+                          v-model:value="target.constraints.max_side_ratio"
+                          :placeholder="isColdBo ? '无(不限)' : '无(默认10%)'"
+                          style="width: 100%"
+                        >
+                          <template #prefix
+                            ><span class="text-sub" style="font-size: 14px"
+                              >带外峰值幅度比 (%)</span
+                            ></template
+                          >
+                        </n-input-number>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </transition-group>
             </n-collapse-item>
           </n-collapse>
                   </n-tab-pane>
@@ -1629,27 +1626,20 @@
 
           <!-- 波形自己的控件：右栏只有四成宽，控件单独占一行 -->
           <div class="inspector-toolbar">
-            <n-radio-group
-              v-model:value="activeWaveTab"
+            <SegmentedToggle
+              v-model="activeWaveTab"
+              :options="waveTabOptions"
               size="small"
-              @update:value="updateInspectorChart"
-            >
-              <n-radio-button
-                v-for="target in config.targetsList"
-                :key="target.id"
-                :value="target.name"
-              >
-                {{ target.name }}
-              </n-radio-button>
-            </n-radio-group>
-            <n-switch
-              v-model:value="autoTrackLatest"
+              aria-label="波形目标切换"
+              @change="updateInspectorChart"
+            />
+            <SegmentedToggle
+              v-model="autoTrackLatest"
+              :options="AUTO_TRACK_OPTIONS"
               size="small"
-              @update:value="handleAutoTrackChange"
-            >
-              <template #checked>自动追踪</template>
-              <template #unchecked>停留当前</template>
-            </n-switch>
+              aria-label="波形追踪模式"
+              @change="handleAutoTrackChange"
+            />
             <n-input-group style="width: auto">
               <n-input-group-label size="small" style="padding: 0 8px">{{ isColdBo ? '点' : 'Gen' }}</n-input-group-label>
               <n-select
@@ -1694,10 +1684,12 @@
           <div class="inspector-side">
             <div class="inspector-side-head">
               <!-- 右侧一栏显示参数还是结构 -->
-              <n-radio-group v-model:value="inspectorSide" size="small">
-                <n-radio-button value="params">参数</n-radio-button>
-                <n-radio-button value="model">结构</n-radio-button>
-              </n-radio-group>
+              <SegmentedToggle
+                v-model="inspectorSide"
+                :options="INSPECTOR_SIDE_OPTIONS"
+                size="small"
+                aria-label="检查台详情面板"
+              />
             </div>
             <!-- 参数 -->
             <div v-show="inspectorSide === 'params'" class="inspector-pane inspector-params">
@@ -1712,7 +1704,9 @@
                 <!-- 这个点的来历里值得单独标出来的两种 -->
                 <n-tag v-if="inspectedBO?.restart" size="small" type="warning" :bordered="false">重启步</n-tag>
                 <n-tag v-if="inspectedBO?.challenger" size="small" type="warning" :bordered="false">
-                  挑战者 · 以第 {{ inspectedBO.challenger.index }} 点为中心
+                  {{ inspectedBO.challenger.source === "llm"
+                    ? `挑战者 · 以大模型换片区的落点（第 ${inspectedBO.challenger.index} 点）为中心`
+                    : `挑战者 · 以第 ${inspectedBO.challenger.index} 点为中心` }}
                 </n-tag>
                 <n-tag
                   v-for="(v, k) in inspectedParams"
@@ -1803,11 +1797,11 @@
         </div>
       </n-card>
     </div>
-    <!-- AI 助手侧栏 -->
+    <!-- AI 优化助手（右侧可拖宽悬浮抽屉 ↔ 居中专注宽屏） -->
     <AIPanel
       :visible="aiPanelVisible"
       :task-id="displayedTaskId"
-      :context-label="displayedTaskId"
+      :context-label="config.taskName || displayedTaskId"
       @open="aiPanelVisible = true"
       @close="aiPanelVisible = false"
     />
@@ -1850,11 +1844,12 @@
             <div class="records-body">
               <template v-if="activeRecord">
                 <div class="record-toolbar">
-                  <n-radio-group v-model:value="recordPart" size="small">
-                    <n-radio-button value="response">回复</n-radio-button>
-                    <n-radio-button v-if="activeRecord.reasoning" value="reasoning">推理过程</n-radio-button>
-                    <n-radio-button v-if="activeRecord.prompt" value="prompt">提示词</n-radio-button>
-                  </n-radio-group>
+                  <SegmentedToggle
+                    v-model="recordPart"
+                    :options="recordPartOptions"
+                    size="small"
+                    aria-label="调用记录视图切换"
+                  />
                   <n-tag v-if="activeRecord.fell_back" size="small" type="warning" :bordered="false">限流后换了备用模型</n-tag>
                 </div>
                 <div class="record-scroll">
@@ -1896,7 +1891,9 @@
               <n-tag size="small" :bordered="false" type="info">{{ inspectedBO.label }} · {{ boStatusLabels[boDisplayStatus(inspectedBO)] }}</n-tag>
               <n-tag v-if="inspectedBO.restart" size="small" type="warning" :bordered="false">重启步</n-tag>
               <n-tag v-if="inspectedBO.challenger" size="small" type="warning" :bordered="false">
-                挑战者 · 以第 {{ inspectedBO.challenger.index }} 点为中心
+                {{ inspectedBO.challenger.source === "llm"
+                  ? `挑战者 · 以大模型换片区的落点（第 ${inspectedBO.challenger.index} 点）为中心`
+                  : `挑战者 · 以第 ${inspectedBO.challenger.index} 点为中心` }}
               </n-tag>
             </div>
             <div v-if="pointDetailRows.length" class="record-body">
@@ -1950,6 +1947,41 @@ import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
 import axios from "axios";
 import AIPanel from "@/components/AIPanel.vue";
+import SegmentedToggle from "../components/SegmentedToggle.vue";
+
+const OPT_MODE_OPTIONS = [
+  { label: "优化", value: true },
+  { label: "固定", value: false },
+];
+const FLUC_TYPE_OPTIONS = [
+  { label: "绝对值", value: "absolute" },
+  { label: "相对 %", value: "relative" },
+];
+const AUTO_TRACK_OPTIONS = [
+  { label: "自动追踪", value: true },
+  { label: "停留当前", value: false },
+];
+const WR_SCOPE_OPTIONS = [
+  { label: "全程", value: true },
+  { label: "只在有可行点之前", value: false },
+];
+const GA_MUT_OPTIONS = [
+  { label: "自适应", value: true },
+  { label: "固定", value: false },
+];
+const BO_ACQ_OPTIONS = [
+  { label: "自适应切换 (推荐)", value: true },
+  { label: "固定策略", value: false },
+];
+const INSPECTOR_SIDE_OPTIONS = [
+  { label: "参数", value: "params" },
+  { label: "结构", value: "model" },
+];
+import {
+  browseFile,
+  isTauriDesktop,
+  onCstFileDropped,
+} from "../utils/desktopBridge";
 
 const aiPanelVisible = ref(false);
 const displayedTaskId = ref("");
@@ -2114,9 +2146,9 @@ const defaultBo = () => ({
     precheck: true,
     report: true,
     quota: { effort: null, model: null }, // 名额那一次调用的思考强度和模型；留空 = 高、后端配置的默认模型
-    warmStart: { count: 4, structure: "geometry", control: false, windowTubes: ["c10", "aco_fr"], sensitivitiesFrom: null },
+    warmStart: { count: 4, structure: "geometry", control: false, afterSpread: false, windowTubes: ["c10", "aco_fr"], sensitivitiesFrom: null },
   },
-});
+ });
 
 // 存档里的 bo 合并到默认值上：新加的几节逐项合并，旧存档没有的用默认值。
 // 旧存档里这些开关可能写成 true / false / 对象三种样子，这里统一成界面用的形状。
@@ -2167,6 +2199,8 @@ const normalizeBo = (saved) => {
       count: warm.count ?? 4,
       // 存档里关了归档或给了规律清单，就是按对照试验跑的
       control: warm.archive === false || Array.isArray(warm.laws),
+      // 开局设计排在铺开点和联合扰动点之后：存档里写了 true 才是开
+      afterSpread: warm.afterSpread === true,
       windowTubes: Array.isArray(warm.windowTubes) && warm.windowTubes.length ? [...warm.windowTubes] : ["c10", "aco_fr"],
       sensitivitiesFrom: warm.sensitivitiesFrom ?? null,
     });
@@ -2249,6 +2283,7 @@ const buildConfigPayload = () => {
     const warm = llm.warmStart;
     const warmPayload = { count: warm.count, structure: "geometry" };
     if (warm.sensitivitiesFrom) warmPayload.sensitivitiesFrom = warm.sensitivitiesFrom;
+    if (warm.afterSpread) warmPayload.afterSpread = true;   // 开局设计排到铺开点之后：开了才带，不带就是老顺序
     if (warm.control) {
       Object.assign(warmPayload, { archive: false, laws: CONTROL_LAWS, windowTubes: [...warm.windowTubes] });
     }
@@ -2587,6 +2622,35 @@ const chooseOptimizer = (type) => {
   config.algo.type = type;
 };
 
+const EXTRACT_OPTIONS_MAX_MIN = [
+  { label: "稳态后求均值", value: "time_mean" },
+  { label: "读取单值标量", value: "0d_scalar" },
+];
+const EXTRACT_OPTIONS_DISPLAY = [
+  { label: "稳态后求均值", value: "time_mean" },
+  { label: "寻找最大主峰", value: "freq_peak" },
+  { label: "稳态端口 FFT (时间 ns / 频率 GHz)", value: "time_fft" },
+  { label: "读取单值标量", value: "0d_scalar" },
+  { label: "带宽计算", value: "bandwidth" },
+  { label: "指定频率读取", value: "freq_point" },
+];
+const getTargetExtractOptions = (mode) => {
+  if (mode === "maximize" || mode === "minimize") return EXTRACT_OPTIONS_MAX_MIN;
+  if (mode === "target") return [{ label: "寻找最大主峰", value: "freq_peak" }];
+  return EXTRACT_OPTIONS_DISPLAY;
+};
+const handleTargetModeChange = (target, mode) => {
+  target.mode = mode;
+  if (mode === "target") {
+    target.extractMethod = "freq_peak";
+  } else if (
+    (mode === "maximize" || mode === "minimize") &&
+    !["time_mean", "0d_scalar"].includes(target.extractMethod)
+  ) {
+    target.extractMethod = "time_mean";
+  }
+};
+
 const addTarget = () => {
   config.targetsList.push({
     id: generateId(),
@@ -2648,7 +2712,12 @@ const tryLoadConfig = async (path) => {
       const saved = res.data.config;
 
       if (saved.taskName) config.taskName = saved.taskName;
-      if (saved.paramsList) config.paramsList = saved.paramsList;
+      if (saved.paramsList && Array.isArray(saved.paramsList)) {
+        config.paramsList = saved.paramsList.map((p) => ({
+          ...p,
+          id: p.id || generateId(),
+        }));
+      }
 
       if (saved.env) {
         config.env = {
@@ -2716,11 +2785,40 @@ const removeVariable = (id) => {
   const idx = config.paramsList.findIndex((p) => p.id === id);
   if (idx !== -1) config.paramsList.splice(idx, 1);
 };
+const movingVarId = ref(null);
+let varSettleTimer = null;
+
 const sortVariables = () => {
   config.paramsList.sort((a, b) => {
     if (a.opt === b.opt) return 0;
     return a.opt ? -1 : 1;
   });
+};
+
+const handleVarModeChange = (item) => {
+  if (varSettleTimer) {
+    window.clearTimeout(varSettleTimer);
+    varSettleTimer = null;
+  }
+
+  const currentIdx = config.paramsList.findIndex((p) => p.id === item.id);
+  const nextOrder = [...config.paramsList].sort((a, b) => {
+    if (a.opt === b.opt) return 0;
+    return a.opt ? -1 : 1;
+  });
+  const targetIdx = nextOrder.findIndex((p) => p.id === item.id);
+
+  if (currentIdx === targetIdx) {
+    movingVarId.value = null;
+    return;
+  }
+
+  movingVarId.value = item.id;
+  sortVariables();
+  varSettleTimer = window.setTimeout(() => {
+    movingVarId.value = null;
+    varSettleTimer = null;
+  }, 500);
 };
 
 // 从 CST 导入变量：原有的变量（按名字认）保留填好的范围、基准值和是否参与优化；
@@ -2788,20 +2886,24 @@ const saveConfig = async () => {
 const triggerFileInput = async () => {
   message.loading("正在唤起系统资源管理器，请在弹窗中选择...");
   try {
-    // 发送 GET 请求，让后端的 Python 帮我们弹窗
-    const res = await axios.get(`${API_BASE}/browse_cst`);
+    const payload = isTauriDesktop()
+      ? await browseFile({
+          title: "选择 CST 工程文件",
+          extensions: [".cst"],
+        })
+      : (await axios.get(`${API_BASE}/browse_cst`)).data;
 
-    if (res.data.status === "success") {
-      config.cstPath = res.data.path;
+    if (payload.status === "success") {
+      config.cstPath = payload.path;
 
       // 触发后续联动（尝试加载该路径的历史配置，并刷新模型图）
       tryLoadConfig(config.cstPath);
       fetchModelPreview();
       message.success("已成功获取路径！");
-    } else if (res.data.status === "cancelled") {
+    } else if (payload.status === "cancelled") {
       message.info("已取消选择");
     } else {
-      message.error("提取路径失败: " + res.data.message);
+      message.error("提取路径失败: " + payload.message);
     }
   } catch (err) {
     console.error(err);
@@ -3522,6 +3624,8 @@ const noticeForeignTask = (taskId) => {
   });
 };
 
+let unsubscribeCstDrop = null;
+
 onMounted(async () => {
   // 从“BO”入口进来：直接切到混合 BO
   if (route.query.bo === "online") chooseOptimizer("BO-COLD");
@@ -3531,6 +3635,12 @@ onMounted(async () => {
   initCharts();
   document.addEventListener("fullscreenchange", handleFullscreenChange);
   window.addEventListener("resize", handleResize);
+  unsubscribeCstDrop = onCstFileDropped((droppedPath) => {
+    config.cstPath = droppedPath;
+    tryLoadConfig(config.cstPath);
+    fetchModelPreview();
+    message.success("已载入拖入的 CST 工程路径");
+  });
 
   //数据抢救逻辑：尝试找回后台运行的任务
   try {
@@ -3575,7 +3685,12 @@ onMounted(async () => {
               if (d.config_json) {
                 const saved = d.config_json;
                 if (saved.taskName) config.taskName = saved.taskName;
-                if (saved.paramsList) config.paramsList = saved.paramsList;
+                if (saved.paramsList && Array.isArray(saved.paramsList)) {
+                  config.paramsList = saved.paramsList.map((p) => ({
+                    ...p,
+                    id: p.id || generateId(),
+                  }));
+                }
                 if (saved.env) {
                   config.env = {
                     ...config.env,
@@ -3709,6 +3824,7 @@ onUnmounted(() => {
   isPageUnmounting = true;
   if (reconnectTimer) window.clearTimeout(reconnectTimer);
   if (recordsTimer) window.clearInterval(recordsTimer);
+  if (varSettleTimer) window.clearTimeout(varSettleTimer);
   // 关闭 WebSocket 连接，防止组件销毁后 onmessage 继续执行
   if (ws) {
     ws.close();
@@ -3717,6 +3833,10 @@ onUnmounted(() => {
 
   window.removeEventListener("resize", handleResize);
   document.removeEventListener("fullscreenchange", handleFullscreenChange);
+  if (unsubscribeCstDrop) {
+    unsubscribeCstDrop();
+    unsubscribeCstDrop = null;
+  }
 
   if (inspectorResizeObserver) inspectorResizeObserver.disconnect();
   if (scatterResizeObserver) scatterResizeObserver.disconnect();
@@ -3883,7 +4003,12 @@ const loadHistoricalTask = async (taskId) => {
       if (d.config_json) {
         const saved = d.config_json;
         if (saved.taskName) config.taskName = saved.taskName;
-        if (saved.paramsList) config.paramsList = saved.paramsList;
+        if (saved.paramsList && Array.isArray(saved.paramsList)) {
+          config.paramsList = saved.paramsList.map((p) => ({
+            ...p,
+            id: p.id || generateId(),
+          }));
+        }
         if (saved.env) {
           config.env = {
             ...config.env,
@@ -4108,6 +4233,18 @@ const recordsListRef = ref(null);
 const taskRecords = ref([]);
 const activeRecordId = ref(null);
 const activeRecord = ref(null);
+const waveTabOptions = computed(() =>
+  (config.targetsList || []).map((target) => ({
+    label: target.name,
+    value: target.name,
+  })),
+);
+const recordPartOptions = computed(() => {
+  const opts = [{ label: "回复", value: "response" }];
+  if (activeRecord.value?.reasoning) opts.push({ label: "推理过程", value: "reasoning" });
+  if (activeRecord.value?.prompt) opts.push({ label: "提示词", value: "prompt" });
+  return opts;
+});
 const recordPart = ref("response");
 const recordCache = new Map();
 let recordsTimer = null;
@@ -4203,12 +4340,16 @@ const pointDetailModel = (bo, index, paramNames) => {
     ["状态", boStatusLabels[bo.status] || bo.status],
     ["耗时 (s)", bo.seconds],
     bo.restart && ["重启步", "是"],
-    bo.challenger && ["挑战者", `以第 ${bo.challenger.index} 点为中心（那个点的主目标读数 ${bo.challenger.objective}）`],
+    bo.challenger && ["挑战者", bo.challenger.source === "llm"
+      ? `以第 ${bo.challenger.index} 点为中心（大模型换片区的落点，主目标读数 ${bo.challenger.objective}）`
+      : `以第 ${bo.challenger.index} 点为中心（那个点的主目标读数 ${bo.challenger.objective}）`],
     band && ["进带", band.kind === "pullIn"
       ? `从第 ${band.from} 点出发，把 ${band.variable} 改到 ${band.position}`
       : `从第 ${band.from} 点出发，阴极改成 ${band.cathode_radius} mm、电压改成 ${band.voltage / 1e3} kV`],
     bo.band_skipped?.length && ["进带模块试过、没走动的出发点", bo.band_skipped.map((i) => `第 ${i} 点`).join("、")],
-    quota.ordinal && ["名额", `第 ${quota.ordinal} 个 · ${quota.proposer}${quota.role ? ` · ${quota.role}` : ""}`],
+    quota.ordinal || quota.role === "jump" ? [quota.role === "jump" ? "换片区" : "名额", quota.role === "jump"
+      ? `第 ${quota.attempt} 次 · 连续 ${quota.stuck} 步没刷新最佳${quota.ordinal ? ` · 同时是第 ${quota.ordinal} 个名额` : ""}`
+      : `第 ${quota.ordinal} 个 · ${quota.proposer}${quota.role ? ` · ${quota.role}` : ""}`] : null,
     bo.pair && ["联合扰动的两个变量", bo.pair.map((i) => paramNames?.[i] ?? i).join(" / ")],
     bo.candidate_index != null && ["复算的是", `第 ${bo.candidate_index} 点`],
     bo.error && ["错误", bo.error],
@@ -5492,14 +5633,28 @@ watch(isDarkMode, () => {
   box-shadow: var(--shadow-raised);
   cursor: pointer;
   font-family: inherit;
+  -webkit-tap-highlight-color: transparent;
   transition:
     background-color var(--dur-base) var(--ease-out),
-    box-shadow var(--dur-base) var(--ease-out);
+    box-shadow var(--dur-base) var(--ease-out),
+    transform 140ms var(--ease-out);
 }
 
-.config-launch-card:hover {
-  background-color: var(--surface-raised);
-  box-shadow: var(--shadow-card);
+@media (hover: hover) {
+  .config-launch-card:hover {
+    background-color: var(--surface-raised);
+    box-shadow: var(--shadow-card);
+    transform: translateY(-1px);
+  }
+
+  .config-launch-card:hover .config-launch-action {
+    transform: translateX(2px);
+  }
+}
+
+.config-launch-card:active {
+  transform: scale(0.985);
+  box-shadow: var(--ctl-pressed);
 }
 
 .config-launch-card:focus-visible {
@@ -5548,6 +5703,7 @@ watch(isDarkMode, () => {
   font-weight: 600;
   color: var(--accent-primary);
   white-space: nowrap;
+  transition: transform var(--dur-fast) var(--ease-out);
 }
 
 /* Action Area */
@@ -5737,6 +5893,15 @@ watch(isDarkMode, () => {
   padding-bottom: 24px;
 }
 
+.workspace-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding-right: 12px;
+}
+
 .workspace-intro {
   display: flex;
   align-items: center;
@@ -5746,6 +5911,7 @@ watch(isDarkMode, () => {
   padding: 14px 20px;
   border-radius: var(--radius-card);
   background-color: var(--surface-card);
+  background-image: var(--card-face-tint);
   box-shadow: var(--shadow-card);
 }
 
@@ -5853,6 +6019,8 @@ watch(isDarkMode, () => {
 
 /* 数字框里写在框内的字段名：做成和输入组字段名同款的左侧凹段，字段名和数值不再连成一句 */
 .config-workspace-surface :deep(.n-input__prefix) {
+  display: inline-flex;
+  align-items: center;
   align-self: stretch;
   margin: 0 10px 0 -12px;
   padding: 0 10px 0 12px;
@@ -5860,6 +6028,43 @@ watch(isDarkMode, () => {
   border-radius: calc(var(--radius-control) - 1px) 0 0 calc(var(--radius-control) - 1px);
   color: var(--text-secondary);
   white-space: nowrap;
+}
+
+.fixed-extract-rule {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 0 12px;
+  background-color: var(--ctl-bg);
+  color: var(--text-primary);
+  font-size: var(--fs-body);
+  font-weight: 500;
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+}
+
+/* 刚性拦截区采用原生双列 CSS Grid，避免动态切换优化模式/提取规则时出现列错位 */
+.hard-constraint-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  align-items: end;
+}
+
+.hard-constraint-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.hard-constraint-cell :deep(.n-input-number) {
+  width: 100%;
+}
+
+.hard-constraint-cell :deep(.n-input-number .n-input) {
+  width: 100%;
 }
 /* ---------- 左侧栏：字段组 ---------- */
 .field-group {
@@ -5950,6 +6155,7 @@ watch(isDarkMode, () => {
   padding: 0;
   border-radius: var(--radius-card);
   background-color: var(--surface-card);
+  background-image: var(--card-face-tint);
   box-shadow: var(--shadow-card);
   border: none !important;
 }
@@ -6096,6 +6302,7 @@ watch(isDarkMode, () => {
 }
 
 .variables-workspace-pane .params-list-container {
+  position: relative;
   gap: 0;
   padding: 2px 0;
   border-radius: var(--radius-control);
@@ -6104,8 +6311,62 @@ watch(isDarkMode, () => {
 }
 
 .variables-workspace-pane .var-item {
+  position: relative;
+  z-index: 1;
   padding: 10px 14px;
   border-bottom: 1px solid var(--table-divider);
+  transition:
+    background-color 220ms var(--ease-out),
+    box-shadow 220ms var(--ease-out),
+    border-radius 220ms var(--ease-out);
+}
+
+.variables-workspace-pane .var-item.is-reordering {
+  z-index: 3;
+  border-radius: var(--radius-control);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-raised);
+  border-bottom-color: transparent;
+}
+
+.list-anim-move,
+.variables-workspace-pane .var-item.list-anim-move {
+  transition:
+    transform 480ms cubic-bezier(0.4, 0, 0.2, 1),
+    background-color 240ms var(--ease-out),
+    box-shadow 240ms var(--ease-out),
+    border-radius 240ms var(--ease-out);
+}
+
+.variables-workspace-pane .var-fix-row {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--table-divider);
+  animation: var-subrow-reveal 300ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+@keyframes var-subrow-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.list-anim-enter-active,
+.list-anim-leave-active {
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
+}
+
+.list-anim-enter-from,
+.list-anim-leave-to {
+  opacity: 0;
+  transform: translateY(-6px);
 }
 
 .variables-workspace-pane .var-item:first-child {
@@ -6115,12 +6376,6 @@ watch(isDarkMode, () => {
 .variables-workspace-pane .var-item:last-child {
   border-bottom: 0;
   border-radius: 0 0 var(--radius-control) var(--radius-control);
-}
-
-.variables-workspace-pane .var-fix-row {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--table-divider);
 }
 
 /* ---------- 抽屉：目标卡 ---------- */
@@ -6554,11 +6809,20 @@ watch(isDarkMode, () => {
   cursor: pointer;
   transition:
     box-shadow var(--dur-fast) var(--ease-out),
-    background-color var(--dur-fast) var(--ease-out);
+    background-color var(--dur-fast) var(--ease-out),
+    transform 140ms var(--ease-out);
 }
 
-.record-item:hover {
-  box-shadow: var(--ctl-lift) !important;
+@media (hover: hover) {
+  .record-item:hover {
+    box-shadow: var(--ctl-lift) !important;
+    transform: translateY(-1px);
+  }
+}
+
+.record-item:active {
+  transform: scale(0.985);
+  box-shadow: var(--ctl-pressed) !important;
 }
 
 .record-item.is-active {

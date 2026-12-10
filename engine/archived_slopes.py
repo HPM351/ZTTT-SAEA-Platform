@@ -13,13 +13,18 @@ import logging
 import sqlite3
 from pathlib import Path
 
+from project_config import get_bo_runs_dir, get_db_path
+
 logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _source_policy(task_id):
-    db = sqlite3.connect(f"file:{ROOT / 'saea_data.db'}?mode=ro", uri=True)
+    db_path = get_db_path()
+    if not db_path.is_file():
+        raise FileNotFoundError(f"数据库不存在: {db_path}")
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     row = db.execute("SELECT config_json FROM tasks WHERE id=?", (task_id,)).fetchone()
     db.close()
     if not row or not row[0]:
@@ -39,7 +44,7 @@ def load_archived_slopes(task_id, current=None):
     失败抛异常由调用方降级。给了当前任务的策略对象（current）时，fixed_diff 是来源任务固定参数与当前任务不同的项。"""
     from .bo_cold import ColdBO  # noqa: F401
     source = _source_policy(task_id)
-    summary = ROOT / "backups" / "bo_runs" / task_id / "summary.json"
+    summary = get_bo_runs_dir() / task_id / "summary.json"
     records = json.loads(summary.read_text(encoding="utf-8"))["records"]
     n_axis = sum(1 for r in records if r.get("axis") is not None)
     if n_axis < len(source.names):
@@ -76,7 +81,10 @@ def matching_tasks(policy, project_path):
     """同一根管子的归档任务：工程文件名相同、优化变量集合相同、固定参数相同，从新到旧。返回 [(task_id, config)]。
     只看配置，不建策略对象——GA 时代的配置格式建不了现在的策略对象。任何一条读不了就跳过。"""
     name = Path(project_path).name
-    db = sqlite3.connect(f"file:{ROOT / 'saea_data.db'}?mode=ro", uri=True)
+    db_path = get_db_path()
+    if not db_path.is_file():
+        return []
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     rows = db.execute("SELECT id, config_json FROM tasks ORDER BY rowid DESC").fetchall()
     db.close()
     out = []

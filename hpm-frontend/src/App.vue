@@ -7,16 +7,56 @@
           <!-- ================= 全站统一顶部导航栏（非悬浮，不压内容） ================= -->
           <header class="global-header">
             <div class="header-inner">
-              <router-link :to="{ name: 'Home' }" class="brand-lockup">
-                <span class="brand-mark" aria-hidden="true"></span>
-                <span class="brand-name">ZTTT SAEA</span>
+              <router-link :to="{ name: 'Home' }" class="brand-lockup" aria-label="HPM-OPT Lab 首页">
+                <svg class="brand-emblem" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+                  <g class="brand-emblem-outer">
+                    <path
+                      d="M14 2.5 A11.5 11.5 0 1 1 6.3 5.5"
+                      stroke="currentColor"
+                      stroke-width="1.65"
+                      stroke-linecap="round"
+                    />
+                  </g>
+                  <g class="brand-emblem-inner">
+                    <path
+                      d="M9.6 10.6 A5.6 5.6 0 0 1 18.4 10.6"
+                      stroke="currentColor"
+                      stroke-opacity="0.62"
+                      stroke-width="1.4"
+                      stroke-linecap="round"
+                    />
+                    <path
+                      d="M18.4 17.4 A5.6 5.6 0 0 1 9.6 17.4"
+                      stroke="currentColor"
+                      stroke-opacity="0.62"
+                      stroke-width="1.4"
+                      stroke-linecap="round"
+                    />
+                  </g>
+                  <g class="brand-emblem-dots">
+                    <circle cx="17.2" cy="7.4" r="1.75" fill="#e86f1f" />
+                    <circle cx="10.8" cy="20.6" r="1.75" fill="#e86f1f" />
+                  </g>
+                  <circle cx="14" cy="14" r="1.45" fill="currentColor" />
+                </svg>
+                <span class="brand-name">
+                  <span class="brand-name-main">HPM-OPT</span>
+                  <span class="brand-name-sub">Lab</span>
+                </span>
               </router-link>
 
-              <nav class="primary-nav" aria-label="主导航">
+              <nav ref="primaryNavRef" class="primary-nav" aria-label="主导航">
+                <span
+                  class="nav-slider"
+                  :class="{ 'is-ready': navSliderReady, 'is-hidden': !navSliderVisible }"
+                  :style="navSliderStyle"
+                  aria-hidden="true"
+                ></span>
                 <router-link
                   v-for="pill in navPills"
                   :key="pill.key"
                   :to="{ name: pill.key }"
+                  :data-nav-key="pill.key"
                   class="nav-pill"
                   :class="{ 'is-active': activeKey === pill.key }"
                   :aria-current="activeKey === pill.key ? 'page' : undefined"
@@ -123,10 +163,29 @@
                   <span class="header-btn-text">手册</span>
                 </button>
 
-                <!-- 全站唯一深浅主题切换 -->
-                <div class="theme-segmented" role="group" aria-label="深浅主题切换">
+                <!-- 系统设置入口：路径、CST、LLM、可选组件与桌面更新 -->
+                <router-link
+                  :to="{ name: 'Settings' }"
+                  class="header-icon-btn"
+                  :class="{ 'is-active': activeKey === 'Settings' }"
+                  title="打开系统设置"
+                  :aria-current="activeKey === 'Settings' ? 'page' : undefined"
+                >
+                  <Settings :size="15" :stroke-width="1.8" aria-hidden="true" />
+                  <span class="header-btn-text">设置</span>
+                </router-link>
+
+                <!-- 全站唯一深浅主题切换（凹槽轨道 + 滑动胶囊） -->
+                <div ref="themeSegmentedRef" class="theme-segmented" role="group" aria-label="深浅主题切换">
+                  <span
+                    class="theme-slider"
+                    :class="{ 'is-ready': themeSliderReady }"
+                    :style="themeSliderStyle"
+                    aria-hidden="true"
+                  ></span>
                   <button
                     type="button"
+                    data-theme-opt="light"
                     class="theme-option"
                     :class="{ 'is-selected': !isDarkMode }"
                     :aria-pressed="!isDarkMode"
@@ -139,6 +198,7 @@
                   </button>
                   <button
                     type="button"
+                    data-theme-opt="dark"
                     class="theme-option"
                     :class="{ 'is-selected': isDarkMode }"
                     :aria-pressed="isDarkMode"
@@ -156,14 +216,54 @@
 
           <!-- ================= 主视图容器（独立滚动，绝不被顶栏压住） ================= -->
           <div class="app-main" :class="{ 'is-home': isHome }">
-            <router-view v-slot="{ Component }">
-              <transition name="view-fade" mode="out-in">
-                <component :is="Component" />
+            <router-view v-slot="{ Component, route: currentRoute }">
+              <transition :name="routeTransitionName" mode="out-in">
+                <component :is="Component" :key="currentRoute.name || currentRoute.path" />
               </transition>
             </router-view>
           </div>
         </div>
         <PlatformManual />
+        <CstSetupModal ref="cstSetupModalRef" />
+        <n-modal
+          v-model:show="updatePromptVisible"
+          preset="card"
+          :title="`发现新版本 v${pendingUpdate?.latest_version || ''}`"
+          style="width: min(480px, 92vw)"
+          :bordered="false"
+        >
+          <div v-if="pendingUpdate" class="update-modal-body">
+            <div class="update-modal-meta">
+              <span>当前版本 v{{ pendingUpdate.current_version }} → 最新版本 v{{ pendingUpdate.latest_version }}</span>
+              <n-tag size="tiny" round :bordered="false">
+                {{ pendingUpdate.fallback_used ? `${pendingUpdate.source_label}（自动回退）` : pendingUpdate.source_label }}
+              </n-tag>
+            </div>
+            <pre v-if="pendingUpdate.notes" class="update-modal-notes">{{ pendingUpdate.notes }}</pre>
+            <p v-else class="update-modal-hint">点击下方按钮下载完整安装包并覆盖更新，个人数据与实验记录将完整保留。</p>
+            <div class="update-modal-actions">
+              <n-button secondary @click="updatePromptVisible = false">稍后提醒</n-button>
+              <n-button
+                v-if="pendingUpdate.download_url"
+                type="primary"
+                :loading="installingAutoUpdate"
+                @click="startAutoUpdateInstall"
+              >
+                立即下载并安装
+              </n-button>
+              <n-button
+                v-else-if="pendingUpdate.release_page_url"
+                type="primary"
+                tag="a"
+                :href="pendingUpdate.release_page_url"
+                target="_blank"
+                rel="noopener"
+              >
+                前往发布页下载
+              </n-button>
+            </div>
+          </div>
+        </n-modal>
       </n-dialog-provider>
     </n-message-provider>
   </n-config-provider>
@@ -176,13 +276,22 @@ import {
   watch,
   provide,
   reactive,
+  nextTick,
   onMounted,
   onUnmounted,
 } from "vue";
 import { useRoute } from "vue-router";
 import { darkTheme } from "naive-ui";
 import PlatformManual from "./components/PlatformManual.vue";
+import CstSetupModal from "./components/CstSetupModal.vue";
 import { STRUCT_OPT_ENABLED } from "./featureFlags";
+import {
+  isTauriDesktop,
+  notifyAppReady,
+  quitDesktopApp,
+  syncWindowTheme,
+  sendDesktopNotification,
+} from "./utils/desktopBridge";
 import {
   Activity,
   BookOpen,
@@ -193,6 +302,7 @@ import {
   Grid3X3,
   Home,
   Moon,
+  Settings,
   Sun,
 } from "lucide-vue-next";
 
@@ -225,9 +335,16 @@ const setTheme = (nextDark) => {
   window.requestAnimationFrame(() => {
     window.requestAnimationFrame(() => {
       root.classList.remove("theme-switching");
+      updateThemeSlider();
     });
   });
 };
+provide("setGlobalTheme", setTheme);
+
+const cstSetupModalRef = ref(null);
+provide("openCstSetupModal", () => {
+  cstSetupModalRef.value?.open?.();
+});
 
 watch(
   isDarkMode,
@@ -242,6 +359,7 @@ watch(
         el.classList.remove("dark-mode");
       }
     });
+    syncWindowTheme(isDark);
   },
   { immediate: true },
 );
@@ -314,7 +432,12 @@ const themeOverrides = computed(() => {
       fontWeight: "500",
     },
     Switch: {
-      railColorActive: "#2563eb",
+      railColor: dark ? "#0b0c0f" : "#dde2ec",
+      railColorActive: dark ? "#eceef2" : "#14161c",
+      buttonColor: dark ? "#c9cfd9" : "#ffffff",
+      boxShadowFocus: dark
+        ? "0 0 0 2px rgba(96, 165, 250, 0.45)"
+        : "0 0 0 2px rgba(37, 99, 235, 0.35)",
     },
     Input: {
       borderRadius: "10px",
@@ -504,14 +627,174 @@ const syncGlobalTaskState = async () => {
   }
 };
 
+let lastRunningTaskLabel = null;
+watch(
+  () => ({
+    running: isGlobalRunning.value,
+    label: islandState.CstOpt.isRunning
+      ? islandState.CstOpt.taskName || islandState.CstOpt.taskId
+      : islandState.CstSweep.isRunning
+        ? islandState.CstSweep.taskName || islandState.CstSweep.taskId
+        : islandState.NeuralNet.isRunning
+          ? islandState.NeuralNet.modelName || islandState.NeuralNet.taskId
+          : "",
+  }),
+  (curr, prev) => {
+    if (curr.running) {
+      lastRunningTaskLabel = curr.label || "仿真任务";
+    } else if (prev?.running && lastRunningTaskLabel) {
+      const finishedName = lastRunningTaskLabel;
+      lastRunningTaskLabel = null;
+      sendDesktopNotification(
+        "HPM-OPT Lab · 任务已结束",
+        `任务「${finishedName}」已结束运行，可返回主界面查看结果。`,
+      );
+    }
+  },
+);
+
 let taskStatusPoll = null;
+let autoUpdateTimer = null;
+let navResizeObserver = null;
+let themeResizeObserver = null;
+
+const updatePromptVisible = ref(false);
+const pendingUpdate = ref(null);
+const installingAutoUpdate = ref(false);
+
+const runStartupUpdateCheck = async () => {
+  if (!isTauriDesktop()) return;
+  try {
+    const settingsRes = await axios.get("/api/settings");
+    const desktopCfg = settingsRes?.data?.settings?.desktop || {};
+    if (desktopCfg.auto_check_update === false) return;
+    const checkRes = await axios.post("/api/desktop/check_update", {
+      update_url: desktopCfg.update_url || "",
+      allow_fallback: true,
+    });
+    if (checkRes?.data?.status === "success" && checkRes.data.has_update) {
+      pendingUpdate.value = checkRes.data;
+      updatePromptVisible.value = true;
+    }
+  } catch {
+    // 离线或尚未发布 Release 时保持静默，不打扰用户工作
+  }
+};
+
+const startAutoUpdateInstall = async () => {
+  const info = pendingUpdate.value;
+  if (!info?.download_url) return;
+  installingAutoUpdate.value = true;
+  try {
+    await axios.post("/api/desktop/install_update", {
+      download_url: info.download_url,
+      version: info.latest_version,
+      sha256: info.sha256 || "",
+    });
+    window.setTimeout(() => {
+      quitDesktopApp();
+    }, 900);
+  } catch {
+    updatePromptVisible.value = false;
+  } finally {
+    installingAutoUpdate.value = false;
+  }
+};
+
+// ================= 顶部胶囊滑块几何测量 & 路由方向过渡 =================
+const primaryNavRef = ref(null);
+const navSliderReady = ref(false);
+const navSliderVisible = ref(false);
+const navSliderGeom = reactive({ x: 0, width: 0 });
+const navSliderStyle = computed(() => ({
+  transform: `translate3d(${navSliderGeom.x}px, 0, 0)`,
+  width: `${navSliderGeom.width}px`,
+}));
+
+const updateNavSlider = (enableTransition = true) => {
+  const nav = primaryNavRef.value;
+  if (!nav) return;
+  const activeEl = nav.querySelector(`.nav-pill[data-nav-key="${activeKey.value}"]`);
+  if (!activeEl) {
+    navSliderVisible.value = false;
+    return;
+  }
+  navSliderGeom.x = activeEl.offsetLeft;
+  navSliderGeom.width = activeEl.offsetWidth;
+  navSliderVisible.value = true;
+  if (enableTransition && !navSliderReady.value) {
+    window.requestAnimationFrame(() => {
+      navSliderReady.value = true;
+    });
+  }
+};
+
+const themeSegmentedRef = ref(null);
+const themeSliderReady = ref(false);
+const themeSliderGeom = reactive({ x: 0, width: 0 });
+const themeSliderStyle = computed(() => ({
+  transform: `translate3d(${themeSliderGeom.x}px, 0, 0)`,
+  width: `${themeSliderGeom.width}px`,
+}));
+
+const updateThemeSlider = (enableTransition = true) => {
+  const container = themeSegmentedRef.value;
+  if (!container) return;
+  const key = isDarkMode.value ? "dark" : "light";
+  const activeEl = container.querySelector(`.theme-option[data-theme-opt="${key}"]`);
+  if (!activeEl) return;
+  themeSliderGeom.x = activeEl.offsetLeft;
+  themeSliderGeom.width = activeEl.offsetWidth;
+  if (enableTransition && !themeSliderReady.value) {
+    window.requestAnimationFrame(() => {
+      themeSliderReady.value = true;
+    });
+  }
+};
+
+const ROUTE_ORDER = [
+  "Home",
+  "CstSweep",
+  "CstOpt",
+  "StructOpt",
+  "NeuralNet",
+  "DataCenter",
+  "Settings",
+];
+const routeTransitionName = ref("view-fade");
+
 onMounted(() => {
   syncGlobalTaskState();
   taskStatusPoll = window.setInterval(syncGlobalTaskState, 2500);
+  nextTick(() => {
+    updateNavSlider(true);
+    updateThemeSlider(true);
+    if (typeof ResizeObserver !== "undefined") {
+      if (primaryNavRef.value) {
+        navResizeObserver = new ResizeObserver(() => updateNavSlider(false));
+        navResizeObserver.observe(primaryNavRef.value);
+      }
+      if (themeSegmentedRef.value) {
+        themeResizeObserver = new ResizeObserver(() => updateThemeSlider(false));
+        themeResizeObserver.observe(themeSegmentedRef.value);
+      }
+    }
+  });
+  window.requestAnimationFrame(() => {
+    notifyAppReady();
+  });
+  if (isTauriDesktop()) {
+    autoUpdateTimer = window.setTimeout(() => {
+      runStartupUpdateCheck();
+    }, 3500);
+  }
 });
 onUnmounted(() => {
   if (taskStatusPoll) window.clearInterval(taskStatusPoll);
+  if (autoUpdateTimer) window.clearTimeout(autoUpdateTimer);
   if (focusTimer) window.clearTimeout(focusTimer);
+  if (navResizeObserver) navResizeObserver.disconnect();
+  if (themeResizeObserver) themeResizeObserver.disconnect();
 });
 
 const isHome = computed(() => {
@@ -526,15 +809,25 @@ const isHome = computed(() => {
 const activeKey = ref("Home");
 watch(
   () => route.name,
-  (name) => {
-    activeKey.value = name || "Home";
+  (name, prevName) => {
+    const next = name || "Home";
+    const prev = prevName || activeKey.value;
+    const nextIdx = ROUTE_ORDER.indexOf(String(next));
+    const prevIdx = ROUTE_ORDER.indexOf(String(prev));
+    if (prevName && nextIdx >= 0 && prevIdx >= 0 && nextIdx !== prevIdx) {
+      routeTransitionName.value = nextIdx > prevIdx ? "view-slide-forward" : "view-slide-backward";
+    } else {
+      routeTransitionName.value = "view-fade";
+    }
+    activeKey.value = next;
+    nextTick(() => updateNavSlider(true));
   },
   { immediate: true },
 );
 </script>
 
 <style scoped>
-/* ================= 全站基础骨架：带色晕的底面 + 磨砂顶栏 + 独立滚动内容区 ================= */
+/* ================= 全站基础骨架：带色晕的底面 + 半透明顶栏 + 独立滚动内容区 ================= */
 /* 底面画在这个不滚动的外壳上，页面容器一律透明，滚动时色晕不会跟着内容走 */
 .app-shell {
   display: flex;
@@ -547,13 +840,13 @@ watch(
   overflow: hidden;
 }
 
+/* 顶栏不加 backdrop-filter：内容区在顶栏下沿自己滚动，没有东西从顶栏底下经过，模糊不出可见效果，
+   却会让顶栏里的文字从亚像素抗锯齿变成灰度抗锯齿（100% 缩放下发虚）。真有内容从底下经过的浮层才磨砂 */
 .global-header {
   flex: 0 0 var(--app-header-height);
   height: var(--app-header-height);
-  background-color: var(--surface-veil);
-  -webkit-backdrop-filter: var(--veil-blur);
-  backdrop-filter: var(--veil-blur);
-  box-shadow: var(--shadow-header);
+  background-color: var(--prism-header-bg);
+  box-shadow: var(--prism-header-shadow);
   position: relative;
   z-index: 50;
 }
@@ -577,8 +870,13 @@ watch(
   justify-self: start;
   text-decoration: none;
   color: var(--text-primary);
-  border-radius: 8px;
-  padding: 4px 6px 4px 2px;
+  border-radius: 10px;
+  padding: 4px 8px 4px 2px;
+  transition: transform 140ms var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+
+.brand-lockup:active {
+  transform: scale(0.97);
 }
 
 .brand-lockup:focus-visible {
@@ -586,48 +884,157 @@ watch(
   outline-offset: 2px;
 }
 
-.brand-mark {
-  width: 10px;
-  height: 10px;
-  border-radius: 3px;
-  background: var(--accent-primary-solid);
+.brand-emblem {
+  width: 26px;
+  height: 26px;
   flex-shrink: 0;
+  color: var(--text-primary);
+  filter: var(--brand-emblem-shadow);
+  transition: transform 220ms var(--ease-out);
 }
 
+.brand-emblem-outer {
+  transform-origin: 14px 14px;
+  animation: emblem-orbit-cw 18s linear infinite;
+}
+
+.brand-emblem-inner {
+  transform-origin: 14px 14px;
+  animation: emblem-orbit-ccw 24s linear infinite;
+}
+
+.brand-emblem-dots {
+  transform-origin: 14px 14px;
+  animation: emblem-orbit-cw 12s linear infinite;
+}
+
+@keyframes emblem-orbit-cw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes emblem-orbit-ccw {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@media (hover: hover) {
+  .brand-lockup:hover .brand-emblem {
+    transform: scale(1.06);
+  }
+}
+
+/* 新拟态浮雕字标：由 tokens.css 驱动，避免 Vue scoped :global(.dark-mode) 编译器坑 */
 .brand-name {
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 15.5px;
+  line-height: 1;
   white-space: nowrap;
+  color: var(--brand-text);
+  text-shadow: var(--brand-text-shadow);
 }
 
-/* 居中导航胶囊条（浮起的白色胶囊；黑底白字选中态 / 深色下白底黑字） */
+.brand-name-main {
+  font-weight: 800;
+  letter-spacing: 0.025em;
+}
+
+.brand-name-sub {
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  opacity: 0.84;
+}
+
+/* 居中导航胶囊条：凹槽轨道 + 悬浮厚亚克力镜片滑块（深色模式保持原有反色胶囊） */
 .primary-nav {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   padding: 4px;
+  border: 0;
   border-radius: var(--radius-pill);
-  background-color: var(--surface-raised);
-  box-shadow: var(--shadow-raised);
+  background-color: var(--prism-nav-rail-bg);
+  box-shadow: var(--prism-nav-rail-shadow);
+}
+
+.nav-slider {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 0;
+  border-radius: var(--radius-pill);
+  background: var(--prism-nav-pill-bg);
+  box-shadow: var(--prism-nav-pill-shadow);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 1;
+}
+
+@supports ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
+  .nav-slider::after,
+  .theme-slider::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1.5px;
+    pointer-events: none;
+    background: var(--prism-nav-pill-edge);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: exclude;
+  }
+}
+
+.nav-slider.is-ready {
+  transition:
+    transform 260ms var(--ease-out),
+    width 260ms var(--ease-out),
+    opacity 180ms var(--ease-out);
+}
+
+.nav-slider.is-hidden {
+  opacity: 0;
 }
 
 .nav-pill {
   position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 36px;
-  padding: 0 14px;
+  height: 34px;
+  padding: 0 14px 0 12px;
   border-radius: var(--radius-pill);
   text-decoration: none;
   color: var(--text-secondary);
   font-size: var(--fs-label);
   font-weight: 500;
   white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
   transition:
-    background-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out);
+    color var(--dur-fast) var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+
+.nav-pill:active {
+  transform: scale(0.96);
 }
 
 .nav-pill:focus-visible {
@@ -636,8 +1043,7 @@ watch(
 }
 
 .nav-pill.is-active {
-  background-color: var(--pill-active-bg);
-  color: var(--pill-active-text);
+  color: var(--prism-nav-active-text);
   font-weight: 600;
 }
 
@@ -647,6 +1053,7 @@ watch(
   border-radius: 50%;
   background-color: var(--accent-cyan);
   flex-shrink: 0;
+  animation: pulse-soft 2.2s ease-in-out infinite;
 }
 
 .nav-pill.is-active .nav-running-dot {
@@ -670,18 +1077,28 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 34px;
-  padding: 0 12px;
-  border: 0;
+  height: 36px;
+  padding: 0 13px 0 11px;
+  border: 1px solid transparent;
   border-radius: var(--radius-pill);
   background-color: var(--accent-primary-soft);
+  box-shadow: var(--ctl-shadow);
   color: var(--accent-primary);
   font-family: inherit;
   font-size: var(--fs-caption);
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color var(--dur-fast) var(--ease-out);
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    transform 140ms var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.task-pill:active {
+  transform: scale(0.96);
+  box-shadow: var(--ctl-pressed);
 }
 
 .task-pill:focus-visible {
@@ -694,6 +1111,7 @@ watch(
   height: 6px;
   border-radius: 50%;
   background-color: var(--accent-primary);
+  animation: pulse-soft 2.2s ease-in-out infinite;
 }
 
 .task-popover {
@@ -707,6 +1125,8 @@ watch(
   backdrop-filter: blur(18px) saturate(150%);
   -webkit-backdrop-filter: blur(18px) saturate(150%);
   box-shadow: var(--shadow-overlay);
+  transform-origin: top right;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -772,25 +1192,42 @@ watch(
 }
 
 .header-icon-btn {
+  position: relative;
   appearance: none;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   height: 36px;
-  padding: 0 12px;
+  padding: 0 13px 0 11px;
   border: 0;
   border-radius: var(--radius-pill);
-  background-color: var(--surface-raised);
-  box-shadow: var(--shadow-raised);
+  background: var(--prism-hdr-btn-bg);
+  box-shadow: var(--prism-hdr-btn-shadow);
   color: var(--text-secondary);
   font-family: inherit;
   font-size: var(--fs-label);
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  text-decoration: none;
+  -webkit-tap-highlight-color: transparent;
   transition:
     background-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out);
+    color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+
+.header-icon-btn:active {
+  transform: scale(0.96);
+  box-shadow: var(--ctl-pressed);
+}
+
+.header-icon-btn.is-active {
+  background: var(--prism-nav-pill-bg);
+  box-shadow: var(--prism-nav-pill-shadow);
+  color: var(--prism-nav-active-text);
+  font-weight: 600;
 }
 
 .header-icon-btn:focus-visible {
@@ -799,22 +1236,44 @@ watch(
 }
 
 .theme-segmented {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 2px;
   padding: 3px;
+  border: 0;
   border-radius: var(--radius-pill);
-  background-color: var(--surface-raised);
-  box-shadow: var(--shadow-raised);
+  background-color: var(--prism-nav-rail-bg);
+  box-shadow: var(--prism-nav-rail-shadow);
+}
+
+.theme-slider {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: var(--radius-pill);
+  background: var(--prism-nav-pill-bg);
+  box-shadow: var(--prism-nav-pill-shadow);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.theme-slider.is-ready {
+  transition:
+    transform 240ms var(--ease-out),
+    width 240ms var(--ease-out);
 }
 
 .theme-option {
+  position: relative;
+  z-index: 1;
   appearance: none;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 30px;
-  padding: 0 11px;
+  padding: 0 11px 0 9px;
   border: 0;
   border-radius: var(--radius-pill);
   background: transparent;
@@ -824,14 +1283,19 @@ watch(
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  text-decoration: none;
+  -webkit-tap-highlight-color: transparent;
   transition:
-    background-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out);
+    color var(--dur-fast) var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+
+.theme-option:active {
+  transform: scale(0.96);
 }
 
 .theme-option.is-selected {
-  background-color: var(--pill-active-bg);
-  color: var(--pill-active-text);
+  color: var(--prism-nav-active-text);
   font-weight: 600;
 }
 
@@ -849,37 +1313,103 @@ watch(
   background-color: var(--bg-page);
 }
 
-/* 状态过渡 <= 200ms */
-.view-fade-enter-active,
+/* 方向感知页面过渡：退出快 (130ms)、进入柔和 (220ms)，微位移 8px 与顶部胶囊滑块同向 */
+.view-fade-enter-active {
+  transition: opacity 200ms var(--ease-out);
+}
 .view-fade-leave-active {
-  transition: opacity var(--dur-fast) var(--ease-out);
+  transition: opacity 130ms var(--ease-out);
 }
 .view-fade-enter-from,
 .view-fade-leave-to {
   opacity: 0;
 }
 
-.popover-fade-enter-active,
+.view-slide-forward-enter-active,
+.view-slide-backward-enter-active {
+  transition:
+    opacity 220ms var(--ease-out),
+    transform 220ms var(--ease-out);
+}
+.view-slide-forward-leave-active,
+.view-slide-backward-leave-active {
+  transition:
+    opacity 130ms var(--ease-out),
+    transform 130ms var(--ease-out);
+}
+
+.view-slide-forward-enter-from {
+  opacity: 0;
+  transform: translate3d(8px, 0, 0);
+}
+.view-slide-forward-leave-to {
+  opacity: 0;
+  transform: translate3d(-6px, 0, 0);
+}
+
+.view-slide-backward-enter-from {
+  opacity: 0;
+  transform: translate3d(-8px, 0, 0);
+}
+.view-slide-backward-leave-to {
+  opacity: 0;
+  transform: translate3d(6px, 0, 0);
+}
+
+/* 浮层从触发点轻展开（进 200ms、退 130ms） */
+.popover-fade-enter-active {
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
+}
 .popover-fade-leave-active {
   transition:
-    opacity var(--dur-fast) var(--ease-out),
-    transform var(--dur-fast) var(--ease-out);
+    opacity 130ms var(--ease-out),
+    transform 130ms var(--ease-out);
 }
 .popover-fade-enter-from,
 .popover-fade-leave-to {
   opacity: 0;
-  transform: translateY(-4px);
+  transform: translateY(-6px) scale(0.97);
+}
+
+@keyframes pulse-soft {
+  0%, 100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 currentColor;
+  }
+  50% {
+    opacity: 0.72;
+    box-shadow: 0 0 0 3px transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view-slide-forward-enter-from,
+  .view-slide-forward-leave-to,
+  .view-slide-backward-enter-from,
+  .view-slide-backward-leave-to,
+  .popover-fade-enter-from,
+  .popover-fade-leave-to {
+    transform: none;
+  }
+  .brand-emblem-outer,
+  .brand-emblem-inner,
+  .brand-emblem-dots,
+  .nav-running-dot,
+  .task-pill-dot {
+    animation: none;
+  }
 }
 
 @media (hover: hover) {
   .nav-pill:not(.is-active):hover {
     color: var(--text-primary);
-    background-color: var(--surface-subtle-hover);
   }
 
-  .header-icon-btn:hover {
+  .header-icon-btn:not(.is-active):hover {
     color: var(--text-primary);
-    background-color: var(--surface-subtle-hover);
+    box-shadow: var(--hdr-btn-hover-shadow);
   }
 
   .theme-option:not(.is-selected):hover {
@@ -909,10 +1439,58 @@ watch(
     grid-template-columns: auto 1fr auto;
   }
 
+  /* 中间一列是 1fr：胶囊不跟着拉满一行，按内容宽、居中 */
+  .primary-nav {
+    justify-self: center;
+  }
+
   .brand-name,
   .nav-pill-label {
     display: none;
   }
+}
+
+.update-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.update-modal-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.update-modal-notes {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.update-modal-hint {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+}
+
+.update-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 4px;
 }
 </style>
 

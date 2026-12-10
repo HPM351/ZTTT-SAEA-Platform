@@ -1,30 +1,1287 @@
-"""Local configuration shared by the web service and its workers."""
+"""Local configuration, path separation, CST discovery, and addon detection.
+
+Design goals:
+- PyCharm / dev mode (default): zero behavior change; all paths stay under PROJECT_ROOT.
+- Desktop / packaged mode (HPM_DESKTOP_MODE=1 or HPM_PRODUCTION=1): read-only APP_ROOT
+  is separated from writable DATA_DIR (configured by the installer via bootstrap.json
+  or HPM_DATA_DIR / DB_PATH), with optional addons loaded from ADDONS_DIR.
+"""
+
+from __future__ import annotations
+
+import copy
+import ctypes
+import importlib
+import importlib.util
 import json
 import os
+import re
+import secrets
+import shutil
+import string
+import sys
+import time
+import urllib.parse
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
-
-PROJECT_ROOT = Path(__file__).resolve().parent
+APP_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = APP_ROOT
 ENV_FILE = PROJECT_ROOT / ".env"
+
+_DOTENV_VALUES: Dict[str, Optional[str]] = (
+    dotenv_values(ENV_FILE, interpolate=False) if ENV_FILE.is_file() else {}
+)
 load_dotenv(ENV_FILE, override=False, interpolate=False)
+
+APP_NAME = "HPM_Opt"
+_TRUTHY = {"1", "true", "yes", "on"}
+_CST_SYS_PATH_ENTRIES: List[str] = []
+_DLL_DIR_HANDLES: Dict[str, Any] = {}
+_CST_DETECT_CACHE: Dict[str, Any] = {"ts": -1e9, "items": []}
+_CST_DETECT_TTL = 60.0
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in _TRUTHY
+
+
+def is_desktop_mode() -> bool:
+    return _env_flag("HPM_DESKTOP_MODE", False)
+
+
+def is_production_mode() -> bool:
+    return is_desktop_mode() or _env_flag("HPM_PRODUCTION", False)
+
+
+def _default_user_app_dir() -> Path:
+    if os.name == "nt":
+        local_app_data = os.getenv("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / APP_NAME
+    return Path.home() / f".{APP_NAME.lower()}"
+
+
+def get_bootstrap_path() -> Path:
+    custom = os.getenv("HPM_BOOTSTRAP_FILE", "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    return _default_user_app_dir() / "bootstrap.json"
+
+
+def read_bootstrap() -> Dict[str, Any]:
+    path = get_bootstrap_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_bootstrap(updates: Dict[str, Any]) -> Path:
+    path = get_bootstrap_path()
+    current = read_bootstrap()
+    for key, value in updates.items():
+        if value is None:
+            continue
+        current[key] = value
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def _clean_path(raw: Optional[str]) -> Optional[Path]:
+    if not raw or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    if text.lower().startswith("sqlite:///"):
+        text = text[len("sqlite:///") :]
+    return Path(text).expanduser()
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _dev_settings_path() -> Path:
+    env_file = _clean_path(os.getenv("HPM_SETTINGS_FILE"))
+    if env_file is not None:
+        return env_file
+    return PROJECT_ROOT / "configs" / "app_settings.json"
+
+
+def get_data_dir() -> Path:
+    env_dir = _clean_path(os.getenv("HPM_DATA_DIR"))
+    if env_dir is not None:
+        return env_dir
+    if is_desktop_mode():
+        bootstrap = read_bootstrap()
+        boot_dir = _clean_path(bootstrap.get("data_dir"))
+        if boot_dir is not None:
+            return boot_dir
+        return _default_user_app_dir()
+    # Non-desktop mode: honor user-configured data_dir from the fixed dev settings file
+    dev_settings = _read_json_dict(_dev_settings_path())
+    configured_dir = _clean_path(dev_settings.get("data_dir"))
+    if configured_dir is not None:
+        return configured_dir
+    return PROJECT_ROOT
+
+
+def get_settings_path() -> Path:
+    env_file = _clean_path(os.getenv("HPM_SETTINGS_FILE"))
+    if env_file is not None:
+        return env_file
+    if is_desktop_mode() or os.getenv("HPM_DATA_DIR"):
+        return get_data_dir() / "settings.json"
+    return PROJECT_ROOT / "configs" / "app_settings.json"
+
+
+DEFAULT_GITHUB_UPDATE_URL = (
+    "https://github.com/HPM351/ZTTT-SAEA-Platform/releases/latest/download/latest.json"
+)
+DEFAULT_GITEE_UPDATE_URL = (
+    "https://gitee.com/api/v5/repos/HPM-ZTTT/ZTTT-SAEA-Platform/releases/latest"
+)
+
+
+def get_app_version() -> str:
+    """Return the current app version from VERSION (falling back to tauri.conf.json)."""
+    version_file = APP_ROOT / "VERSION"
+    try:
+        text = version_file.read_text(encoding="utf-8-sig").strip()
+        if text:
+            return text
+    except OSError:
+        pass
+    tauri_conf = APP_ROOT / "desktop" / "src-tauri" / "tauri.conf.json"
+    try:
+        data = json.loads(tauri_conf.read_text(encoding="utf-8-sig"))
+        ver = str(data.get("version") or "").strip()
+        if ver:
+            return ver
+    except (OSError, ValueError, TypeError):
+        pass
+    return "0.5.1"
+
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "setup_completed": False,
+    "cst_setup_skipped": False,
+    "cst_allow_unverified": False,
+    "cst_unverified_trust_path": "",
+    "cst_install_dir": "",
+    "cst_python_path": "",
+    "magic_exe_path": "",
+    "magic_template_dir": "",
+    "data_dir": "",
+    "db_mode": "new",
+    "db_path": "",
+    "work_dir": "",
+    "bo_runs_dir": "",
+    "configs_dir": "",
+    "embedding_model_dir": "",
+    "embedding_kb_dir": "",
+    "llm": {
+        "base_url": "",
+        "api_key": "",
+        "api_key_base_url": "",
+        "model": "",
+        "fallback_models": [],
+    },
+    "desktop": {
+        "minimize_to_tray": True,
+        "notify_on_finish": True,
+        "auto_check_update": True,
+        "update_channel": "stable",
+        "update_url": DEFAULT_GITHUB_UPDATE_URL,
+    },
+    "addons": {
+        "pytorch_enabled": True,
+        "embedding_enabled": True,
+    },
+}
+
+
+def normalize_http_url(raw: Optional[str]) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("URL 必须以 http:// 或 https:// 开头并包含有效主机地址。")
+    return urllib.parse.urlunsplit((
+        parsed.scheme.lower(),
+        parsed.netloc.lower(),
+        parsed.path.rstrip("/"),
+        "",
+        "",
+    ))
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def read_settings() -> Dict[str, Any]:
+    path = get_settings_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            return _deep_merge(DEFAULT_SETTINGS, raw)
+    except (OSError, ValueError):
+        pass
+    return copy.deepcopy(DEFAULT_SETTINGS)
+
+
+def write_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
+    merged = _deep_merge(read_settings(), updates)
+    path = get_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return merged
+
+
+def get_db_path() -> Path:
+    env_db = _clean_path(os.getenv("DB_PATH"))
+    if env_db is not None:
+        return env_db
+    settings = read_settings()
+    settings_db = _clean_path(settings.get("db_path"))
+    if settings_db is not None:
+        return settings_db
+    if is_desktop_mode():
+        bootstrap = read_bootstrap()
+        boot_db = _clean_path(bootstrap.get("db_path"))
+        if boot_db is not None:
+            return boot_db
+    return get_data_dir() / "saea_data.db"
+
+
+def _uses_custom_data_dir() -> bool:
+    if is_desktop_mode() or os.getenv("HPM_DATA_DIR"):
+        return True
+    try:
+        return get_data_dir().resolve() != PROJECT_ROOT.resolve()
+    except OSError:
+        return str(get_data_dir()) != str(PROJECT_ROOT)
+
+
+def get_configs_dir() -> Path:
+    custom = _clean_path(read_settings().get("configs_dir"))
+    if custom is not None:
+        return custom
+    return get_data_dir() / "configs"
+
+
+def get_task_projects_dir() -> Path:
+    env_work = _clean_path(os.getenv("HPM_WORK_DIR"))
+    if env_work is not None:
+        return env_work
+    settings_work = _clean_path(read_settings().get("work_dir"))
+    if settings_work is not None:
+        return settings_work
+    if _uses_custom_data_dir():
+        return get_data_dir() / "task_projects"
+    return PROJECT_ROOT / "backups" / "task_projects"
+
+
+def get_bo_runs_dir() -> Path:
+    custom = _clean_path(read_settings().get("bo_runs_dir"))
+    if custom is not None:
+        return custom
+    if _uses_custom_data_dir():
+        return get_data_dir() / "bo_runs"
+    return PROJECT_ROOT / "backups" / "bo_runs"
+
+
+def get_error_packages_dir() -> Path:
+    env_out = _clean_path(os.getenv("ERRPACK_OUT_DIR"))
+    if env_out is not None:
+        return env_out
+    return get_data_dir() / "error_packages"
+
+
+def get_logs_dir() -> Path:
+    return get_data_dir() / "logs"
+
+
+def get_models_dir() -> Path:
+    env_models = _clean_path(os.getenv("HPM_MODELS_DIR"))
+    if env_models is not None:
+        return env_models
+    if _uses_custom_data_dir():
+        return get_data_dir() / "models"
+    return PROJECT_ROOT / "models"
+
+
+def get_addons_dir() -> Path:
+    env_addons = _clean_path(os.getenv("HPM_ADDONS_DIR"))
+    if env_addons is not None:
+        return env_addons
+    if is_desktop_mode():
+        bootstrap = read_bootstrap()
+        boot_addons = _clean_path(bootstrap.get("addons_dir"))
+        if boot_addons is not None:
+            return boot_addons
+        app_addons = APP_ROOT / "addons"
+        if app_addons.exists():
+            return app_addons
+        return get_data_dir() / "addons"
+    return PROJECT_ROOT / "addons"
+
+
+def get_lawlib_db_path() -> Path:
+    if not _uses_custom_data_dir():
+        return PROJECT_ROOT / "knowledge" / "lawlib.db"
+    target = get_data_dir() / "knowledge" / "lawlib.db"
+    if not target.exists():
+        seed = APP_ROOT / "knowledge" / "lawlib.db"
+        if seed.is_file():
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(seed, target)
+            except OSError:
+                return seed
+    return target
+
+
+def get_rag_kb_dir() -> Path:
+    settings_kb = _clean_path(read_settings().get("embedding_kb_dir"))
+    if settings_kb is not None:
+        return settings_kb
+    env_kb = _clean_path(os.getenv("HPM_KB_DIR"))
+    if env_kb is not None:
+        return env_kb
+    candidates = [
+        get_addons_dir() / "embedding" / "kb_data",
+        get_data_dir() / "knowledge" / "kb_data",
+        APP_ROOT / "knowledge" / "kb_data",
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    return candidates[1] if (is_desktop_mode() or os.getenv("HPM_DATA_DIR")) else candidates[2]
+
+
+def get_rag_model_dir() -> Path:
+    settings_model = _clean_path(read_settings().get("embedding_model_dir"))
+    if settings_model is not None:
+        return settings_model
+    env_model = _clean_path(os.getenv("HPM_EMBEDDING_MODEL_DIR"))
+    if env_model is not None:
+        return env_model
+    candidates = [
+        get_addons_dir() / "embedding" / "Qwen3-Embedding-0.6B",
+        get_data_dir() / "models" / "embedding" / "Qwen3-Embedding-0.6B",
+        APP_ROOT / "models" / "embedding" / "Qwen3-Embedding-0.6B",
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    return candidates[0] if is_desktop_mode() else candidates[2]
+
+
+def get_magic_config() -> Dict[str, str]:
+    settings = read_settings()
+    exe = (settings.get("magic_exe_path") or os.getenv("MAGIC_EXE") or "").strip()
+    template_dir = (
+        settings.get("magic_template_dir") or os.getenv("MAGIC_TEMPLATE_DIR") or ""
+    ).strip()
+    return {"exe": exe, "template_dir": template_dir}
+
+
+def _register_dll_directory(directory: Path) -> None:
+    """Register a Windows DLL search directory once per normalized path (no handle leaks)."""
+    if not hasattr(os, "add_dll_directory") or not directory.is_dir():
+        return
+    norm_key = os.path.normcase(os.path.normpath(str(directory)))
+    if norm_key in _DLL_DIR_HANDLES:
+        return
+    try:
+        _DLL_DIR_HANDLES[norm_key] = os.add_dll_directory(str(directory))
+    except OSError:
+        pass
+
+
+def mount_addon_paths() -> List[str]:
+    """Attach optional addon site-packages directories (PyTorch / Embedding) to sys.path."""
+    mounted: List[str] = []
+    settings = read_settings()
+    addon_flags = settings.get("addons") or {}
+    roots = [get_addons_dir()]
+    data_addons = get_data_dir() / "addons"
+    if data_addons != roots[0]:
+        roots.append(data_addons)
+
+    addon_names = []
+    if addon_flags.get("pytorch_enabled", True):
+        addon_names.append("pytorch")
+    if addon_flags.get("embedding_enabled", True):
+        addon_names.append("embedding")
+
+    for root in roots:
+        for addon in addon_names:
+            for candidate in (root / addon / "site-packages", root / addon):
+                if not candidate.is_dir():
+                    continue
+                path_str = str(candidate)
+                if path_str not in sys.path:
+                    sys.path.append(path_str)
+                    mounted.append(path_str)
+                _register_dll_directory(candidate / "torch" / "lib")
+    return mounted
+
+
+def is_addon_enabled(name: str) -> bool:
+    addons = read_settings().get("addons") or {}
+    return bool(addons.get(f"{name}_enabled", True))
+
+
+def get_addons_status() -> Dict[str, Any]:
+    mount_addon_paths()
+    settings = read_settings()
+    addon_flags = settings.get("addons") or {}
+    addons_dir = get_addons_dir()
+
+    # PyTorch addon status
+    torch_spec = importlib.util.find_spec("torch")
+    torch_installed = torch_spec is not None
+    torch_version = ""
+    torch_cuda = False
+    torch_location = ""
+    if torch_installed:
+        try:
+            import torch  # noqa: PLC0415
+
+            torch_version = str(getattr(torch, "__version__", ""))
+            torch_cuda = bool(torch.cuda.is_available() and getattr(torch.version, "cuda", None))
+            torch_location = str(Path(torch.__file__).resolve().parent)
+        except Exception as exc:  # noqa: BLE001
+            torch_installed = False
+            torch_version = f"加载异常: {exc}"
+
+    # Local embedding RAG addon status
+    has_st = importlib.util.find_spec("sentence_transformers") is not None
+    has_chroma = importlib.util.find_spec("chromadb") is not None
+    model_dir = get_rag_model_dir()
+    kb_dir = get_rag_kb_dir()
+    model_ready = model_dir.is_dir() and any(model_dir.iterdir())
+    kb_ready = kb_dir.is_dir() and any(kb_dir.iterdir())
+    packages_ready = bool(torch_installed and has_st and has_chroma)
+
+    return {
+        "addons_dir": str(addons_dir),
+        "pytorch": {
+            "installed": torch_installed,
+            "enabled": bool(addon_flags.get("pytorch_enabled", True)),
+            "ready": bool(torch_installed and addon_flags.get("pytorch_enabled", True)),
+            "version": torch_version,
+            "cuda": torch_cuda,
+            "location": torch_location,
+        },
+        "embedding": {
+            "installed": bool(packages_ready and model_ready),
+            "enabled": bool(addon_flags.get("embedding_enabled", True)),
+            "ready": bool(packages_ready and model_ready and kb_ready and addon_flags.get("embedding_enabled", True)),
+            "packages_ready": packages_ready,
+            "has_sentence_transformers": has_st,
+            "has_chromadb": has_chroma,
+            "model_ready": model_ready,
+            "kb_ready": kb_ready,
+            "model_dir": str(model_dir),
+            "kb_dir": str(kb_dir),
+        },
+    }
+
+
+def _extract_cst_version(text: str) -> str:
+    match = re.search(r"CST\s+Studio\s+Suite\s*(\d{4})", text, re.IGNORECASE)
+    if match:
+        return f"CST Studio Suite {match.group(1)}"
+    match = re.search(r"(?:CST)[^\d]{0,12}(\d{4})", text, re.IGNORECASE)
+    if match:
+        return f"CST Studio Suite {match.group(1)}"
+    return "CST Studio Suite"
+
+
+_CST_PRIORITY_BINARIES = (
+    "CST DESIGN ENVIRONMENT.exe",
+    "CSTInfo_AMD64.dll",
+    "CSTApplicationSettings_AMD64.dll",
+    "CSTLogging_AMD64.dll",
+    "CST DESIGN ENVIRONMENT_AMD64.exe",
+)
+_CST_TRUSTED_SIGNERS = (
+    "dassault systemes",
+    "dassault systèmes",
+    "computer simulation technology",
+    "cst ag",
+    "cst gmbh",
+)
+_SIGNATURE_CACHE: Dict[Tuple[str, int, int], bool] = {}
+
+
+def _is_valid_pe_file(binary_path: Path, min_size: int = 16384) -> bool:
+    """Verify binary_path is a genuine non-empty Windows PE executable/DLL (blocks 0-byte / stub files)."""
+    try:
+        st = binary_path.stat()
+        if st.st_size < min_size:
+            return False
+        with open(binary_path, "rb") as fp:
+            dos = fp.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return False
+            pe_offset = int.from_bytes(dos[60:64], "little")
+            if pe_offset < 64 or pe_offset + 4 > st.st_size:
+                return False
+            fp.seek(pe_offset)
+            return fp.read(4) == b"PE\x00\x00"
+    except OSError:
+        return False
+
+
+def _extract_embedded_signer_names(path_str: str) -> List[str]:
+    if os.name != "nt":
+        return []
+    from ctypes import wintypes  # noqa: PLC0415
+
+    crypt32 = ctypes.windll.crypt32
+    hstore = wintypes.HANDLE()
+    hmsg = wintypes.HANDLE()
+    ok = crypt32.CryptQueryObject(
+        1,  # CERT_QUERY_OBJECT_FILE
+        ctypes.c_wchar_p(path_str),
+        1 << 10,  # CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED
+        2,  # CERT_QUERY_FORMAT_FLAG_BINARY
+        0,
+        None,
+        None,
+        None,
+        ctypes.byref(hstore),
+        ctypes.byref(hmsg),
+        None,
+    )
+    if not ok:
+        return []
+    names: List[str] = []
+    try:
+        crypt32.CertEnumCertificatesInStore.restype = ctypes.c_void_p
+        crypt32.CertEnumCertificatesInStore.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        crypt32.CertGetNameStringW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+        ]
+        pctx = None
+        while True:
+            pctx = crypt32.CertEnumCertificatesInStore(hstore, pctx)
+            if not pctx:
+                break
+            buf = ctypes.create_unicode_buffer(256)
+            if crypt32.CertGetNameStringW(pctx, 4, 0, None, buf, 256) > 1:
+                names.append(buf.value)
+    finally:
+        if hstore:
+            crypt32.CertCloseStore(hstore, 0)
+        if hmsg:
+            crypt32.CryptMsgClose(hmsg)
+    return names
+
+
+def _verify_cst_binary_signature(binary_path: Path) -> bool:
+    """Verify via Windows Authenticode that a CST binary is validly signed by Dassault / CST.
+
+    Runs offline (~7-30ms per file) using wintrust.WinVerifyTrust + crypt32.CryptQueryObject.
+    """
+    if not _is_valid_pe_file(binary_path):
+        return False
+    st = binary_path.stat()
+    cache_key = (os.path.normcase(str(binary_path)), st.st_size, st.st_mtime_ns)
+    if cache_key in _SIGNATURE_CACHE:
+        return _SIGNATURE_CACHE[cache_key]
+
+    if os.name != "nt":
+        _SIGNATURE_CACHE[cache_key] = True
+        return True
+
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _WINTRUST_FILE_INFO(ctypes.Structure):
+        _fields_ = [
+            ("cbStruct", wintypes.DWORD),
+            ("pcwszFilePath", wintypes.LPCWSTR),
+            ("hFile", wintypes.HANDLE),
+            ("pgKnownSubject", ctypes.POINTER(_GUID)),
+        ]
+
+    class _WINTRUST_DATA(ctypes.Structure):
+        _fields_ = [
+            ("cbStruct", wintypes.DWORD),
+            ("pPolicyCallbackData", ctypes.c_void_p),
+            ("pSIPClientData", ctypes.c_void_p),
+            ("dwUIChoice", wintypes.DWORD),
+            ("fdwRevocationChecks", wintypes.DWORD),
+            ("dwUnionChoice", wintypes.DWORD),
+            ("pFile", ctypes.POINTER(_WINTRUST_FILE_INFO)),
+            ("dwStateAction", wintypes.DWORD),
+            ("hWVTStateData", wintypes.HANDLE),
+            ("pwszURLReference", wintypes.LPCWSTR),
+            ("dwProvFlags", wintypes.DWORD),
+            ("dwUIContext", wintypes.DWORD),
+            ("pSignatureSettings", ctypes.c_void_p),
+        ]
+
+    path_str = str(binary_path)
+    action = _GUID(
+        0x00AAC56B,
+        0xCD44,
+        0x11D0,
+        (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE),
+    )
+    fi = _WINTRUST_FILE_INFO(ctypes.sizeof(_WINTRUST_FILE_INFO), path_str, None, None)
+    wd = _WINTRUST_DATA()
+    wd.cbStruct = ctypes.sizeof(_WINTRUST_DATA)
+    wd.dwUIChoice = 2  # WTD_UI_NONE
+    wd.fdwRevocationChecks = 0  # WTD_REVOKE_NONE
+    wd.dwUnionChoice = 1  # WTD_CHOICE_FILE
+    wd.pFile = ctypes.pointer(fi)
+    wd.dwProvFlags = 0x1000  # WTD_CACHE_ONLY_URL_RETRIEVAL (offline fast)
+
+    try:
+        status = ctypes.windll.wintrust.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(wd))
+    except OSError:
+        _SIGNATURE_CACHE[cache_key] = False
+        return False
+    if status != 0:
+        _SIGNATURE_CACHE[cache_key] = False
+        return False
+
+    signer_names = _extract_embedded_signer_names(path_str)
+    matched_signer = any(
+        any(token in name.lower() for token in _CST_TRUSTED_SIGNERS)
+        for name in signer_names
+    )
+    _SIGNATURE_CACHE[cache_key] = matched_signer
+    return matched_signer
+
+
+def _inspect_cst_library_dir(lib_dir: Path) -> Dict[str, Any]:
+    """Inspect a candidate `python_cst_libraries` directory.
+
+    Returns:
+      {
+        "structure_ok": bool,          # valid python_cst_libraries/cst layout + real PE CST binary
+        "signature_status": str,       # "valid" | "signed_unverified" | "unsigned" | "invalid"
+        "signed_binary": str,
+        "detail": str,
+      }
+    """
+    invalid = {
+        "structure_ok": False,
+        "signature_status": "invalid",
+        "signed_binary": "",
+        "detail": "未在所选目录中找到真实的 CST 安装程序文件或 AMD64\\python_cst_libraries\\cst。",
+    }
+    if not lib_dir.is_dir() or lib_dir.name.lower() != "python_cst_libraries":
+        return invalid
+
+    cst_pkg = lib_dir / "cst"
+    has_interface = (
+        (cst_pkg / "__init__.py").is_file()
+        and (
+            (cst_pkg / "interface.py").is_file()
+            or (cst_pkg / "interface" / "__init__.py").is_file()
+            or any(cst_pkg.glob("interface*.pyd"))
+            or (any((cst_pkg / "interface").glob("*.pyd")) if (cst_pkg / "interface").is_dir() else False)
+        )
+    )
+    if not has_interface:
+        return invalid
+
+    try:
+        resolved_lib = lib_dir.resolve()
+        resolved_pkg = cst_pkg.resolve()
+        if os.path.commonpath([str(resolved_lib), str(resolved_pkg)]) != str(resolved_lib):
+            return invalid
+    except (OSError, ValueError):
+        return invalid
+
+    parent = resolved_lib.parent
+    install_root = parent.parent if parent.name.lower() == "amd64" else parent
+
+    checked = set()
+    candidates: List[Path] = []
+    for base in (install_root, parent):
+        for name in _CST_PRIORITY_BINARIES:
+            cand = base / name
+            key = os.path.normcase(str(cand))
+            if key not in checked and cand.is_file():
+                checked.add(key)
+                candidates.append(cand)
+    for base in (install_root, parent):
+        try:
+            for pattern in ("CST*.exe", "CST*.dll"):
+                for cand in base.glob(pattern):
+                    key = os.path.normcase(str(cand))
+                    if key not in checked and cand.is_file():
+                        checked.add(key)
+                        candidates.append(cand)
+                    if len(candidates) >= 16:
+                        break
+        except OSError:
+            continue
+
+    pe_binaries = [b for b in candidates[:16] if _is_valid_pe_file(b)]
+    if not pe_binaries:
+        return {
+            "structure_ok": False,
+            "signature_status": "invalid",
+            "signed_binary": "",
+            "detail": "所选目录下未检测到真实的 CST 可执行程序或动态库（空文件或伪造文件已拦截）。",
+        }
+
+    # Check Authenticode signature; valid signature passes directly, otherwise surface advisory warning
+    embedded_official = ""
+    for binary in pe_binaries:
+        if _verify_cst_binary_signature(binary):
+            return {
+                "structure_ok": True,
+                "signature_status": "valid",
+                "signed_binary": str(binary),
+                "detail": "已通过 CST 官方数字签名与目录结构校验。",
+            }
+        if not embedded_official and os.name == "nt":
+            names = _extract_embedded_signer_names(str(binary))
+            if any(any(tok in n.lower() for tok in _CST_TRUSTED_SIGNERS) for n in names):
+                embedded_official = str(binary)
+
+    if embedded_official:
+        return {
+            "structure_ok": True,
+            "signature_status": "signed_unverified",
+            "signed_binary": embedded_official,
+            "detail": "目录结构有效且检测到 Dassault/CST 签名证书，但离线签名链未通过（常见于断网机器未缓存证书链或补丁版本）。确认该目录为本机真实 CST 后可选择“仍然使用”。",
+        }
+    return {
+        "structure_ok": True,
+        "signature_status": "unsigned",
+        "signed_binary": str(pe_binaries[0]),
+        "detail": "目录结构有效，但未检测到通过离线校验的 CST 官方数字签名。确认该目录为本机真实 CST 后可选择“仍然使用”。",
+    }
+
+
+def _is_valid_cst_library_dir(lib_dir: Path, require_signature: bool = True) -> bool:
+    info = _inspect_cst_library_dir(lib_dir)
+    if not info["structure_ok"]:
+        return False
+    if require_signature:
+        return info["signature_status"] == "valid"
+    return True
+
+
+def _same_path(left: Optional[str], right: Optional[str]) -> bool:
+    """两个路径写法是否指向同一位置（不分大小写、斜杠方向、末尾斜杠）。"""
+    a = str(left or "").strip().strip('"')
+    b = str(right or "").strip().strip('"')
+    if not a or not b:
+        return False
+    return os.path.normcase(os.path.abspath(os.path.expanduser(a))) == os.path.normcase(
+        os.path.abspath(os.path.expanduser(b))
+    )
+
+
+def cst_paths_same_library(raw_a: Optional[str], raw_b: Optional[str]) -> bool:
+    """两种写法（安装根目录 / AMD64 / python_cst_libraries / 包目录 / 程序文件）是否解析到同一个库目录。"""
+    _, lib_a = normalize_cst_path(raw_a, allow_unverified=True)
+    _, lib_b = normalize_cst_path(raw_b, allow_unverified=True)
+    return bool(lib_a) and bool(lib_b) and _same_path(lib_a, lib_b)
+
+
+def cst_unverified_trust_covers(settings: Dict[str, Any], raw_path: Optional[str]) -> bool:
+    """用户手动信任过的是哪一个库目录；请求的路径解析到同一个目录时这份信任才有效。"""
+    trust = str(settings.get("cst_unverified_trust_path") or "").strip()
+    if not trust or not settings.get("cst_allow_unverified"):
+        return False
+    _, lib_dir = normalize_cst_path(raw_path, allow_unverified=True)
+    return bool(lib_dir) and _same_path(lib_dir, trust)
+
+
+def normalize_cst_path(raw_path: Optional[str], allow_unverified: bool = False) -> Tuple[str, str]:
+    """Normalize any user-picked CST path into (install_dir, python_cst_libraries_dir).
+
+    When allow_unverified=False (default), requires a valid Authenticode signature.
+    When allow_unverified=True (explicit user override for offline/patched CST), requires
+    valid directory layout + real non-empty PE CST binary.
+    """
+    if not raw_path or not str(raw_path).strip():
+        return "", ""
+    path = Path(str(raw_path).strip().strip('"')).expanduser()
+    if path.is_file():
+        path = path.parent
+
+    candidates: List[Path] = []
+    lower_name = path.name.lower()
+    if lower_name == "cst":
+        candidates.append(path.parent)
+    if lower_name == "python_cst_libraries":
+        candidates.append(path)
+    candidates.extend([
+        path / "AMD64" / "python_cst_libraries",
+        path / "python_cst_libraries",
+        path / "Library" / "python_cst_libraries",
+    ])
+    for parent in list(path.parents)[:4]:
+        if parent.name.lower() == "python_cst_libraries":
+            candidates.append(parent)
+        elif (parent / "python_cst_libraries").is_dir():
+            candidates.append(parent / "python_cst_libraries")
+        elif (parent / "AMD64" / "python_cst_libraries").is_dir():
+            candidates.append(parent / "AMD64" / "python_cst_libraries")
+
+    seen = set()
+    for cand in candidates:
+        key = str(cand).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if _is_valid_cst_library_dir(cand, require_signature=not allow_unverified):
+            lib_dir = cand.resolve()
+            if lib_dir.parent.name.lower() == "amd64":
+                install_dir = lib_dir.parent.parent
+            else:
+                install_dir = lib_dir.parent
+            return str(install_dir), str(lib_dir)
+
+    return str(path), ""
+
+
+def inspect_cst_candidate(raw_path: Optional[str]) -> Dict[str, Any]:
+    """Return both structure/PE validity and Authenticode signature status without importing."""
+    install_dir, python_path = normalize_cst_path(raw_path, allow_unverified=True)
+    if not python_path:
+        return {
+            "structure_ok": False,
+            "signature_status": "invalid",
+            "install_dir": install_dir,
+            "python_path": "",
+            "version": "",
+            "detail": "未在所选目录中找到真实 CST 程序文件及 AMD64\\python_cst_libraries\\cst，请选择 CST Studio Suite 安装根目录。",
+        }
+    info = _inspect_cst_library_dir(Path(python_path))
+    return {
+        **info,
+        "install_dir": install_dir,
+        "python_path": python_path,
+        "version": _extract_cst_version(install_dir or python_path),
+    }
+
+
+def _scan_registry_cst_dirs() -> List[str]:
+    if os.name != "nt":
+        return []
+    found: List[str] = []
+    try:
+        import winreg  # noqa: PLC0415
+    except ImportError:
+        return found
+
+    roots = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\CST AG"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\CST AG"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Dassault Systemes"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ]
+    for hive, subkey in roots:
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                sub_count, val_count, _ = winreg.QueryInfoKey(key)
+                for i in range(val_count):
+                    try:
+                        _, value, _ = winreg.EnumValue(key, i)
+                        if isinstance(value, str) and "cst" in value.lower() and (":\\" in value):
+                            found.append(value)
+                    except OSError:
+                        continue
+                for i in range(sub_count):
+                    try:
+                        name = winreg.EnumKey(key, i)
+                        with winreg.OpenKey(key, name) as child:
+                            is_cst = "cst" in name.lower() or "cst" in subkey.lower()
+                            display = ""
+                            install_loc = ""
+                            for field in ("DisplayName", "InstallLocation", "INSTALLDIR", "Path", "InstallPath"):
+                                try:
+                                    val, _ = winreg.QueryValueEx(child, field)
+                                    if isinstance(val, str):
+                                        if field == "DisplayName":
+                                            display = val
+                                        elif val.strip():
+                                            install_loc = val.strip()
+                                except OSError:
+                                    continue
+                            if (is_cst or "cst studio suite" in display.lower()) and install_loc:
+                                found.append(install_loc)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def detect_cst_installations(force_refresh: bool = False) -> List[Dict[str, str]]:
+    """Discover installed CST Studio Suite copies from settings, env, registry, and drives."""
+    now = time.monotonic()
+    if not force_refresh and (now - _CST_DETECT_CACHE["ts"] < _CST_DETECT_TTL):
+        return copy.deepcopy(_CST_DETECT_CACHE["items"])
+
+    raw_candidates: List[Tuple[str, str]] = []
+    settings = read_settings()
+    for field in ("cst_python_path", "cst_install_dir"):
+        val = (settings.get(field) or "").strip()
+        if val:
+            raw_candidates.append((val, "settings"))
+
+    env_cst = os.getenv("CST_PYTHON_PATH", "").strip()
+    if env_cst:
+        raw_candidates.append((env_cst, "env"))
+
+    for key, value in os.environ.items():
+        if "CST" not in key.upper() and "CST" not in value.upper():
+            continue
+        for chunk in value.split(os.pathsep):
+            if "cst" in chunk.lower():
+                raw_candidates.append((chunk.strip(), "env"))
+
+    for reg_path in _scan_registry_cst_dirs():
+        raw_candidates.append((reg_path, "registry"))
+
+    if os.name == "nt":
+        for drive in string.ascii_uppercase[2:8]:  # C..H
+            root = Path(f"{drive}:\\")
+            if not root.exists():
+                continue
+            search_bases = [
+                root,
+                root / "Program Files",
+                root / "Program Files (x86)",
+                root / "Program Files" / "Dassault Systemes",
+                root / "Program Files (x86)" / "Dassault Systemes",
+            ]
+            for base in search_bases:
+                if not base.is_dir():
+                    continue
+                try:
+                    for entry in base.iterdir():
+                        if entry.is_dir() and "cst studio suite" in entry.name.lower():
+                            raw_candidates.append((str(entry), "scan"))
+                except OSError:
+                    continue
+
+    results: List[Dict[str, str]] = []
+    seen = set()
+    for raw, source in raw_candidates:
+        info = inspect_cst_candidate(raw)
+        python_path = info["python_path"]
+        install_dir = info["install_dir"]
+        if not python_path:
+            continue
+        norm_key = os.path.normcase(os.path.normpath(python_path))
+        if norm_key in seen:
+            continue
+        seen.add(norm_key)
+        version = info["version"] or _extract_cst_version(install_dir or python_path)
+        year_match = re.search(r"(\d{4})", version)
+        sort_year = int(year_match.group(1)) if year_match else 0
+        results.append({
+            "install_dir": install_dir,
+            "python_path": python_path,
+            "version": version,
+            "source": source,
+            "signature_status": info["signature_status"],
+            "_year": str(sort_year),
+        })
+
+    results.sort(
+        key=lambda item: (
+            item["signature_status"] == "valid",
+            int(item["_year"]),
+            item["source"] == "settings",
+        ),
+        reverse=True,
+    )
+    for item in results:
+        item.pop("_year", None)
+    _CST_DETECT_CACHE["ts"] = now
+    _CST_DETECT_CACHE["items"] = copy.deepcopy(results)
+    return results
+
+
+def _inject_cst_sys_path(python_path: str, allow_unverified: bool = False) -> None:
+    lib_dir = Path(python_path)
+    if not _is_valid_cst_library_dir(lib_dir, require_signature=not allow_unverified):
+        raise ValueError(f"非法的 CST Python 库目录，拒绝加入模块搜索路径: {python_path}")
+    norm = os.path.normpath(str(lib_dir.resolve()))
+    for old in list(_CST_SYS_PATH_ENTRIES):
+        if old != norm:
+            if old in sys.path:
+                try:
+                    sys.path.remove(old)
+                except ValueError:
+                    pass
+            old_amd64 = os.path.normcase(os.path.normpath(str(Path(old).parent)))
+            handle = _DLL_DIR_HANDLES.pop(old_amd64, None)
+            if handle is not None and hasattr(handle, "close"):
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            _CST_SYS_PATH_ENTRIES.remove(old)
+    if norm not in sys.path:
+        sys.path.append(norm)
+    if norm not in _CST_SYS_PATH_ENTRIES:
+        _CST_SYS_PATH_ENTRIES.append(norm)
+
+    amd64_dir = Path(norm).parent
+    if amd64_dir.name.lower() == "amd64" and amd64_dir.is_dir():
+        amd64_str = str(amd64_dir)
+        current_path = os.environ.get("PATH", "")
+        if amd64_str.lower() not in current_path.lower():
+            os.environ["PATH"] = amd64_str + os.pathsep + current_path
+        _register_dll_directory(amd64_dir)
+
+
+def ensure_cst_on_sys_path(explicit_path: Optional[str] = None) -> Optional[str]:
+    """Resolve CST python libraries path by priority and inject into sys.path."""
+    settings = read_settings()
+    candidates: List[str] = []
+    if explicit_path:
+        candidates.append(explicit_path)
+    for field in ("cst_python_path", "cst_install_dir"):
+        val = (settings.get(field) or "").strip()
+        if val:
+            candidates.append(val)
+    env_cst = os.getenv("CST_PYTHON_PATH", "").strip()
+    if env_cst:
+        candidates.append(env_cst)
+
+    # 签名有效的直接用
+    for raw in candidates:
+        _, python_path = normalize_cst_path(raw)
+        if python_path:
+            _inject_cst_sys_path(python_path, allow_unverified=False)
+            return python_path
+
+    # 签名没过的，只有用户明确信任过这个目录才用（信任认目录，不跟着别的路径走）
+    for raw in candidates:
+        if cst_unverified_trust_covers(settings, raw):
+            _, python_path = normalize_cst_path(raw, allow_unverified=True)
+            if python_path:
+                _inject_cst_sys_path(python_path, allow_unverified=True)
+                return python_path
+
+    detected = detect_cst_installations()
+    for item in detected:
+        if item.get("signature_status") == "valid":
+            _inject_cst_sys_path(item["python_path"], allow_unverified=False)
+            return item["python_path"]
+    return None
+
+
+def verify_cst_path(raw_path: Optional[str], allow_unverified: bool = False) -> Dict[str, Any]:
+    """Validate a CST install/library path and verify `import cst.interface` succeeds.
+
+    If directory layout & PE binaries are valid but offline Authenticode verification did not
+    succeed, returns `requires_confirm=True` (without importing) unless allow_unverified=True.
+    """
+    info = inspect_cst_candidate(raw_path)
+    install_dir = info["install_dir"]
+    python_path = info["python_path"]
+    sig_status = info["signature_status"]
+
+    if not info["structure_ok"] or not python_path:
+        return {
+            "valid": False,
+            "requires_confirm": False,
+            "signature_status": "invalid",
+            "install_dir": install_dir,
+            "python_path": "",
+            "version": "",
+            "detail": info["detail"],
+        }
+
+    if sig_status != "valid" and not allow_unverified:
+        return {
+            "valid": False,
+            "requires_confirm": True,
+            "signature_status": sig_status,
+            "install_dir": install_dir,
+            "python_path": python_path,
+            "version": info["version"],
+            "detail": info["detail"],
+        }
+
+    existing_cst = sys.modules.get("cst")
+    existing_file = getattr(existing_cst, "__file__", "") if existing_cst else ""
+    if existing_cst is not None and python_path.lower() not in str(existing_file).lower():
+        for mod_name in [k for k in list(sys.modules) if k == "cst" or k.startswith("cst.")]:
+            sys.modules.pop(mod_name, None)
+
+    _inject_cst_sys_path(python_path, allow_unverified=allow_unverified)
+    importlib.invalidate_caches()
+    try:
+        import cst.interface  # noqa: F401, PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "valid": False,
+            "requires_confirm": False,
+            "signature_status": sig_status,
+            "install_dir": install_dir,
+            "python_path": python_path,
+            "version": info["version"],
+            "detail": f"找到库目录但导入 cst.interface 失败（{type(exc).__name__}: {exc}）。请确认 CST 与当前 Python 架构匹配。",
+        }
+
+    version = info["version"] or _extract_cst_version(install_dir or python_path)
+    warning = "" if sig_status == "valid" else "（已由用户手动信任，离线签名未校验）"
+    return {
+        "valid": True,
+        "requires_confirm": False,
+        "signature_status": sig_status,
+        "install_dir": install_dir,
+        "python_path": python_path,
+        "version": f"{version} (AMD64)",
+        "detail": f"已成功识别 {version}，可正常调用 cst.interface{warning}",
+    }
 
 
 def read_llm_config(config_path=None):
     """Keep the endpoint, model and credential from the same configuration source."""
     config_path = config_path or os.getenv("HPM_LLM_CONFIG")
-    if not config_path and os.getenv("LLM_API_KEY"):
+    if config_path:
+        path = Path(config_path).expanduser()
+        try:
+            config = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(config, dict) and config.get("api_key") and config.get("base_url"):
+            return config
+        return None
+
+    # Explicit environment override (e.g., process env or unit tests overriding .env)
+    env_key = os.getenv("LLM_API_KEY")
+    dotenv_key = _DOTENV_VALUES.get("LLM_API_KEY")
+    if env_key and env_key != dotenv_key:
         return {
-            "api_key": os.environ["LLM_API_KEY"],
+            "api_key": env_key,
             "base_url": os.getenv("LLM_BASE_URL") or "https://api.openai.com/v1",
             "model": os.getenv("LLM_MODEL") or "gpt-4o-mini",
         }
-    path = Path(config_path).expanduser() if config_path else Path.home() / ".hpm_llm.json"
+
+    # User settings saved from the Settings page
+    llm_settings = read_settings().get("llm") or {}
+    raw_settings_url = str(llm_settings.get("base_url") or "").strip()
+    raw_settings_key = str(llm_settings.get("api_key") or "").strip()
+    settings_norm_url = ""
+
+    def _adopt_source(config: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """密钥来自 .env 或用户主目录的配置文件时，按设置页里填的地址和选的模型来核对、补全。
+
+        设置页没填过地址：原样生效。填了地址却没有密钥：只有这个来源的地址和设置页的一模一样
+        才借用它的密钥，模型和备用模型按设置页里选的来；地址对不上的一律不用。
+        """
+        if not config or not settings_norm_url:
+            return config
+        try:
+            if normalize_http_url(config.get("base_url")) != settings_norm_url:
+                return None
+        except ValueError:
+            return None
+        picked_model = str(llm_settings.get("model") or "").strip()
+        if picked_model:
+            config["model"] = picked_model
+        if "fallback_models" in llm_settings:
+            config["fallback_models"] = [
+                str(m).strip() for m in (llm_settings.get("fallback_models") or []) if str(m).strip()
+            ]
+        return config
+
+    if raw_settings_url:
+        # Once the user explicitly configured a settings base_url, never silently fall back
+        # to a different provider's key in .env or ~/.hpm_llm.json.
+        try:
+            settings_norm_url = normalize_http_url(raw_settings_url)
+        except ValueError:
+            return None
+        if not settings_norm_url:
+            return None
+        if raw_settings_key:
+            bound_url = str(llm_settings.get("api_key_base_url") or "").strip()
+            try:
+                norm_bound = normalize_http_url(bound_url) if bound_url else ""
+            except ValueError:
+                return None
+            if norm_bound and norm_bound != settings_norm_url:
+                return None
+            result = {
+                "api_key": raw_settings_key,
+                "base_url": raw_settings_url,
+                "model": str(llm_settings.get("model") or "gpt-4o-mini").strip(),
+            }
+            fallbacks = llm_settings.get("fallback_models")
+            if isinstance(fallbacks, list) and fallbacks:
+                result["fallback_models"] = [str(m).strip() for m in fallbacks if str(m).strip()]
+            return result
+
+    # Fallback to .env loaded key (only when settings.json has no custom LLM base_url)
+    if env_key:
+        return _adopt_source({
+            "api_key": env_key,
+            "base_url": os.getenv("LLM_BASE_URL") or "https://api.openai.com/v1",
+            "model": os.getenv("LLM_MODEL") or "gpt-4o-mini",
+        })
+
+    # Legacy home JSON fallback
+    path = Path.home() / ".hpm_llm.json"
     try:
         config = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     if isinstance(config, dict) and config.get("api_key") and config.get("base_url"):
-        return config
+        return _adopt_source(config)
     return None
+
+
+# Attach installed optional addons automatically at import time.
+mount_addon_paths()

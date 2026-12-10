@@ -1331,12 +1331,324 @@ class PhysicsAndQuotaTests(unittest.TestCase):
         self.assertEqual(len(state["quota_log"]), 5)
         self.assertNotIn("fallback", state["quota_log"][0])
         telemetry = next(p["telemetry"] for p in payloads if p.get("telemetry", {}).get("名额"))
-        self.assertEqual(telemetry["名额"], "第 1 个 · llm · improve")
+        self.assertEqual(telemetry["名额"], "第 1 个 · llm · 改进")
         self.assertIn("GP 本来会选", telemetry)
 
 
+class StuckJumpTests(unittest.TestCase):
+    """主搜索的半径固定、卡住后换中心（12-10）：连续 4 个 GP 步没刷新最佳算卡住，手头没有现成的被挡高价值点时请 LLM 换片区，
+    落点起振且带内就围着它走 3 步。换片区和周期名额：一个步只调一次，周期名额的间隔从换片区重新数。
+    这里的仿真结果全部一样（可行、主目标 50），所以第 4 个搜索步之后一定卡住；换片区的落点给 45（起振、带内，但不比 50 好）。"""
+
+    SAME = {"Eff": 50.0, "Freq": 5.8, "Eff_fluc_rel": 0.1}
+
+    @staticmethod
+    def _config(quota=None, **trust):
+        cfg = config(parameters=PhysicsAndQuotaTests.variables(), search=28)
+        cfg["algo"]["bo"].update(hybridRandom=10, centeredSlot=True, parameterDecimals=2, seed=21)
+        cfg["algo"]["bo"]["physics"] = {**PHYSICS, **({"quota": quota} if quota else {})}
+        cfg["algo"]["bo"]["trust"] = {"challengers": True, **trust}
+        return cfg
+
+    def _policy(self, quota=None, **trust):
+        return ColdBO(self._config(quota, **trust))
+
+    def _stuck(self, policy, search_done=None):
+        """评估完全部开局点和 search_done 个搜索步（结果都一样）：连续 4 个 GP 步没刷新最佳，下一步卡住。"""
+        state = policy.new_state()
+        while len(state["records"]) < len(policy.initial) + (search_done or policy.challenger["stall"]):
+            policy.observe(state, policy.propose(state), self.SAME, 1.0)
+        return state
+
+    def _llm(self, near=False):
+        """假的 LLM。探索候选（换片区执行的角色）每次落在另一片：阴极 8.3 / 9.7 / 12.8 mm 配电压 400 / 510 / 600 kV 九选一，
+        任意两个之间、离基准点都不少于全量程的两成；near 为 True 时探索候选放在基准点附近（不够远）。
+        改进候选放在基准点附近，每次腔半径错开一点。返回 (advisor, 收到的提示词)。"""
+        template = self._policy().physical(self._policy().anchor)
+        prompts = []
+        regions = [(cathode, va) for va in (400000, 510000, 600000) for cathode in (8.3, 9.7, 12.8)]
+
+        def ask(system, prompt, **kwargs):
+            prompts.append(prompt)
+            k = len(prompts)
+            around = {**template, "anode_cavity_r": 29.25 - 0.1 * k}
+            far = {**template, "cathode_r": regions[(k - 1) % 9][0], "Va": regions[(k - 1) % 9][1]}
+
+            def item(role, params):
+                return {"role": role, "params": params, "expected_freq": 5.78, "expected_eff": 48, "reason": "r"}
+            return {"json": {"diagnosis": "D", "candidates": [item("improve", around), item("explore", around if near else far)]}}
+        return SimpleNamespace(available=True, ask=ask), prompts
+
+    def _walk(self, policy, state, advisor, steps):
+        """走 steps 步，顺序同任务运行器：先问大模型（周期名额 / 换片区），再选点，再出结果。
+        返回每一步 (搜索步号, 大模型设计的角色或 None)。"""
+        trace = []
+        for _ in range(steps):
+            forced, entry = task_bo.quota_proposal(policy, state, advisor, {})
+            if entry is not None:
+                state.setdefault("quota_log", []).append(entry)
+            proposal = policy.propose(state, forced=forced)
+            raw = {**self.SAME, "Eff": 45.0} if forced and forced[2]["role"] == "jump" else self.SAME
+            policy.observe(state, proposal, raw, 1.0)
+            trace.append((len(state["records"]) - len(policy.initial), forced[2]["role"] if forced else None))
+        return trace
+
+    def test_the_radius_stays_put_and_the_old_shrink_rule_is_opt_in(self):
+        point = lambda policy, k: policy._point(policy._snap(np.array([0.02 * k, 0.5, 0.5, 0.5, 0.5, 0.5, 0.6])), "search", "t")
+        for policy, expected in ((self._policy(), 0.35), (self._policy(shrink=True), 0.525)):
+            state = policy.new_state()
+            for k in range(1, 4):                                      # 连续有进步：新规则半径不动；老规则两次放大 1.5 倍
+                policy.observe(state, point(policy, k), {"Eff": 10.0 + k, "Freq": 5.8}, 1.0)
+            self.assertAlmostEqual(state["radius"], expected)
+            self.assertEqual((state["failures"], state["sessions_failed"]), (0, 0))
+        fixed = self._policy()
+        state = fixed.new_state()
+        for k in range(1, 25):                                         # 一直没进步：半径不动，卡住的计数一直数上去
+            fixed.observe(state, point(fixed, k), {"Eff": 1.0, "Freq": 4.4}, 1.0)
+            self.assertEqual((state["radius"], state["restart"]), (0.35, False))
+        self.assertEqual(state["failures"], 23)                        # 第 1 个点是离约束最近的，算一步有进步
+        old = self._policy(shrink=True)
+        state = old.new_state()
+        radii = []
+        for k in range(1, 25):
+            old.observe(state, point(old, k), {"Eff": 1.0, "Freq": 4.4}, 1.0)
+            radii.append((round(state["radius"], 6), state["restart"]))
+        self.assertEqual([radii[i] for i in (4, 8, 12, 16, 17)],
+                         [(0.175, False), (0.0875, False), (0.04375, False), (0.35, True), (0.35, False)])   # 老规则：减半、缩到底重启
+
+    def test_a_stalled_search_asks_the_llm_for_a_new_region_and_sessions_around_the_landing(self):
+        policy = self._policy(quota={"count": 5, "every": 5})
+        state = self._stuck(policy)
+        self.assertEqual((state["failures"], state["radius"]), (4, 0.35))
+        self.assertTrue(policy.jump_wanted(state))
+        self.assertEqual(policy.quota_step(state), 1)                  # 这一步同时轮到第 1 个周期名额
+        advisor, prompts = self._llm()
+        forced, entry = task_bo.quota_proposal(policy, state, advisor, {})
+        self.assertEqual(len(prompts), 1)                              # 同一个步只调一次
+        self.assertIn("这一次是你的名额（第 1 个，共 5 个）", prompts[0])
+        self.assertIn("已经连续 4 步没能刷新最佳可行点", prompts[0])
+        self.assertIn("这一次执行“探索”那个候选，它要换一片区域", prompts[0])
+        self.assertEqual((forced[1], forced[2]["role"], forced[2]["ordinal"], forced[2]["trigger"], forced[2]["attempt"]),
+                         ("换片区·LLM", "jump", 1, "stuck", 1))
+        self.assertEqual((entry["role"], entry["target_role"]), ("jump", "jump"))
+        point = policy.propose(state, forced=forced)
+        self.assertEqual((point["strategy"], point["label"], point["quota"]["role"]), ("换片区", "换片区·LLM", "jump"))
+        self.assertTrue(1 <= point["selection_audit"]["gp_judge"]["rank"] <= point["selection_audit"]["gp_judge"]["pool"])
+        policy.observe(state, point, {**self.SAME, "Eff": 45.0}, 1.0)
+        landing = state["records"][-1]
+        self.assertEqual({k: state["challenger"][k] for k in ("source", "index", "left")},
+                         {"source": "llm", "index": landing["index"], "left": 3})
+        self.assertEqual(state["failures"], 4)                        # 落点没有刷新最佳：卡住的计数不动
+        self.assertFalse(policy.jump_wanted(state))                   # 会话进行中，不再请 LLM
+        for left in (3, 2, 1):                                        # 围着落点走 3 步：GP 在落点周围 jumpRadius 里选
+            step = policy.propose(state)
+            self.assertEqual((step["challenger"]["source"], step["challenger"]["left"], step["radius"]),
+                             ("llm", left, policy.challenger["jumpRadius"]))
+            self.assertLessEqual(float(np.max(np.abs(np.array(step["x"]) - np.array(landing["x"])))),
+                                 policy.challenger["jumpRadius"] + 1e-9)
+            policy.observe(state, step, self.SAME, 1.0)
+        self.assertNotIn("challenger", state)
+        self.assertEqual((state["sessions_failed"], state["failures"], state["radius"]), (1, 4, 0.35))
+        self.assertTrue(policy.jump_wanted(state))                    # 没换来更好的：接着换下一个片区，不回原中心
+        # 落点自己就是新的最佳：计数清零，照样围着它走 3 步
+        state = self._stuck(policy)
+        advisor, _ = self._llm()
+        forced, _ = task_bo.quota_proposal(policy, state, advisor, {})
+        policy.observe(state, policy.propose(state, forced=forced), {**self.SAME, "Eff": 55.0}, 1.0)
+        self.assertEqual((state["failures"], state["sessions_failed"]), (0, 0))
+        self.assertEqual(state["challenger"]["left"], 3)
+
+    def test_a_landing_that_did_not_oscillate_or_missed_the_band_is_a_failed_attempt(self):
+        policy = self._policy(quota={"count": 5, "every": 5})
+        for raw in ({"Eff": 0.2, "Freq": 5.8}, {**self.SAME, "Freq": 6.4}):
+            state = self._stuck(policy)
+            advisor, _ = self._llm()
+            forced, _ = task_bo.quota_proposal(policy, state, advisor, {})
+            policy.observe(state, policy.propose(state, forced=forced), raw, 1.0)
+            self.assertNotIn("challenger", state)                     # 没起振、或者起振了但不在带内：不开会话
+            self.assertEqual((state["sessions_failed"], state["failures"]), (1, 4))
+
+    def test_three_failed_attempts_in_a_row_let_the_plain_search_run_first(self):
+        policy = self._policy()                                       # 没配周期名额：卡住了照样换片区
+        state = self._stuck(policy)
+        advisor, prompts = self._llm()
+        for attempt in (1, 2, 3):
+            self.assertTrue(policy.jump_wanted(state))
+            forced, entry = task_bo.quota_proposal(policy, state, advisor, {})
+            self.assertEqual((entry["attempt"], entry["ordinal"]), (attempt, None))
+            policy.observe(state, policy.propose(state, forced=forced), {"Eff": 0.2, "Freq": 5.8}, 1.0)
+        self.assertEqual((state["sessions_failed"], state["failures"]), (0, 0))   # 连着 3 次没换成：卡住的计数清零
+        self.assertFalse(policy.jump_wanted(state))                   # 先让常规搜索走满 4 步，再开下一批
+        self.assertEqual(len(prompts), 3)
+
+    def test_a_nearby_candidate_or_a_silent_llm_does_not_become_a_jump(self):
+        policy = self._policy(quota={"count": 5, "every": 5})
+        advisor, _ = self._llm(near=True)
+        forced, entry = task_bo.quota_proposal(policy, self._stuck(policy), advisor, {})
+        # 这一步本来轮到周期名额：探索候选不够远，就按这一步原本的角色（改进）取
+        self.assertEqual((forced[1], forced[2]["role"], entry["jump_fallback"]),
+                         ("名额·LLM·改进", "improve", "没有够远的“探索”候选，按这一步原本的名额角色取"))
+        state = self._stuck(policy, search_done=8)                    # 下一步不是周期名额
+        forced, entry = task_bo.quota_proposal(policy, state, advisor, {})
+        self.assertIsNone(forced)
+        self.assertIn("不少于 0.2", entry["fallback"])
+        self.assertEqual((state["sessions_failed"], policy.propose(state)["strategy"]), (1, "cEI"))   # 这一步照常由 GP 选
+        state = self._stuck(policy)
+        entry = task_bo.quota_proposal(policy, state, None, None)[1]  # 没配置大模型：不试换片区，也不算没换成
+        self.assertIn("LLM 不可用", entry["fallback"])
+        self.assertEqual(state["sessions_failed"], 0)
+        self.assertEqual(task_bo.quota_proposal(self._policy(), self._stuck(self._policy()), None, None), (None, None))
+
+        def boom(*a, **k):
+            raise RuntimeError("429")
+        state = self._stuck(policy)
+        forced, entry = task_bo.quota_proposal(policy, state, SimpleNamespace(available=True, ask=boom), {})
+        self.assertIsNone(forced)
+        self.assertIn("没有给出可用的候选", entry["fallback"])
+        self.assertEqual(state["sessions_failed"], 1)
+
+    def test_the_periodic_quota_restarts_its_interval_from_a_jump(self):
+        """整轮走一遍（28 个搜索步，结果都一样）：换片区和周期名额落在哪里。老规则下周期名额是第 5、10、15、20、25 步。"""
+        policy = self._policy(quota={"count": 5, "every": 5})
+        advisor, prompts = self._llm()
+        state = policy.new_state()
+        trace = self._walk(policy, state, advisor, len(policy.initial) + 28)
+        self.assertEqual([pair for pair in trace if pair[1]],
+                         [(5, "jump"), (9, "jump"), (13, "jump"), (18, "settle"), (22, "jump"), (26, "jump")])
+        self.assertEqual(len(prompts), 6)                             # 没有哪一步调了两次
+        # 第 5 步撞上周期名额，按换片区问；第 9、13 步连着换（落点都没比 50 好）；连着 3 场没换成 → 常规搜索走 4 步；
+        # 周期名额从第 13 步的换片区重新数：第 18 步，落点起振且带内所以按扎根问（上一次是大范围的设计，不再按改进问）；第 22 步又卡住，再换
+        self.assertEqual([e.get("ordinal") for e in state["quota_log"]], [1, None, None, 3, None, None])
+        self.assertEqual([e.get("target_role") for e in state["quota_log"]], ["jump", "jump", "jump", "settle", "jump", "jump"])
+        settle = next(r for r in state["records"] if (r.get("quota") or {}).get("role") == "settle")
+        self.assertEqual((settle["label"], settle["index"] - len(policy.initial), settle["quota"]["ordinal"]), ("名额·LLM·扎根", 18, 3))
+        self.assertIsNone(policy.quota_step(state))                   # 第 29 步：离第 26 步的换片区只有 3 步
+        self.assertEqual(state["radius"], 0.35)
+        self.assertFalse(any(r.get("restart") for r in state["records"]))
+
+    def test_periodic_quota_roles_alternate_after_a_jump(self):
+        """换片区之后的第一个名额按扎根问（12-10 用户定）：落点起振且带内才算换成了；扎根算在改进那一侧，之后接着轮换。"""
+        from engine import llm_hooks
+        policy = self._policy(quota={"count": 5, "every": 5})
+        state = self._stuck(policy)
+        self.assertEqual([llm_hooks.quota_target_role(policy, state, k) for k in (1, 2)], ["improve", "explore"])   # 没执行过：按序号
+        last = state["records"][-1]
+        for done, step, expected in (("explore", 3, "improve"), ("improve", 3, "explore"), ("settle", 3, "explore"), ("repair", 3, "improve")):
+            last.update(quota={"proposer": "llm", "role": done})
+            self.assertEqual(llm_hooks.quota_target_role(policy, state, step), expected, done)
+        last.update(quota={"proposer": "llm", "role": "jump"})        # 落点起振（主目标 50）并且在带内（5.8）
+        self.assertEqual(llm_hooks.quota_target_role(policy, state, 3), "settle")
+        self.assertTrue(policy.landing_ok(last, state["records"]))
+        self.assertEqual(llm_hooks.last_landing(state["records"]), last)
+        saved = dict(last["constraints"])
+        last["constraints"]["Freq"] = 6.4                              # 落点出带：没站住，照常改进
+        self.assertEqual(llm_hooks.quota_target_role(policy, state, 3), "improve")
+        last["constraints"] = saved
+        last["constraints"]["Freq"] = None                             # 落点没起振：同上
+        last["metrics"] = {**last["metrics"], "Eff": 0.01}
+        self.assertFalse(policy.landing_ok(last, state["records"]))
+        self.assertEqual(llm_hooks.quota_target_role(policy, state, 3), "improve")
+        # 扎根的名额：提示词把“改进”候选的出发点换成落点，取的也是“改进”候选，记的角色是扎根
+        policy = self._policy(quota={"count": 5, "every": 5})
+        state = self._stuck(policy)
+        advisor, prompts = self._llm()
+        forced, entry = task_bo.quota_proposal(policy, state, advisor, {})
+        policy.observe(state, policy.propose(state, forced=forced), {**self.SAME, "Eff": 45.0}, 1.0)
+        first = True
+        for _ in range(policy.challenger["steps"]):                    # 围着落点走完 3 步，第一步刷出 55：不再卡住，不会又去换片区
+            policy.observe(state, policy.propose(state), {**self.SAME, "Eff": 55.0} if first else self.SAME, 1.0)
+            first = False
+        self.assertFalse(policy.jump_wanted(state))
+        self.assertIsNone(policy.quota_step(state))                    # 离落点（第 5 步）才 4 步
+        policy.observe(state, policy.propose(state), self.SAME, 1.0)   # 第 9 步：GP
+        self.assertEqual(policy.quota_step(state), 2)                  # 第 10 步：离落点 5 步，第 2 个名额
+        forced, entry = task_bo.quota_proposal(policy, state, advisor, {})
+        self.assertEqual((forced[1], forced[2]["role"], forced[2]["ordinal"]), ("名额·LLM·扎根", "settle", 2))
+        self.assertEqual((entry["target_role"], llm_hooks.ROLE_CN["settle"]), ("settle", "扎根"))
+        self.assertIn("这一次执行“改进”那个候选，但出发点是它，不是原来的最优可行点", prompts[-1])
+        self.assertIn(f"上一次换片区的落点是第 {len(policy.initial) + 5} 个点（主目标 45）", prompts[-1])
+        self.assertEqual(forced[2]["item"]["role"], "improve")
+        text, _, meta = llm_hooks.quota_explanation(policy, entry, {"role": "settle", "target_role": "settle",
+                                                                   "item": forced[2]["item"]}, 2)
+        self.assertIn("换片区成功之后的第一个：按“扎根”执行", text)
+        self.assertIn("采纳了模型的“扎根”候选", text)
+        self.assertEqual(meta["target_role"], "settle")
+        point = policy.forced_point(state, forced[0], forced[1], forced[2])
+        self.assertEqual((point["strategy"], point["quota"]["role"]), ("名额", "settle"))
+        policy.observe(state, point, self.SAME, 1.0)
+        self.assertEqual(llm_hooks.quota_target_role(policy, state, 3), "explore")     # 扎根算改进那一侧，之后接着轮换
+        self.assertIn("名额·扎根：预期", llm_hooks.quota_transcript_text(policy, state))
+
+    def test_a_new_best_from_any_source_clears_the_stall(self):
+        policy = self._policy(quota={"count": 5, "every": 5})
+        state = self._stuck(policy)
+        state["sessions_failed"] = 2
+        point = policy.forced_point(state, policy._snap(np.array([0.3, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5])), "名额·LLM·改进",
+                                   {"proposer": "llm", "role": "improve", "ordinal": 1})
+        policy.observe(state, point, {"Eff": 55.0, "Freq": 5.8, "Eff_fluc_rel": 0.1}, 1.0)
+        self.assertEqual((state["failures"], state["sessions_failed"]), (0, 0))   # 名额点刷新了最佳：卡住的计数从头来
+        self.assertFalse(policy.jump_wanted(state))                                   # 不会刚到新片区就开会话
+
+    def test_jump_landings_are_marked_for_the_llm_and_explained_in_the_log(self):
+        from engine import llm_hooks
+        policy = self._policy(quota={"count": 5, "every": 5})
+        state = self._stuck(policy)
+        advisor, _ = self._llm()
+        forced, entry = task_bo.quota_proposal(policy, state, advisor, {})
+        policy.observe(state, policy.propose(state, forced=forced), {**self.SAME, "Eff": 45.0}, 1.0)
+        self.assertEqual(llm_hooks.proposal_mark(state["records"][-1]), "（你的换片区落点）")
+        self.assertIn("名额·换片区：预期 5.78 / 48 / — → 实测 5.8 / 45 / —", llm_hooks.quota_transcript_text(policy, state))
+        self.assertIn("（你的换片区落点）", llm_hooks.inrun_prompt(policy, state, {}))
+        text, point_index, meta = llm_hooks.quota_explanation(
+            policy, {**entry, "target_role": "jump"}, {"role": "jump", "target_role": "jump", "item": forced[2]["item"]}, 1)
+        self.assertIn("连续 4 步没刷新最佳，卡住后第 1 次换片区（同时是这一步的周期名额）。采纳了模型的“换片区”候选", text)
+        self.assertEqual((point_index, meta["trigger"], meta["attempt"]), (entry["index"], "stuck", 1))
+        # 还没有可行点时提示词说的是“换一片区域去找可行点”
+        policy = self._policy()
+        state = policy.new_state()
+        while len(state["records"]) < len(policy.initial) + policy.challenger["stall"]:
+            policy.observe(state, policy.propose(state), {"Eff": 1.0, "Freq": 4.4}, 1.0)
+        self.assertTrue(all(not r["feasible"] for r in state["records"]))
+        self.assertTrue(policy.jump_wanted(state))
+        advisor, prompts = self._llm()
+        task_bo.quota_proposal(policy, state, advisor, {})
+        self.assertIn("还没有找到可行点，并且已经连续 4 步没能更接近可行", prompts[0])
+
+    def test_execute_cold_bo_records_the_jump_and_the_session(self):
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine)
+        with session.begin() as db:
+            db.add(Task(id="t", name="Cold BO", cst_path="dummy.cst", config_json="{}", status="running"))
+        policy = self._policy(quota={"count": 5, "every": 5})
+        advisor, _ = self._llm()
+        state = policy.new_state()
+        payloads = []
+        with patch.object(task_bo, "SessionLocal", session):
+            status = task_bo.execute_cold_bo("t", policy, state, lambda physical: self.SAME, payloads.append, lambda: False,
+                                             advisor=advisor)
+        self.assertEqual(status, "completed")
+        designed = [r for r in state["records"] if (r.get("quota") or {}).get("role") == "jump"]
+        self.assertEqual([r["index"] - len(policy.initial) for r in designed], [5, 9, 13, 22, 26])
+        telemetry = [p["telemetry"] for p in payloads if p.get("telemetry", {}).get("选点策略") == "换片区"]
+        self.assertEqual(len(telemetry), len(designed))
+        self.assertEqual(telemetry[0]["换片区"], "连续 4 个 GP 步没刷新最佳，第 1 次换片区；同时是第 1 个名额")
+        self.assertIn("LLM 预期 频率/效率/功率", telemetry[0])
+        sessions = [p["telemetry"]["挑战者"] for p in payloads if p.get("telemetry", {}).get("挑战者")]
+        self.assertEqual(len(sessions), policy.challenger["steps"] * (len(designed) - 1) + 2)   # 每个落点起振且带内，各围着走 3 步；最后一场走到预算用完
+        self.assertIn("大模型换片区的落点", sessions[0])
+        self.assertTrue(sessions[0].endswith("第 1/3 步"))
+        with session() as db:
+            saved = [row.metrics_json["_bo"] for row in db.query(Individual).filter_by(task_id="t").order_by(Individual.gen_index)]
+        self.assertEqual([m["challenger"]["source"] for m in saved if m.get("challenger")], ["llm"] * len(sessions))
+        self.assertEqual(len(state["quota_log"]), 6)                  # 5 次换片区 + 1 个周期名额（第 18 步）
+        self.assertNotIn("fallback", state["quota_log"][0])
+
+
 class TrustCenterTests(unittest.TestCase):
-    """信赖域中心的修法（12-04）：被挡住的高价值点当挑战者。死点不当中心、LLM 名额的“拉进带”角色已删。"""
+    """卡住后换中心里“现成的被挡高价值点”这一路（12-04 的挑战者）：读数高、只差一两条约束的点当会话的中心。
+    死点不当中心、LLM 名额的“拉进带”角色已删。"""
 
     @staticmethod
     def variables():
@@ -1367,7 +1679,9 @@ class TrustCenterTests(unittest.TestCase):
             k = len(state["records"])
             state["records"].append(self._record(policy, 100 + k, list(policy._snap(np.array([0.05 * (k % 6) + 0.02] * 4))), 0.3, 5.1))
 
-    def test_challenger_session_moves_the_center_to_a_blocked_high_value_point(self):
+    def test_a_stalled_search_opens_a_session_around_a_blocked_high_value_point(self):
+        """卡住后换中心（12-10）：连续 4 个 GP 步没刷新最佳算卡住；手头有被挡的高价值点（读数高、只差一两条约束）就围着它开会话，
+        半径固定 0.175。一场没刷新最佳就接着换下一个，连着 3 场才先让常规搜索走 4 步。"""
         policy = self._policy(challengers=True)
         x = lambda *v: list(policy._snap(np.array(v)))
         state = policy.new_state()
@@ -1378,33 +1692,41 @@ class TrustCenterTests(unittest.TestCase):
                             self._record(policy, 6, x(0.3, 0.1, 0.4, 0.1), 0.4, 5.30),
                             self._record(policy, 7, x(0.1, 0.3, 0.1, 0.3), 0.3, 6.2)]        # 开局点数够了才进搜索阶段
         self._pad(policy, state)
-        state["radius"] = 0.35
         self.assertEqual([r["index"] for r, _ in policy.blocked_high_value(state["records"])], [2, 3])
         state["records"].append(self._record(policy, 4, x(0.85, 0.85, 0.85, 0.85), 1.2, 6.0, eff_fluc=0.5, side=0.9))  # 三条约束挡住 → 不算
         self.assertEqual([r["index"] for r, _ in policy.blocked_high_value(state["records"])], [2, 3])
-        self.assertEqual(policy._challenger(state), None)                                      # 半径还没缩，不开会话
-        state["radius"] = 0.175
+        self.assertEqual(policy._challenger(state), None)                                      # 还没卡住，不开会话
+        self.assertFalse(policy.jump_wanted(state))
+        state["failures"] = policy.challenger["stall"]
+        self.assertFalse(policy.jump_wanted(state))                                            # 卡住了，但有现成的被挡点：不用请 LLM
         point = policy.propose(state)
         session = state["challenger"]
-        self.assertEqual((session["index"], session["left"]), (2, 3))
+        self.assertEqual((session["index"], session["source"], session["left"]), (2, "blocked", 3))
         self.assertLessEqual(float(np.max(np.abs(np.array(point["x"]) - state["records"][1]["x"]))), policy.CHALLENGER["radius"] + 1e-9)
         self.assertEqual(point["challenger"]["index"], 2)
         self.assertEqual(point["radius"], policy.CHALLENGER["radius"])
-        for k in range(3):                                                                      # 会话里的点不动成败计数
+        for k in range(3):                                                                      # 会话里的点不动卡住的计数，主搜索的半径也不变
             policy.observe(state, {**point, "x": x(0.75 + 0.01 * k, 0.75, 0.75, 0.75)}, {"Eff": 30.0, "Freq": 5.4, "Eff_fluc_rel": 0.1}, 1.0)
         self.assertNotIn("challenger", state)                                                   # 3 步用完，会话结束
-        self.assertEqual((state["radius"], state["challenger_cooldown"]), (0.175, 2))            # 没刷出更好的点：半径照旧
-        self.assertIsNone(policy._challenger(state))                                            # 冷却期里不开下一个
-        state["challenger_cooldown"] = 0
-        self.assertEqual(policy._challenger(state)["index"], 3)                                # 下一个被挡点
+        self.assertEqual((state["radius"], state["failures"], state["sessions_failed"]), (0.35, 4, 1))   # 没刷出更好的点：算一场没换成的
+        self.assertEqual(policy._challenger(state)["index"], 3)                                # 没有冷却期：直接换下一个被挡点
         state.pop("challenger")
-        improved = self._record(policy, 9, x(0.8, 0.8, 0.6, 0.6), 2.0, 5.80, feasible=True)
-        state["records"].append(improved)
-        policy._close_challenger(state, {"best_before": 1.0, "radius_before": 0.087, "successes_before": 0, "failures_before": 3})
-        self.assertEqual((state["radius"], state["successes"], state["failures"]), (0.35, 0, 0))  # 刷新了最佳：从头开始
-        # 开关关着：一切照旧
+        policy.jump_failed(state)
+        policy.jump_failed(state)
+        self.assertEqual((state["failures"], state["sessions_failed"]), (0, 0))                 # 连着 3 场：卡住的计数清零，先让常规搜索走 4 步
+        self.assertIsNone(policy._challenger(state))
+        # 以被挡点为中心的会话中途刷出了更好的可行点：会话立刻结束，计数清零
+        state["failures"] = policy.challenger["stall"]
+        state["challengers_tried"] = [2]                                    # 让第 3 个被挡点重新可用
+        session = policy._challenger(state)
+        self.assertEqual(session["index"], 3)
+        policy.observe(state, {**policy._point(np.array(x(0.9, 0.9, 0.9, 0.9)), "search", "t"), "challenger": dict(session)},
+                       {"Eff": 52.0, "Freq": 5.80, "Eff_fluc_rel": 0.05, "Freq_side_ratio": 0.2}, 1.0)
+        self.assertNotIn("challenger", state)
+        self.assertEqual((state["failures"], state["sessions_failed"]), (0, 0))
+        # 开关关着：卡住了也不开会话
         plain = self._policy()
-        plain_state = {**plain.new_state(), "records": list(state["records"]), "radius": 0.175}
+        plain_state = {**plain.new_state(), "records": list(state["records"]), "failures": plain.challenger["stall"]}
         self.assertNotIn("challenger", plain.propose(plain_state))
         with self.assertRaisesRegex(ValueError, "只能是 challengers"):
             self._policy(other=True)
@@ -1423,7 +1745,7 @@ class TrustCenterTests(unittest.TestCase):
         self.assertEqual(blocked(self._policy(challengers=True, margin=0.1)), [2, 3, 8])
         self.assertEqual(blocked(self._policy(challengers=True, margin=0.5)), [2])
         one = self._policy(challengers=True, steps=1)
-        state = {**one.new_state(), "records": records, "radius": 0.1}
+        state = {**one.new_state(), "records": records, "failures": one.challenger["stall"]}   # 卡住了
         session = one._challenger(state)
         self.assertEqual((session["index"], session["left"]), (2, 1))
         one.observe(state, {**one._point(np.array(x(0.8, 0.8, 0.8, 0.8)), "search", "t"), "challenger": dict(session)},
@@ -1535,10 +1857,10 @@ class BandModuleTests(unittest.TestCase):
                           plain.band["sigma"]), (True, True, None, 1.05, (0.85, 3.83)))   # 模块 1 默认开
         self.assertAlmostEqual(plain.band["reach"], 0.2)                        # 离带阈值默认一个带宽
         self.assertAlmostEqual(plain.lock_margin, 0.025)                         # 带宽的 1/8
-        self.assertEqual((plain.anchor_radius, plain.trust), (None, {"challengers": True}))
+        self.assertEqual((plain.anchor_radius, plain.trust), (None, {"challengers": True, "shrink": False}))
         off = ColdBO(self._default_config(band={"enabled": False}, lock=False, trust={"challengers": False}))
         self.assertEqual((off.band["pullIn"], off.band["rescue"], off.lock_margin, off.anchor_radius, off.trust),
-                         (False, False, None, None, {"challengers": False}))
+                         (False, False, None, None, {"challengers": False, "shrink": False}))
         halves = ColdBO(self._default_config(band={"pullIn": False, "rescue": False}))
         self.assertEqual((halves.band["pullIn"], halves.band["rescue"]), (False, False))    # 两个子键还能各自关，默认一起开
         no_frequency = self._default_config()
@@ -1642,18 +1964,87 @@ class BandModuleTests(unittest.TestCase):
         self.assertEqual(both._band_step(chained)["band"]["from"], 200)
 
     def test_band_steps_leave_the_trust_region_alone(self):
-        policy = ColdBO(self._config())
-        state = policy.new_state()
-        state["records"] = self._law_records(policy, power=0.02)[:1]
-        state.update(failures=2, restart=True)
-        quiet = {"Eff": 0.0, "Freq": 5.8, "Eff_fluc_rel": 0.0, "Freq_side_ratio": 0.2}
+        """进带模块的步不碰信赖域（半径、成败计数、排队的重启）。只动一样（12-10）：还没有可行点时，它成了离可行最近的点，
+        卡住的计数清零——不然刚被拉进带、进带模块一没得做就被判卡住去换片区。"""
+        policy = ColdBO(self._config(trust={"challengers": True, "shrink": True}))
         proposal = {**policy._point([0.5] * 4, "search", "救活", strategy="进带", model="—"), "band": {"kind": "rescue", "from": 1}}
-        observation = policy.observe(state, proposal, quiet, 1.0)
-        self.assertEqual((observation["band"]["from"], state["radius"], state["failures"], state["successes"], state["restart"]),
-                         (1, 0.35, 2, 0, True))
+        quiet = {"Eff": 0.0, "Freq": 5.8, "Eff_fluc_rel": 0.0, "Freq_side_ratio": 0.2}
+
+        def rescued(raw):
+            state = policy.new_state()
+            state["records"] = [self._record(policy, 1, [0.5] * 4, 0.3, 5.6)]             # 离带下缘 0.1
+            state.update(failures=2, sessions_failed=1, restart=True)
+            return state, policy.observe(state, proposal, raw, 1.0)
+
+        state, observation = rescued({**quiet, "Freq": 5.5, "Eff_fluc_rel": 0.5})        # 没起振，离带更远：计数不动
+        self.assertEqual((observation["band"]["from"], state["radius"], state["failures"], state["sessions_failed"],
+                          state["successes"], state["restart"]), (1, 0.35, 2, 1, 0, True))
         policy.observe(state, policy._point([0.6] * 4, "search", "覆盖", strategy="寻找可行点", model="GP"),
                        {**quiet, "Freq": 5.0}, 1.0)                                        # 普通步：计一次失败、取消排队的重启
         self.assertEqual((state["radius"], state["failures"], state["restart"]), (0.35, 3, False))
+        state, observation = rescued({**quiet, "Freq": 5.65})                              # 没起振，但离可行更近了：卡住的计数清零，场数不动
+        self.assertFalse(observation["feasible"])
+        self.assertEqual((state["failures"], state["sessions_failed"], state["radius"], state["successes"], state["restart"]),
+                         (0, 1, 0.35, 0, True))
+        state, observation = rescued(quiet)                                                # 救活了：第一个可行点，计数和场数都清零
+        self.assertTrue(observation["feasible"])
+        self.assertEqual((state["failures"], state["sessions_failed"], state["radius"], state["successes"], state["restart"]),
+                         (0, 0, 0.35, 0, True))
+
+    def test_a_stalled_search_pulls_in_before_asking_the_llm_for_a_new_region(self):
+        """换片区是最后一招（12-10 用户定）：还没有可行点、卡住时，进带模块有可拉、可救的近带点就先走它（一次仿真，不调大模型）；
+        没有近带点、都试过了、或者连走满 3 步，才去请 LLM 换片区。有了可行点之后照旧（那时进带模块已经不出手）。"""
+        policy = ColdBO(self._config(search=28, trust={"challengers": True}, band={"pullIn": True, "rescue": False, "reach": 0.15}))
+        x = lambda *v: list(policy._snap(np.array(v)))
+        below = self._record(policy, 90, x(0.4, 0.5, 0.9, 0.5), 1.6, 5.57)                # 活着，带下缘之外 0.13
+        state = {**policy.new_state(), "records": self._law_records(policy, power=0.02) + [below]}
+        self._pad(policy, state)
+        state["failures"] = policy.challenger["stall"]
+        asked = []
+
+        def ask(system, prompt, **kwargs):
+            asked.append(prompt)
+            return {"json": {"candidates": []}, "meta": {}}
+
+        advisor = SimpleNamespace(available=True, ask=ask)
+        self.assertTrue(policy.band_ready(state))
+        self.assertNotIn("band_tried", state)                                               # 只问不改
+        self.assertFalse(policy.jump_wanted(state))                                         # 卡住了，但先拉进带，不请 LLM
+        self.assertEqual(task_bo.quota_proposal(policy, state, advisor, {}), (None, None))
+        self.assertEqual(asked, [])
+        self.assertEqual(policy.propose(state)["band"]["from"], 90)
+        state["failures"] = policy.challenger["stall"]
+        self.assertFalse(policy.band_ready(state))                                          # 这个出发点试过了，另一个活点太远
+        self.assertTrue(policy.jump_wanted(state))                                          # 才轮到换片区
+        state["records"].append(self._record(policy, 91, x(0.5, 0.5, 0.5, 0.5), 1.0, 5.8, feasible=True))
+        self.assertFalse(policy.band_ready(state))                                          # 有了可行点：进带模块不出手，换中心照旧
+        # 连走满 3 步后那一步不让给常规搜索：卡住就去换片区；常规步落地后进带模块又能走
+        both = ColdBO(self._config(search=28, trust={"challengers": True}, band={"pullIn": True, "rescue": True, "cavities": 12}))
+        alive = self._record(both, 92, x(0.4, 0.5, 0.9, 0.5), 1.6, 5.57)
+        chained = {**both.new_state(), "records": self._law_records(both, power=0.02, off_band=True) + [alive]}
+        self._pad(both, chained)
+        chained["failures"] = both.challenger["stall"]
+        for k in range(both.BAND_RUN):
+            chained["records"].append({**alive, "index": 200 + k, "band": {"kind": "pullIn", "from": 92 + k}})
+        self.assertFalse(both.band_ready(chained))
+        self.assertTrue(both.jump_wanted(chained))
+        chained["records"].append({**alive, "index": 300})
+        self.assertTrue(both.band_ready(chained))
+        self.assertFalse(both.jump_wanted(chained))
+
+    def test_a_pull_in_that_gets_closer_clears_the_stall(self):
+        """拉进带的点成了离可行最近的点：卡住的计数清零，接下来照常搜索，不会刚进带就被判卡住去换片区。"""
+        policy = ColdBO(self._config(search=28, trust={"challengers": True}, band={"pullIn": True, "rescue": False, "reach": 0.15}))
+        x = lambda *v: list(policy._snap(np.array(v)))
+        gap = lambda r: min(r["constraints"]["Freq"] - 5.7, 5.9 - r["constraints"]["Freq"])
+        rows = [r for r in self._law_records(policy, count=60, off_band=True) if abs(gap(r)) >= 0.08][:14]   # 都离带不少于 0.08
+        below = self._record(policy, 90, x(0.4, 0.5, 0.9, 0.5), 1.6, 5.57)
+        state = {**policy.new_state(), "records": rows + [below], "failures": policy.challenger["stall"], "sessions_failed": 1}
+        step = policy.propose(state)
+        self.assertEqual(step["label"], "拉进带")
+        policy.observe(state, step, {"Eff": 40.0, "Freq": 5.65, "Eff_fluc_rel": 0.05, "Freq_side_ratio": 0.2}, 1.0)   # 起振了、进到离带 0.05，还不行
+        self.assertEqual((state["records"][-1]["feasible"], state["failures"], state["sessions_failed"]), (False, 0, 1))
+        self.assertFalse(policy.jump_wanted(state))
 
     def test_anchored_frequency_borrows_the_measurement_of_a_nearby_clean_alive_point(self):
         policy = ColdBO(self._config(anchor={"radius": 0.2}))
@@ -1748,7 +2139,8 @@ class BandModuleTests(unittest.TestCase):
         x = lambda *v: list(policy._snap(np.array(v)))
         good = self._record(policy, 70, x(0.5, 0.5, 0.3, 0.3), 1.0, 5.81, feasible=True)
         blocked = self._record(policy, 71, x(0.1, 0.5, 0.8, 0.5), 2.0, 5.55, feasible=False)   # 高功率但带外，成为挑战者中心
-        state = {**policy.new_state(), "records": self._law_records(policy) + [good, blocked], "radius": 0.175}
+        # 卡住了（连续 4 个 GP 步没刷新最佳）才开会话；手头有现成的被挡点，不用请 LLM
+        state = {**policy.new_state(), "records": self._law_records(policy) + [good, blocked], "failures": policy.challenger["stall"]}
         seen_at = []
         original = policy._slope_at
 

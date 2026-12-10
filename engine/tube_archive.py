@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from project_config import get_db_path
 from .tube_describe import v_bh
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,7 +54,10 @@ def load_points(policy, task_ids, info):
     info 是 tube_describe.describe 的 params（r_tip、r_tip_expr、n、cathode_r、cathode_variable），阈值用它算。
     口径：效率 0–100%（统一成百分数）、功率统一成 GW、去重；有电流记录的再要求 功率 ≈ 效率 × Va × 电流（相差 2 倍以内），
     旧提取方式留下的垃圾点（效率 > 100%、功率几十 GW）靠这两条去掉。"""
-    db = sqlite3.connect(f"file:{ROOT / 'saea_data.db'}?mode=ro", uri=True)
+    db_path = get_db_path()
+    if not db_path.is_file():
+        return []
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     seen, rows = set(), []
     for tid in task_ids:
         try:

@@ -67,13 +67,19 @@ class LLMAdvisor:
     RATE_LIMIT_BACKOFF = 180.0         # 被 429 后，该模型至少 3 分钟内不再尝试
 
     def _log(self, record):
-        if self.log_path:
-            record = {"ts": time.time(), "task_id": self.task_id, **record}
-            try:
-                with open(self.log_path, "a", encoding="utf-8") as fp:
-                    fp.write(json.dumps(record, ensure_ascii=False) + "\n")
-            except OSError:
-                pass
+        """写一行到任务归档的 llm_log.jsonl，同时入任务库（llm_calls 表，见 engine/llm_store.py）。
+        返回库里的行号：调用方拿它把“结果怎么被采用”补到这一行上。没入成返回 None，任务照常运行。"""
+        if not self.log_path:
+            return None
+        record = {"ts": time.time(), "task_id": self.task_id, **record}
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as fp:
+                fp.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        from . import llm_store
+        return llm_store.record(self.task_id, record,
+                                meta={"note": record["fallback"]} if record.get("fallback") else None)
 
     def _post(self, payload, timeout):
         req = urllib.request.Request(
@@ -187,5 +193,6 @@ class LLMAdvisor:
                 self._log({"tag": tag, "error": f"JSON 解析失败: {exc}", "text": text,
                            "latency_s": result["meta"]["latency_s"]})
                 return None
-        self._log({**result["meta"], "prompt": user, "response": text, "reasoning": result["reasoning"]})
+        result["meta"]["call_id"] = self._log(
+            {**result["meta"], "system": system, "prompt": user, "response": text, "reasoning": result["reasoning"]})
         return result

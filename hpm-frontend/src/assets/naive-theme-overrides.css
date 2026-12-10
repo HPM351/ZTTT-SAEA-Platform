@@ -3,8 +3,10 @@
    All visual values come from src/styles/tokens.css
    ========================================================================== */
 
-/* Cards: solid surface, shadow elevation, zero border.
-   --card-sheen is the lit top gradient; it is none outside the dark lit surface. */
+/* Cards: solid surface with the lens face on top, lens shadow elevation, zero border.
+   --card-sheen is the face: the lens gradient in light, the lit top gradient in the
+   dark. The bevel edge is a free pseudo-element of the card (Naive's card is positioned),
+   the same 1.5px cut edge the Home page cards have; it is none in the dark. */
 .n-card {
   background-color: var(--surface-card) !important;
   background-image: var(--card-sheen);
@@ -12,6 +14,26 @@
   border-radius: var(--radius-card) !important;
   box-shadow: var(--shadow-card) !important;
   color: var(--text-primary);
+}
+
+@supports ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
+  .n-card::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1.5px;
+    pointer-events: none;
+    background: var(--prism-card-edge);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: exclude;
+  }
 }
 
 .n-card > .n-card-header {
@@ -62,13 +84,75 @@
   box-shadow: inset 0 0 0 1px var(--ctl-ring) !important;
 }
 
-/* Segment buttons stay on their recessed track and keep the border line */
+/* Radio button groups: recessed rail + a floating selected pill (the lens slider in
+   light, the inverted pill in the dark; the dark rule below keeps its own rail) */
+.n-radio-group.n-radio-group--button-group,
+.n-radio-group:has(.n-radio-button) {
+  display: inline-flex !important;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px !important;
+  height: auto !important;
+  border-radius: var(--radius-control) !important;
+  background-color: var(--seg-rail-bg) !important;
+  box-shadow: var(--seg-rail-shadow) !important;
+}
+
+.dark-mode .n-radio-group.n-radio-group--button-group,
+.dark-mode .n-radio-group:has(.n-radio-button) {
+  background-color: #0b0c0f !important;
+  box-shadow:
+    inset 2px 2px 5px rgba(0, 0, 0, 0.72),
+    inset -1px -1px 4px rgba(255, 255, 255, 0.05),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.075) !important;
+}
+
+.n-radio-group__splitor {
+  display: none !important;
+}
+
 .n-radio-button {
-  background-color: var(--surface-subtle) !important;
+  height: calc(var(--n-height, 34px) - 6px) !important;
+  line-height: calc(var(--n-height, 34px) - 6px) !important;
+  padding: 0 12px !important;
+  border: 0 !important;
+  border-radius: 7px !important;
+  background-color: transparent !important;
+  color: var(--text-secondary) !important;
+  font-weight: 500;
+  -webkit-tap-highlight-color: transparent;
   transition:
-    background-color var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out),
-    box-shadow var(--dur-fast) var(--ease-out);
+    background-color 180ms var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow 180ms var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+
+.n-radio-group .n-radio-button:first-child,
+.n-radio-group .n-radio-button:last-child {
+  border-radius: 7px !important;
+  border: 0 !important;
+}
+
+.n-radio-button:has(.n-radio-input:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.n-radio-button:not(.n-radio-button--disabled):active {
+  transform: scale(0.96);
+}
+
+@media (hover: hover) {
+  .n-radio-button:not(.n-radio-button--checked):not(.n-radio-button--disabled):hover {
+    color: var(--text-primary) !important;
+    background-color: rgba(31, 36, 58, 0.045) !important;
+  }
+
+  .dark-mode .n-radio-button:not(.n-radio-button--checked):not(.n-radio-button--disabled):hover {
+    background-color: rgba(255, 255, 255, 0.06) !important;
+  }
 }
 
 .n-base-selection .n-base-selection-label,
@@ -82,8 +166,10 @@
   border-color: transparent !important;
 }
 
-.n-radio-button__border {
-  border-color: var(--input-border) !important;
+.n-radio-button__border,
+.n-radio-button__state-border {
+  display: none !important;
+  border-color: transparent !important;
 }
 
 .n-input:hover .n-input__state-border,
@@ -227,6 +313,25 @@
   margin-left: 4px;
 }
 
+/* Tactile press feedback for all interactive Naive UI buttons (restrained, never bouncy) */
+.n-button {
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    transform 140ms var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.n-button:not(.n-button--disabled):not(.n-input-group .n-button):active {
+  transform: scale(0.98);
+}
+
+.n-button:where(.n-button--small-type, .n-button--tiny-type):not(.n-button--disabled):not(.n-input-group .n-button):active {
+  transform: scale(0.96);
+}
+
 /* Buttons: secondary (soft) buttons stand up like the inputs; a button joined into an
    input group is covered by the group's own shadow. Solid primary buttons keep only the
    drop shadow (their fill already sets them apart from the surface). Quaternary icon
@@ -240,14 +345,111 @@
   box-shadow: var(--ctl-shadow) !important;
 }
 
-/* The one main action of a page (the start button at the bottom of the left column)
-   carries a soft glow of its own colour. Declared after the rule above on purpose. */
-.start-btn.n-button--primary-type {
-  box-shadow: var(--btn-glow-primary) !important;
+/* The one main action of a page (the start/stop/pause button at the bottom of the left column)
+   gets sculpted directional lighting, top specular bevel, bottom depth rim, and tactile press
+   so it matches the three-layer neumorphic system instead of reading as a flat rectangle. */
+.start-btn:where(.n-button--primary-type, .n-button--error-type, .n-button--warning-type) .n-button__border,
+.start-btn:where(.n-button--primary-type, .n-button--error-type, .n-button--warning-type) .n-button__state-border {
+  border-color: transparent !important;
 }
 
-.start-btn.n-button--error-type {
-  box-shadow: var(--btn-glow-error) !important;
+.start-btn.n-button--primary-type:not(.n-button--disabled) {
+  background: linear-gradient(155deg, #3b82f6 0%, #2563eb 54%, #1d4ed8 100%) !important;
+  box-shadow:
+    -2px -2px 6px rgba(255, 255, 255, 0.85),
+    0 9px 20px -6px rgba(37, 99, 235, 0.55),
+    0 3px 6px -2px rgba(30, 64, 175, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.36),
+    inset 0 -1.5px 0 rgba(15, 23, 42, 0.24) !important;
+  color: #ffffff !important;
+}
+
+.dark-mode .start-btn.n-button--primary-type:not(.n-button--disabled) {
+  background: linear-gradient(155deg, #5294f9 0%, #3b82f6 52%, #2563eb 100%) !important;
+  box-shadow:
+    -2px -2px 6px rgba(255, 255, 255, 0.05),
+    0 10px 24px -6px rgba(59, 130, 246, 0.62),
+    0 3px 8px rgba(0, 0, 0, 0.58),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.34) !important;
+}
+
+.start-btn.n-button--error-type:not(.n-button--disabled) {
+  background: linear-gradient(155deg, #ef4444 0%, #dc2626 54%, #b91c1c 100%) !important;
+  box-shadow:
+    -2px -2px 6px rgba(255, 255, 255, 0.8),
+    0 9px 20px -6px rgba(200, 30, 30, 0.52),
+    0 3px 6px -2px rgba(153, 27, 27, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    inset 0 -1.5px 0 rgba(15, 23, 42, 0.26) !important;
+  color: #ffffff !important;
+}
+
+.dark-mode .start-btn.n-button--error-type:not(.n-button--disabled) {
+  background: linear-gradient(155deg, #f87171 0%, #ef4444 52%, #dc2626 100%) !important;
+  box-shadow:
+    -2px -2px 6px rgba(255, 255, 255, 0.05),
+    0 10px 24px -6px rgba(248, 113, 113, 0.55),
+    0 3px 8px rgba(0, 0, 0, 0.58),
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.34) !important;
+}
+
+.start-btn.n-button--warning-type:not(.n-button--disabled) {
+  background: linear-gradient(155deg, #f59e0b 0%, #d97706 54%, #b45309 100%) !important;
+  box-shadow:
+    -2px -2px 6px rgba(255, 255, 255, 0.8),
+    0 8px 18px -6px rgba(180, 83, 9, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    inset 0 -1.5px 0 rgba(15, 23, 42, 0.22) !important;
+  color: #ffffff !important;
+}
+
+.dark-mode .start-btn.n-button--warning-type:not(.n-button--disabled) {
+  background: linear-gradient(155deg, #fbbf24 0%, #f59e0b 54%, #d97706 100%) !important;
+  box-shadow:
+    -2px -2px 6px rgba(255, 255, 255, 0.05),
+    0 10px 22px -6px rgba(251, 191, 36, 0.45),
+    0 3px 8px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.3) !important;
+  color: #14161c !important;
+}
+
+@media (hover: hover) {
+  .start-btn.n-button--primary-type:not(.n-button--disabled):hover {
+    transform: translateY(-1px);
+    filter: brightness(1.04);
+    box-shadow:
+      -2px -2px 7px rgba(255, 255, 255, 0.9),
+      0 12px 24px -6px rgba(37, 99, 235, 0.62),
+      0 4px 8px -2px rgba(30, 64, 175, 0.32),
+      inset 0 1px 0 rgba(255, 255, 255, 0.44),
+      inset 0 -1.5px 0 rgba(15, 23, 42, 0.22) !important;
+  }
+
+  .dark-mode .start-btn.n-button--primary-type:not(.n-button--disabled):hover {
+    box-shadow:
+      -2px -2px 7px rgba(255, 255, 255, 0.07),
+      0 13px 28px -6px rgba(59, 130, 246, 0.72),
+      0 4px 10px rgba(0, 0, 0, 0.65),
+      inset 0 1px 0 rgba(255, 255, 255, 0.42),
+      inset 0 -1.5px 0 rgba(0, 0, 0, 0.32) !important;
+  }
+
+  .start-btn.n-button--error-type:not(.n-button--disabled):hover,
+  .start-btn.n-button--warning-type:not(.n-button--disabled):hover {
+    transform: translateY(-1px);
+    filter: brightness(1.04);
+  }
+}
+
+.start-btn:where(.n-button--primary-type, .n-button--error-type, .n-button--warning-type):not(.n-button--disabled):active {
+  transform: scale(0.985) translateY(0) !important;
+  filter: brightness(0.96);
+  box-shadow:
+    inset 2px 3px 7px rgba(15, 23, 42, 0.38),
+    inset -1px -1px 3px rgba(255, 255, 255, 0.18) !important;
 }
 
 /* A plain (outlined) button has no outline and stands up like the inputs; a disabled one
@@ -275,16 +477,25 @@
   box-shadow: var(--ctl-pressed) !important;
 }
 
-/* Small buttons (chips, icon buttons) go the whole way: a face shaded from the
-   top-left to the bottom-right, the same two-sided light and a deeper shade. Only buttons
-   with a white, tinted or transparent face (outlined, soft, or no face of their own); a
-   solid coloured one keeps its own look. The second selector restates the first for soft
-   buttons, because the shared rule above would otherwise win over it. Long and large
-   buttons do not get this face; on them it reads as a smear. */
+/* Small buttons (chips, icon buttons) go the whole way: the lens face, the same
+   two-sided light and a deeper shade. Only buttons with a white, tinted or transparent
+   face (outlined, soft, or no face of their own); a solid coloured one keeps its own
+   look. The second selector restates the first for soft buttons, because the shared
+   rule above would otherwise win over it. Long and large buttons do not get this face;
+   on them it reads as a smear. */
 :is(.light-mode, .dark-mode) .n-button:where(.n-button--small-type, .n-button--tiny-type):where(.n-button--default-type, .n-button--secondary, :not(:has(> .n-button__border))):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button)),
 :is(.light-mode, .dark-mode) .n-button.n-button--secondary:where(.n-button--small-type, .n-button--tiny-type):not(.n-input-group .n-button):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled)) {
   background-image: var(--ctl-key-sheen);
   box-shadow: var(--ctl-key-shadow) !important;
+}
+
+/* Hovering a small raised button lifts the same key a little higher (in the dark the
+   hover shadow is the resting shadow, so nothing changes there) */
+@media (hover: hover) {
+  :is(.light-mode, .dark-mode) .n-button:where(.n-button--small-type, .n-button--tiny-type):where(.n-button--default-type, .n-button--secondary, :not(:has(> .n-button__border))):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button)):hover,
+  :is(.light-mode, .dark-mode) .n-button.n-button--secondary:where(.n-button--small-type, .n-button--tiny-type):not(.n-input-group .n-button):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled)):hover {
+    box-shadow: var(--ctl-key-hover-shadow) !important;
+  }
 }
 
 /* Pressing a small raised button pushes it in */
@@ -321,61 +532,214 @@
   }
 }
 
-/* Dark only: a switch that is on carries a soft glow of its own colour */
-.dark-mode .n-switch.n-switch--active .n-switch__rail {
-  box-shadow: 0 0 12px -2px rgba(64, 124, 246, 0.85);
+/* Tactile boolean switches: recessed groove track + raised keycap thumb,
+   active uses unified obsidian/ivory --pill-active-bg instead of harsh flat blue */
+.n-switch .n-switch__rail {
+  background-color: #dde2ec !important;
+  box-shadow:
+    inset 2px 2px 4px rgba(72, 92, 128, 0.22),
+    inset -1px -1px 3px rgba(255, 255, 255, 0.85),
+    inset 0 0 0 1px rgba(31, 36, 58, 0.08) !important;
+  transition:
+    background-color 200ms var(--ease-out),
+    box-shadow 200ms var(--ease-out) !important;
 }
 
-/* Radio buttons: active uses unified inverted pill */
-.n-radio-button.n-radio-button--checked {
+.dark-mode .n-switch .n-switch__rail {
+  background-color: #0b0c0f !important;
+  box-shadow:
+    inset 2px 2px 5px rgba(0, 0, 0, 0.78),
+    inset -1px -1px 3px rgba(255, 255, 255, 0.055),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.09) !important;
+}
+
+@media (hover: hover) {
+  .n-switch:not(.n-switch--active):not(.n-switch--disabled):hover .n-switch__rail {
+    background-color: #d3d9e6 !important;
+  }
+
+  .dark-mode .n-switch:not(.n-switch--active):not(.n-switch--disabled):hover .n-switch__rail {
+    box-shadow:
+      inset 2px 2px 5px rgba(0, 0, 0, 0.8),
+      inset -1px -1px 3px rgba(255, 255, 255, 0.07),
+      inset 0 0 0 1px rgba(255, 255, 255, 0.14) !important;
+  }
+}
+
+.n-switch.n-switch--active .n-switch__rail {
   background-color: var(--pill-active-bg) !important;
-  color: var(--pill-active-text) !important;
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.32),
+    0 1px 3px rgba(20, 22, 28, 0.16) !important;
 }
 
-/* Switches that carry a label: grey text on the blue active rail is too faint in dark mode,
-   and white text on the translucent inactive rail is too faint in light mode */
+.dark-mode .n-switch.n-switch--active .n-switch__rail {
+  background-color: var(--pill-active-bg) !important;
+  box-shadow:
+    0 0 10px -2px rgba(236, 238, 242, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9) !important;
+}
+
+.n-switch .n-switch__button {
+  background-color: #ffffff !important;
+  box-shadow:
+    0 2px 4px rgba(20, 22, 28, 0.22),
+    0 1px 2px rgba(20, 22, 28, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95) !important;
+  transition:
+    left 200ms var(--ease-out),
+    right 200ms var(--ease-out),
+    width 180ms var(--ease-out),
+    background-color 180ms var(--ease-out),
+    box-shadow 180ms var(--ease-out) !important;
+}
+
+.dark-mode .n-switch .n-switch__button {
+  background-color: #c9cfd9 !important;
+  box-shadow:
+    0 2px 5px rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55) !important;
+}
+
+.dark-mode .n-switch.n-switch--active .n-switch__button {
+  background-color: #14161c !important;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2) !important;
+}
+
+.n-switch:focus-visible .n-switch__rail {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.n-switch.n-switch--disabled {
+  opacity: 0.48;
+}
+
+/* Radio buttons: the selected one is the floating pill of the rail (lens in light,
+   inverted pill in the dark; the dark rule below keeps its own shadow) */
+.n-radio-button.n-radio-button--checked {
+  background: var(--seg-pill-bg) !important;
+  color: var(--seg-pill-text) !important;
+  font-weight: 600;
+  box-shadow: var(--seg-pill-shadow) !important;
+}
+
+.dark-mode .n-radio-button.n-radio-button--checked {
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85) !important;
+}
+
+/* Switches that carry a label: match inverted pill foreground cleanly in both themes */
 .n-switch .n-switch__checked {
-  color: #ffffff !important;
+  color: var(--pill-active-text) !important;
 }
 
 .n-switch .n-switch__unchecked {
   color: var(--text-secondary) !important;
 }
 
-.n-radio-button.n-radio-button--checked .n-radio-button__label {
-  color: var(--pill-active-text) !important;
+.n-radio-button.n-radio-button--checked .n-radio-button__label,
+.n-radio-button.n-radio-button--checked .n-radio__label {
+  color: var(--seg-pill-text) !important;
 }
 
-.n-radio-button.n-radio-button--checked .n-radio-button__state-border {
-  border-color: var(--pill-active-bg) !important;
-  z-index: 1;
-}
-
-/* Segment tabs: soft recessed rail + elevated active pill */
+/* Segment tabs: recessed rail + smooth GPU sliding selected pill (the lens slider in
+   light, with the same cut edge as the navigation capsule) */
 .n-tabs .n-tabs-rail {
-  background-color: var(--surface-subtle) !important;
+  background-color: var(--seg-rail-bg) !important;
+  box-shadow: var(--seg-rail-shadow) !important;
   border-radius: var(--radius-control) !important;
   padding: 3px !important;
 }
 
 .n-tabs .n-tabs-tab {
+  position: relative;
+  z-index: 1;
   background-color: transparent !important;
   color: var(--text-secondary) !important;
-  border-radius: 8px !important;
+  border-radius: 7px !important;
+  outline: none;
+  transition:
+    background-color 200ms var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow 200ms var(--ease-out),
+    transform 140ms var(--ease-out);
 }
 
-.n-tabs .n-tabs-tab.n-tabs-tab--active {
-  background-color: var(--pill-active-bg) !important;
-  color: var(--pill-active-text) !important;
-  box-shadow: var(--shadow-subtle) !important;
+.n-tabs .n-tabs-tab:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
 }
 
-.n-tabs .n-tabs-tab.n-tabs-tab--active .n-tabs-tab__label {
-  color: var(--pill-active-text) !important;
+.n-tabs .n-tabs-tab:active {
+  transform: scale(0.97);
 }
 
-.n-tabs .n-tabs-capsule {
-  display: none !important;
+/* Re-enable Naive UI's native sliding capsule on segment tabs */
+.n-tabs--segment-type .n-tabs-capsule {
+  display: block !important;
+  z-index: 0;
+  border-radius: 7px !important;
+  background: var(--seg-pill-bg) !important;
+  box-shadow: var(--seg-pill-shadow) !important;
+  transition:
+    transform 260ms cubic-bezier(0.4, 0, 0.2, 1),
+    width 260ms cubic-bezier(0.4, 0, 0.2, 1) !important;
+}
+
+/* The cut edge on the sliding capsule (none in the dark) */
+@supports ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
+  .n-tabs-capsule::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1.5px;
+    pointer-events: none;
+    background: var(--seg-pill-edge);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: exclude;
+  }
+}
+
+.n-tabs--segment-type .n-tabs-rail.transition-disabled .n-tabs-capsule {
+  transition: none !important;
+}
+
+.n-tabs--segment-type .n-tabs-capsule .n-tabs-tab {
+  padding: 0 !important;
+  pointer-events: none;
+}
+
+.n-tabs--segment-type .n-tabs-tab.n-tabs-tab--active {
+  background-color: transparent !important;
+  color: var(--seg-pill-text) !important;
+  box-shadow: none !important;
+  font-weight: 600;
+}
+
+.n-tabs--segment-type .n-tabs-tab.n-tabs-tab--active .n-tabs-tab__label {
+  color: var(--seg-pill-text) !important;
+}
+
+/* Line-type tabs don't render a sliding capsule, so the active tab keeps its own pill */
+.n-tabs--line-type .n-tabs-tab.n-tabs-tab--active {
+  background: var(--seg-pill-bg) !important;
+  color: var(--seg-pill-text) !important;
+  box-shadow: var(--seg-pill-shadow) !important;
+}
+
+.n-tabs--line-type .n-tabs-tab.n-tabs-tab--active .n-tabs-tab__label {
+  color: var(--seg-pill-text) !important;
 }
 
 /* 下划线式的标签页本身没有左右内边距，改成实心胶囊后补上，文字不贴边 */
@@ -411,6 +775,7 @@
   border-radius: var(--radius-card) !important;
   box-shadow: var(--shadow-overlay) !important;
   color: var(--text-primary);
+  overscroll-behavior: contain;
 }
 
 .n-drawer {
@@ -449,9 +814,10 @@
   pointer-events: auto !important;
 }
 
-/* Data tables: clean transparent body inside elevated card */
+/* Data tables: clean transparent body inside elevated card; the header row is the
+   slightly tinted strip of the lens table in light, and keeps its old colour in the dark */
 .n-data-table {
-  --n-th-color: var(--surface-subtle) !important;
+  --n-th-color: var(--table-head-bg) !important;
   --n-td-color: transparent !important;
   --n-td-color-hover: var(--surface-subtle) !important;
   --n-border-color: var(--table-divider) !important;

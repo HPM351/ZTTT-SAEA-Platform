@@ -18,7 +18,7 @@ from time import time
 
 import numpy as np
 
-from . import lawlib, tube_describe
+from . import lawlib, llm_store, tube_describe
 from .bo_cold import DEFAULT_ROLES, ColdBO
 from .tube_describe import v_bh
 
@@ -92,9 +92,12 @@ def _tube_key(cst_path):
     return hashlib.md5(os.path.normcase(os.path.abspath(str(cst_path))).encode("utf-8")).hexdigest()[:16]
 
 
+from project_config import get_bo_runs_dir
+
+
 def staging_folder(cst_path, run_root=None):
     """这个工程放体检暂存的目录（上一次的结果、确认过的角色表、大模型调用记录）。和任务归档放在同一个根目录下，按工程路径区分。"""
-    root = Path(run_root) if run_root is not None else Path(__file__).resolve().parents[1] / "backups" / "bo_runs"
+    root = Path(run_root) if run_root is not None else get_bo_runs_dir()
     return root / ("_precheck_" + _tube_key(cst_path))
 
 
@@ -222,7 +225,7 @@ def recognize(policy, described, cst_path, asked, block, advisor):
     meta = result.get("meta") or {}
     payload = result.get("json")
     return payload, {**info, "model": meta.get("model"), "latency_s": meta.get("latency_s"),
-                     "fell_back": bool(meta.get("fell_back")),
+                     "fell_back": bool(meta.get("fell_back")), "call_id": meta.get("call_id"),
                      "note": str(payload.get("note") or "") if isinstance(payload, dict) else ""}
 
 
@@ -423,6 +426,13 @@ def run(config_dict, advisor=None, run_root=None):
                         logger.exception("体检：规律绑定写库失败")
                 if call.get("note"):
                     report["llm"]["note"] = call["note"]
+                # 这次调用怎么被采用（认出了哪些角色、哪些没通过和原因、它的备注）记进任务库的调用记录
+                llm_store.explain(call.get("call_id"), None, (
+                    "开跑前体检（认物理角色和规律绑定合成的一次调用）："
+                    + ("采用 " + "、".join(f"{ROLE_LABELS[r]} = {n}" for r, n in taken.items()) if taken else "没有新认出的角色")
+                    + ("；没通过：" + "，".join(f"{ROLE_LABELS[r]}（{why}）" for r, why in rejected.items()) if rejected else "")
+                    + (f"；它的备注：{call.get('note')}" if call.get("note") else "") + "。"),
+                    {"roles_taken": taken, "roles_rejected": rejected, "note": call.get("note")})
 
     # 角色齐了再重算一遍物理约束（工作比约束要认出电压才建），然后把管子参数交给策略对象——
     # 和任务启动时 prepare_warm_start 做的一样，下面判断哪些模块这次不生效要用
@@ -519,7 +529,7 @@ def record_in_task(task_id, config_dict, decision, run_root=None):
         return False
     try:
         _save_roles(cst_path, run_root, {r["role"]: r.get("name") for r in staged.get("roles") or []})
-        root = Path(run_root) if run_root is not None else Path(__file__).resolve().parents[1] / "backups" / "bo_runs"
+        root = Path(run_root) if run_root is not None else get_bo_runs_dir()
         folder = root / task_id / "llm"
         folder.mkdir(parents=True, exist_ok=True)
         call = staged.get("llm") or {}
@@ -531,4 +541,10 @@ def record_in_task(task_id, config_dict, decision, run_root=None):
             fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError:
         logger.exception("[%s] 体检记录没写进任务", task_id)
+    # 同一条也进任务库（llm_calls 表）：按任务回溯每一步的原因时，体检的这一条和别的调用放在一处
+    llm_store.record(task_id, entry, explanation=(
+        "开跑前体检的结果和用户的选择（点“启动”之后、建任务之前做的，只报告、不改配置）：用户的选择是"
+        + ("没有发现，照常跑" if decision == "passed" else "看过发现，选择跳过、照常跑") + "。全文见 response。"),
+        meta={"kind": "precheck_report", "decision": decision, "state": staged.get("state"),
+              "roles": {r.get("role"): r.get("name") for r in staged.get("roles") or []}})
     return True

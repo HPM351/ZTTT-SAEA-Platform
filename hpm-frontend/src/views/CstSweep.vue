@@ -29,7 +29,9 @@
                 <span>项目与任务</span>
               </span>
             </template>
-            <n-form-item label="加载历史扫描任务">
+            <!-- 字段组：和联合优化页同一套。字段名在上、输入框在下，字段组之间隔开 -->
+            <div class="field-group">
+              <span class="field-label">加载历史扫描任务</span>
               <n-select
                 v-model:value="config.selectedHistoryTask"
                 :disabled="isRunning"
@@ -37,35 +39,37 @@
                 placeholder="选择一个已完成的任务..."
                 @update:value="loadHistoricalTask"
               />
-            </n-form-item>
-            <n-form-item label="CST 项目路径">
-              <div class="vertical-group">
-                <n-input-group>
-                  <n-input
-                    v-model:value="config.cstPath"
-                    placeholder="请输入完整 .cst 路径"
-                    clearable
-                    @blur="
-                      () => {
-                        fetchModelPreview();
-                        tryLoadConfig(config.cstPath);
-                      }
-                    "
-                  />
-                  <n-button type="primary" secondary @click="triggerFileInput">
-                    <template #icon><n-icon><FolderOpen /></n-icon></template>
-                    本地浏览
-                  </n-button>
-                </n-input-group>
-              </div>
-            </n-form-item>
-            <n-form-item label="当前扫描任务名称" style="margin-top: 16px">
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">CST 项目路径</span>
+              <n-input-group>
+                <n-input
+                  v-model:value="config.cstPath"
+                  placeholder="请输入完整 .cst 路径"
+                  clearable
+                  @blur="
+                    () => {
+                      fetchModelPreview();
+                      tryLoadConfig(config.cstPath);
+                    }
+                  "
+                />
+                <n-button type="primary" secondary @click="triggerFileInput">
+                  <template #icon><n-icon><FolderOpen /></n-icon></template>
+                  本地浏览
+                </n-button>
+              </n-input-group>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">当前扫描任务名称</span>
               <n-input
                 v-model:value="config.taskName"
                 placeholder="例如: Sweep_Plan_A"
                 clearable
               />
-            </n-form-item>
+            </div>
           </n-card>
 <!-- ================= 模块 2: 变量遍历控制 (笛卡尔积/步长设置) ================= -->
           <div class="config-launch-stack">
@@ -107,10 +111,20 @@
             :class="isDarkMode ? 'workspace-drawer-dark' : 'workspace-drawer-light'"
           >
             <n-drawer-content
-              title="扫参配置工作台"
               closable
-              body-content-style="padding: 18px 24px 30px;"
+              body-content-style="padding: 20px 24px 32px;"
             >
+              <template #header>
+                <div class="workspace-drawer-header">
+                  <span>扫参配置工作台</span>
+                  <n-button
+                    type="primary"
+                    secondary
+                    size="small"
+                    @click="saveConfig"
+                  >保存配置</n-button>
+                </div>
+              </template>
               <div
                 class="config-workspace-surface"
                 :class="isDarkMode ? 'workspace-dark' : 'workspace-light'"
@@ -120,10 +134,10 @@
                   <b>扫参配置工作区</b>
                   <span class="workspace-intro-sub">在此完成扫描维度、步长与结果监控路径设置</span>
                 </div>
-                <n-tag round :bordered="false" type="info">{{ config.taskName }}</n-tag>
+                <n-tag round :bordered="false" type="info" class="workspace-task-tag">{{ config.taskName }}</n-tag>
               </div>
 
-              <n-tabs v-model:value="configWorkspaceTab" type="line" animated>
+              <n-tabs v-model:value="configWorkspaceTab" type="segment" animated class="workspace-tabs">
                 <n-tab-pane
                   name="variables"
                   tab="变量管理"
@@ -139,22 +153,13 @@
                 "
               >
                 <span class="card-title">变量管理</span>
-                <n-space>
-                  <n-button
-                    type="info"
-                    secondary
-                    size="small"
-                    @click="readFromCST"
-                    >从CST导入</n-button
-                  >
-                  <n-button
-                    type="primary"
-                    secondary
-                    size="small"
-                    @click="saveConfig"
-                    >保存配置</n-button
-                  >
-                </n-space>
+                <n-button
+                  type="info"
+                  secondary
+                  size="small"
+                  @click="readFromCST"
+                  >从CST导入</n-button
+                >
               </div>
             </template>
             <n-button
@@ -175,30 +180,73 @@
                 v-for="item in config.paramsList"
                 :key="item.id"
                 class="var-item"
+                :class="{ 'is-reordering': movingVarId === item.id }"
               >
                 <n-grid
                   :x-gap="12"
-                  :y-gap="12"
+                  :y-gap="8"
                   :cols="24"
                   style="align-items: center"
                 >
-                  <n-gi :span="8">
-                    <n-input v-model:value="item.name" placeholder="变量名" />
+                  <n-gi :span="6">
+                    <n-input v-model:value="item.name" placeholder="变量名" clearable />
+                  </n-gi>
+                  <template v-if="item.isSweep">
+                    <n-gi :span="4">
+                      <n-input-number
+                        v-model:value="item.min"
+                        :show-button="false"
+                      >
+                        <template #prefix
+                          ><span class="inner-label">Min</span></template
+                        >
+                      </n-input-number>
+                    </n-gi>
+                    <n-gi :span="4">
+                      <n-input-number
+                        v-model:value="item.max"
+                        :show-button="false"
+                      >
+                        <template #prefix
+                          ><span class="inner-label">Max</span></template
+                        >
+                      </n-input-number>
+                    </n-gi>
+                    <n-gi :span="3">
+                      <n-input-number
+                        v-model:value="item.points"
+                        :show-button="false"
+                        :min="1"
+                      >
+                        <template #prefix
+                          ><span class="inner-label">Pts</span></template
+                        >
+                      </n-input-number>
+                    </n-gi>
+                  </template>
+                  <n-gi v-else :span="11">
+                    <n-input-number
+                      v-model:value="item.val"
+                      :show-button="false"
+                      placeholder="输入固定数值"
+                    >
+                      <template #prefix
+                        ><span class="inner-label">固定值</span></template
+                      >
+                    </n-input-number>
                   </n-gi>
                   <n-gi
-                    :span="13"
-                    style="display: flex; justify-content: flex-end"
+                    :span="5"
+                    style="display: flex; justify-content: center"
                   >
-                    <n-switch
-                      v-model:value="item.isSweep"
-                      size="medium"
-                      @update:value="sortParamsList"
-                    >
-                      <template #checked>Sweep (扫参)</template>
-                      <template #unchecked>Fix (固定值)</template>
-                    </n-switch>
+                    <SegmentedToggle
+                      v-model="item.isSweep"
+                      :options="SWEEP_MODE_OPTIONS"
+                      aria-label="变量扫参或固定模式"
+                      @change="handleVarModeChange(item)"
+                    />
                   </n-gi>
-                  <n-gi :span="3" style="text-align: right">
+                  <n-gi :span="2" style="text-align: right">
                     <n-button
                       type="error"
                       quaternary
@@ -210,69 +258,16 @@
                       <template #icon><n-icon><Trash2 /></n-icon></template>
                     </n-button>
                   </n-gi>
-                </n-grid>
-
-                <div
-                  v-if="item.isSweep"
-                  class="sweep-row"
-                  style="margin-top: 12px"
-                >
-                  <n-grid :x-gap="8" :cols="3">
-                    <n-gi>
-                      <n-input-number
-                        v-model:value="item.min"
-                        :show-button="false"
-                        size="small"
-                      >
-                        <template #prefix
-                          ><span class="inner-label">Min</span></template
-                        >
-                      </n-input-number>
-                    </n-gi>
-                    <n-gi>
-                      <n-input-number
-                        v-model:value="item.max"
-                        :show-button="false"
-                        size="small"
-                      >
-                        <template #prefix
-                          ><span class="inner-label">Max</span></template
-                        >
-                      </n-input-number>
-                    </n-gi>
-                    <n-gi>
-                      <n-input-number
-                        v-model:value="item.points"
-                        :show-button="false"
-                        size="small"
-                        :min="1"
-                      >
-                        <template #prefix
-                          ><span class="inner-label">Pts</span></template
-                        >
-                      </n-input-number>
-                    </n-gi>
-                  </n-grid>
-                  <div class="step-hint" v-if="item.points > 1">
+                  <n-gi
+                    v-if="item.isSweep && item.points > 1"
+                    :offset="6"
+                    :span="11"
+                    class="sweep-step-inline"
+                  >
                     步长:
                     {{ ((item.max - item.min) / (item.points - 1)).toFixed(4) }}
-                  </div>
-                </div>
-                <div v-else class="var-fix-row">
-                  <n-slider
-                    v-model:value="item.val"
-                    :min="item.min"
-                    :max="item.max"
-                    :step="0.001"
-                    style="flex: 1; margin: 0 12px"
-                  />
-                  <n-input-number
-                    v-model:value="item.val"
-                    style="width: 80px"
-                    :show-button="false"
-                    size="small"
-                  />
-                </div>
+                  </n-gi>
+                </n-grid>
               </div>
             </transition-group>
 
@@ -302,7 +297,7 @@
                     </n-button>
                   </n-gi>
                 </n-grid>
-                <n-grid :cols="2" :x-gap="12" style="margin-top: 8px;">
+                <n-grid :cols="2" :x-gap="12">
                   <n-gi>
                     <n-select size="small" v-model:value="t.extractMethod" :options="[{label:'时域均值', value:'time_mean'}, {label:'频域主峰', value:'freq_peak'}, {label:'零维标量', value:'0d_scalar'}]" />
                   </n-gi>
@@ -443,11 +438,13 @@
                     >| ID: {{ inspectIdx }}</span
                   ></span
                 >
-                <n-radio-group v-model:value="activeWaveTab" size="small" @update:value="updateInspectorChart">
-                  <n-radio-button v-for="t in config.targetsList" :key="t.name" :value="t.name">
-                    {{ t.display || t.name }}
-                  </n-radio-button>
-                </n-radio-group>
+                <SegmentedToggle
+                  v-model="activeWaveTab"
+                  :options="waveTabOptions"
+                  size="small"
+                  aria-label="波形目标切换"
+                  @change="updateInspectorChart"
+                />
               </n-space>
 
               <n-space align="center" :size="12" wrap style="margin-left: auto">
@@ -620,6 +617,23 @@ import { NIcon, useMessage, useDialog } from "naive-ui";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import axios from "axios";
+import {
+  browseFile,
+  isTauriDesktop,
+  onCstFileDropped,
+} from "../utils/desktopBridge";
+import SegmentedToggle from "../components/SegmentedToggle.vue";
+
+const SWEEP_MODE_OPTIONS = [
+  { label: "扫参", value: true },
+  { label: "固定", value: false },
+];
+const waveTabOptions = computed(() =>
+  (config.targetsList || []).map((t) => ({
+    label: t.display || t.name,
+    value: t.name,
+  })),
+);
 
 // === 响应式状态与主题管理 ===
 const isDarkMode = inject("globalTheme", ref(true));
@@ -748,9 +762,12 @@ const tryLoadConfig = async (path) => {
       if (saved.taskName) config.taskName = saved.taskName;
 
       // 1. 恢复参数列表并触发排序
-      if (saved.paramsList) {
-        config.paramsList = saved.paramsList;
-        sortParamsList(); 
+      if (saved.paramsList && Array.isArray(saved.paramsList)) {
+        config.paramsList = saved.paramsList.map((p) => ({
+          ...p,
+          id: p.id || `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        }));
+        sortParamsList();
       }
 
       // 2. 恢复动态目标列表
@@ -1200,9 +1217,14 @@ const refreshScatterChart = () => {
 
 const triggerFileInput = async () => {
   try {
-    const res = await axios.get(`${API_BASE}/browse_cst`);
-    if (res.data.status === "success") {
-      config.cstPath = res.data.path;
+    const payload = isTauriDesktop()
+      ? await browseFile({
+          title: "选择 CST 工程文件",
+          extensions: [".cst"],
+        })
+      : (await axios.get(`${API_BASE}/browse_cst`)).data;
+    if (payload.status === "success") {
+      config.cstPath = payload.path;
       fetchModelPreview();
       tryLoadConfig(config.cstPath);
     }
@@ -1415,11 +1437,40 @@ const stopOptimization = async () => {
   }
 };
 
+const movingVarId = ref(null);
+let varSettleTimer = null;
+
 const sortParamsList = () => {
   config.paramsList.sort((a, b) => {
     if (a.isSweep === b.isSweep) return 0;
     return a.isSweep ? -1 : 1; // true 排在 false 前面
   });
+};
+
+const handleVarModeChange = (item) => {
+  if (varSettleTimer) {
+    window.clearTimeout(varSettleTimer);
+    varSettleTimer = null;
+  }
+
+  const currentIdx = config.paramsList.findIndex((p) => p.id === item.id);
+  const nextOrder = [...config.paramsList].sort((a, b) => {
+    if (a.isSweep === b.isSweep) return 0;
+    return a.isSweep ? -1 : 1;
+  });
+  const targetIdx = nextOrder.findIndex((p) => p.id === item.id);
+
+  if (currentIdx === targetIdx) {
+    movingVarId.value = null;
+    return;
+  }
+
+  movingVarId.value = item.id;
+  sortParamsList();
+  varSettleTimer = window.setTimeout(() => {
+    movingVarId.value = null;
+    varSettleTimer = null;
+  }, 500);
 };
 
 // === 辅助函数 ===
@@ -1495,11 +1546,19 @@ const handleFullscreenChange = () => {
   setTimeout(handleResize, 600);
 };
 
+let unsubscribeCstDrop = null;
+
 onMounted(async () => {
   fetchHistoryTasks();
   initCharts();
   window.addEventListener("resize", handleResize);
   document.addEventListener("fullscreenchange", handleFullscreenChange);
+  unsubscribeCstDrop = onCstFileDropped((droppedPath) => {
+    config.cstPath = droppedPath;
+    fetchModelPreview();
+    tryLoadConfig(config.cstPath);
+    message.success("已载入拖入的 CST 工程路径");
+  });
 
   try {
     const resTask = await axios.get(`${API_BASE}/get_running_task`);
@@ -1579,6 +1638,7 @@ onMounted(async () => {
 onUnmounted(() => {
   isPageUnmounting = true;
   if (reconnectTimer) window.clearTimeout(reconnectTimer);
+  if (varSettleTimer) window.clearTimeout(varSettleTimer);
   // 关闭 WebSocket 连接
   if (ws) {
     ws.close();
@@ -1587,6 +1647,10 @@ onUnmounted(() => {
 
   window.removeEventListener("resize", handleResize);
   document.removeEventListener("fullscreenchange", handleFullscreenChange);
+  if (unsubscribeCstDrop) {
+    unsubscribeCstDrop();
+    unsubscribeCstDrop = null;
+  }
   
   if (inspectorResizeObserver) inspectorResizeObserver.disconnect();
   if (scatterResizeObserver) scatterResizeObserver.disconnect();
@@ -1644,17 +1708,28 @@ onUnmounted(() => {
   color: var(--text-primary);
 }
 
-.vertical-group {
+/* ---------- 左侧栏：字段组（和联合优化页同一套） ---------- */
+.field-group {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  width: 100%;
+  gap: 6px;
+}
+
+.field-group + .field-group {
+  margin-top: 20px;
+}
+
+.field-label {
+  font-size: var(--fs-label);
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
 /* Main workspace column */
 .main-content {
   flex: 1;
   min-width: 0;
+  position: relative;
   display: flex;
   flex-direction: column;
   background-color: transparent;
@@ -1812,6 +1887,7 @@ onUnmounted(() => {
   color: var(--text-primary);
   /* 配置入口是分量轻的面：磨砂面加一道小阴影，悬停时变成实心白卡 */
   background-color: var(--surface-veil);
+  background-image: var(--card-sheen);
   backdrop-filter: var(--veil-blur);
   -webkit-backdrop-filter: var(--veil-blur);
   border: none;
@@ -1840,7 +1916,8 @@ onUnmounted(() => {
   height: 34px;
   place-items: center;
   border-radius: var(--radius-chip);
-  background-color: var(--surface-raised);
+  background-color: var(--ctl-bg, var(--surface-raised));
+  box-shadow: var(--ctl-shadow, none), 0 0 0 1px var(--ctl-ring, transparent);
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 13px;
@@ -1973,14 +2050,6 @@ onUnmounted(() => {
   gap: 12px;
 }
 
-/* 每个变量是一格凹槽：比卡片深一档、带内阴影，不画边线 */
-.var-item {
-  padding: 16px;
-  border-radius: var(--radius-control);
-  background-color: var(--tray-bg);
-  box-shadow: var(--tray-shadow);
-}
-
 .inner-label {
   font-size: 13px;
   color: var(--text-secondary);
@@ -1992,7 +2061,7 @@ onUnmounted(() => {
   align-items: center;
   margin-top: 14px;
   padding-top: 14px;
-  border-top: 1px solid var(--table-divider);
+  border-top: 1px dashed var(--input-border);
 }
 
 .fix-label {
@@ -2001,12 +2070,21 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+/* 固定值的数字框比联合优化页的宽：扫参的固定值常是电压这类位数多的数，要能看全 */
+.fix-value-input {
+  flex: 0 0 150px;
+  width: 150px;
+}
+
+/* 内容面板是凹槽；里面的块与块之间等距 */
 .inner-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
   padding: 16px;
   border-radius: var(--radius-control);
   background-color: var(--tray-bg);
   box-shadow: var(--tray-shadow);
-  margin-bottom: 12px;
 }
 
 .sweep-row {
@@ -2047,16 +2125,38 @@ onUnmounted(() => {
   box-shadow: var(--shadow-overlay) !important;
 }
 
-:global(.config-workspace-drawer .n-drawer-header) {
-  min-height: 60px;
-  padding: 0 24px;
-  border-bottom: 1px solid var(--table-divider);
-  background-color: var(--surface-card);
+:global(.n-drawer.config-workspace-drawer .n-drawer-header) {
+  height: 64px;
+  min-height: 0;
+  padding: 0 24px !important;
+  box-sizing: border-box;
+  border-bottom: 0;
+  background-color: transparent;
+}
+
+:global(.n-drawer.config-workspace-drawer .n-drawer-header__main) {
+  font-size: var(--fs-page);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+/* 滚动条的位置一直留着：不然内容一超出高度，滚动条一出来，整栏内容会突然变窄 10 像素 */
+:global(.n-drawer.config-workspace-drawer .n-drawer-body-content-wrapper) {
+  scrollbar-gutter: stable;
 }
 
 .config-workspace-surface {
-  min-height: calc(100vh - 120px);
+  min-height: calc(100vh - 64px - 52px);
   padding-bottom: 24px;
+}
+
+.workspace-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding-right: 12px;
 }
 
 .workspace-intro {
@@ -2065,10 +2165,23 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 16px;
   margin-bottom: 16px;
-  padding: 16px 20px;
+  padding: 14px 20px;
   border-radius: var(--radius-card);
   background-color: var(--surface-card);
+  background-image: var(--card-face-tint);
   box-shadow: var(--shadow-card);
+}
+
+/* 任务名很长时省略，鼠标停上去由提示看全名 */
+.workspace-task-tag {
+  max-width: 400px;
+}
+
+.workspace-task-tag :deep(.n-tag__content) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .workspace-intro b {
@@ -2089,21 +2202,205 @@ onUnmounted(() => {
   margin-top: 14px;
 }
 
+/* ---------- 抽屉：页签 ---------- */
+.workspace-tabs {
+  margin-bottom: 16px;
+}
+
+/* 页签轨道是凹槽，选中的那一块是凸起的深色胶囊 */
+.workspace-tabs :deep(.n-tabs-rail) {
+  display: flex;
+  padding: 4px !important;
+  border-radius: 12px !important;
+  background-color: var(--tray-bg) !important;
+  box-shadow: var(--tray-shadow);
+}
+
+.workspace-tabs :deep(.n-tabs-tab) {
+  flex: 1 1 0;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 38px;
+  font-weight: 500;
+}
+
+.workspace-tabs :deep(.n-tabs-tab.n-tabs-tab--active),
+.workspace-tabs :deep(.n-tabs-tab.n-tabs-tab--active .n-tabs-tab__label) {
+  font-weight: 600;
+}
+
+.workspace-tabs :deep(.n-tabs-tab.n-tabs-tab--active) {
+  box-shadow: var(--ctl-lift) !important;
+}
+
+/* ---------- 抽屉：分段卡片 ---------- */
 .targets-workspace-pane :deep(.n-collapse-item),
 .algorithm-workspace-pane :deep(.n-collapse-item) {
-  margin-bottom: 14px;
-  padding: 6px 18px 16px;
+  margin-bottom: 16px;
+  padding: 0;
   border-radius: var(--radius-card);
   background-color: var(--surface-card);
+  background-image: var(--card-face-tint);
   box-shadow: var(--shadow-card);
   border: none !important;
 }
 
+/* 选择器写到“手风琴 > 分段 > 标题行”这一层，是为了盖过组件自带的“第一段的标题不加上内边距” */
+.targets-workspace-pane :deep(.n-collapse > .n-collapse-item > .n-collapse-item__header),
+.algorithm-workspace-pane :deep(.n-collapse > .n-collapse-item > .n-collapse-item__header) {
+  padding: 16px 20px 6px;
+}
+
 .targets-workspace-pane :deep(.n-collapse-item__header-main),
 .algorithm-workspace-pane :deep(.n-collapse-item__header-main) {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 600;
   color: var(--text-primary);
+}
+
+.targets-workspace-pane :deep(.n-collapse-item__content-inner),
+.algorithm-workspace-pane :deep(.n-collapse-item__content-inner) {
+  padding: 12px 20px 20px;
+}
+
+/* ---------- 抽屉：表单 ---------- */
+/* 字段名：比正文浅一档、加重一点，和下面的数值分出层次 */
+.config-workspace-surface :deep(.n-form-item-label) {
+  padding-bottom: 8px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+/* 组件库把行间距直接写在网格元素自己的行内样式里，样式表里不加 !important 盖不过它 */
+.targets-workspace-pane :deep(.n-grid) {
+  row-gap: 16px !important;
+}
+
+/* 同一格子里上下叠着的两个字段之间也要隔开 */
+.config-workspace-surface :deep(.n-form-item + .n-form-item) {
+  margin-top: 16px;
+}
+
+/* 监控目标一条是一格凹槽，凹槽与凹槽之间隔开 */
+.targets-workspace-pane .inner-panel + .inner-panel {
+  margin-top: 16px;
+}
+
+/* 数字框里写在框内的字段名：做成和输入组字段名同款的左侧凹段，字段名和数值不再连成一句 */
+.config-workspace-surface :deep(.n-input__prefix) {
+  display: inline-flex;
+  align-items: center;
+  align-self: stretch;
+  margin: 0 10px 0 -12px;
+  padding: 0 10px 0 12px;
+  background-color: var(--tray-bg);
+  border-radius: calc(var(--radius-control) - 1px) 0 0 calc(var(--radius-control) - 1px);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.config-workspace-surface :deep(.n-alert) {
+  border: 0;
+  border-radius: var(--radius-control);
+  box-shadow: var(--tray-shadow);
+}
+
+/* ---------- 抽屉：变量列表 ---------- */
+/* 整个列表是一条凹槽，行与行之间用细线分隔（原来每行一个带边框的盒子） */
+.variables-workspace-pane :deep(.n-button--dashed) {
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.variables-workspace-pane .params-list-container {
+  position: relative;
+  gap: 0;
+  padding: 2px 0;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.variables-workspace-pane .var-item {
+  position: relative;
+  z-index: 1;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--table-divider);
+  transition:
+    background-color 220ms var(--ease-out),
+    box-shadow 220ms var(--ease-out),
+    border-radius 220ms var(--ease-out);
+}
+
+.variables-workspace-pane .var-item.is-reordering {
+  z-index: 3;
+  border-radius: var(--radius-control);
+  background-color: var(--surface-card);
+  box-shadow: var(--shadow-raised);
+  border-bottom-color: transparent;
+}
+
+.list-anim-move,
+.variables-workspace-pane .var-item.list-anim-move {
+  transition:
+    transform 480ms cubic-bezier(0.4, 0, 0.2, 1),
+    background-color 240ms var(--ease-out),
+    box-shadow 240ms var(--ease-out),
+    border-radius 240ms var(--ease-out);
+}
+
+.variables-workspace-pane .var-fix-row,
+.variables-workspace-pane .sweep-row {
+  animation: var-subrow-reveal 300ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.variables-workspace-pane .sweep-step-inline {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: right;
+  line-height: 1.2;
+  padding-right: 4px;
+}
+
+@keyframes var-subrow-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.list-anim-enter-active,
+.list-anim-leave-active {
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
+}
+
+.list-anim-enter-from,
+.list-anim-leave-to {
+  opacity: 0;
+  transform: translateY(-6px);
+}
+
+.variables-workspace-pane .var-item:first-child {
+  border-radius: var(--radius-control) var(--radius-control) 0 0;
+}
+
+.variables-workspace-pane .var-item:last-child {
+  border-bottom: 0;
+  border-radius: 0 0 var(--radius-control) var(--radius-control);
+}
+
+.variables-workspace-pane .var-fix-row {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--table-divider);
 }
 
 /* Fullscreen support for chart cards */
@@ -2123,6 +2420,14 @@ onUnmounted(() => {
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
+}
+
+/* 矮屏（视口高度 940 以下，例如 1440×900、1536×864）：页面留白和卡片间距收到 16，省下的高度让给图表 */
+@media (max-height: 940px) {
+  .cst-container {
+    --gap-card: 16px;
+    --pad-page-y: 16px;
+  }
 }
 
 @media (max-width: 1180px) {

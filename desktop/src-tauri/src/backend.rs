@@ -1,0 +1,596 @@
+//! Python backend discovery, silent subprocess launch, Windows Job Object cleanup, and health probing.
+
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub struct LaunchConfig {
+    pub is_dev_hot_mode: bool,
+    pub frontend_url_override: Option<String>,
+    pub backend_port_override: Option<u16>,
+    pub app_dir: PathBuf,
+    pub python_exe: PathBuf,
+    pub data_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub settings_file: PathBuf,
+    pub bootstrap_file: PathBuf,
+    pub session_token: String,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct BackendReady {
+    pub backend_port: u16,
+    pub main_url: String,
+    pub api_base: String,
+}
+
+pub struct BackendManager {
+    pub config: LaunchConfig,
+    child: Mutex<Option<Child>>,
+    active_port: Mutex<Option<u16>>,
+    #[cfg(windows)]
+    job_handle: Mutex<Option<isize>>,
+}
+
+impl BackendManager {
+    pub fn new() -> Self {
+        Self {
+            config: resolve_launch_config(),
+            child: Mutex::new(None),
+            active_port: Mutex::new(None),
+            #[cfg(windows)]
+            job_handle: Mutex::new(None),
+        }
+    }
+
+    pub fn active_api_base(&self) -> Option<String> {
+        self.active_port
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|p| format!("http://127.0.0.1:{}", p))
+    }
+
+    /// Ensure the backend is running and return the ready frontend URL + backend port.
+    pub fn start_or_attach<F>(&self, mut on_stage: F) -> Result<BackendReady, String>
+    where
+        F: FnMut(u8, &str, &str),
+    {
+        self.stop();
+
+        // Mode 1: Dev hot-reload mode (Vite HMR + FastAPI reload)
+        if self.config.is_dev_hot_mode {
+            let backend_port = self.config.backend_port_override.unwrap_or(8000);
+            let frontend_url = self
+                .config
+                .frontend_url_override
+                .clone()
+                .unwrap_or_else(|| "http://127.0.0.1:5173".to_string());
+
+            on_stage(22, "01 / 03", "CONNECT_DEV_ENGINE");
+            if !probe_http_ok(&format!("http://127.0.0.1:{}/api/health", backend_port)) {
+                // Spawn dev backend automatically if dev.ps1 wasn't used
+                self.spawn_python_backend(false, backend_port)?;
+                wait_for_http_ready(
+                    &format!("http://127.0.0.1:{}/api/health", backend_port),
+                    Duration::from_secs(25),
+                )?;
+            }
+
+            on_stage(58, "02 / 03", "CONNECT_VITE_HMR");
+            wait_for_http_ready(&frontend_url, Duration::from_secs(20))?;
+
+            if let Ok(mut guard) = self.active_port.lock() {
+                *guard = Some(backend_port);
+            }
+            on_stage(82, "03 / 03", "MOUNT_WORKSPACE");
+            return Ok(BackendReady {
+                backend_port,
+                main_url: frontend_url,
+                api_base: format!("http://127.0.0.1:{}", backend_port),
+            });
+        }
+
+        // Mode 2: Desktop / isolated sandbox mode (FastAPI serves dist/ on dynamic free port)
+        on_stage(24, "01 / 03", "BOOT_ENGINE");
+        let port = self.spawn_and_wait_ready_port()?;
+
+        on_stage(64, "02 / 03", "VERIFY_STORAGE");
+        let api_base = format!("http://127.0.0.1:{}", port);
+        wait_for_http_ready(&format!("{}/api/health", api_base), Duration::from_secs(12))?;
+
+        if let Ok(mut guard) = self.active_port.lock() {
+            *guard = Some(port);
+        }
+        on_stage(84, "03 / 03", "MOUNT_WORKSPACE");
+        Ok(BackendReady {
+            backend_port: port,
+            main_url: format!("{}/", api_base),
+            api_base,
+        })
+    }
+
+    fn spawn_python_backend(&self, desktop_prod: bool, port: u16) -> Result<(), String> {
+        let main_py = self.config.app_dir.join("main.py");
+        if !main_py.is_file() {
+            return Err(format!("未找到后端入口文件：{}", main_py.display()));
+        }
+
+        let mut cmd = Command::new(&self.config.python_exe);
+        cmd.current_dir(&self.config.app_dir)
+            .arg(&main_py)
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("HPM_SESSION_TOKEN", &self.config.session_token)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        if desktop_prod {
+            cmd.arg("--desktop")
+                .env("HPM_DESKTOP_MODE", "1")
+                .env("HPM_PRODUCTION", "1")
+                .env("HPM_DATA_DIR", &self.config.data_dir)
+                .env("HPM_SETTINGS_FILE", &self.config.settings_file)
+                .env("HPM_BOOTSTRAP_FILE", &self.config.bootstrap_file);
+        }
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("无法启动 Python 引擎（{}）：{}", self.config.python_exe.display(), e))?;
+
+        self.attach_windows_job(&child);
+        if let Ok(mut guard) = self.child.lock() {
+            *guard = Some(child);
+        }
+        Ok(())
+    }
+
+    fn spawn_and_wait_ready_port(&self) -> Result<u16, String> {
+        let main_py = self.config.app_dir.join("main.py");
+        if !main_py.is_file() {
+            return Err(format!("未找到后端入口文件：{}", main_py.display()));
+        }
+        if !self.config.python_exe.exists() {
+            return Err(format!(
+                "未找到 Python 解释器：{}",
+                self.config.python_exe.display()
+            ));
+        }
+
+        let mut cmd = Command::new(&self.config.python_exe);
+        cmd.current_dir(&self.config.app_dir)
+            .arg("-u")
+            .arg(&main_py)
+            .arg("--desktop")
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg("0")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("HPM_DESKTOP_MODE", "1")
+            .env("HPM_PRODUCTION", "1")
+            .env("HPM_DATA_DIR", &self.config.data_dir)
+            .env("HPM_SETTINGS_FILE", &self.config.settings_file)
+            .env("HPM_BOOTSTRAP_FILE", &self.config.bootstrap_file)
+            .env("HPM_SESSION_TOKEN", &self.config.session_token)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 Python 后端失败（{}）：{}", self.config.python_exe.display(), e))?;
+
+        self.attach_windows_job(&child);
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let found_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
+        let recent_err: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(20)));
+
+        if let Some(out) = stdout {
+            let port_ref = Arc::clone(&found_port);
+            thread::spawn(move || {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(raw) = line.trim().strip_prefix("HPM_READY_PORT=") {
+                        if let Ok(p) = raw.trim().parse::<u16>() {
+                            if let Ok(mut g) = port_ref.lock() {
+                                *g = Some(p);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        if let Some(err) = stderr {
+            let err_ref = Arc::clone(&recent_err);
+            thread::spawn(move || {
+                let reader = BufReader::new(err);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(mut buf) = err_ref.lock() {
+                        if buf.len() >= 18 {
+                            buf.pop_front();
+                        }
+                        buf.push_back(line);
+                    }
+                }
+            });
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ready_port: Option<u16> = None;
+        while Instant::now() < deadline {
+            if let Ok(g) = found_port.lock() {
+                if let Some(p) = *g {
+                    ready_port = Some(p);
+                    break;
+                }
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = recent_err
+                    .lock()
+                    .map(|b| b.iter().cloned().collect::<Vec<_>>().join(" | "))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "本地计算引擎意外退出（状态码：{}）。{}",
+                    status,
+                    if tail.is_empty() {
+                        "请点击“打开日志”排查详情。".to_string()
+                    } else {
+                        tail
+                    }
+                ));
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+
+        if let Some(port) = ready_port {
+            if let Ok(mut guard) = self.child.lock() {
+                *guard = Some(child);
+            }
+            Ok(port)
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let tail = recent_err
+                .lock()
+                .map(|b| b.iter().cloned().collect::<Vec<_>>().join(" | "))
+                .unwrap_or_default();
+            Err(format!(
+                "等待本地引擎就绪超时（30 秒）。{}",
+                if tail.is_empty() {
+                    "请点击“打开日志”排查详情。".to_string()
+                } else {
+                    tail
+                }
+            ))
+        }
+    }
+
+    pub fn stop(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                #[cfg(windows)]
+                {
+                    let pid = child.id();
+                    let _ = Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Ok(mut g) = self.active_port.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn read_desktop_prefs(&self) -> (bool, bool) {
+        // Returns (minimize_to_tray, notify_on_finish)
+        let raw = fs::read_to_string(&self.config.settings_file).ok();
+        if let Some(text) = raw {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                let desktop = val.get("desktop");
+                let min_tray = desktop
+                    .and_then(|d| d.get("minimize_to_tray"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let notify = desktop
+                    .and_then(|d| d.get("notify_on_finish"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                return (min_tray, notify);
+            }
+        }
+        (true, true)
+    }
+
+    pub fn has_running_task(&self) -> Option<String> {
+        let base = self.active_api_base()?;
+        let url = format!("{}/api/get_running_task", base);
+        let resp = ureq::get(&url).timeout(Duration::from_secs(2)).call().ok()?;
+        let body = resp.into_string().ok()?;
+        let val: Value = serde_json::from_str(&body).ok()?;
+        if val.get("status").and_then(|v| v.as_str()) == Some("success") {
+            let name = val
+                .get("task_name")
+                .and_then(|v| v.as_str())
+                .or_else(|| val.get("task_id").and_then(|v| v.as_str()))
+                .unwrap_or("运行中任务");
+            return Some(name.to_string());
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    fn attach_windows_job(&self, child: &Child) {
+        use std::mem::size_of;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        let Ok(mut job_guard) = self.job_handle.lock() else {
+            return;
+        };
+        let job = match *job_guard {
+            Some(existing) if existing != 0 => existing as *mut std::ffi::c_void,
+            _ => unsafe {
+                let created = CreateJobObjectW(null_mut(), null_mut());
+                if created.is_null() {
+                    return;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    created,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const std::ffi::c_void,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                *job_guard = Some(created as isize);
+                created
+            },
+        };
+
+        unsafe {
+            let _ = AssignProcessToJobObject(job, child.as_raw_handle() as *mut std::ffi::c_void);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn attach_windows_job(&self, _child: &Child) {}
+}
+
+impl Drop for BackendManager {
+    fn drop(&mut self) {
+        self.stop();
+        #[cfg(windows)]
+        if let Ok(mut guard) = self.job_handle.lock() {
+            if let Some(h) = guard.take() {
+                if h != 0 {
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(h as *mut std::ffi::c_void);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn env_truthy(key: &str) -> bool {
+    env::var(key)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn default_local_app_dir() -> PathBuf {
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join("HPM_Opt");
+        }
+    }
+    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        return PathBuf::from(home).join(".hpm_opt");
+    }
+    env::temp_dir().join("HPM_Opt")
+}
+
+fn resolve_app_dir() -> PathBuf {
+    if let Ok(explicit) = env::var("HPM_APP_DIR") {
+        let p = PathBuf::from(explicit.trim());
+        if p.join("main.py").is_file() {
+            return p;
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            // Packaged layout: <install>/HPM_Opt.exe + <install>/app/main.py
+            if exe_dir.join("app").join("main.py").is_file() {
+                return exe_dir.join("app");
+            }
+            if exe_dir.join("main.py").is_file() {
+                return exe_dir.to_path_buf();
+            }
+            // Dev cargo layout: <repo>/desktop/src-tauri/target/debug/hpm-opt-desktop.exe
+            for ancestor in exe_dir.ancestors().take(6) {
+                if ancestor.join("main.py").is_file() {
+                    return ancestor.to_path_buf();
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors().take(5) {
+            if ancestor.join("main.py").is_file() {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
+fn resolve_python_exe(app_dir: &Path) -> PathBuf {
+    if let Ok(explicit) = env::var("HPM_PYTHON_EXE") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let embedded = exe_dir.join("runtime").join("python.exe");
+            if embedded.is_file() {
+                return embedded;
+            }
+        }
+    }
+    let venv_win = app_dir.join(".venv").join("Scripts").join("python.exe");
+    if venv_win.is_file() {
+        return venv_win;
+    }
+    let venv_unix = app_dir.join(".venv").join("bin").join("python");
+    if venv_unix.is_file() {
+        return venv_unix;
+    }
+    PathBuf::from("python")
+}
+
+fn read_bootstrap_data_dir(bootstrap_file: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(bootstrap_file).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let text = val.get("data_dir")?.as_str()?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(text))
+    }
+}
+
+fn resolve_launch_config() -> LaunchConfig {
+    let is_dev_hot_mode = env_truthy("HPM_DESKTOP_DEV");
+    let frontend_url_override = env::var("HPM_DEV_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let backend_port_override = env::var("HPM_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0);
+
+    let app_dir = resolve_app_dir();
+    let python_exe = resolve_python_exe(&app_dir);
+
+    let bootstrap_file = env::var("HPM_BOOTSTRAP_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_local_app_dir().join("bootstrap.json"));
+
+    let data_dir = if let Ok(explicit) = env::var("HPM_DATA_DIR") {
+        if !explicit.trim().is_empty() {
+            PathBuf::from(explicit.trim())
+        } else if is_dev_hot_mode {
+            app_dir.clone()
+        } else {
+            read_bootstrap_data_dir(&bootstrap_file).unwrap_or_else(default_local_app_dir)
+        }
+    } else if is_dev_hot_mode {
+        app_dir.clone()
+    } else {
+        read_bootstrap_data_dir(&bootstrap_file).unwrap_or_else(default_local_app_dir)
+    };
+
+    let settings_file = env::var("HPM_SETTINGS_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if is_dev_hot_mode {
+                app_dir.join("configs").join("app_settings.json")
+            } else {
+                data_dir.join("settings.json")
+            }
+        });
+
+    let logs_dir = data_dir.join("logs");
+
+    let session_token = env::var("HPM_SESSION_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            )
+        });
+
+    LaunchConfig {
+        is_dev_hot_mode,
+        frontend_url_override,
+        backend_port_override,
+        app_dir,
+        python_exe,
+        data_dir,
+        logs_dir,
+        settings_file,
+        bootstrap_file,
+        session_token,
+    }
+}
+
+fn probe_http_ok(url: &str) -> bool {
+    ureq::get(url)
+        .timeout(Duration::from_millis(900))
+        .call()
+        .map(|r| r.status() < 500)
+        .unwrap_or(false)
+}
+
+fn wait_for_http_ready(url: &str, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if probe_http_ok(url) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    Err(format!("服务连接超时：{}", url))
+}

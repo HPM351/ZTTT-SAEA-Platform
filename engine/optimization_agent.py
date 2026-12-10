@@ -5,6 +5,7 @@
 - 四个工具: 读任务状态/读灵敏度/调信赖域/查知识库
 - 权限注入: 通过 deps_ctx 传入权限级别，工具内部检查
 - 降级: LangChain 不可用时 task_bo 回退到 llm_advisor 纯 API 路径
+- 只在收尾复盘里用（任务终态之后）：工具读的是这次运行的最终状态，所以调用时要把策略对象和状态绑进去
 """
 import logging
 from contextvars import ContextVar
@@ -18,26 +19,69 @@ logger = logging.getLogger(__name__)
 _agent_instance = None
 _agent_lock = Lock()
 _llm_instance = None
+_llm_config_key = None
 _checkpointer = None
 
 # 权限级别
 PERMISSION_LEVELS = {"report_only": 0, "confirm_each": 1, "auto_adjust": 2}
 
+# 图的步数上限用完、模型还要调工具时，执行器不报错，只回这一句占位话（langgraph chat_agent_executor.py 里写死的）。
+# 它不是报告：run_agent 认出来按失败处理，调用方改走不带工具的复盘
+OUT_OF_STEPS = "Sorry, need more steps to process this request."
+RECURSION_LIMIT = 16      # 每一轮“模型 + 工具”占 2 步：够 7 轮工具再收尾；原来的 10 只够 4 轮，12-09 那次复盘到上限时还没开始写。
+                          # 不取库的默认 25：模型停不下来时（每轮都要调工具）25 步要白调 13 次模型才认输
+
+
+def _value_text(policy, name, value):
+    """一个参数值：电压写成 kV，其余 4 位有效数字。"""
+    if name == policy.roles.get("voltage"):
+        return f"{name} {float(value) / 1e3:.4g} kV"
+    return f"{name} {float(value):.4g}"
+
+
+def _change_text(policy, name, delta):
+    """一个参数相对基准的变化，带正负号。"""
+    return f"{name} {float(delta) / 1e3:+.4g} kV" if name == policy.roles.get("voltage") else f"{name} {float(delta):+.4g}"
+
+
+def _short_metric(key):
+    return (key.replace("_fluc_rel", "相对波动").replace("_fluc_abs", "绝对波动").replace("_side_ratio", "杂模比"))
+
+
+def _metrics_text(record):
+    """一个点量到的各项指标，不是约束的也列（效率的绝对值）；没有的写“无读数”。"""
+    return "，".join(f"{_short_metric(k)} {'无读数' if v is None else format(v, '.4g')}"
+                     for k, v in (record.get("metrics") or {}).items()) or "无"
+
+
+def _limit_text(bound):
+    low = "−∞" if bound.low == float("-inf") else format(bound.low, ".4g")
+    high = "+∞" if bound.high == float("inf") else format(bound.high, ".4g")
+    return f"{_short_metric(bound.metric)} ∈ [{low}, {high}]"
+
 
 def _get_llm():
-    global _llm_instance
-    if _llm_instance is None:
-        cfg = read_llm_config()
-        if cfg is None:
-            return None
+    global _llm_instance, _llm_config_key
+    cfg = read_llm_config()
+    if cfg is None:
+        _llm_instance = None
+        _llm_config_key = None
+        return None
+    key = (
+        str(cfg.get("base_url") or "").strip(),
+        str(cfg.get("api_key") or "").strip(),
+        str(cfg.get("model") or "glm-5.3-flash").strip(),
+    )
+    if _llm_instance is None or _llm_config_key != key:
         from langchain_openai import ChatOpenAI
         _llm_instance = ChatOpenAI(
-            model=cfg.get("model", "glm-5.3-flash"),
-            api_key=cfg["api_key"],
-            base_url=cfg["base_url"],
+            model=key[2],
+            api_key=key[1],
+            base_url=key[0],
             temperature=0,
             max_retries=2,
         )
+        _llm_config_key = key
     return _llm_instance
 
 
@@ -57,34 +101,55 @@ def _get_tools():
 
     @tool
     def get_task_state(query: str) -> str:
-        """获取当前优化任务的实时状态。可以查询：已完成点数、当前最优值、
-        信赖域半径、约束满足情况、最近的选点记录、GP模型状态等。"""
+        """获取当前优化任务的状态（一次调用就返回下面这些全部内容，query 只是用来说明你想查什么）。
+        包括：主目标和约束范围、已完成点数、当前最优可行点的编号 / 目标值 / 参数 / 各项指标、
+        最优相对基准点改了哪些参数、信赖域半径、可行点数、最近 5 个点（收尾的复算点会标明不是搜索点）。"""
         _ctx = context.get()
-        if _ctx["progress"] is not None:
-            return f"任务 {_ctx['task_id']}，已记录 {_ctx['progress']} 个样本。"
         state = _ctx["state"]
-        if state is None:
+        policy = _ctx["policy"]
+        if state is None or policy is None:
+            if _ctx["progress"] is not None:      # 没有策略对象和状态，只能报个点数
+                return f"任务 {_ctx['task_id']}，已记录 {_ctx['progress']} 个样本。"
             return "错误：没有活跃的优化任务"
         records = state["records"]
-        policy = _ctx["policy"]
         best = policy.best(records)
         lines = [
             f"任务 {_ctx['task_id']} 状态:",
+            f"  主目标: {'最大化' if policy.sign > 0 else '最小化'} {policy.objective}",
+            "  约束: " + "；".join(_limit_text(b) for b in policy.limits),
             f"  已完成: {len(records)} 点",
             f"  信赖域半径: {state['radius']:.3f}",
             f"  搜索策略: {'全域重启' if state['restart'] else '信赖域搜索'}",
         ]
         if best:
+            # 复盘要讲“在哪些参数方向上成功”：最优点的参数、各项指标、相对基准改了什么，都得给它
+            physical = policy.physical(best["x"])
             lines.append(f"  当前最优: #{best['index']} 目标={best['objective']:.4f}")
-        feasible = sum(1 for r in records if r["feasible"])
-        lines.append(f"  可行点: {feasible}/{len(records)}")
+            lines.append("  最优点的参数: " + "，".join(_value_text(policy, name, physical[name]) for name in policy.names))
+            lines.append("  最优点的各项指标: " + _metrics_text(best))
+            baseline = next((r for r in records if r.get("label") == "基准"), None)
+            if baseline is not None:
+                base = policy.physical(baseline["x"])
+                changed = [_change_text(policy, name, physical[name] - base[name]) for name in policy.names
+                           if abs(physical[name] - base[name]) > 1e-9 * max(1.0, abs(base[name]))]
+                lines.append("  最优相对基准的参数变化: " + ("，".join(changed) or "无"))
+                lines.append("  基准点的各项指标: " + _metrics_text(baseline))
+        confirmation = [r for r in records if r.get("phase") == "confirmation"]
+        searched = [r for r in records if r.get("phase") != "confirmation"]
+        lines.append(f"  可行点: {sum(1 for r in searched if r['feasible'])} 个（开局和搜索共 {len(searched)} 点里）")
+        if confirmation:
+            # 收尾的复算是把已有的设计重新仿真一遍，不是搜出来的点。不写明，模型会把它们读成“搜失败的点”和“已经收敛”
+            lines.append("  收尾复算（已有设计重新仿真，不是搜索点）: " + "；".join(
+                f"#{r['index']} {r.get('label', '')}" + (f"，对应第 {r['candidate_index']} 个点" if r.get("candidate_index") else "")
+                + f"，{'可行' if r['feasible'] else '不可行'}" for r in confirmation))
         # 最近 5 个点的摘要
         lines.append("  最近点:")
         for r in records[-5:]:
             obj = None if r["objective"] is None else round(r["objective"], 4)
             freq = r["constraints"].get(policy.frequency) if policy.frequency else None
             freq_s = f" 频率={freq:.3f}" if freq is not None else ""
-            lines.append(f"    #{r['index']} [{r['status']}] 目标={obj}{freq_s}")
+            again = "（收尾复算，不是搜索点）" if r.get("phase") == "confirmation" else ""
+            lines.append(f"    #{r['index']} [{r['status']}] 目标={obj}{freq_s}{again}")
         return "\n".join(lines)
 
     @tool
@@ -103,6 +168,14 @@ def _get_tools():
                 lines.append(f"  {target}: {g}")
         if len(lines) == 1:
             lines.append("  (灵敏度数据不足)")
+            # 说清缺的原因：纯铺开开局、不带归档敏感度的运行本来就算不出梯度，模型别把它当成这一轮的毛病、建议下一轮重跑
+            missing = [text for present, text in (
+                (any(r.get("axis") is not None for r in state["records"]), "轴向扰动点"),
+                (bool(getattr(policy, "archived_slopes", None)), "归档的敏感度")) if not present]
+            if missing:
+                lines.append("  （原因：这次运行没有" + "、也没有".join(missing)
+                             + "，所以算不出梯度——这是开局的配置决定的（纯铺开、不带先验的运行本来就没有），不是灵敏度模块出了故障；"
+                               "机制解释只能依据知识库，报告里要注明是手册推出来的、不是实测梯度）")
         return "\n".join(lines)
 
     @tool
@@ -193,33 +266,44 @@ def _get_or_create_agent():
 
 def run_agent(task_id: str, policy, state, message: str,
               permission: str = "report_only",
-              timeout: int = 240) -> Optional[dict]:
-    """在优化过程的关键时刻调用 agent。
+              timeout: int = 240, recursion_limit: int = RECURSION_LIMIT) -> Optional[dict]:
+    """在优化过程的关键时刻调用 agent（现在只有收尾复盘：任务终态之后，state 是这次运行的最终状态）。
 
     返回 {"reply": str, "actions": [...]} 或 None(降级)。
+    没写出回复时带 "error": True——图到步数上限时模型还在调工具，执行器只回一句占位话；回复是空的也一样。
     对话历史通过 thread_id=task_id 自动持久化。
-    """
+    工具读的是传进来的策略对象和状态（12-10 修：之前这里绑的是空的，模型查状态只得到一句点数、查灵敏度得到
+    “没有活跃任务”，反复重试到步数上限，复盘就没写出来）。"""
     agent, set_context = get_agent()
     if agent is None:
         return None
 
-    # Background reports share a graph. Bind a read-only progress snapshot for this invocation.
+    # 工具的上下文按这次调用绑定，调用结束复位；ContextVar 各线程各一份，同时跑的两个复盘互不串
     progress = len(state.get("records", [])) if state is not None else None
-    reset_context = set_context(None, None, task_id, progress=progress)
+    reset_context = set_context(policy, state, task_id, permission, progress=progress)
 
     config = {"configurable": {"thread_id": task_id},
-              "recursion_limit": 10,
+              "recursion_limit": recursion_limit,
               "timeout": timeout}
     try:
         result = agent.invoke({"messages": [("user", message)]}, config=config)
         reply = result["messages"][-1].content if result["messages"] else ""
+        if isinstance(reply, list):        # 分块内容的回复：只取文字块（思考块不是给用户看的）
+            reply = "".join(part.get("text", "") for part in reply
+                            if isinstance(part, dict) and part.get("type", "text") == "text")
+        reply = str(reply)
         # 提取工具调用记录（审计用）
         actions = []
         for msg in result["messages"]:
             if hasattr(msg, "tool_calls") and msg.tool_calls:
                 for tc in msg.tool_calls:
                     actions.append({"tool": tc["name"], "args": tc["args"]})
-        return {"reply": reply, "actions": actions}
+        if not reply.strip() or reply.strip().startswith(OUT_OF_STEPS):
+            logger.warning("[%s] Agent 没写出回复（已调用工具 %s，步数上限 %d）", task_id,
+                           sorted({a["tool"] for a in actions}), recursion_limit)
+            return {"reply": reply, "actions": actions, "messages": result["messages"], "error": True}
+        # messages：这一次 invoke 的逐条消息（发给它的、它调的工具和工具的返回、最终回复），任务库里记调用记录时用
+        return {"reply": reply, "actions": actions, "messages": result["messages"]}
     except Exception as exc:
         logger.exception("[%s] Agent invocation failed", task_id)
         return {"reply": f"Agent 调用失败: {exc}", "actions": [], "error": True}

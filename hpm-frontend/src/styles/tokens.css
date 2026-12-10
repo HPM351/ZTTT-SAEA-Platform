@@ -40,29 +40,34 @@
   --dur-base: 180ms;
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
 
-  /* Light canvas — page containers stay transparent; the tinted canvas is painted
-     once on the non-scrolling .app-shell. Three large blurred colour fields
-     (lavender / sky / peach) over a cool base, with no visible edges. */
-  --bg-base: #eaecf4;
+  /* Light canvas — clean, quiet pearl-alabaster canvas with subtle low-saturation
+     optical mist so frosted acrylic cards refract gentle depth without visual noise. */
+  --bg-base: #eef1f8;
   --bg-page: transparent;
   --bg-canvas:
-    radial-gradient(820px 520px at 6% -4%, rgba(182, 194, 245, 0.62) 0%, rgba(182, 194, 245, 0) 68%),
-    radial-gradient(760px 480px at 98% 4%, rgba(176, 222, 243, 0.55) 0%, rgba(176, 222, 243, 0) 68%),
-    radial-gradient(900px 620px at 90% 104%, rgba(247, 209, 206, 0.55) 0%, rgba(247, 209, 206, 0) 70%),
-    linear-gradient(180deg, #eef0f7 0%, #e7eaf3 100%);
+    radial-gradient(860px 540px at 8% 0%, rgba(164, 204, 246, 0.26) 0%, rgba(164, 204, 246, 0) 68%),
+    radial-gradient(820px 520px at 94% 6%, rgba(198, 208, 244, 0.22) 0%, rgba(198, 208, 244, 0) 68%),
+    radial-gradient(880px 600px at 88% 96%, rgba(242, 212, 196, 0.22) 0%, rgba(242, 212, 196, 0) 70%),
+    linear-gradient(180deg, #f5f7fc 0%, #ecf0f7 100%);
 
-  /* Light Surfaces — opaque white for data cards, frosted veil for light-weight
-     panels, white "raised" chips with a soft shadow for everything in between */
+  /* Light Surfaces — cards take the lens face (see the prism block below), frosted
+     overlays for menus and popovers, white "raised" chips with a soft shadow in between.
+     The two config-entry cards on the workbench pages used to be a blurred veil; nothing
+     scrolls under them either, so in light they are an ordinary opaque card face now */
   --surface-card: #ffffff;
   --surface-card-hover: #ffffff;
-  --surface-veil: rgba(255, 255, 255, 0.7);
-  --veil-blur: blur(18px) saturate(1.25);
+  --surface-veil: #ffffff;
+  --veil-blur: none;
   --surface-raised: #ffffff;
   --surface-subtle: #f5f6f9;
   --surface-subtle-hover: #ebedf3;
   --surface-overlay: rgba(255, 255, 255, 0.86);
   --surface-code: #f5f6f9;
-  --card-sheen: none;   /* 卡片面的受光渐变；只有深色“受光面”用 */
+  /* 卡片面上的镜片渐变（冷蓝到淡紫的折射加左上柔光），叠在各卡片的白底上。
+     --card-sheen 给本来就有“底色 + 渐变”两个声明的卡片；--card-face-tint 给只写了底色的卡片，
+     深色下它是 none，那些卡片的深色样子不变 */
+  --card-sheen: var(--prism-card-bg);
+  --card-face-tint: var(--prism-card-bg);
 
   /* Three-layer depth: card -> tray (recessed container) -> control (the only thing
      that stands up). First used on the joint-optimization page (12-07), now site-wide.
@@ -70,18 +75,15 @@
      top-left, so whatever stands up has a white glow on that side and a blue-grey shade
      on the other, and whatever is recessed has the two swapped. It is used at two
      strengths. The site default is the middle ground between neumorphic and flat, for
-     the dense config pages: faces stay flat and white, only the shadows follow that
-     light, and the outline becomes an edge that is white at the top-left and blue-grey
-     at the bottom-right. Small buttons (chips, icon buttons) go the whole way, with a
-     face shaded from the top-left to the bottom-right; on anything long or large that
-     face reads as a smear. Cards stay flat white. The "home" set is the full-strength
-     version for the one low-density page, where the cards take the two-sided light too.
-     The sheens are translucent overlays, so they also work on a tinted face. */
-  --tray-bg: #f3f4f8;
-  --tray-shadow:
-    inset 3px 3px 6px rgba(72, 92, 128, 0.09),
-    inset -2px -2px 5px rgba(255, 255, 255, 0.9),
-    inset 0 0 0 1px rgba(31, 36, 58, 0.025);
+     the dense config pages: the faces of inputs, selects and long buttons stay flat and
+     white, only their shadows follow that light, and the outline becomes an edge that is
+     white at the top-left and blue-grey at the bottom-right. Small buttons (chips, icon
+     buttons) and recessed trays go the whole way with the lens material (12-10): the
+     small buttons get the tinted lens face with its bevel, the trays the same recessed
+     groove as the top navigation rail. The sheens are translucent overlays, so they also
+     work on a tinted face. */
+  --tray-bg: var(--prism-tray-bg);
+  --tray-shadow: var(--prism-tray-shadow);
   --ctl-bg: #ffffff;
   --ctl-ring: rgba(31, 36, 58, 0.06);
   --ctl-shadow:
@@ -94,14 +96,12 @@
   --ctl-pressed:
     inset 3px 3px 6px rgba(72, 92, 128, 0.16),
     inset -2px -2px 4px rgba(255, 255, 255, 0.9);
-  /* Small buttons only (chips, icon buttons): the shaded face, a lighter edge and a
-     deeper shade on the bottom-right */
-  --ctl-key-sheen: linear-gradient(135deg, rgba(255, 255, 255, 0) 0%, rgba(211, 224, 236, 0.22) 48%, rgba(199, 211, 226, 0.60) 100%);
-  --ctl-key-shadow:
-    -3px -3px 7px rgba(255, 255, 255, 0.95),
-    2px 3px 5px rgba(72, 92, 128, 0.17),
-    5px 7px 14px rgba(72, 92, 128, 0.12);
-  --ctl-key-edge: linear-gradient(135deg, rgba(255, 255, 255, 0.96) 0%, rgba(199, 213, 228, 0.80) 100%);
+  /* Small buttons only (chips, icon buttons): the lens face, its bevel edge and the
+     layered lens shadow; hovering lifts the same lens a little higher */
+  --ctl-key-sheen: var(--prism-lens-bg);
+  --ctl-key-shadow: var(--prism-lens-shadow);
+  --ctl-key-hover-shadow: var(--prism-lens-hover-shadow);
+  --ctl-key-edge: var(--prism-card-edge);
   --btn-glow-primary: 0 8px 18px -6px rgba(37, 99, 235, 0.55);
   --btn-glow-error: 0 8px 18px -6px rgba(200, 30, 30, 0.5);
   /* Home level (full strength): what the Home page maps its card, raised-pill and
@@ -136,25 +136,21 @@
     6px 7px 16px -2px rgba(226, 138, 110, 0.30),
     2px 3px 6px rgba(226, 138, 110, 0.10);
 
-  /* Light Shadows — downward soft elevation, NO 1px border ring.
-     Card shadows use a negative spread so they stay under the card instead of
-     leaking sideways into the gaps between cards. */
-  --shadow-card:
-    0 18px 36px -8px rgba(66, 70, 112, 0.14),
-    0 2px 6px -2px rgba(66, 70, 112, 0.08);
-  --shadow-card-hover:
-    0 22px 42px -8px rgba(66, 70, 112, 0.17),
-    0 4px 8px -2px rgba(66, 70, 112, 0.09);
-  --shadow-raised:
-    0 6px 16px -4px rgba(66, 70, 112, 0.1),
-    0 2px 6px -2px rgba(66, 70, 112, 0.06);
-  --shadow-subtle:
-    0 2px 6px rgba(66, 70, 112, 0.08),
-    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  /* Light Shadows — cards and everything small that stands up take the lens shadows
+     (inset bevel light first, then the drop shadow); menus and popovers keep a plain
+     drop shadow. */
+  --shadow-card: var(--prism-card-shadow);
+  --shadow-card-hover: var(--prism-card-hover-shadow);
+  --shadow-raised: var(--prism-lens-shadow);
+  --shadow-subtle: var(--prism-lens-shadow);
   --shadow-header: 0 8px 24px rgba(66, 70, 112, 0.07);
   --shadow-overlay:
     0 20px 48px rgba(66, 70, 112, 0.16),
     0 4px 10px rgba(66, 70, 112, 0.06);
+  /* The header buttons on hover stay a lens, only lifted a little higher */
+  --hdr-btn-hover-shadow: var(--prism-lens-hover-shadow);
+  /* Table header cells: the slightly tinted strip the lens table uses */
+  --table-head-bg: var(--prism-table-head-bg);
 
   /* Hairlines — only for form inputs, focus rings & table rows */
   --input-border: rgba(31, 36, 58, 0.14);
@@ -173,6 +169,10 @@
   --pill-active-bg: #14161c;
   --pill-active-text: #ffffff;
   --pill-active-hover: #242834;
+  /* Shadow of a solid active pill (the send button, status pills) */
+  --pill-active-shadow:
+    0 2px 6px rgba(20, 22, 28, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
 
   /* Semantic Accents (Restrained, >= 5:1 on white) */
   --accent-primary: #1d4ed8;
@@ -193,11 +193,13 @@
   --accent-danger-soft: rgba(200, 30, 30, 0.1);
 
   /* Focal Gradient Accent Cards — soft pastel gradients with dark text, so the
-     cards stay light and airy without sacrificing contrast (dark text >= 12:1). */
-  --grad-cool: linear-gradient(135deg, #cfe0fa 0%, #d6f0ea 100%);
-  --grad-cool-shadow: 0 16px 34px -10px rgba(102, 112, 180, 0.18);
-  --grad-warm: linear-gradient(135deg, #fbd9c2 0%, #f9dde2 100%);
-  --grad-warm-shadow: 0 16px 34px -10px rgba(226, 138, 110, 0.18);
+     cards stay light and airy without sacrificing contrast (dark text >= 12:1).
+     The face and the shadow are the lens ones (a sheen towards the top-left and the
+     thick bevel light); the dark theme gives these names its own values. */
+  --grad-cool: var(--prism-cool-bg);
+  --grad-cool-shadow: var(--prism-cool-shadow);
+  --grad-warm: var(--prism-warm-bg);
+  --grad-warm-shadow: var(--prism-warm-shadow);
   --on-gradient: #1a1c22;
   --on-gradient-muted: #4b5568;
   --chip-on-grad-bg: #14161c;
@@ -209,6 +211,151 @@
   /* Track & Focus */
   --track-bg: rgba(31, 36, 58, 0.08);
   --focus-ring: #2563eb;
+
+  /* Sculpted brand wordmark & segmented toggle tokens (Light). Rails and sliders are the
+     same recessed groove and floating lens as the top navigation capsule; what is
+     selected reads as dark, semibold text on the lens */
+  --brand-text: #2c3445;
+  --brand-text-shadow:
+    -1px -1px 1px rgba(255, 255, 255, 0.96),
+    1.5px 2px 3px rgba(72, 92, 128, 0.28);
+  --brand-emblem-shadow:
+    drop-shadow(-1px -1px 1px rgba(255, 255, 255, 0.85))
+    drop-shadow(1.5px 2px 2.5px rgba(72, 92, 128, 0.26));
+  --seg-rail-bg: var(--prism-nav-rail-bg);
+  --seg-rail-shadow: var(--prism-nav-rail-shadow);
+  --seg-pill-bg: var(--prism-nav-pill-bg);
+  --seg-pill-shadow: var(--prism-nav-pill-shadow);
+  --seg-pill-edge: var(--prism-nav-pill-edge);
+  --seg-pill-text: var(--prism-nav-active-text);
+  --seg-hover-bg: rgba(31, 36, 58, 0.045);
+
+  /* ========================================================================
+     Lens Tokens (Light Mode, site-wide since 12-10; first tried on the top nav and
+     the Home page). Scientific-instrument readability first: crystal-milk acrylic
+     thickness (specular top-left sheen + 1.5px white cut-edge bevel + cool quartz
+     chamfer + bottom reflection + layered contact/float shadow) with minimal color tint.
+     The faces are translucent gradients, not frosted glass: nothing scrolls under the
+     cards, so they carry no backdrop-filter (it would only soften their text).
+     ======================================================================== */
+  --prism-header-bg: rgba(255, 255, 255, 0.64);
+  --prism-header-shadow:
+    inset 0 -1px 0 rgba(255, 255, 255, 0.82),
+    0 10px 28px -8px rgba(28, 35, 56, 0.08);
+
+  /* Top capsule rail (#EAECEF recessed groove) + floating thick crystal-acrylic active pill */
+  --prism-nav-rail-bg: #eaecef;
+  --prism-nav-rail-shadow:
+    inset 2px 2px 5px rgba(28, 35, 56, 0.085),
+    inset -2px -2px 5px rgba(255, 255, 255, 0.94),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.65);
+  --prism-nav-pill-bg:
+    radial-gradient(circle at 20% 18%, rgba(255, 255, 255, 0.84) 0%, rgba(255, 255, 255, 0) 60%),
+    linear-gradient(132deg, rgba(182, 218, 255, 0.30) 0%, rgba(255, 255, 255, 0.72) 52%, rgba(220, 212, 254, 0.26) 100%),
+    linear-gradient(145deg, rgba(255, 255, 255, 0.78) 0%, rgba(248, 250, 255, 0.95) 100%);
+  --prism-nav-pill-shadow:
+    inset 2.5px 3px 6px rgba(154, 182, 228, 0.36),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 1),
+    inset -3px -3.5px 5px rgba(255, 255, 255, 0.96),
+    0 5px 12px -2px rgba(28, 35, 56, 0.16),
+    0 10px 22px -6px rgba(72, 102, 158, 0.15);
+  --prism-nav-pill-edge: linear-gradient(135deg, rgba(255, 255, 255, 1) 0%, rgba(255, 255, 255, 0.22) 50%, rgba(255, 255, 255, 0.96) 100%);
+  --prism-nav-active-text: #181d2b;
+
+  /* Header right-side frosted acrylic pills (手册 / 设置) */
+  --prism-hdr-btn-bg:
+    radial-gradient(circle at 22% 18%, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0) 60%),
+    linear-gradient(132deg, rgba(188, 220, 255, 0.26) 0%, rgba(255, 255, 255, 0.72) 52%, rgba(224, 216, 252, 0.22) 100%),
+    linear-gradient(145deg, rgba(255, 255, 255, 0.72) 0%, rgba(247, 249, 254, 0.92) 100%);
+  --prism-hdr-btn-shadow:
+    inset 2px 2.5px 5px rgba(154, 182, 228, 0.30),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 0.98),
+    inset -2.5px -3px 5px rgba(255, 255, 255, 0.95),
+    0 4px 10px -2px rgba(28, 35, 56, 0.12),
+    0 9px 20px -6px rgba(72, 102, 158, 0.11);
+
+  /* Originally pure-white cards — restrained ice-blue/pearl-lavender optical refraction
+     with clear thick-acrylic lens bevels while maintaining >= 12:1 scientific readability */
+  --prism-card-bg:
+    radial-gradient(circle at 16% 12%, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0) 52%),
+    linear-gradient(132deg, rgba(212, 232, 255, 0.34) 0%, rgba(255, 255, 255, 0.72) 48%, rgba(232, 228, 252, 0.28) 100%),
+    linear-gradient(145deg, rgba(255, 255, 255, 0.72) 0%, rgba(246, 249, 255, 0.88) 100%);
+  --prism-card-edge: linear-gradient(135deg, rgba(255, 255, 255, 1) 0%, rgba(255, 255, 255, 0.20) 50%, rgba(255, 255, 255, 0.96) 100%);
+  --prism-card-shadow:
+    inset 3px 4px 10px rgba(154, 182, 228, 0.32),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 0.98),
+    inset -4px -5px 8px rgba(255, 255, 255, 0.95),
+    6px 11px 20px -3px rgba(28, 35, 56, 0.12),
+    14px 24px 38px -8px rgba(72, 102, 158, 0.12);
+  --prism-card-hover-shadow:
+    inset 3.5px 4.5px 11px rgba(154, 182, 228, 0.38),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 1),
+    inset -4.5px -5.5px 9px rgba(255, 255, 255, 0.97),
+    8px 15px 24px -3px rgba(28, 35, 56, 0.15),
+    18px 30px 44px -8px rgba(72, 102, 158, 0.15);
+
+  /* Focal Colored Cards 1 & 2 — preserve original rich cool/warm pastel fills,
+     enhanced only with subtle top-left optical sheen & acrylic edge thickness */
+  --prism-cool-bg:
+    radial-gradient(circle at 18% 12%, rgba(255, 255, 255, 0.36) 0%, rgba(255, 255, 255, 0) 54%),
+    linear-gradient(135deg, #cfe0fa 0%, #d6f0ea 100%);
+  --prism-cool-shadow:
+    inset 2.5px 3.5px 7px rgba(142, 178, 226, 0.36),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 0.80),
+    inset -3.5px -4.5px 7px rgba(255, 255, 255, 0.56),
+    6px 10px 20px -4px rgba(102, 112, 180, 0.28),
+    2px 4px 8px rgba(102, 112, 180, 0.12);
+
+  --prism-warm-bg:
+    radial-gradient(circle at 18% 12%, rgba(255, 255, 255, 0.36) 0%, rgba(255, 255, 255, 0) 54%),
+    linear-gradient(135deg, #fbd9c2 0%, #f9dde2 100%);
+  --prism-warm-shadow:
+    inset 2.5px 3.5px 7px rgba(226, 152, 128, 0.34),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 0.80),
+    inset -3.5px -4.5px 7px rgba(255, 255, 255, 0.54),
+    6px 10px 20px -4px rgba(226, 138, 110, 0.28),
+    2px 4px 8px rgba(226, 138, 110, 0.12);
+
+  /* Originally pure-white buttons — jewel-like thick acrylic lens buttons with
+     restrained ice-blue / pearl-lavender optical refraction & layered depth */
+  --prism-lens-bg:
+    radial-gradient(circle at 24% 20%, rgba(255, 255, 255, 0.84) 0%, rgba(255, 255, 255, 0) 58%),
+    linear-gradient(132deg, rgba(182, 218, 255, 0.34) 0%, rgba(255, 255, 255, 0.74) 50%, rgba(220, 210, 254, 0.30) 100%),
+    linear-gradient(145deg, rgba(255, 255, 255, 0.74) 0%, rgba(248, 250, 255, 0.94) 100%);
+  --prism-lens-warm-bg:
+    radial-gradient(circle at 24% 20%, rgba(255, 255, 255, 0.86) 0%, rgba(255, 255, 255, 0) 58%),
+    linear-gradient(132deg, rgba(255, 224, 206, 0.34) 0%, rgba(255, 255, 255, 0.78) 52%, rgba(252, 218, 228, 0.28) 100%),
+    linear-gradient(145deg, rgba(255, 255, 255, 0.78) 0%, rgba(255, 252, 250, 0.94) 100%);
+  --prism-lens-shadow:
+    inset 2.5px 3px 6px rgba(154, 182, 228, 0.36),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 1),
+    inset -3px -3.5px 5px rgba(255, 255, 255, 0.96),
+    3px 7px 14px -2px rgba(28, 35, 56, 0.16),
+    0 10px 20px -6px rgba(72, 102, 158, 0.16);
+  --prism-lens-hover-shadow:
+    inset 3px 3.5px 7px rgba(154, 182, 228, 0.44),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 1),
+    inset -3.5px -4px 6px rgba(255, 255, 255, 0.98),
+    5px 10px 18px -2px rgba(28, 35, 56, 0.19),
+    0 12px 24px -6px rgba(72, 102, 158, 0.22);
+  --prism-lens-icon: #424d63;
+
+  /* Airy frosted pill badges (used on white/colored cards for secondary stat pills & counts) */
+  --prism-chip-bg:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.52) 100%);
+  --prism-chip-shadow:
+    inset 1px 1px 2px rgba(255, 255, 255, 0.92),
+    inset -1.5px -2px 3px rgba(255, 255, 255, 0.72),
+    0 2px 6px -2px rgba(28, 35, 56, 0.08);
+  --prism-chip-text: #1c2230;
+
+  /* Recessed info grooves (#EAECEF) */
+  --prism-tray-bg: rgba(234, 236, 239, 0.78);
+  --prism-tray-shadow:
+    inset 2px 2px 5px rgba(28, 35, 56, 0.08),
+    inset -2px -2px 5px rgba(255, 255, 255, 0.92),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.60);
+  --prism-table-head-bg: rgba(248, 250, 254, 0.88);
 }
 
 .dark-mode {
@@ -304,9 +451,7 @@
     -3px -3px 7px rgba(255, 255, 255, 0.04),
     inset 0 1px 0 rgba(255, 255, 255, 0.06),
     2px 3px 6px rgba(0, 0, 0, 0.55);
-  --shadow-header:
-    0 1px 0 rgba(255, 255, 255, 0.04),
-    0 10px 24px -8px rgba(0, 0, 0, 0.7);
+  --shadow-header: 0 10px 26px -6px rgba(0, 0, 0, 0.65);
   --shadow-overlay:
     -7px -6px 18px rgba(255, 255, 255, 0.04),
     inset 0 1px 0 rgba(255, 255, 255, 0.06),
@@ -329,6 +474,9 @@
   --pill-active-bg: #eceef2;
   --pill-active-text: #14161c;
   --pill-active-hover: #ffffff;
+  --pill-active-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
 
   /* Semantic Accents (Stepped brighter for Dark mode, >= 6:1 on #15171B) */
   --accent-primary: #60a5fa;
@@ -364,6 +512,65 @@
   /* Track & Focus */
   --track-bg: rgba(236, 238, 242, 0.11);
   --focus-ring: #60a5fa;
+
+  /* Sculpted brand wordmark & segmented toggle tokens (Dark) */
+  --brand-text: #eef1f6;
+  --brand-text-shadow:
+    0 -1px 0 rgba(255, 255, 255, 0.26),
+    0 2px 4px rgba(0, 0, 0, 0.92),
+    0 4px 10px rgba(0, 0, 0, 0.52);
+  --brand-emblem-shadow: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.72));
+  --seg-rail-bg: #0b0c0f;
+  --seg-rail-shadow:
+    inset 2px 2px 5px rgba(0, 0, 0, 0.72),
+    inset -1px -1px 4px rgba(255, 255, 255, 0.05),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.075);
+  /* In the dark the selected segment stays the inverted pill with an edge-free face */
+  --seg-pill-bg: var(--pill-active-bg);
+  --seg-pill-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --seg-pill-edge: none;
+  --seg-pill-text: var(--pill-active-text);
+  --seg-hover-bg: rgba(255, 255, 255, 0.06);
+
+  /* Dark Mode keeps the existing dark design system untouched: every lens name points
+     back at the dark value it replaces. The dark cards that only paint a base colour
+     stay that way (--card-face-tint is none), small keys do not lift on hover, the
+     header buttons keep their old hover shadow and table headers keep their colour. */
+  --card-face-tint: none;
+  --ctl-key-hover-shadow: var(--ctl-key-shadow);
+  --hdr-btn-hover-shadow: var(--ctl-lift);
+  --table-head-bg: var(--surface-subtle);
+  --prism-header-bg: var(--surface-veil);
+  --prism-header-shadow: var(--shadow-header);
+  --prism-nav-rail-bg: var(--tray-bg);
+  --prism-nav-rail-shadow: var(--tray-shadow);
+  --prism-nav-pill-bg: var(--pill-active-bg);
+  --prism-nav-pill-shadow: var(--ctl-lift);
+  --prism-nav-pill-edge: none;
+  --prism-nav-active-text: var(--pill-active-text);
+  --prism-hdr-btn-bg: var(--ctl-bg);
+  --prism-hdr-btn-shadow: var(--ctl-shadow);
+  --prism-card-bg: var(--surface-card);
+  --prism-card-edge: none;
+  --prism-card-shadow: var(--home-shadow-card);
+  --prism-card-hover-shadow: var(--home-shadow-card-hover);
+  --prism-cool-bg: var(--grad-cool);
+  --prism-cool-shadow: var(--home-grad-cool-shadow);
+  --prism-warm-bg: var(--grad-warm);
+  --prism-warm-shadow: var(--home-grad-warm-shadow);
+  --prism-lens-bg: var(--surface-raised);
+  --prism-lens-warm-bg: var(--arrow-on-grad-bg);
+  --prism-lens-shadow: var(--ctl-key-shadow);
+  --prism-lens-hover-shadow: var(--shadow-raised);
+  --prism-lens-icon: var(--text-primary);
+  --prism-chip-bg: var(--chip-on-grad-bg);
+  --prism-chip-shadow: none;
+  --prism-chip-text: var(--chip-on-grad-text);
+  --prism-tray-bg: var(--tray-bg);
+  --prism-tray-shadow: var(--home-tray-shadow);
+  --prism-table-head-bg: var(--surface-card);
 }
 
 /* ==========================================================================

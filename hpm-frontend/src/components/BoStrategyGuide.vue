@@ -183,7 +183,7 @@
               >
                 <rect x="30" y="272" width="168" height="36" rx="8" class="sub-box" />
                 <text x="114" y="294" text-anchor="middle" class="svg-sub-label">
-                  {{ overviewPath === "challenger" ? "挑战者中心 (半径 0.175)" : "信赖域方框 + 覆盖/方向点" }}
+                  {{ overviewPath === "challenger" ? "换中心会话（小方框）" : "信赖域方框 + 覆盖/方向点" }}
                 </text>
               </g>
               <line x1="198" y1="290" x2="218" y2="290" class="flow-edge is-active" marker-end="url(#arr-active)" />
@@ -614,7 +614,7 @@
             <!-- 交集标签（底部独立行） -->
             <text x="326" y="256" text-anchor="middle" class="svg-tiny is-primary">高效率且可行的目标交集</text>
 
-            <!-- 主中心 #14 及其已收缩的信赖域框 -->
+            <!-- 主中心 #14 及其信赖域框（主搜索的半径固定 0.35） -->
             <rect
               x="120"
               y="98"
@@ -627,7 +627,7 @@
             <circle cx="176" cy="146" r="7" class="pt-primary" />
             <text x="176" y="130" text-anchor="middle" class="svg-node-title is-primary">主中心 #14</text>
             <text x="176" y="169" text-anchor="middle" class="svg-tiny tabular-nums">效率 48% · 可行</text>
-            <text x="176" y="212" text-anchor="middle" class="svg-tiny">半径缩至 0.175</text>
+            <text x="176" y="212" text-anchor="middle" class="svg-tiny">连续 4 步没刷新最佳</text>
 
             <!-- 候选挑战者 #19 -->
             <g :class="{ 'is-dim': !challengerVisual.qualified || (challengerState.step === 3 && challengerState.outcome === 'win') }">
@@ -671,12 +671,12 @@
                 <text x="328" y="126" text-anchor="middle" class="svg-node-title is-success">新冠军 #22</text>
                 <text x="328" y="167" text-anchor="middle" class="svg-tiny is-success tabular-nums">效率 58% · 达标</text>
                 <rect x="248" y="206" width="160" height="22" rx="6" class="tag-pill-bg" />
-                <text x="328" y="221" text-anchor="middle" class="svg-tiny is-success">刷新纪录 → 半径重置 0.35</text>
+                <text x="328" y="221" text-anchor="middle" class="svg-tiny is-success">刷新纪录 → 会话结束</text>
               </template>
               <template v-else>
                 <path d="M 474 150 Q 354 196 238 152" class="action-arrow is-muted" />
                 <rect x="264" y="176" width="168" height="22" rx="6" class="tag-pill-bg" />
-                <text x="348" y="191" text-anchor="middle" class="svg-tiny">未刷出 → 还原 #14 + 冷却 2 步</text>
+                <text x="348" y="191" text-anchor="middle" class="svg-tiny">没刷出 → 接着换下一个中心</text>
               </template>
             </template>
 
@@ -875,13 +875,13 @@
             class="strategy-svg"
             viewBox="0 0 640 320"
             role="img"
-            aria-label="信赖域缩放与候选池示意图"
+            aria-label="固定半径的信赖域、卡住的计数与候选池示意图"
           >
             <defs>
               <clipPath id="trust-clip"><rect x="40" y="28" width="392" height="236" rx="10" /></clipPath>
             </defs>
 
-            <!-- 左：两个参数的投影，中心附近的虚线框就是信赖域 -->
+            <!-- 左：两个参数的投影，中间的虚线框就是信赖域 -->
             <rect x="40" y="28" width="392" height="236" rx="10" class="plot-bg" />
             <g class="plot-grid">
               <line v-for="t in [0.25, 0.5, 0.75]" :key="'tx' + t" :x1="40 + t * 392" y1="28" :x2="40 + t * 392" y2="264" />
@@ -894,10 +894,11 @@
             <circle v-for="(p, i) in trustVisual.evaluated" :key="'ev' + i" :cx="p.x" :cy="p.y" r="4" class="pt-hollow" />
 
             <g clip-path="url(#trust-clip)">
-              <!-- 敏感方向：过中心的两条直线；方向点落在 0.25 / 0.5 / 0.85 倍半径处 -->
-              <template v-if="!trustState.restart">
+              <!-- 主搜索的信赖域框：半径固定 0.35；会话里压暗 -->
+              <g :class="{ 'is-dim': trustVisual.inSession }">
+                <!-- 敏感方向：过中心的两条直线；方向点落在 0.25 / 0.5 / 0.85 倍半径处 -->
                 <line
-                  v-for="(d, i) in trustVisual.directionLines"
+                  v-for="(d, i) in trustVisual.mainLines"
                   :key="'dl' + i"
                   :x1="d.x1"
                   :y1="d.y1"
@@ -905,16 +906,23 @@
                   :y2="d.y2"
                   class="direction-line"
                 />
-              </template>
+                <rect
+                  :x="trustVisual.mainBox.x"
+                  :y="trustVisual.mainBox.y"
+                  :width="trustVisual.mainBox.w"
+                  :height="trustVisual.mainBox.h"
+                  class="tr-box"
+                />
+              </g>
 
-              <!-- 信赖域框；重启步时铺满全域 -->
+              <!-- 会话里：换一个中心，用一个更小的方框 -->
               <rect
+                v-if="trustVisual.inSession"
                 :x="trustVisual.box.x"
                 :y="trustVisual.box.y"
                 :width="trustVisual.box.w"
                 :height="trustVisual.box.h"
-                class="tr-box"
-                :class="{ 'is-restart': trustState.restart }"
+                class="tr-box is-amber"
               />
 
               <!-- 覆盖点（青）和方向点（琥珀） -->
@@ -925,54 +933,59 @@
               <circle :cx="trustVisual.picked.x" :cy="trustVisual.picked.y" r="9" class="pt-primary-halo" />
               <circle :cx="trustVisual.picked.x" :cy="trustVisual.picked.y" r="5" class="pt-primary" />
             </g>
+            <!-- 字的位置：会话里的小方框太挤，字放到方框上方；平时跟着点走 -->
             <text
+              v-if="trustVisual.inSession"
+              :x="trustVisual.sessionCenter.x"
+              :y="trustVisual.box.y - 7"
+              text-anchor="middle"
+              class="svg-tiny is-primary svg-halo"
+            >本步选中</text>
+            <text
+              v-else
               :x="trustVisual.picked.x + (trustVisual.picked.x > 300 ? -12 : 12)"
               :y="trustVisual.picked.y + 4"
               :text-anchor="trustVisual.picked.x > 300 ? 'end' : 'start'"
               class="svg-tiny is-primary svg-halo"
             >本步选中</text>
 
-            <!-- 中心 -->
-            <circle cx="236" cy="146" r="6.5" class="pt-center" />
-            <text x="236" y="259" text-anchor="middle" class="svg-node-title is-primary svg-halo">
-              {{ trustState.hasFeasible ? "中心：当前最佳可行点" : "中心：离约束最近的点" }}
+            <!-- 主搜索的中心；会话里另有一个换到的中心 -->
+            <circle cx="236" cy="146" r="6.5" class="pt-center" :class="{ 'is-dim': trustVisual.inSession }" />
+            <circle
+              v-if="trustVisual.inSession"
+              :cx="trustVisual.sessionCenter.x"
+              :cy="trustVisual.sessionCenter.y"
+              r="6.5"
+              class="pt-amber"
+            />
+            <text x="236" y="259" text-anchor="middle" class="svg-node-title svg-halo" :class="trustVisual.inSession ? 'is-amber' : 'is-primary'">
+              {{ trustVisual.inSession ? trustVisual.sessionLabel : trustState.hasFeasible ? "中心：当前最佳可行点" : "中心：离约束最近的点" }}
             </text>
-            <g v-if="trustState.restart">
-              <rect x="138" y="37" width="196" height="21" rx="6" class="tag-pill-bg" />
-              <text x="236" y="52" text-anchor="middle" class="svg-tiny is-cyan">重启步：候选铺满全域，不带方向点</text>
-            </g>
 
             <!-- 右：半径、计数、最近几步、打分规则 -->
             <rect x="452" y="28" width="170" height="236" rx="12" class="info-box" />
             <text x="468" y="54" class="svg-node-title">信赖域半径</text>
-            <text x="606" y="56" text-anchor="end" class="svg-big tabular-nums">{{ fmtRadius(trustState.radius) }}</text>
+            <text x="606" y="56" text-anchor="end" class="svg-big tabular-nums">0.35</text>
+            <text x="468" y="82" class="svg-tiny">固定不变，成败都不动</text>
+            <text x="468" y="100" class="svg-tiny">会话里另用 0.175 / 0.0875</text>
 
-            <rect x="468" y="82" width="138" height="6" rx="3" class="bar-track" />
-            <rect x="468" y="82" :width="Math.max(6, trustVisual.trackX - 468)" height="6" rx="3" class="bar-primary" />
-            <line :x1="trustVisual.stallX" y1="77" :x2="trustVisual.stallX" y2="93" class="needle-line is-amber" />
-            <circle :cx="trustVisual.trackX" cy="85" r="5" :class="trustState.restart ? 'pt-cyan' : 'pt-primary'" />
-            <text x="468" y="104" class="svg-tick">0</text>
-            <text x="480" y="104" class="svg-tick is-amber">停滞线 0.175</text>
-            <text x="606" y="104" text-anchor="end" class="svg-tick">0.85</text>
-            <text x="468" y="118" class="svg-tiny">缩到 0.035 以下就重启</text>
-
-            <text x="468" y="136" class="svg-legend-key">连续进步</text>
-            <circle
-              v-for="k in 2"
-              :key="'ts' + k"
-              :cx="578 + (k - 1) * 18"
-              cy="132"
-              r="5"
-              :class="k <= trustState.successes ? 'pt-success' : 'pt-hollow'"
-            />
-            <text x="468" y="157" class="svg-legend-key">连续没进步</text>
+            <text x="468" y="132" class="svg-legend-key">连续没进步</text>
             <circle
               v-for="k in 4"
               :key="'tf' + k"
               :cx="552 + (k - 1) * 14"
-              cy="153"
+              cy="128"
               r="5"
               :class="k <= trustState.failures ? 'pt-danger' : 'pt-hollow'"
+            />
+            <text x="468" y="157" class="svg-legend-key">没换成的会话</text>
+            <circle
+              v-for="k in 3"
+              :key="'sf' + k"
+              :cx="566 + (k - 1) * 14"
+              cy="153"
+              r="5"
+              :class="k <= trustState.sessionsFailed ? 'pt-amber' : 'pt-hollow'"
             />
 
             <line x1="468" y1="167" x2="606" y2="167" class="plot-divider" />
@@ -985,7 +998,7 @@
                 width="14"
                 height="12"
                 rx="3"
-                :class="h.restart ? 'hist-restart' : h.event === 'restart' ? 'hist-arm' : h.improved ? 'hist-hit' : 'hist-miss'"
+                :class="h.inSession ? 'hist-session' : h.event === 'stuck' ? 'hist-arm' : h.improved ? 'hist-hit' : 'hist-miss'"
               />
               <title>{{ h.tip }}</title>
             </g>
@@ -1172,12 +1185,12 @@
           <template v-if="activeModuleId === 'overview'">
             <div class="ctrl-row">
               <span class="ctrl-label">模拟当前所处阶段</span>
-              <n-radio-group v-model:value="overviewState.stage" size="small">
-                <n-radio-button value="opening">开局期</n-radio-button>
-                <n-radio-button value="search_infeasible">搜索 · 无可行点</n-radio-button>
-                <n-radio-button value="search_feasible">搜索 · 已有可行点</n-radio-button>
-                <n-radio-button value="confirm">预算用尽</n-radio-button>
-              </n-radio-group>
+              <SegmentedToggle
+                v-model="overviewState.stage"
+                :options="OVERVIEW_STAGE_OPTIONS"
+                size="small"
+                aria-label="模拟当前所处阶段"
+              />
             </div>
             <div v-if="overviewState.stage.startsWith('search')" class="ctrl-toggles">
               <label class="toggle-chip">
@@ -1194,7 +1207,7 @@
               </label>
               <label v-if="overviewState.stage === 'search_feasible'" class="toggle-chip">
                 <n-switch v-model:value="overviewState.hitChallenger" size="small" />
-                <span>半径停滞 + 被挡高潜点</span>
+                <span>处于换中心会话</span>
               </label>
               <label v-if="overviewState.stage === 'search_feasible'" class="toggle-chip">
                 <n-switch v-model:value="overviewState.useLock" size="small" />
@@ -1251,10 +1264,12 @@
           <template v-else-if="activeModuleId === 'band'">
             <div class="ctrl-row">
               <span class="ctrl-label">切换演示支线</span>
-              <n-radio-group v-model:value="bandState.mode" size="small">
-                <n-radio-button value="pullIn">活点拉进带 (优先)</n-radio-button>
-                <n-radio-button value="rescue">死点救活 (其次)</n-radio-button>
-              </n-radio-group>
+              <SegmentedToggle
+                v-model="bandState.mode"
+                :options="BAND_MODE_OPTIONS"
+                size="small"
+                aria-label="切换演示支线"
+              />
             </div>
             <div v-if="bandState.mode === 'pullIn'" class="ctrl-grid-2">
               <div class="ctrl-slider-item">
@@ -1285,9 +1300,12 @@
                   <span>管型腔数 N（σ = 0.85 − 3.83/N）</span>
                   <strong class="tabular-nums">{{ bandState.cavities }} 腔</strong>
                 </div>
-                <n-radio-group v-model:value="bandState.cavities" size="small">
-                  <n-radio-button v-for="n in RESCUE_CAVITIES" :key="n" :value="n">{{ n }} 腔</n-radio-button>
-                </n-radio-group>
+                <SegmentedToggle
+                  v-model="bandState.cavities"
+                  :options="RESCUE_CAVITY_OPTIONS"
+                  size="small"
+                  aria-label="管型腔数"
+                />
               </div>
             </div>
             <p class="ctrl-hint"><span>这个 σ 值的把握</span>{{ sigmaHint }}</p>
@@ -1331,11 +1349,12 @@
           <template v-else-if="activeModuleId === 'challenger'">
             <div class="ctrl-row">
               <span class="ctrl-label">演进步骤</span>
-              <n-radio-group v-model:value="challengerState.step" size="small">
-                <n-radio-button :value="1">① 主中心停滞</n-radio-button>
-                <n-radio-button :value="2">② 切中心连搜</n-radio-button>
-                <n-radio-button :value="3">③ 结束结算</n-radio-button>
-              </n-radio-group>
+              <SegmentedToggle
+                v-model="challengerState.step"
+                :options="CHALLENGER_STEP_OPTIONS"
+                size="small"
+                aria-label="演进步骤"
+              />
             </div>
             <div class="ctrl-grid-2">
               <div class="ctrl-slider-item">
@@ -1355,10 +1374,12 @@
             </div>
             <div v-if="challengerState.step === 3" class="ctrl-row">
               <span class="ctrl-label">模拟收尾情况</span>
-              <n-radio-group v-model:value="challengerState.outcome" size="small">
-                <n-radio-button value="win">中途刷出更优可行点</n-radio-button>
-                <n-radio-button value="miss">步数用完未刷出</n-radio-button>
-              </n-radio-group>
+              <SegmentedToggle
+                v-model="challengerState.outcome"
+                :options="CHALLENGER_OUTCOME_OPTIONS"
+                size="small"
+                aria-label="模拟收尾情况"
+              />
             </div>
           </template>
 
@@ -1389,10 +1410,12 @@
               </div>
             </div>
             <div class="ctrl-toggles">
-              <n-radio-group v-model:value="wrState.throughout" size="small">
-                <n-radio-button :value="true">全程生效</n-radio-button>
-                <n-radio-button :value="false">只在有可行点之前</n-radio-button>
-              </n-radio-group>
+              <SegmentedToggle
+                v-model="wrState.throughout"
+                :options="WR_THROUGHOUT_OPTIONS"
+                size="small"
+                aria-label="工作比约束生效范围"
+              />
               <label class="toggle-chip">
                 <n-switch v-model:value="wrState.hasFeasible" size="small" />
                 <span>模拟已有可行点</span>
@@ -1425,19 +1448,31 @@
             <div class="ctrl-row">
               <span class="ctrl-label">模拟接下来每一步的结果</span>
               <div class="preset-btns">
-                <button type="button" class="mini-preset is-success" @click="trustNext(true)">有进步</button>
-                <button type="button" class="mini-preset" @click="trustNext(false)">没进步</button>
-                <button
-                  type="button"
-                  class="mini-preset"
-                  :disabled="trustState.restart || trustState.log.length >= 60"
-                  @click="trustRunToRestart"
-                >一直没进步，直到重启</button>
+                <template v-if="!trustVisual.inSession">
+                  <button type="button" class="mini-preset is-success" @click="trustNext(true)">有进步</button>
+                  <button type="button" class="mini-preset" @click="trustNext(false)">没进步</button>
+                  <button
+                    type="button"
+                    class="mini-preset"
+                    :disabled="trustState.log.length >= 60"
+                    @click="trustRunToStall"
+                  >一直没进步，直到卡住</button>
+                </template>
+                <template v-else>
+                  <button type="button" class="mini-preset is-success" @click="trustSessionHit(true)">会话里刷出最佳</button>
+                  <button type="button" class="mini-preset" @click="trustSessionHit(false)">会话步没刷出</button>
+                </template>
                 <button type="button" class="mini-preset" :disabled="!trustState.log.length" @click="trustUndo">撤销一步</button>
                 <button type="button" class="mini-preset" :disabled="!trustState.log.length" @click="trustReset">重置</button>
               </div>
             </div>
             <div class="ctrl-toggles">
+              <SegmentedToggle
+                v-model="trustState.centerKind"
+                :options="TRUST_CENTER_OPTIONS"
+                size="small"
+                aria-label="卡住后拿什么当中心"
+              />
               <label class="toggle-chip">
                 <n-switch v-model:value="trustState.hasFeasible" size="small" />
                 <span>模拟已有可行点（看中心怎么取、分数怎么算）</span>
@@ -1449,12 +1484,12 @@
           <template v-else-if="activeModuleId === 'llm'">
             <div class="ctrl-row">
               <span class="ctrl-label">查看介入点</span>
-              <n-radio-group v-model:value="llmState.stage" size="small">
-                <n-radio-button value="precheck">① 体检</n-radio-button>
-                <n-radio-button value="warmStart">② 开局建议</n-radio-button>
-                <n-radio-button value="quota">③ 搜索名额</n-radio-button>
-                <n-radio-button value="report">④ 收尾复盘</n-radio-button>
-              </n-radio-group>
+              <SegmentedToggle
+                v-model="llmState.stage"
+                :options="LLM_STAGE_OPTIONS"
+                size="small"
+                aria-label="查看介入点"
+              />
             </div>
             <template v-if="llmState.stage === 'quota'">
               <div class="ctrl-grid-2">
@@ -1475,11 +1510,12 @@
               </div>
               <div class="ctrl-row">
                 <span class="ctrl-label">首次可行点出现时机</span>
-                <n-radio-group v-model:value="llmState.feasibleAt" size="small">
-                  <n-radio-button :value="3">第 3 步（早期达标）</n-radio-button>
-                  <n-radio-button :value="8">第 8 步（中期达标）</n-radio-button>
-                  <n-radio-button :value="99">尚未达标</n-radio-button>
-                </n-radio-group>
+                <SegmentedToggle
+                  v-model="llmState.feasibleAt"
+                  :options="LLM_FEASIBLE_AT_OPTIONS"
+                  size="small"
+                  aria-label="首次可行点出现时机"
+                />
               </div>
             </template>
           </template>
@@ -1592,6 +1628,42 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, nextTick } from "vue";
 import { useRoute } from "vue-router";
+import SegmentedToggle from "./SegmentedToggle.vue";
+
+const OVERVIEW_STAGE_OPTIONS = [
+  { label: "开局期", value: "opening" },
+  { label: "搜索 · 无可行点", value: "search_infeasible" },
+  { label: "搜索 · 已有可行点", value: "search_feasible" },
+  { label: "预算用尽", value: "confirm" },
+];
+const BAND_MODE_OPTIONS = [
+  { label: "活点拉进带 (优先)", value: "pullIn" },
+  { label: "死点救活 (其次)", value: "rescue" },
+];
+const CHALLENGER_STEP_OPTIONS = [
+  { label: "① 连续 4 步没进步", value: 1 },
+  { label: "② 切中心连搜", value: 2 },
+  { label: "③ 结束结算", value: 3 },
+];
+const CHALLENGER_OUTCOME_OPTIONS = [
+  { label: "中途刷出更优可行点", value: "win" },
+  { label: "步数用完未刷出", value: "miss" },
+];
+const WR_THROUGHOUT_OPTIONS = [
+  { label: "全程生效", value: true },
+  { label: "只在有可行点之前", value: false },
+];
+const LLM_STAGE_OPTIONS = [
+  { label: "① 体检", value: "precheck" },
+  { label: "② 开局建议", value: "warmStart" },
+  { label: "③ 搜索名额", value: "quota" },
+  { label: "④ 收尾复盘", value: "report" },
+];
+const LLM_FEASIBLE_AT_OPTIONS = [
+  { label: "第 3 步（早期达标）", value: 3 },
+  { label: "第 8 步（中期达标）", value: 8 },
+  { label: "尚未达标", value: 99 },
+];
 import {
   Anchor,
   ArrowRight,
@@ -1633,7 +1705,7 @@ const lifecyclePhases = [
 // ================= 依据的四个档 =================
 // 每个模块写明验证到哪一步；文字里带具体运行，过了日子要回头更新
 const EVIDENCE_LABELS = { real: "真机验证", offline: "离线回放", probe: "只有探针", mixed: "部分真机" };
-const EVIDENCE_DATE = "截至 2026-12-08";
+const EVIDENCE_DATE = "截至 2026-12-10";
 
 // ================= 术语 =================
 const GLOSSARY = {
@@ -1641,8 +1713,8 @@ const GLOSSARY = {
   "活点": "主目标读数不低于本轮最大值 5% 的点，也就是确实起振了的点。",
   "死点": "没起振的点，读数只有噪声水平。",
   "带内 / 带外": "主峰频率落在目标频带内 / 外。",
-  "信赖域": "以中心为心画的一个方框，常规选点只在框里找候选；有进步就放大，没进步就缩小。",
-  "重启步": "信赖域缩到底之后的那一步：候选铺满整个参数范围，不带敏感方向点。",
+  "信赖域": "以中心为心画的一个方框，常规选点只在框里找候选。主搜索的半径固定 0.35，不随成败变大变小。",
+  "重启步": "旧的收缩规则里，半径缩到底之后的那一步：候选铺满整个参数范围，不带敏感方向点。12-10 起这条规则默认关，默认没有重启步。",
   "覆盖点": "在信赖域里均匀撒的候选点（512 个），保证框内每个角落都被看一眼。",
   "敏感方向点": "沿“改哪里指标动得最猛”的方向，从中心向外放在 25%、50%、85% 半径处的候选点。",
   "可行概率": "GP 根据已有数据估计的“这个点能全部达标的把握”，0 到 1。",
@@ -1656,9 +1728,9 @@ const GLOSSARY = {
   "切比雪夫距离": "两个点各参数位移（归一化后）里最大的那一个。",
   "名额": "搜索阶段每隔几步留出的一步：这一步不听采集函数，直接仿真大模型给的设计。",
   "成绩单": "名额建议的预期和实测对照表，每次问大模型时附上。",
-  "被挡点": "读数比当前最优高、但被一两条约束挡住而不可行的历史点。挑战者从这里挑。",
-  "会话": "挑战者触发出的一段搜索：以被挡点为中心、半径固定 0.175，连搜几步。",
-  "冷却": "一次挑战者会话结束后，要隔 2 个普通步才能再开下一次。",
+  "被挡点": "读数比当前最佳可行点高 20% 以上、但被不超过 2 条约束挡住的历史点。换中心会话优先拿它当中心。",
+  "会话": "卡住后换中心搜的一段：以被挡点为中心时半径 0.175，以大模型换片区的落点为中心时半径 0.0875，最多连搜 3 步。",
+  "换片区": "卡住后手头又没有被挡点时，请大模型给一个新片区的点：离当前最佳和之前的落点都不少于量程的 20%，起振并且在带内才围着它开会话。",
   "工作比": "电压 ÷ π 模 Buneman-Hartree 门槛电压。归档里三根管子的高效点都在 0.9–1.1。",
   "锁频余量": "模块 2 的安全内带和目标频带之间留的缓冲，默认带宽的 1/8。",
   "联合扰动": "开局时把一对强耦合的变量往同一个方向一起挪量程的 10%，看两个一起动时指标怎么变。",
@@ -1678,12 +1750,12 @@ const strategyModules = [
     diagramSubtitle: "点击图中任意环节跳到对应的交互示例；下面的长条是整轮仿真预算",
     evidence: {
       level: "mixed",
-      text: "流程按引擎代码核对。真机上接力验证过模块 1、模块 2、挑战者各一次，都是单个种子。",
+      text: "流程按引擎代码核对。真机上接力验证过模块 1、模块 2 各一次；挑战者验证过一次，当时的要求是半径缩到 0.175 以下，12-10 起改成连续 4 步没刷新最佳，新条件还没上真机。都是单个种子。",
     },
     points: [
       "一轮混合 BO 依次是：开跑前体检（可选，不花仿真）→ 开局设计（基准 + 铺开/LLM 建议 + 联合扰动）→ 逐点搜索 → 末尾复算。",
-      "搜索期每一步按先后顺序问四件事：这一步是不是 LLM 名额步 → 还没有可行点、模块 1 有没有可拉的点 → 是不是挑战者会话 → 都不是才走常规选点。先问到的先执行。",
-      "名额点、进带步、挑战者会话里的步都不改信赖域的成败计数，只有常规步才让半径变大变小。",
+      "搜索期每一步按先后顺序问四件事：这一步是不是 LLM 名额步（卡住后的大模型换片区也算）→ 还没有可行点、模块 1 有没有可拉的点 → 是不是挑战者会话 → 都不是才走常规选点。先问到的先执行。",
+      "常规搜索的半径固定 0.35。常规步连续 4 步没刷新最佳可行点就换中心开一场会话；名额点、进带步和会话里的步不计这个数。",
       "仿真预算 = 基准 1 次 + 开局设计 + nGen 个搜索步 + 末尾复算最多 3 次。名额、进带、挑战者的步都算在 nGen 里。",
       "开关缺前提时（例如没设定值频率目标、没认出电压角色），配置页会写出原因，引擎跳过这个模块照常跑。",
     ],
@@ -1733,23 +1805,24 @@ const strategyModules = [
     icon: Crosshair,
     phases: ["search"],
     diagramTitle: "常规选点：信赖域里撒候选，打分选一个",
-    diagramSubtitle: "名额、进带、挑战者都不出手的那些步走这里",
+    diagramSubtitle: "名额、进带、换中心会话都不出手的那些步走这里",
     evidence: {
-      level: "real",
-      text: "每一轮真机运行都在用。归档里 8 个重启步没有一个出可行点。",
+      level: "mixed",
+      text: "每一轮真机运行都在用。半径固定是 12-10 按四次有可行点的运行定的：半径小于 0.35 的 64 个常规步只带来 2 次进步，0.35 的 51 步带来 5 次；固定半径和卡住换中心只在真实记录上离线推演过，还没上真机。",
     },
     points: [
       "每一步先定一个中心：有可行点时是当前最好的可行点，还没有时是离约束最近的点。以它为心画一个方框，这就是信赖域。",
       "框里撒 512 个覆盖点（Sobol 序列，铺得匀），再沿敏感方向加一批点；GP 给每个候选预测指标、频率和可行概率。",
       "打分：没有可行点时只比可行概率；有了可行点后比“预期提升 × 可行概率”。分数一样时先看可行概率，再看离已仿真点的距离，远一点的优先。",
-      "半径随结果变：连续 2 步有进步放大 1.5 倍（最大 0.85）；连续 4 步没进步减半；减到 0.035 以下就放回 0.35，下一步是重启步。",
+      "半径固定 0.35，不随成败变大变小。旧规则下缩了半径的 64 个常规步只换来 2 次进步（合计 1.6 个百分点）；刷新最佳之后的下一个常规步，12 次里没有一次接着进步。",
+      "连续 4 个常规步没刷新最佳可行点就算卡住，下一步换中心开一场会话（见“挑战者”）。谁刷新最佳都算，名额点和会话里的点刷新了也一样，计数从头来；连着 3 场会话没换来更好的可行点，计数也清零，先让常规搜索走满 4 步再开下一批。",
     ],
-    terms: ["信赖域", "覆盖点", "敏感方向点", "可行概率", "预期提升", "重启步", "GP"],
+    terms: ["信赖域", "覆盖点", "敏感方向点", "可行概率", "预期提升", "会话", "GP"],
     configs: [
       { label: "逐点选点次数", where: "基本", desc: "常规选点的总预算，默认 24 步" },
       { label: "工作比约束", where: "基本", desc: "窗口外的候选分数乘 0.1" },
       { label: "锚定预测：锚定半径（归一化）", where: "高级设置", desc: "打开后候选的频率预测换成锚定值，可行概率跟着变" },
-      { label: "半径的起落规则", where: "内置", desc: "起点 0.35，最大 0.85，最小 0.035；连续 2 步有进步放大、连续 4 步没进步减半" },
+      { label: "半径和卡住的规则", where: "内置", desc: "半径固定 0.35；连续 4 个常规步没刷新最佳算卡住，连着 3 场会话没换来就先走 4 步常规搜索" },
     ],
   },
   {
@@ -1768,7 +1841,8 @@ const strategyModules = [
     points: [
       "① 开跑前体检（不花仿真）：点“启动”之后、建任务之前，大模型认出每个变量的物理角色并做规律绑定，脚本检查半径次序、电压够不够得着工作比窗口、基准值贴不贴边。有发现就弹窗，由你选跳过还是回去修改。",
       "② 开局设计：第 1 次基准仿真完成后调用，综合管型描述、规律库和方向表、基准实测给出 N 个开局设计，顶替前 N 个铺开位。提示词里要求其中 1 个是保守的保险设计，这是要求，不是保证。",
-      "③ 搜索名额（默认关）：每隔几个搜索步留 1 步，直接仿真大模型的设计，默认每 5 步 1 个、共 5 个。没有可行点时让它提“修正”，有了可行点后奇数个要“改进”、偶数个要“探索”，每次附上成绩单。超时或越界就退回采集函数。",
+      "③ 搜索名额（默认关）：每隔几个搜索步留 1 步，直接仿真大模型的设计，默认每 5 步 1 个、共 5 个。没有可行点时让它提“修正”，有了可行点后“改进”“探索”轮流要（中间没有换片区时，就是奇数个改进、偶数个探索），每次附上成绩单。超时或越界就退回采集函数。",
+      "卡住后的大模型换片区也算一次名额：和周期名额撞在同一步时只问一次，间隔从它重新数。换片区成功（落点起振并且在带内）之后的第一个名额不按轮换，按“扎根”问：以刚换到的点为出发点，在那片里找既起振、带内，主目标又更高的设计。",
       "④ 收尾复盘报告：大模型开关和复盘开关都开、跑完了开局、并且有达标点时，任务结束后在后台写复盘，进「任务记录」。",
     ],
     terms: ["名额", "成绩单", "可行点"],
@@ -1830,7 +1904,7 @@ const strategyModules = [
       "预测频率出了砍线的候选不直接打分，而是只动和频率关系最大的几个参数，把预测频率挪回带中心（投影）；挪完的点代替原候选。",
       "有两种情况直接淘汰：有一个参数要挪超过量程的 20%（说明这里的梯度不可信），或者挪完预测还在带外。",
       "候选池全被砍光时，锁频原样放行，不会没有点可选；名额点不经过锁频。",
-      "软限制（默认关）：只出砍线一点点的候选不砍也不挪，离线回放里每一档都不如硬砍。重启步不锁频（默认关）：归档 8 个重启步没有一个出可行点，离线回放里也看不出好处。",
+      "软限制（默认关）：只出砍线一点点的候选不砍也不挪，离线回放里每一档都不如硬砍。重启步不锁频（默认关）：归档 8 个重启步没有一个出可行点，离线回放里也看不出好处；12-10 起半径不再收缩，默认没有重启步。",
     ],
     terms: ["砍线", "投影", "软限制", "重启步", "锁频余量"],
     configs: [
@@ -1848,23 +1922,24 @@ const strategyModules = [
     badgeTone: "success",
     icon: Trophy,
     phases: ["search"],
-    diagramTitle: "挑战者：停滞时换个中心搜几步",
-    diagramSubtitle: "主半径卡在 0.175 以下时，临时以被挡的高读数点为中心连搜几步",
+    diagramTitle: "挑战者：卡住时换个中心搜几步",
+    diagramSubtitle: "连续 4 个常规步没刷新最佳时出手：有被挡的高读数点就围着它，没有就请大模型换片区",
     evidence: {
-      level: "real",
-      text: "真机接力 2 次（12-04）：三臂 B 从 1.518 GW 到 1.964 GW，三臂 C 从 1.416 GW 到 2.063 GW，复算一致。各一个种子，C 靠一步、可行点数持平。",
+      level: "mixed",
+      text: "真机接力 2 次（12-04）：三臂 B 从 1.518 GW 到 1.964 GW，三臂 C 从 1.416 GW 到 2.063 GW，复算一致。各一个种子，C 靠一步、可行点数持平。当时的要求是主半径缩到 0.175 以下；12-10 改成连续 4 步没刷新最佳、加了请大模型换片区之后只有离线推演，没有上真机。",
     },
     points: [
-      "常规搜索总围着“当前最好的可行点”转，容易错过“读数高得多、只差一两条约束”的点。",
-      "触发条件：已有可行点、主半径缩到 0.175 以下、不是重启步、冷却的 2 步已过，并且历史里有这样的点：读数比当前最优高出门槛（默认 20%）、被挡的约束不超过 2 条。",
-      "触发后以它为中心、半径固定 0.175、以它的读数为参照连搜 3 步（默认）。这几步不改主信赖域的成败计数。",
-      "中途刷出更好的可行点就立刻结束，主半径放回 0.35；没刷出就还原原来的中心和半径，冷却 2 步。每个点只当一次挑战者。",
+      "常规搜索总围着“当前最好的可行点”转，容易错过“读数高得多、只差一两条约束”的点，也容易在一片已经走到头的区域里打转。",
+      "触发条件：连续 4 个常规步没刷新最佳可行点。谁刷新的都算，名额点和会话里的点刷新了也从头数。",
+      "中心的来源有两种，现成的优先。历史里有读数比当前最佳高 20% 以上（可改）、被挡的约束不超过 2 条的点，就取其中读数最高、还没试过的当中心，半径 0.175。没有这样的点，就请大模型给一个换片区的落点：离当前最佳和之前的落点都不少于量程的 20%，起振并且在带内才以它为中心，半径 0.0875。",
+      "会话里最多连搜 3 步（可改），还是 GP 在小方框里选。这几步不计“连续没进步”的数；围着被挡点的会话中途刷出更好的可行点就提前结束。",
+      "一场会话没换来更好的可行点，就接着换下一个中心；连着 3 场没换来，计数清零，先让常规搜索走满 4 步再开下一批。主搜索的半径一直是 0.35，刷新最佳后回到新最佳附近做常规搜索。",
     ],
-    terms: ["被挡点", "会话", "冷却", "可行点", "信赖域"],
+    terms: ["被挡点", "会话", "换片区", "可行点", "信赖域"],
     configs: [
       { label: "挑战者", where: "基本", desc: "默认开" },
       { label: "当挑战者的门槛", where: "子开关", desc: "读数高百分之几以上、连搜几步；留空 = 20%、3 步" },
-      { label: "内置的保护规则", where: "内置", desc: "半径 0.175 以下才触发、被挡不超过 2 条约束、冷却 2 步" },
+      { label: "内置的保护规则", where: "内置", desc: "连续 4 步没刷新最佳才触发、被挡不超过 2 条约束、落点离当前最佳不少于量程 20%、连着 3 场没换来就先走 4 步常规搜索" },
     ],
   },
   {
@@ -2155,6 +2230,7 @@ const pullInVisual = computed(() => {
 
 // 死点救活：电压轴到 860 kV，演示里 offered 的三种腔数、整段倍数滑块都落在图内
 const RESCUE_CAVITIES = [10, 12, 14];
+const RESCUE_CAVITY_OPTIONS = RESCUE_CAVITIES.map((n) => ({ label: `${n} 腔`, value: n }));
 const RESCUE_VOLT_MAX = 860;
 // 这个 σ 值在每个腔数上的把握。引擎用的是手册计算式 σ = 0.85 − 3.83/N，不是手册表里的范围
 const SIGMA_HINTS = {
@@ -2364,64 +2440,88 @@ const anchorVisual = computed(() => {
   };
 });
 
-// 9. 常规选点：信赖域。规则和 engine/bo_cold.py 的 observe 一致：
-// 只有常规步改半径；连续 2 步有进步放大 1.5 倍（上限 0.85），连续 4 步没进步减半，减到 0.035 以下放回 0.35 并把下一步设成重启步
-const TRUST_RULE = { start: 0.35, max: 0.85, min: 0.035, growAfter: 2, shrinkAfter: 4, grow: 1.5, stall: 0.175 };
-const trustFresh = () => ({ radius: TRUST_RULE.start, successes: 0, failures: 0, restart: false });
-// 半径会出现 0.2625、0.04375 这样的数：最多留 6 位小数，末尾的 0 去掉
-const fmtRadius = (radius) => Number(radius.toFixed(6)).toString();
+// 9. 常规选点：信赖域。规则和 engine/bo_cold.py 一致：主搜索的半径固定；常规步连续 4 步没刷新最佳可行点算卡住，
+// 下一步换中心开会话（会话里的步不计这个数）；连着 3 场会话没换来更好的可行点，计数清零，先走满 4 步再开下一批
+const TRUST_RULE = { radius: 0.35, stall: 4, maxFailed: 3, steps: 3, blockedRadius: 0.175, jumpRadius: 0.0875 };
+const TRUST_CENTER_OPTIONS = [
+  { label: "被挡点 · 半径 0.175", value: "blocked" },
+  { label: "大模型落点 · 半径 0.0875", value: "llm" },
+];
+const trustFresh = () => ({ failures: 0, sessionsFailed: 0, session: null });
+const trustSnapshot = (state) => ({ failures: state.failures, sessionsFailed: state.sessionsFailed, session: state.session && { ...state.session } });
+const trustResult = (state, fields) => ({ ...fields, failures: state.failures, sessionsFailed: state.sessionsFailed, session: state.session });
 
+// 常规步的结果回来：刷新了最佳可行点，卡住的计数和连着没换成的场数都从头来；没刷新就加一，满 stall 步开会话
 const trustAdvance = (state, improved) => {
-  const snapshot = { radius: state.radius, successes: state.successes, failures: state.failures, restart: state.restart };
-  const before = state.radius;
-  const wasRestart = state.restart;
-  state.restart = false;            // 引擎：常规步的结果一回来，排队中的重启就结束
+  const snapshot = trustSnapshot(state);
   let event = null;
   if (improved) {
-    state.successes += 1;
     state.failures = 0;
-    if (state.successes >= TRUST_RULE.growAfter) {
-      state.radius = Math.min(TRUST_RULE.max, state.radius * TRUST_RULE.grow);
-      state.successes = 0;
-      event = "grow";
-    }
+    state.sessionsFailed = 0;
   } else {
-    state.successes = 0;
     state.failures += 1;
-    if (state.failures >= TRUST_RULE.shrinkAfter) {
-      state.radius *= 0.5;
-      state.failures = 0;
-      event = "shrink";
-      if (state.radius < TRUST_RULE.min) {
-        state.radius = TRUST_RULE.start;
-        state.restart = true;
-        event = "restart";
-      }
+    if (state.failures >= TRUST_RULE.stall) {
+      state.session = { kind: state.centerKind, left: TRUST_RULE.steps, hit: false };
+      event = "stuck";
     }
   }
-  return { improved, wasRestart, event, before, snapshot, radius: state.radius, restart: state.restart, successes: state.successes, failures: state.failures };
+  return trustResult(state, { improved, event, snapshot });
+};
+
+// 会话里的一步。刷新了最佳可行点，计数从头来；围着被挡点的会话中途刷出就提前结束，以大模型落点为中心的会话走满步数
+const trustInSession = (state, improved) => {
+  const snapshot = trustSnapshot(state);
+  let event = null;
+  if (improved) {
+    state.failures = 0;
+    state.sessionsFailed = 0;
+    state.session.hit = true;
+  }
+  if (improved && state.session.kind === "blocked") {
+    state.session = null;
+  } else {
+    state.session.left -= 1;
+    if (state.session.left <= 0) event = trustCloseSession(state);
+  }
+  return trustResult(state, { improved, event, snapshot });
+};
+
+// 一场会话走完步数：期间没换来更好的可行点就算一场没换成的。还卡着就连着换下一个中心，连着 maxFailed 场就把计数清零，
+// 先让常规搜索走满 stall 步；期间刷新过最佳的，计数已经清零，直接回到常规搜索
+const trustCloseSession = (state) => {
+  const kind = state.session.kind;
+  if (!state.session.hit) state.sessionsFailed += 1;
+  state.session = null;
+  if (state.failures < TRUST_RULE.stall) return null;
+  if (state.sessionsFailed >= TRUST_RULE.maxFailed) {
+    state.failures = 0;
+    state.sessionsFailed = 0;
+    return "pause";
+  }
+  state.session = { kind, left: TRUST_RULE.steps, hit: false };
+  return "chain";
 };
 
 const trustTip = (step) => {
-  const radius = fmtRadius(step.radius);
-  const head = step.wasRestart ? "重启步的结果：" : "";
-  if (step.event === "grow") return `${head}连续 ${TRUST_RULE.growAfter} 步有进步：半径放大到 ${radius}`;
-  if (step.event === "shrink") return `${head}连续 ${TRUST_RULE.shrinkAfter} 步没进步：半径减半到 ${radius}`;
-  if (step.event === "restart") return `${head}连续 ${TRUST_RULE.shrinkAfter} 步没进步，半径缩到 ${TRUST_RULE.min} 以下：放回 ${radius}，下一步铺满全域`;
-  return step.improved
-    ? `${head}有进步 ${step.successes}/${TRUST_RULE.growAfter}：半径不变`
-    : `${head}没进步 ${step.failures}/${TRUST_RULE.shrinkAfter}：半径不变`;
+  if (step.event === "stuck") return `没进步 ${TRUST_RULE.stall}/${TRUST_RULE.stall}：卡住，下一步换中心开会话`;
+  if (step.event === "pause") return "会话步数用完、没刷出：连着 3 场没换成，先走 4 步常规搜索";
+  if (step.event === "chain") return "会话步数用完、没刷出：接着换下一个中心";
+  if (step.inSession) return step.improved ? "会话里刷出最佳：计数从头来" : "会话里的一步，没刷出：不计连续没进步的数";
+  return step.improved ? "有进步：卡住的计数从头来" : `没进步 ${step.failures}/${TRUST_RULE.stall}`;
 };
 
-const trustState = reactive({ ...trustFresh(), hasFeasible: true, log: [] });
+const trustState = reactive({ ...trustFresh(), hasFeasible: true, centerKind: "blocked", log: [] });
 
-const trustNext = (improved) => {
-  const step = trustAdvance(trustState, improved);
-  trustState.log.push({ ...step, tip: trustTip(step) });
+const trustLog = (step, inSession) => {
+  trustState.log.push({ ...step, inSession, tip: trustTip({ ...step, inSession }) });
 };
 
-const trustRunToRestart = () => {
-  while (!trustState.restart && trustState.log.length < 60) trustNext(false);
+const trustNext = (improved) => trustLog(trustAdvance(trustState, improved), false);
+
+const trustSessionHit = (improved) => trustLog(trustInSession(trustState, improved), true);
+
+const trustRunToStall = () => {
+  while (!trustState.session && trustState.log.length < 60) trustNext(false);
 };
 
 const trustUndo = () => {
@@ -2443,6 +2543,8 @@ const TRUST_EVALUATED = [
 const TRUST_DIRECTIONS = [[Math.cos(0.35), Math.sin(0.35)], [Math.cos(-1.0), Math.sin(-1.0)]];
 const TRUST_SCALES = [-0.85, -0.5, -0.25, 0.25, 0.5, 0.85];
 const TRUST_PICKED = [0.62, -0.35];
+// 会话里换到的中心在图里的位置（相对图中心的归一化偏移）
+const TRUST_SESSION_CENTER = [0.30, -0.24];
 
 // 二进制 van der Corput 序列乘黄金比：每次都一样、铺得匀，顶替引擎里的 Sobol 覆盖点
 const vanDerCorput = (index) => {
@@ -2458,28 +2560,33 @@ const TRUST_COVER = Array.from({ length: 44 }, (_, i) => [
 
 const trustVisual = computed(() => {
   const plot = TRUST_PLOT;
-  // 重启步时候选铺满全域，相当于半径取 0.5
-  const reach = trustState.restart ? 0.5 : trustState.radius;
-  const px = (a) => plot.x + (0.5 + a * reach) * plot.w;
-  const py = (b) => plot.y + (1 - (0.5 + b * reach)) * plot.h;
-  const directions = trustState.restart ? [] : TRUST_DIRECTIONS;
-  // 本步选中的点：跟着半径往外走，半径很大时留在图内
-  const pickReach = Math.min(reach, 0.6);
-  const picked = {
-    x: plot.x + (0.5 + TRUST_PICKED[0] * pickReach) * plot.w,
-    y: plot.y + (1 - (0.5 + TRUST_PICKED[1] * pickReach)) * plot.h,
-  };
+  const kind = trustState.session ? trustState.session.kind : null;
+  // 常规搜索：中心在图中央、半径固定；会话里：换一个中心，用更小的方框
+  const [centerA, centerB] = kind ? TRUST_SESSION_CENTER : [0, 0];
+  const reach = kind ? TRUST_RULE[kind === "llm" ? "jumpRadius" : "blockedRadius"] : TRUST_RULE.radius;
+  const toX = (u) => plot.x + (0.5 + u) * plot.w;
+  const toY = (v) => plot.y + (1 - (0.5 + v)) * plot.h;
+  const px = (a) => toX(centerA + a * reach);
+  const py = (b) => toY(centerB + b * reach);
+  const directions = TRUST_DIRECTIONS;
+  // 小方框里少撒一些点，免得挤成一团
+  const cover = kind ? TRUST_COVER.slice(0, kind === "llm" ? 12 : 24) : TRUST_COVER;
+  const picked = { x: px(TRUST_PICKED[0]), y: py(TRUST_PICKED[1]) };
+  const boxAt = (a, b, r) => ({ x: toX(a - r), y: toY(b + r), w: 2 * r * plot.w, h: 2 * r * plot.h });
   return {
+    inSession: Boolean(kind),
+    sessionLabel: kind === "llm" ? "会话中心：大模型换片区的落点" : "会话中心：被挡的高读数点",
     evaluated: TRUST_EVALUATED.map(([u, v]) => ({ x: plot.x + u * plot.w, y: plot.y + (1 - v) * plot.h })),
-    box: trustState.restart
-      ? { x: plot.x, y: plot.y, w: plot.w, h: plot.h }
-      : { x: px(-1), y: py(1), w: 2 * reach * plot.w, h: 2 * reach * plot.h },
-    coverage: TRUST_COVER.map(([a, b]) => ({ x: px(a), y: py(b) })),
-    directionLines: directions.map(([da, db]) => ({ x1: px(-0.85 * da), y1: py(-0.85 * db), x2: px(0.85 * da), y2: py(0.85 * db) })),
+    mainBox: boxAt(0, 0, TRUST_RULE.radius),
+    mainLines: directions.map(([da, db]) => ({
+      x1: toX(-0.85 * da * TRUST_RULE.radius), y1: toY(-0.85 * db * TRUST_RULE.radius),
+      x2: toX(0.85 * da * TRUST_RULE.radius), y2: toY(0.85 * db * TRUST_RULE.radius),
+    })),
+    box: boxAt(centerA, centerB, reach),
+    sessionCenter: { x: toX(centerA), y: toY(centerB) },
+    coverage: cover.map(([a, b]) => ({ x: px(a), y: py(b) })),
     directionPoints: directions.flatMap(([da, db]) => TRUST_SCALES.map((s) => ({ x: px(s * da), y: py(s * db) }))),
     picked,
-    trackX: 468 + (Math.min(trustState.radius, TRUST_RULE.max) / TRUST_RULE.max) * 138,
-    stallX: 468 + (TRUST_RULE.stall / TRUST_RULE.max) * 138,
     recent: trustState.log.slice(-7),
   };
 });
@@ -2725,8 +2832,8 @@ const liveOutcome = computed(() => {
       return {
         tone: "amber",
         badge: "切换中心：挑战者会话",
-        title: "围绕被挡的高读数点搜几步",
-        detail: `主半径卡在 0.175 以下，并且有读数高、只差一两条约束的点：临时换它当中心搜 3 步；候选池照常经过${overviewHasLock.value ? "模块 2 锁频" : "常规筛选"}，再按「${overviewScoringLabel.value}」打分。`,
+        title: "卡住后，临时换一个中心搜几步",
+        detail: `连续 4 个常规步没刷新最佳可行点：有读数高、只差一两条约束的点就换它当中心（半径 0.175），没有就用上一步大模型换片区的落点（半径 0.0875），连搜 3 步；候选池照常经过${overviewHasLock.value ? "模块 2 锁频" : "常规筛选"}，再按「${overviewScoringLabel.value}」打分。`,
       };
     }
     return {
@@ -2752,38 +2859,56 @@ const liveOutcome = computed(() => {
   }
 
   if (activeModuleId.value === "trust") {
-    if (trustState.restart) {
+    const last = trustState.log[trustState.log.length - 1];
+    const session = trustState.session;
+    if (session) {
       return {
-        tone: "cyan",
-        badge: "下一步：重启步",
-        title: "候选铺满整个参数范围",
-        detail: "半径缩到 0.035 以下，引擎把半径放回 0.35；下一步不带方向点，在整个范围里撒候选。重启步照常经过锁频，除非开了「重启步不锁频」。",
+        tone: "amber",
+        badge: `会话中 · 还剩 ${session.left} 步`,
+        title: session.kind === "llm" ? "以大模型换片区的落点为中心（半径 0.0875）" : "以被挡的高读数点为中心（半径 0.175）",
+        detail: `这几步还是 GP 在小方框里选，不计“连续没进步”的数。${session.kind === "llm" ? "走满步数才结束。" : "中途刷出更好的可行点就提前结束。"}没换来更好的可行点，就接着换下一个中心；主搜索的半径一直是 0.35。`,
       };
     }
-    const last = trustState.log[trustState.log.length - 1];
     if (!last) {
       return {
         tone: "primary",
-        badge: `半径 ${fmtRadius(trustState.radius)}`,
+        badge: "连续没进步 0/4",
         title: trustState.hasFeasible ? "在最佳可行点周围找“预期提升 × 可行概率”最高的点" : "还没有可行点：先找最可能达标的点",
-        detail: "点下面的按钮模拟这一步的结果：连续 2 步有进步半径放大，连续 4 步没进步减半。",
+        detail: "点下面的按钮模拟这一步的结果：常规步的半径固定 0.35，连续 4 步没刷新最佳就换中心开会话。",
       };
     }
-    const from = fmtRadius(last.before);
-    const to = fmtRadius(last.radius);
-    const head = last.wasRestart ? "重启步" : "这一步";
-    if (last.event === "grow") {
-      return { tone: "success", badge: "半径放大", title: `${from} → ${to}`, detail: `${head}有进步，已经连续 2 步：半径放大 1.5 倍，上限 0.85。` };
+    if (last.event === "stuck") {
+      return {
+        tone: "amber",
+        badge: "卡住：连续 4 步没进步",
+        title: "下一步换中心开会话",
+        detail: "手头有被挡的高读数点就围着它搜（半径 0.175），没有就请大模型换片区，围着落点搜（半径 0.0875）。",
+      };
     }
-    if (last.event === "restart") {
-      return { tone: "cyan", badge: "放回 0.35，下一步重启", title: `${from} → ${to}`, detail: `${head}没进步，已经连续 4 步，减半后缩到 0.035 以下：半径放回 0.35，下一步是重启步。` };
+    if (last.event === "pause") {
+      return {
+        tone: "neutral",
+        badge: "连着 3 场会话没换成",
+        title: "计数清零，先走 4 步常规搜索",
+        detail: "不让剩下的步全花在换中心上：常规步再连续 4 步没刷新最佳，才开下一批会话。",
+      };
     }
-    if (last.event === "shrink") {
-      return { tone: "amber", badge: "半径减半", title: `${from} → ${to}`, detail: `${head}没进步，已经连续 4 步：半径减半。减到 0.175 以下时挑战者才有机会触发。` };
+    if (last.event === "chain") {
+      return {
+        tone: "amber",
+        badge: "这场会话没换来",
+        title: "接着换下一个中心",
+        detail: `连着没换成的会话 ${last.sessionsFailed}/3；再没换成就把计数清零，先让常规搜索走满 4 步。`,
+      };
+    }
+    if (last.inSession) {
+      return last.improved
+        ? { tone: "success", badge: "会话里刷出最佳", title: "计数从头来", detail: "刷新最佳之后的下一个常规步，归档里 12 次没有一次接着进步。" }
+        : { tone: "neutral", badge: "会话里的一步，没刷出", title: `还剩 ${last.session ? last.session.left : 0} 步`, detail: "会话里的步不计“连续没进步”的数；步数用完还没换来更好的可行点，这场才算没换成。" };
     }
     return last.improved
-      ? { tone: "success", badge: "有进步，半径不变", title: `计 ${last.successes}/2`, detail: `${head}有进步：连续满 2 步才放大半径。` }
-      : { tone: "neutral", badge: "没进步，半径不变", title: `计 ${last.failures}/4`, detail: `${head}没进步：连续满 4 步才把半径减半。` };
+      ? { tone: "success", badge: "有进步，计数从头来", title: "连续没进步 0/4", detail: "刷新最佳之后的下一个常规步，归档里 12 次没有一次接着进步，所以半径不因为进步而变。" }
+      : { tone: "neutral", badge: "没进步，半径不变", title: `连续没进步 ${last.failures}/4`, detail: "半径固定 0.35；连续满 4 步就换中心开会话。" };
   }
 
   if (activeModuleId.value === "band") {
@@ -2848,15 +2973,15 @@ const liveOutcome = computed(() => {
         tone: "danger",
         badge: "未满足门槛",
         title: `#19 只高出 ${v.gainPct.toFixed(1)}%，不开启挑战者`,
-        detail: `门槛调到了 +${challengerState.margin}%，高于 #19 相对 #14 的增幅（+${v.gainPct.toFixed(1)}%），引擎留在原中心继续常规搜索。`,
+        detail: `门槛调到了 +${challengerState.margin}%，高于 #19 相对 #14 的增幅（+${v.gainPct.toFixed(1)}%），不拿它当中心：有别的够格的点就拿别的，没有就请大模型换片区。`,
       };
     }
     if (challengerState.step === 1) {
       return {
         tone: "amber",
         badge: "条件满足",
-        title: "主半径缩到 0.175，锁定挑战者 #19",
-        detail: `#19 的读数比最佳可行点 #14 高 +${v.gainPct.toFixed(1)}%（门槛 ${challengerState.margin}%），并且只被频率 1 条约束挡住，准备换中心。`,
+        title: "连续 4 步没刷新最佳，选中被挡点 #19",
+        detail: `#19 的读数比最佳可行点 #14 高 +${v.gainPct.toFixed(1)}%（门槛 ${challengerState.margin}%），并且只被频率 1 条约束挡住，准备换中心。手头没有这样的点时，改成请大模型给一个换片区的落点。`,
       };
     }
     if (challengerState.step === 2) {
@@ -2864,21 +2989,21 @@ const liveOutcome = computed(() => {
         tone: "primary",
         badge: `会话中 · 连搜 ${challengerState.steps} 步`,
         title: "以 #19 为中心（半径 0.175），以 61% 为参照",
-        detail: `连续搜 ${challengerState.steps} 步，专找“能达标并且效率尽量不低于 61%”的设计；这几步不改主信赖域的成败计数。`,
+        detail: `连续搜 ${challengerState.steps} 步，专找“能达标并且效率尽量不低于 61%”的设计；这几步不计连续没进步的数。`,
       };
     }
     return challengerState.outcome === "win"
       ? {
           tone: "success",
           badge: "找到更好的可行点",
-          title: "新冠军 #22（58% 可行），主半径放回 0.35",
-          detail: "会话中途刷出更好的可行点就立刻结束，主信赖域半径放回 0.35，随后冷却 2 个普通步。",
+          title: "新冠军 #22（58% 可行），会话结束",
+          detail: "会话中途刷出更好的可行点就立刻结束，连续没进步的计数从头来，围着新最佳做常规搜索（半径 0.35）。",
         }
       : {
           tone: "neutral",
           badge: "会话结束",
-          title: "没刷出新高，还原 #14 的状态并冷却 2 步",
-          detail: "恢复会话前的半径和成败计数继续主搜索，#19 记为已试过不再重复，至少隔 2 个普通步才会尝试下一个挑战者。",
+          title: "没刷出新高，接着换下一个中心",
+          detail: "#19 记为试过不再重复；连着 3 场会话都没换来更好的可行点，计数清零，先让常规搜索走满 4 步再开下一批。",
         };
   }
 
@@ -2971,6 +3096,7 @@ const liveOutcome = computed(() => {
   padding: 24px 28px 28px;
   border-radius: var(--radius-card-lg);
   background-color: var(--surface-card);
+  background-image: var(--card-face-tint);
   box-shadow: var(--shadow-card);
   color: var(--text-primary);
 }
@@ -3862,10 +3988,10 @@ const liveOutcome = computed(() => {
 .slot-quota-repair { fill: var(--accent-danger-soft); stroke: var(--accent-danger); stroke-width: 1.5; }
 .slot-quota-improve { fill: var(--accent-primary-soft); stroke: var(--accent-primary); stroke-width: 1.5; }
 .slot-quota-explore { fill: var(--accent-amber-soft); stroke: var(--accent-amber); stroke-width: 1.5; }
-/* 常规选点：最近几步的方格（画在白色信息框里，所以空格也要有底色） */
+/* 常规选点：最近几步的方格（画在白色信息框里，所以空格也要有底色）；青色是在换中心会话里走的步 */
 .hist-miss { fill: var(--track-bg); stroke: var(--border-default); stroke-width: 1; }
 .hist-hit { fill: var(--accent-success-soft); stroke: var(--accent-success); stroke-width: 1.5; }
-.hist-restart { fill: var(--accent-cyan-soft); stroke: var(--accent-cyan); stroke-width: 1.5; }
+.hist-session { fill: var(--accent-cyan-soft); stroke: var(--accent-cyan); stroke-width: 1.5; }
 .hist-arm { fill: var(--accent-amber-soft); stroke: var(--accent-amber); stroke-width: 1.5; }
 
 /* ================= 总览图里的整轮预算条 ================= */
@@ -3922,11 +4048,6 @@ const liveOutcome = computed(() => {
   stroke-width: 1.2;
   stroke-dasharray: 3 4;
   opacity: 0.6;
-}
-
-.tr-box.is-restart {
-  stroke: var(--accent-cyan);
-  stroke-dasharray: none;
 }
 
 /* ================= 右栏：依据、术语、配置位置 ================= */

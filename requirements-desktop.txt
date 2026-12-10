@@ -1,0 +1,25 @@
+# 桌面端基础安装包最小核心依赖（不含 PyTorch 与本地 Embedding 选装包）
+# 供后续打包精简嵌入式 Python 底座使用；PyCharm 本地开发仍可继续使用 requirements.txt
+
+fastapi==0.135.3
+uvicorn[standard]==0.42.0
+pydantic==2.14.3
+SQLAlchemy==2.0.49
+python-dotenv==1.2.4
+python-multipart==0.0.20
+psutil==7.2.2
+pillow==12.2.0
+
+# 数值优化、信号处理与数据导出核心
+numpy==1.26.4
+scipy==1.15.3
+pandas==2.3.3
+openpyxl==3.1.5
+scikit-learn==1.7.2
+scikit-optimize==0.10.2
+geatpy==2.7.0
+
+# LLM Agent 对话支持（纯 Python，体积小）
+langchain-core==1.7.7
+langchain-openai==1.7.4
+langgraph==1.2.24

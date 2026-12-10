@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "splash-local",
+  "description": "Local bundled Rhine-Lab splash window permissions",
+  "windows": ["splash"],
+  "local": true,
+  "permissions": [
+    "core:default",
+    "allow-splash-done",
+    "allow-open-logs-dir",
+    "allow-retry-backend-boot",
+    "allow-force-quit-app"
+  ]
+}

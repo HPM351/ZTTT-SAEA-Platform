@@ -271,9 +271,12 @@
                   <span>波形观察台</span>
                   <small>功率 / 效率 / 频谱演示曲线</small>
                 </div>
-                <n-radio-group v-model:value="activeWaveTab" size="small">
-                  <n-radio-button v-for="tab in waveTabs" :key="tab" :value="tab">{{ tab }}</n-radio-button>
-                </n-radio-group>
+                <SegmentedToggle
+                  v-model="activeWaveTab"
+                  :options="waveTabOptions"
+                  size="small"
+                  aria-label="波形观察切换"
+                />
               </div>
             </template>
             <div ref="waveChartRef" class="chart wave-chart"></div>
@@ -438,6 +441,7 @@ import { computed, inject, nextTick, onMounted, onUnmounted, reactive, ref, watc
 import { useMessage } from "naive-ui";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
+import SegmentedToggle from "../components/SegmentedToggle.vue";
 import {
   FolderOpen,
   LineChart,
@@ -599,6 +603,7 @@ const geometryPoints = ref([]);
 const trendAxis = ref([]);
 const trendSeries = reactive({ 效率: [], 功率: [], 频率: [] });
 const waveTabs = ["功率", "效率", "频率"];
+const waveTabOptions = waveTabs.map((tab) => ({ label: tab, value: tab }));
 const activeWaveTab = ref("功率");
 const waveData = reactive({
   功率: { x: [], y: [] },

@@ -1,0 +1,3 @@
+# 可选组件 1：神经网络代理模型依赖（安装器勾选 PyTorch 时装入 addons/pytorch/site-packages）
+# 默认 CPU 版体量较小；如需 GPU 加速可在安装时指定对应 CUDA wheel 索引源
+torch==2.11.0

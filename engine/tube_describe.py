@@ -668,7 +668,7 @@ def roles_text(solids):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("project", nargs="?", default=r"F:\cst files\ACO for report\ACO FR.cst")
+    ap.add_argument("project", nargs="?", default="", help="CST 工程文件路径 (.cst)")
     ap.add_argument("--no-policy", action="store_true", help="不套任务参数，用工程文件里的值")
     args = ap.parse_args()
     policy = None
@@ -681,7 +681,8 @@ def main():
     if not args.no_policy and policy is None:
         try:
             import sqlite3
-            db = sqlite3.connect(f"file:{ROOT / 'saea_data.db'}?mode=ro", uri=True)
+            from project_config import get_db_path
+            db = sqlite3.connect(f"file:{get_db_path()}?mode=ro", uri=True)
             row = db.execute("SELECT config_json FROM tasks WHERE cst_path LIKE ? ORDER BY created_at DESC",
                              ("%" + Path(args.project).stem + "%",)).fetchone()
             db.close()

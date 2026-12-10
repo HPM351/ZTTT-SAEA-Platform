@@ -26,7 +26,9 @@ def chdir(directory):
 
 class NnPersistenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_finetuned_bundle_is_listed_and_loads_after_restart(self):
-        with TemporaryDirectory() as directory, chdir(directory), patch.dict(nn.NN_STATE):
+        with TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"HPM_MODELS_DIR": str(Path(directory) / "models")}
+        ), patch.dict(nn.NN_STATE):
             # Only test storage and lookup using a synthetic single-layer model.
             model = torch.jit.trace(torch.nn.Linear(1, 1), torch.zeros(1, 1))
             manifest = {"model_id": "test", "display_name": "Test", "input_features": [{"name": "x"}],

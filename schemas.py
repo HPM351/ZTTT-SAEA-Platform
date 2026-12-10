@@ -59,7 +59,7 @@ class BoConfig(BaseModel):
     band: Optional[Dict[str, Any]] = None               # 模块 1 = 拉进带 + 救活（默认开）：enabled / pullIn / rescue / reach / cavities / ratio / sigma
     lock: Optional[Dict[str, Any]] = None               # 模块 2 = 锁频投影（默认开）：enabled / margin / soft（软限制，默认关）/ restartFree（默认关）
     anchor: Optional[Dict[str, Any]] = None             # 锚定预测（默认关）：radius
-    trust: Optional[Dict[str, Any]] = None              # 挑战者（默认开）：challengers / margin（功率门槛，默认 0.2）/ steps（步数，默认 3）
+    trust: Optional[Dict[str, Any]] = None              # 卡住后换中心（默认开）：challengers / margin（读数门槛，默认 0.2）/ steps（步数，默认 3）/ shrink（老的半径收缩规则，默认关）
     roles: Optional[Dict[str, Any]] = None              # 物理角色 → 参数名（cathode_radius、voltage、anode_inner_radius、magnetic_field…）
     precheckDecision: Optional[Literal["passed", "skipped"]] = None   # 这次启动之前做过开跑前体检、用户确认过角色对应表；值是对发现的选择
     centeredSlot: bool = False

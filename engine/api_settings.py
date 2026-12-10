@@ -1,0 +1,1458 @@
+"""Desktop setup wizard, unified settings API, auth guard, CST verification, and workspace migration."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import sqlite3
+import time
+from datetime import datetime
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+import database
+from engine import desktop_updater, job_files, lawlib, task_bo
+from engine.task_runtime import get_running_task_id
+from project_config import (
+    APP_ROOT,
+    cst_paths_same_library,
+    cst_unverified_trust_covers,
+    detect_cst_installations,
+    ensure_cst_on_sys_path,
+    get_addons_dir,
+    get_addons_status,
+    get_app_version,
+    get_bo_runs_dir,
+    get_bootstrap_path,
+    get_configs_dir,
+    get_data_dir,
+    get_db_path,
+    get_error_packages_dir,
+    get_lawlib_db_path,
+    get_logs_dir,
+    get_models_dir,
+    get_settings_path,
+    get_task_projects_dir,
+    is_desktop_mode,
+    is_production_mode,
+    mount_addon_paths,
+    normalize_cst_path,
+    normalize_http_url,
+    read_llm_config,
+    read_settings,
+    verify_cst_path,
+    write_bootstrap,
+    write_settings,
+)
+
+settings_router = APIRouter(prefix="/api", tags=["Settings & Setup"])
+
+# ==========================================
+# Session Token, Host & Origin Guard (CSRF + DNS Rebinding Protection)
+# ==========================================
+TRUSTED_ORIGIN_RE = re.compile(
+    r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|tauri://localhost|https?://tauri\.localhost)$",
+    re.IGNORECASE,
+)
+TRUSTED_HOST_RE = re.compile(
+    r"^(127\.0\.0\.1|localhost|\[::1\]|testserver)(:\d+)?$",
+    re.IGNORECASE,
+)
+_SESSION_TOKEN = os.getenv("HPM_SESSION_TOKEN", "").strip() or secrets.token_urlsafe(32)
+
+
+def get_session_token() -> str:
+    return _SESSION_TOKEN
+
+
+def is_trusted_origin(origin: Optional[str]) -> bool:
+    if not origin:
+        return True
+    return bool(TRUSTED_ORIGIN_RE.match(origin.strip()))
+
+
+def is_trusted_host(host: Optional[str]) -> bool:
+    if not host:
+        return False
+    return bool(TRUSTED_HOST_RE.match(host.strip()))
+
+
+def _extract_origin_from_referer(referer: str) -> str:
+    parsed = urllib.parse.urlsplit(referer.strip())
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def require_settings_auth(request: Request) -> None:
+    """Guard all sensitive configuration, verification, file-browser, and migration endpoints."""
+    host = request.headers.get("host")
+    if not is_trusted_host(host):
+        raise HTTPException(status_code=403, detail="拒绝来自不受信任 Host 的请求（防 DNS 重绑定）。")
+
+    origin = request.headers.get("origin")
+    if origin and not is_trusted_origin(origin):
+        raise HTTPException(status_code=403, detail="拒绝来自不受信任来源的跨站请求。")
+
+    referer = request.headers.get("referer")
+    if referer:
+        ref_origin = _extract_origin_from_referer(referer)
+        if ref_origin and not is_trusted_origin(ref_origin):
+            raise HTTPException(status_code=403, detail="拒绝来自不受信任 Referer 的跨站请求。")
+
+    provided = (request.headers.get("x-hpm-token") or "").strip()
+    if not provided or not secrets.compare_digest(provided, _SESSION_TOKEN):
+        raise HTTPException(
+            status_code=403,
+            detail="缺少或无效的会话令牌（X-HPM-Token），请刷新页面后重试。",
+        )
+
+
+@settings_router.get("/auth/session")
+def api_get_session_token(request: Request):
+    """Issue the per-process CSRF/session token only to trusted loopback Host + Origin requests."""
+    if not is_trusted_host(request.headers.get("host")):
+        raise HTTPException(status_code=403, detail="不受信任的 Host。")
+    origin = request.headers.get("origin")
+    if origin and not is_trusted_origin(origin):
+        raise HTTPException(status_code=403, detail="不受信任的来源。")
+    return {"status": "success", "token": _SESSION_TOKEN}
+
+
+# ==========================================
+# CST Probe State (shared with main.py /api/health)
+# ==========================================
+CST_PROBE_EVERY = 5.0
+_cst_probe: Dict[str, Any] = {
+    "checked_at": -1e9,
+    "alive": None,
+    "detail": "还没检测",
+    "version": "CST Studio Suite (Unknown)",
+    "python_path": "",
+    "install_dir": "",
+}
+
+
+def invalidate_cst_probe() -> None:
+    _cst_probe["checked_at"] = -1e9
+
+
+def _run_cst_probe_sync() -> Dict[str, Any]:
+    settings = read_settings()
+    explicit = (settings.get("cst_python_path") or settings.get("cst_install_dir") or "").strip()
+    if explicit:
+        res = verify_cst_path(explicit, allow_unverified=cst_unverified_trust_covers(settings, explicit))
+        return {
+            "alive": bool(res["valid"]),
+            "detail": res["detail"],
+            "version": res["version"] or "CST Studio Suite (Unknown)",
+            "python_path": res["python_path"],
+            "install_dir": res["install_dir"],
+        }
+
+    resolved = ensure_cst_on_sys_path()
+    if resolved:
+        res = verify_cst_path(resolved, allow_unverified=cst_unverified_trust_covers(settings, resolved))
+        return {
+            "alive": bool(res["valid"]),
+            "detail": res["detail"],
+            "version": res["version"] or "CST Studio Suite (Unknown)",
+            "python_path": res["python_path"],
+            "install_dir": res["install_dir"],
+        }
+
+    try:
+        import cst.interface  # noqa: F401, PLC0415
+
+        return {
+            "alive": True,
+            "detail": "能调用 cst.interface（来自当前 Python 环境）",
+            "version": "CST Studio Suite (AMD64)",
+            "python_path": "",
+            "install_dir": "",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "alive": False,
+            "detail": f"未检测到可用 CST 路径，导入 cst.interface 失败（{type(exc).__name__}: {str(exc)[:80]}）",
+            "version": "CST Studio Suite (Not Found)",
+            "python_path": "",
+            "install_dir": "",
+        }
+
+
+async def get_cst_probe(force: bool = False) -> Dict[str, Any]:
+    if force or (time.monotonic() - _cst_probe["checked_at"] > CST_PROBE_EVERY):
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(_run_cst_probe_sync), timeout=3.0)
+            _cst_probe.update(checked_at=time.monotonic(), **result)
+        except Exception:  # noqa: BLE001
+            pass
+    return dict(_cst_probe)
+
+
+def _mask_secret(secret: str) -> str:
+    text = (secret or "").strip()
+    if not text:
+        return ""
+    if len(text) <= 8:
+        return "*" * len(text)
+    return f"{text[:4]}••••{text[-4:]}"
+
+
+def _file_size_mb(path: Path) -> float:
+    try:
+        if path.is_file():
+            return round(path.stat().st_size / (1024 * 1024), 2)
+    except OSError:
+        pass
+    return 0.0
+
+
+def _dir_size_mb(path: Path) -> float:
+    total = 0
+    try:
+        for item in path.rglob("*"):
+            if item.is_file():
+                total += item.stat().st_size
+    except OSError:
+        pass
+    return round(total / (1024 * 1024), 2)
+
+
+def _detect_llm_source(effective: Optional[Dict[str, Any]] = None) -> str:
+    """密钥来源按实际生效的配置说；生效配置为空就没有来源。"""
+    if effective is None:
+        effective = read_llm_config()
+    if not effective:
+        return "none"
+    if os.getenv("HPM_LLM_CONFIG"):
+        return "HPM_LLM_CONFIG"
+    settings_llm = read_settings().get("llm") or {}
+    if settings_llm.get("api_key") and settings_llm.get("base_url"):
+        return "settings"
+    if os.getenv("LLM_API_KEY"):
+        return "env"
+    if (Path.home() / ".hpm_llm.json").is_file():
+        return "home_json"
+    return "none"
+
+
+# 常见厂商的 OpenAI 兼容地址和各自的常用模型（2026-12-08 按各家文档核对）。
+# 内置清单只是拉不到时的兜底：厂商的型号换得快，下拉里以接口实时返回的为准，这里不必勤更新
+LLM_PROVIDERS: List[Dict[str, Any]] = [
+    {
+        "id": "zhipu",
+        "label": "智谱 BigModel",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "models": ["glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5", "glm-4.7", "glm-4.7-flash", "glm-4.5-flash"],
+    },
+    {
+        "id": "deepseek",
+        "label": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+        "models": ["deepseek-flash", "deepseek-v4-pro"],
+    },
+    {
+        "id": "kimi",
+        "label": "Kimi（月之暗面）",
+        "base_url": "https://api.moonshot.cn/v1",
+        "models": ["kimi-k3.1-pro", "kimi-k3"],
+    },
+    {
+        "id": "minimax",
+        "label": "MiniMax",
+        "base_url": "https://api.minimaxi.com/v1",
+        "models": ["MiniMax-M4", "MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.5", "MiniMax-M2.1"],
+    },
+    {
+        "id": "zai",
+        "label": "Z.ai",
+        "base_url": "https://api.z.ai/api/paas/v4",
+        "models": ["glm-5.4", "glm-5.3", "glm-5.3-flash"],
+    },
+]
+# 厂商的模型列表里常混着嵌入、语音、图像、视频这些不能对话的型号，下拉里不要它们
+_NON_CHAT_MODEL_RE = re.compile(
+    r"embed|rerank|tts|speech|audio|whisper|cogview|cogvideo|image|video|moderation|realtime|transcri|voice|music",
+    re.IGNORECASE,
+)
+
+
+def _provider_for_url(normalized_url: str) -> Optional[Dict[str, Any]]:
+    for provider in LLM_PROVIDERS:
+        try:
+            if normalize_http_url(provider["base_url"]) == normalized_url:
+                return provider
+        except ValueError:
+            continue
+    return None
+
+
+def _fetch_remote_models(base_url: str, api_key: str) -> List[str]:
+    """向厂商要模型列表（OpenAI 兼容的 GET /models），只认 data[].id。"""
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/models",
+        headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=12) as resp:
+        payload = json.loads(resp.read(8 * 1024 * 1024).decode("utf-8", errors="replace"))
+    items = payload.get("data") if isinstance(payload, dict) else None
+    names: List[str] = []
+    for item in items or []:
+        model_id = str(item.get("id") or "").strip() if isinstance(item, dict) else ""
+        if model_id and not _NON_CHAT_MODEL_RE.search(model_id):
+            names.append(model_id)
+    return names
+
+
+def _sync_live_runtime_paths(rebind_db_to: Optional[str] = None) -> bool:
+    """Refresh live path pointers across modules when no simulation task is active.
+
+    Returns True if live rebinding succeeded, False if a running task requires a restart.
+    """
+    if get_running_task_id():
+        return False
+
+    if rebind_db_to:
+        database.rebind_database(rebind_db_to)
+
+    job_files.refresh_project_root()
+    task_bo.ARCHIVE_ROOT = get_bo_runs_dir()
+    lawlib.DB_PATH = get_lawlib_db_path()
+
+    # Keep main.py module globals synchronized if main is already imported
+    import sys  # noqa: PLC0415
+
+    main_mod = sys.modules.get("main")
+    if main_mod is not None:
+        main_mod.CONFIG_DIR = str(get_configs_dir())
+        main_mod.ARCHIVE_ROOT = task_bo.ARCHIVE_ROOT
+    return True
+
+
+def _inspect_db_target(raw_path: str) -> Dict[str, Any]:
+    """Inspect an existing database file or legacy project folder and its sibling artifacts."""
+    text = (raw_path or "").strip().strip('"')
+    if not text:
+        return {"exists": False, "is_valid_sqlite": False, "detail": "路径不能为空"}
+
+    p = Path(text).expanduser()
+    if p.is_dir():
+        base_dir = p.resolve()
+        db_file = base_dir / "saea_data.db"
+    else:
+        db_file = p.resolve() if p.exists() else p
+        base_dir = db_file.parent
+
+    info: Dict[str, Any] = {
+        "db_path": str(db_file),
+        "base_dir": str(base_dir),
+        "exists": db_file.is_file(),
+        "is_valid_sqlite": False,
+        "size_mb": _file_size_mb(db_file),
+        "task_count": 0,
+        "individual_count": 0,
+        "sibling_bo_runs": "",
+        "sibling_bo_runs_count": 0,
+        "sibling_bo_runs_mb": 0.0,
+        "sibling_configs": "",
+        "sibling_configs_count": 0,
+        "sibling_lawlib": "",
+        "detail": "",
+    }
+
+    if db_file.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=5)
+            try:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if "tasks" in tables:
+                    info["is_valid_sqlite"] = True
+                    info["task_count"] = int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+                    if "individuals" in tables:
+                        info["individual_count"] = int(
+                            conn.execute("SELECT COUNT(*) FROM individuals").fetchone()[0]
+                        )
+                    info["detail"] = (
+                        f"已识别有效数据库（{info['size_mb']} MB，包含 {info['task_count']} 个任务、"
+                        f"{info['individual_count']} 条样本记录）"
+                    )
+                else:
+                    info["detail"] = "该 SQLite 文件不包含 HPM 优化平台数据表（tasks），请选择正确的 saea_data.db。"
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            info["detail"] = f"无法作为 SQLite 数据库读取：{exc}"
+    else:
+        info["detail"] = f"将在该位置新建空数据库：{db_file}"
+
+    # Detect sibling bo_runs, configs, and lawlib.db so historical LLM logs & archived slopes stay intact
+    for cand in (base_dir / "backups" / "bo_runs", base_dir / "bo_runs"):
+        if cand.is_dir():
+            run_dirs = [d for d in cand.iterdir() if d.is_dir() and not d.name.startswith("_")]
+            info["sibling_bo_runs"] = str(cand)
+            info["sibling_bo_runs_count"] = len(run_dirs)
+            info["sibling_bo_runs_mb"] = _dir_size_mb(cand)
+            break
+
+    cand_configs = base_dir / "configs"
+    if cand_configs.is_dir():
+        conf_files = [
+            f for f in cand_configs.glob("*.json") if f.name.lower() != "app_settings.json"
+        ]
+        if conf_files:
+            info["sibling_configs"] = str(cand_configs)
+            info["sibling_configs_count"] = len(conf_files)
+
+    cand_lawlib = base_dir / "knowledge" / "lawlib.db"
+    if cand_lawlib.is_file():
+        info["sibling_lawlib"] = str(cand_lawlib)
+
+    return info
+
+
+def _sqlite_safe_copy(source_db: Path, target_db: Path) -> None:
+    """Safely copy an active SQLite database (including WAL changes) via SQLite online backup API."""
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    tmp_target = target_db.with_suffix(".db.import_tmp")
+    if tmp_target.exists():
+        tmp_target.unlink()
+    src_conn = sqlite3.connect(f"file:{source_db}?mode=ro", uri=True, timeout=15)
+    dst_conn = None
+    try:
+        dst_conn = sqlite3.connect(str(tmp_target), timeout=15)
+        src_conn.backup(dst_conn)
+        # Windows 上带开着的连接替换不了，先关再换
+        dst_conn.close()
+        src_conn.close()
+        tmp_target.replace(target_db)
+    except BaseException:
+        # 没换成就把半截的临时文件收掉，别在数据目录里留下和源库一样大的垃圾
+        for conn in (dst_conn, src_conn):
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+        try:
+            tmp_target.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _open_tk_dialog(mode: str, title: str, initial_dir: str = "", filetypes=None) -> Dict[str, Any]:
+    try:
+        import tkinter as tk  # noqa: PLC0415
+        from tkinter import filedialog  # noqa: PLC0415
+    except ImportError:
+        return {
+            "status": "error",
+            "code": "tkinter_unavailable",
+            "message": "当前 Python 运行时不包含 tkinter，请在桌面客户端窗口中浏览或直接粘贴路径。",
+        }
+
+    try:
+        if platform.system() == "Windows":
+            import ctypes  # noqa: PLC0415
+
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except Exception:
+                try:
+                    ctypes.windll.user32.SetProcessDPIAware()
+                except Exception:
+                    pass
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        kwargs: Dict[str, Any] = {"title": title}
+        if initial_dir and os.path.isdir(initial_dir):
+            kwargs["initialdir"] = initial_dir
+
+        if mode == "dir":
+            selected = filedialog.askdirectory(**kwargs)
+        else:
+            if filetypes:
+                kwargs["filetypes"] = filetypes
+            selected = filedialog.askopenfilename(**kwargs)
+        root.destroy()
+
+        if selected:
+            return {"status": "success", "path": os.path.normpath(selected)}
+        return {"status": "cancelled", "message": "用户取消了选择"}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "message": f"弹窗失败: {exc}"}
+
+
+class PathCheckRequest(BaseModel):
+    path: str
+    allow_unverified: bool = False
+    trust_path: str = ""  # 用户勾选“手动信任”时填的那个目录
+
+
+class CompleteCstSetupRequest(BaseModel):
+    path: str = ""
+    skip: bool = False
+    allow_unverified: bool = False
+    trust_path: str = ""
+    db_mode: str = "keep"  # "keep" | "new" | "existing"
+    db_path: str = ""
+    link_sibling_workspace: bool = True
+
+
+class ImportWorkspaceRequest(BaseModel):
+    source_path: str
+    dry_run: bool = False
+
+
+class BrowseDirRequest(BaseModel):
+    title: str = "请选择目录"
+    initial_dir: str = ""
+
+
+class BrowseFileRequest(BaseModel):
+    title: str = "请选择文件"
+    initial_dir: str = ""
+    extensions: Optional[List[str]] = None
+
+
+class TestLlmRequest(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+
+
+class ListModelsRequest(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+
+
+def _cst_unverified_consent(
+    allow_flag: Any, trust_path: Any, raw_cst: str, settings: Dict[str, Any]
+) -> bool:
+    """签名没过时能不能放行：只认用户为这个目录勾过的“手动信任”。
+
+    请求里带的信任目录要和请求的路径解析到同一个库目录；已经保存过、这次没换目录的
+    不用重复勾。信任认目录，换一个目录就得重新勾。
+    """
+    if allow_flag and trust_path and cst_paths_same_library(str(trust_path), raw_cst):
+        return True
+    return cst_unverified_trust_covers(settings, raw_cst)
+
+
+def _cst_trust_update(cst_result: Dict[str, Any]) -> Dict[str, Any]:
+    """签名有效就不留信任记录；签名没过且用户确认过，记下信任的是哪个库目录。"""
+    if cst_result.get("signature_status") == "valid":
+        return {"cst_allow_unverified": False, "cst_unverified_trust_path": ""}
+    return {"cst_allow_unverified": True, "cst_unverified_trust_path": cst_result.get("python_path") or ""}
+
+
+_IMPORT_BACKUP_GLOB = "saea_data.db.bak_*"
+
+
+def _unique_backup_path(path: Path) -> Path:
+    """备份名只精确到秒，同一秒内再导入一次会撞名；往后加序号，绝不覆盖已有的备份。"""
+    if not path.exists():
+        return path
+    n = 1
+    while path.with_name(f"{path.name}_{n}").exists():
+        n += 1
+    return path.with_name(f"{path.name}_{n}")
+
+
+def _import_backups_info() -> Dict[str, Any]:
+    """数据目录里导入时自动留下的旧库备份。不自动清理，只在页面上提示占了多少空间。"""
+    files = sorted(get_data_dir().glob(_IMPORT_BACKUP_GLOB))
+    return {"count": len(files), "size_mb": round(sum(_file_size_mb(p) for p in files), 1)}
+
+
+@settings_router.get("/setup/status")
+async def get_setup_status(force_wizard: bool = False):
+    settings = read_settings()
+    probe = await get_cst_probe(force=False)
+    detected = await asyncio.to_thread(detect_cst_installations, False)
+    desktop = is_desktop_mode()
+    setup_completed = bool(settings.get("setup_completed", False))
+    cst_setup_skipped = bool(settings.get("cst_setup_skipped", False))
+    cst_alive = bool(probe.get("alive"))
+
+    needs_cst_setup = bool(force_wizard) or (
+        desktop and not cst_setup_skipped and (not setup_completed or not cst_alive)
+    )
+
+    return {
+        "status": "success",
+        "is_desktop_mode": desktop,
+        "is_production_mode": is_production_mode(),
+        "setup_completed": setup_completed,
+        "cst_setup_skipped": cst_setup_skipped,
+        "needs_cst_setup": needs_cst_setup,
+        "cst_alive": cst_alive,
+        "cst_version": probe.get("version") or "",
+        "cst_detail": probe.get("detail") or "",
+        "cst_install_dir": settings.get("cst_install_dir") or probe.get("install_dir") or "",
+        "cst_python_path": settings.get("cst_python_path") or probe.get("python_path") or "",
+        "db_mode": settings.get("db_mode") or "new",
+        "db_path": str(get_db_path()),
+        "default_data_dir": str(get_data_dir()),
+        "detected_cst": detected,
+    }
+
+
+@settings_router.post("/setup/detect_cst", dependencies=[Depends(require_settings_auth)])
+async def api_detect_cst():
+    detected = await asyncio.to_thread(detect_cst_installations, True)
+    return {"status": "success", "detected_cst": detected, "count": len(detected)}
+
+
+@settings_router.post("/setup/verify_cst", dependencies=[Depends(require_settings_auth)])
+async def api_verify_cst(req: PathCheckRequest):
+    allow = _cst_unverified_consent(req.allow_unverified, req.trust_path, req.path, read_settings())
+    result = await asyncio.to_thread(verify_cst_path, req.path, allow)
+    return {"status": "success", **result}
+
+
+@settings_router.post("/setup/inspect_db", dependencies=[Depends(require_settings_auth)])
+async def api_inspect_db(req: PathCheckRequest):
+    info = await asyncio.to_thread(_inspect_db_target, req.path)
+    return {"status": "success", **info}
+
+
+@settings_router.post("/setup/complete_cst", dependencies=[Depends(require_settings_auth)])
+async def api_complete_cst_setup(req: CompleteCstSetupRequest):
+    updates: Dict[str, Any] = {}
+    cst_result: Optional[Dict[str, Any]] = None
+    rebind_db_to: Optional[str] = None
+    linked_items: List[str] = []
+
+    # 1. Database selection (new empty DB or point to existing saea_data.db)
+    db_mode = (req.db_mode or "keep").strip().lower()
+    if db_mode in {"new", "existing"}:
+        raw_db = (req.db_path or "").strip().strip('"')
+        if db_mode == "existing":
+            if not raw_db:
+                return JSONResponse(
+                    status_code=422,
+                    content={"status": "error", "message": "请选择已有的 saea_data.db 数据库文件。"},
+                )
+            inspected = await asyncio.to_thread(_inspect_db_target, raw_db)
+            if not inspected["exists"] or not inspected["is_valid_sqlite"]:
+                return JSONResponse(
+                    status_code=400,
+                    content={"status": "error", "message": inspected["detail"] or "所选文件不是有效的 HPM 数据库。"},
+                )
+            rebind_db_to = inspected["db_path"]
+            updates["db_mode"] = "existing"
+            updates["db_path"] = inspected["db_path"]
+            if req.link_sibling_workspace:
+                if inspected["sibling_bo_runs"]:
+                    updates["bo_runs_dir"] = inspected["sibling_bo_runs"]
+                    linked_items.append(f"归档记录（{inspected['sibling_bo_runs_count']} 个任务）")
+                if inspected["sibling_configs"]:
+                    updates["configs_dir"] = inspected["sibling_configs"]
+                    linked_items.append(f"页面配置（{inspected['sibling_configs_count']} 份）")
+        else:
+            # "new": create/initialize a fresh database at user-chosen directory or default data_dir
+            if raw_db:
+                p = Path(raw_db).expanduser()
+                if p.suffix.lower() != ".db":
+                    target_db = p / "saea_data.db"
+                else:
+                    target_db = p
+            else:
+                target_db = get_data_dir() / "saea_data.db"
+            rebind_db_to = str(target_db)
+            updates["db_mode"] = "new"
+            updates["db_path"] = rebind_db_to
+            updates["bo_runs_dir"] = ""
+            updates["configs_dir"] = ""
+
+    # 2. CST verification or skip
+    if req.skip:
+        updates["cst_setup_skipped"] = True
+    else:
+        if not req.path.strip():
+            return JSONResponse(
+                status_code=422,
+                content={"status": "error", "message": "请先选择或输入 CST Studio Suite 安装路径。"},
+            )
+        consent = _cst_unverified_consent(req.allow_unverified, req.trust_path, req.path, read_settings())
+        cst_result = await asyncio.to_thread(verify_cst_path, req.path, consent)
+        if not cst_result["valid"]:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": cst_result["detail"], **cst_result},
+            )
+        updates["setup_completed"] = True
+        updates["cst_setup_skipped"] = False
+        updates.update(_cst_trust_update(cst_result))
+        updates["cst_install_dir"] = cst_result["install_dir"]
+        updates["cst_python_path"] = cst_result["python_path"]
+
+    write_settings(updates)
+
+    if rebind_db_to and (is_desktop_mode() or get_bootstrap_path().is_file()):
+        write_bootstrap({"db_path": rebind_db_to})
+
+    live_rebound = _sync_live_runtime_paths(rebind_db_to=rebind_db_to) if rebind_db_to else True
+
+    if cst_result is not None:
+        invalidate_cst_probe()
+        await get_cst_probe(force=True)
+
+    summary_parts = []
+    if req.skip:
+        summary_parts.append("已跳过 CST 引导")
+    elif cst_result:
+        summary_parts.append(cst_result["detail"])
+    if rebind_db_to:
+        mode_text = "已指向已有数据库" if db_mode == "existing" else "已初始化新数据库"
+        if linked_items:
+            mode_text += f"并自动联动{'、'.join(linked_items)}"
+        summary_parts.append(mode_text)
+
+    return {
+        "status": "success",
+        "skipped": bool(req.skip),
+        "db_path": rebind_db_to or str(database.DB_PATH),
+        "restart_required": bool(rebind_db_to and not live_rebound),
+        "linked_items": linked_items,
+        "message": "；".join(summary_parts) or "引导配置完成",
+        **(cst_result or {}),
+    }
+
+
+@settings_router.post("/settings/import_workspace", dependencies=[Depends(require_settings_auth)])
+async def api_import_workspace(req: ImportWorkspaceRequest):
+    """Preview or import existing project data (saea_data.db + bo_runs + configs + lawlib.db) into DATA_DIR."""
+    inspected = await asyncio.to_thread(_inspect_db_target, req.source_path)
+    if not inspected["exists"] or not inspected["is_valid_sqlite"]:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": inspected["detail"] or "未找到有效的源数据库 saea_data.db。"},
+        )
+
+    target_data_dir = get_data_dir()
+    target_db = target_data_dir / "saea_data.db"
+    target_bo_runs = target_data_dir / "bo_runs"
+    target_configs = target_data_dir / "configs"
+    target_lawlib = target_data_dir / "knowledge" / "lawlib.db"
+
+    source_db = Path(inspected["db_path"])
+    try:
+        same_db = target_db.exists() and source_db.resolve() == target_db.resolve()
+    except OSError:
+        same_db = False
+
+    target_existing = await asyncio.to_thread(_inspect_db_target, str(target_db)) if target_db.is_file() else {
+        "exists": False,
+        "is_valid_sqlite": False,
+        "size_mb": 0.0,
+        "task_count": 0,
+        "individual_count": 0,
+    }
+    # 刚装好时应用自己建的那张空库没有可丢的数据，不备份也不提示；
+    # 读不出任务表的文件（别的库、坏文件）一律当有数据处理
+    target_has_data = bool(target_existing.get("exists")) and not (
+        target_existing.get("is_valid_sqlite") and int(target_existing.get("task_count") or 0) == 0
+    )
+
+    preview = {
+        "source": inspected,
+        "target_data_dir": str(target_data_dir),
+        "target_db": str(target_db),
+        "target_bo_runs": str(target_bo_runs),
+        "target_configs": str(target_configs),
+        "same_db": same_db,
+        "target_existing": {
+            "exists": bool(target_existing.get("exists")),
+            "has_data": target_has_data,
+            "size_mb": target_existing.get("size_mb", 0.0),
+            "task_count": target_existing.get("task_count", 0),
+            "individual_count": target_existing.get("individual_count", 0),
+        },
+        "import_backups": await asyncio.to_thread(_import_backups_info),
+    }
+    if req.dry_run:
+        return {"status": "success", "dry_run": True, **preview}
+
+    if get_running_task_id():
+        return JSONResponse(
+            status_code=409,
+            content={"status": "error", "message": "当前有运行中的仿真任务，请先停止任务后再执行数据导入。"},
+        )
+
+    if same_db:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "源数据库与当前目标数据库是同一个文件，无需重复导入。"},
+        )
+
+    # 给失败善后用：走到哪一步、有没有换成导入的库、刚建的备份在哪
+    state: Dict[str, Any] = {"step": "backup_target", "target_replaced": False, "backup_db_path": ""}
+
+    def _do_import() -> Dict[str, Any]:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        # 0. 目标库里已有数据时先完整备份，绝不悄悄覆盖
+        if target_has_data:
+            state["step"] = "backup_target"
+            backup_path = _unique_backup_path(target_db.parent / f"saea_data.db.bak_{ts}")
+            try:
+                _sqlite_safe_copy(target_db, backup_path)
+            except sqlite3.Error:
+                shutil.copy2(target_db, backup_path)
+            state["backup_db_path"] = str(backup_path)
+
+        # 替换之前先放掉本进程连接池里的连接（Windows 上文件被占着时替换不了），有没有备份都要做
+        if target_db.is_file() and os.path.normcase(os.path.abspath(str(database.DB_PATH))) == os.path.normcase(
+            os.path.abspath(str(target_db))
+        ):
+            try:
+                database.engine.dispose()
+            except Exception:
+                pass
+
+        # 1. Backup SQLite DB safely from source to target
+        state["step"] = "copy_source"
+        _sqlite_safe_copy(source_db, target_db)
+        state["target_replaced"] = True
+        state["step"] = "copy_files"
+        # Clean up stale WAL/SHM sidecar files left over from the previous target DB
+        for sidecar_suffix in ("-wal", "-shm"):
+            sidecar = Path(str(target_db) + sidecar_suffix)
+            if sidecar.exists():
+                try:
+                    sidecar.unlink()
+                except OSError:
+                    pass
+
+        copied_runs = 0
+        copied_configs = 0
+        copied_lawlib = False
+
+        # 2. Copy sibling bo_runs
+        if inspected["sibling_bo_runs"]:
+            src_runs = Path(inspected["sibling_bo_runs"])
+            target_bo_runs.mkdir(parents=True, exist_ok=True)
+            for child in src_runs.iterdir():
+                dst = target_bo_runs / child.name
+                if child.is_dir():
+                    shutil.copytree(child, dst, dirs_exist_ok=True)
+                    copied_runs += 1
+                elif child.is_file():
+                    shutil.copy2(child, dst)
+
+        # 3. Copy sibling page configs (excluding app_settings.json)
+        if inspected["sibling_configs"]:
+            src_cfg = Path(inspected["sibling_configs"])
+            target_configs.mkdir(parents=True, exist_ok=True)
+            for f in src_cfg.glob("*.json"):
+                if f.name.lower() == "app_settings.json":
+                    continue
+                shutil.copy2(f, target_configs / f.name)
+                copied_configs += 1
+
+        # 4. Copy sibling lawlib.db (backup existing if present)
+        if inspected["sibling_lawlib"]:
+            target_lawlib.parent.mkdir(parents=True, exist_ok=True)
+            if target_lawlib.is_file():
+                try:
+                    shutil.copy2(target_lawlib, _unique_backup_path(target_lawlib.parent / f"lawlib.db.bak_{ts}"))
+                except OSError:
+                    pass
+            shutil.copy2(Path(inspected["sibling_lawlib"]), target_lawlib)
+            copied_lawlib = True
+
+        return {
+            "backup_db_path": state["backup_db_path"],
+            "copied_runs": copied_runs,
+            "copied_configs": copied_configs,
+            "copied_lawlib": copied_lawlib,
+        }
+
+    def _import_failed(exc: BaseException) -> JSONResponse:
+        """失败时把现场收干净，并给页面一个看得懂的原因。"""
+        if not state["target_replaced"] and state["backup_db_path"]:
+            # 目标库没动，刚建的备份和它是同一份东西，不留
+            try:
+                os.remove(state["backup_db_path"])
+            except OSError:
+                pass
+            state["backup_db_path"] = ""
+
+        reason = f"{type(exc).__name__}: {exc}"
+        if state["target_replaced"]:
+            status_code, head = 500, (
+                "数据库已换成导入的数据，但复制归档或页面配置时出错"
+                f"（{reason}）；原数据库的备份在 {state['backup_db_path']}。"
+                if state["backup_db_path"]
+                else f"数据库已换成导入的数据，但复制归档或页面配置时出错（{reason}）。"
+            )
+        elif state["step"] == "backup_target":
+            status_code, head = 409, (
+                f"导入没有完成，现有数据库未被改动：无法备份现有的目标数据库（{reason}）。"
+                "为避免丢失数据已中止，请检查该目录的写入权限后重试。"
+            )
+        elif isinstance(exc, sqlite3.Error):
+            status_code, head = 409, (
+                f"导入没有完成，现有数据库未被改动：源数据库正被别的程序写入、暂时读不出来（{reason}）。"
+                "请等那边的任务结束后重试。"
+            )
+        else:
+            status_code, head = 409, (
+                f"导入没有完成，现有数据库未被改动：目标数据库正被别的程序占用或无法写入（{reason}）。"
+                "请关闭其他打开它的程序（另一个后端实例、数据库工具）后重试。"
+            )
+        return JSONResponse(status_code=status_code, content={"status": "error", "message": head})
+
+    try:
+        stats = await asyncio.to_thread(_do_import)
+    except Exception as exc:  # noqa: BLE001
+        return _import_failed(exc)
+    write_settings({
+        "db_mode": "new",
+        "db_path": str(target_db),
+        "bo_runs_dir": "",
+        "configs_dir": "",
+    })
+    if is_desktop_mode() or get_bootstrap_path().is_file():
+        write_bootstrap({"db_path": str(target_db)})
+    _sync_live_runtime_paths(rebind_db_to=str(target_db))
+
+    backup_note = f"；原目标库已自动备份至 {stats['backup_db_path']}" if stats["backup_db_path"] else ""
+    return {
+        "status": "success",
+        "dry_run": False,
+        "message": (
+            f"数据导入完成：已迁移 {inspected['task_count']} 个任务、"
+            f"{stats['copied_runs']} 份 BO 归档、{stats['copied_configs']} 份页面配置{backup_note}，已立即生效。"
+        ),
+        **preview,
+        **stats,
+    }
+
+
+@settings_router.get("/settings")
+async def api_get_settings():
+    settings = read_settings()
+    probe = await get_cst_probe(force=False)
+    addons = await asyncio.to_thread(get_addons_status)
+    effective_llm = read_llm_config()
+    llm_cfg = settings.get("llm") or {}
+    effective_key = str((effective_llm or {}).get("api_key") or "").strip()
+
+    safe_settings = {
+        **settings,
+        "llm": {
+            "base_url": llm_cfg.get("base_url") or (effective_llm or {}).get("base_url") or "",
+            "model": llm_cfg.get("model") or (effective_llm or {}).get("model") or "",
+            "fallback_models": llm_cfg.get("fallback_models")
+            or (effective_llm or {}).get("fallback_models")
+            or [],
+            # 有没有密钥、掩码、来源，都按实际生效的那份配置说
+            "api_key": "",
+            "has_api_key": bool(effective_key),
+            "api_key_masked": _mask_secret(effective_key),
+            "source": _detect_llm_source(effective_llm),
+        },
+    }
+
+    active_db = Path(database.DB_PATH)
+    configured_db = get_db_path()
+    return {
+        "status": "success",
+        "settings": safe_settings,
+        "addons": addons,
+        "llm_providers": LLM_PROVIDERS,
+        "update_sources": desktop_updater.UPDATE_SOURCE_PRESETS,
+        "runtime": {
+            "app_version": get_app_version(),
+            "is_desktop_mode": is_desktop_mode(),
+            "is_production_mode": is_production_mode(),
+            "app_root": str(APP_ROOT),
+            "data_dir": str(get_data_dir()),
+            "db_path": str(active_db),
+            "configured_db_path": str(configured_db),
+            "db_size_mb": _file_size_mb(active_db),
+            "import_backups": _import_backups_info(),
+            "work_dir": str(get_task_projects_dir()),
+            "bo_runs_dir": str(get_bo_runs_dir()),
+            "configs_dir": str(get_configs_dir()),
+            "logs_dir": str(get_logs_dir()),
+            "error_packages_dir": str(get_error_packages_dir()),
+            "models_dir": str(get_models_dir()),
+            "addons_dir": str(get_addons_dir()),
+            "settings_file": str(get_settings_path()),
+            "bootstrap_file": str(get_bootstrap_path()),
+            "cst_alive": bool(probe.get("alive")),
+            "cst_version": probe.get("version") or "",
+            "cst_detail": probe.get("detail") or "",
+            "cst_python_path": probe.get("python_path") or "",
+            "cst_install_dir": probe.get("install_dir") or "",
+        },
+    }
+
+
+@settings_router.post("/settings", dependencies=[Depends(require_settings_auth)])
+async def api_save_settings(payload: Dict[str, Any]):
+    current = read_settings()
+    updates: Dict[str, Any] = {}
+    restart_fields: List[str] = []
+    cst_verification: Optional[Dict[str, Any]] = None
+
+    # 1. CST path (structure + real PE binary required; unverified offline signature supports explicit user confirm)
+    if "cst_install_dir" in payload or "cst_python_path" in payload:
+        raw_cst = str(
+            payload.get("cst_python_path") or payload.get("cst_install_dir") or ""
+        ).strip()
+        if raw_cst:
+            consent = _cst_unverified_consent(
+                payload.get("cst_allow_unverified"), payload.get("cst_trust_path"), raw_cst, current
+            )
+            cst_verification = await asyncio.to_thread(verify_cst_path, raw_cst, consent)
+            if not cst_verification["valid"]:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "message": cst_verification["detail"],
+                        "requires_confirm": bool(cst_verification.get("requires_confirm")),
+                        "cst_verification": cst_verification,
+                    },
+                )
+            updates["cst_install_dir"] = cst_verification["install_dir"]
+            updates["cst_python_path"] = cst_verification["python_path"]
+            updates.update(_cst_trust_update(cst_verification))
+            updates["setup_completed"] = True
+            updates["cst_setup_skipped"] = False
+        else:
+            updates["cst_install_dir"] = ""
+            updates["cst_python_path"] = ""
+            updates["cst_allow_unverified"] = False
+            updates["cst_unverified_trust_path"] = ""
+
+    # 2. MAGIC paths
+    if "magic_exe_path" in payload:
+        updates["magic_exe_path"] = str(payload.get("magic_exe_path") or "").strip()
+    if "magic_template_dir" in payload:
+        updates["magic_template_dir"] = str(payload.get("magic_template_dir") or "").strip()
+
+    # 3. Storage & database paths
+    if "work_dir" in payload:
+        updates["work_dir"] = str(payload.get("work_dir") or "").strip()
+    if "bo_runs_dir" in payload:
+        updates["bo_runs_dir"] = str(payload.get("bo_runs_dir") or "").strip()
+    if "configs_dir" in payload:
+        updates["configs_dir"] = str(payload.get("configs_dir") or "").strip()
+    if "db_mode" in payload and payload.get("db_mode") in {"new", "existing"}:
+        updates["db_mode"] = payload["db_mode"]
+
+    if "data_dir" in payload:
+        new_data_dir = str(payload.get("data_dir") or "").strip()
+        if new_data_dir != str(current.get("data_dir") or "").strip():
+            updates["data_dir"] = new_data_dir
+            if new_data_dir and os.path.normcase(os.path.normpath(new_data_dir)) != os.path.normcase(
+                os.path.normpath(str(get_data_dir()))
+            ):
+                restart_fields.append("data_dir")
+
+    if "db_path" in payload:
+        new_db_path = str(payload.get("db_path") or "").strip()
+        if new_db_path:
+            p = Path(new_db_path)
+            if p.is_dir() or (not p.suffix and new_db_path.endswith(("\\", "/"))):
+                new_db_path = str(p / "saea_data.db")
+        if new_db_path != str(current.get("db_path") or "").strip():
+            updates["db_path"] = new_db_path
+            if new_db_path and os.path.normcase(os.path.normpath(new_db_path)) != os.path.normcase(
+                os.path.normpath(str(database.DB_PATH))
+            ):
+                restart_fields.append("db_path")
+
+    # 4. Optional embedding overrides
+    if "embedding_model_dir" in payload:
+        updates["embedding_model_dir"] = str(payload.get("embedding_model_dir") or "").strip()
+    if "embedding_kb_dir" in payload:
+        updates["embedding_kb_dir"] = str(payload.get("embedding_kb_dir") or "").strip()
+
+    # 5. LLM config (bind stored API key strictly to its base_url; block 2-step key exfiltration)
+    if isinstance(payload.get("llm"), dict):
+        llm_in = payload["llm"]
+        llm_out = dict(current.get("llm") or {})
+        old_raw_url = str(llm_out.get("base_url") or "").strip()
+        old_key = str(llm_out.get("api_key") or "").strip()
+        old_norm_url = ""
+        if old_raw_url:
+            try:
+                old_norm_url = normalize_http_url(old_raw_url)
+            except ValueError:
+                old_norm_url = ""
+
+        new_raw_url = (
+            str(llm_in.get("base_url") or "").strip() if "base_url" in llm_in else old_raw_url
+        )
+        new_norm_url = ""
+        if new_raw_url:
+            try:
+                new_norm_url = normalize_http_url(new_raw_url)
+            except ValueError as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={"status": "error", "message": f"LLM Base URL 格式无效：{exc}"},
+                )
+
+        new_key_input = str(llm_in.get("api_key") or "").strip()
+        clear_key = bool(llm_in.get("clear_api_key"))
+        url_cleared = "base_url" in llm_in and not new_raw_url
+
+        # 旧密钥只对它当初绑定的地址有效；早期数据没有绑定字段，按旧地址算
+        key_norm_url = old_norm_url
+        bound_raw_url = str(llm_out.get("api_key_base_url") or "").strip()
+        if bound_raw_url:
+            try:
+                key_norm_url = normalize_http_url(bound_raw_url)
+            except ValueError:
+                key_norm_url = ""
+
+        url_unchanged = "base_url" not in llm_in or new_raw_url == old_raw_url
+        # Critical security guard: changing base_url while keeping an old api_key is forbidden
+        url_changed = bool(new_norm_url and old_key and not url_unchanged and new_norm_url != key_norm_url)
+        if url_changed and not new_key_input and not clear_key:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "error",
+                    "message": "修改 API Base URL 时必须重新输入对应的 API Key（或先清空已存密钥），禁止保留旧密钥供新地址使用。",
+                },
+            )
+        # 绑定对不上的密钥本来就生效不了，顺手清掉，免得页面显示“有密钥”而实际不能用
+        stale_key = bool(old_key and not url_changed and not url_cleared and key_norm_url != new_norm_url)
+
+        if "base_url" in llm_in:
+            llm_out["base_url"] = new_raw_url
+        if "model" in llm_in:
+            llm_out["model"] = str(llm_in.get("model") or "").strip()
+        if "fallback_models" in llm_in:
+            raw_fb = llm_in.get("fallback_models")
+            if isinstance(raw_fb, str):
+                llm_out["fallback_models"] = [s.strip() for s in raw_fb.split(",") if s.strip()]
+            elif isinstance(raw_fb, list):
+                llm_out["fallback_models"] = [str(s).strip() for s in raw_fb if str(s).strip()]
+
+        if clear_key:
+            llm_out["api_key"] = ""
+            llm_out["api_key_base_url"] = ""
+        elif new_key_input:
+            llm_out["api_key"] = new_key_input
+            llm_out["api_key_base_url"] = new_norm_url
+        elif url_cleared or url_changed or stale_key:
+            # 清空地址时密钥一并作废：它只对原地址有效，留着只会让页面显示“有密钥”
+            llm_out["api_key"] = ""
+            llm_out["api_key_base_url"] = ""
+
+        updates["llm"] = llm_out
+
+    # 6. Desktop & addon toggles
+    if isinstance(payload.get("desktop"), dict):
+        desktop_in = payload["desktop"]
+        desktop_out = dict(current.get("desktop") or {})
+        for key in ("minimize_to_tray", "notify_on_finish", "auto_check_update"):
+            if key in desktop_in:
+                desktop_out[key] = bool(desktop_in[key])
+        if "update_channel" in desktop_in:
+            channel = str(desktop_in.get("update_channel") or "stable").strip()
+            desktop_out["update_channel"] = channel if channel in {"stable", "beta"} else "stable"
+        if "update_url" in desktop_in:
+            raw_url = str(desktop_in.get("update_url") or "").strip()
+            if raw_url:
+                try:
+                    normalize_http_url(raw_url)
+                except ValueError as exc:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"status": "error", "message": f"更新源地址格式无效：{exc}"},
+                    )
+            desktop_out["update_url"] = raw_url
+        updates["desktop"] = desktop_out
+
+    if isinstance(payload.get("addons"), dict):
+        addons_in = payload["addons"]
+        addons_out = dict(current.get("addons") or {})
+        for key in ("pytorch_enabled", "embedding_enabled"):
+            if key in addons_in:
+                addons_out[key] = bool(addons_in[key])
+        updates["addons"] = addons_out
+
+    merged_settings = write_settings(updates)
+
+    if (is_desktop_mode() or get_bootstrap_path().is_file()) and (
+        "data_dir" in updates or "db_path" in updates
+    ):
+        boot_updates: Dict[str, Any] = {}
+        if updates.get("data_dir"):
+            boot_updates["data_dir"] = updates["data_dir"]
+            try:
+                new_settings_file = Path(updates["data_dir"]).expanduser() / "settings.json"
+                new_settings_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = new_settings_file.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(merged_settings, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(new_settings_file)
+            except OSError:
+                pass
+        if updates.get("db_path"):
+            boot_updates["db_path"] = updates["db_path"]
+        if boot_updates:
+            write_bootstrap(boot_updates)
+
+    # Apply immediate hot-reloadable effects when safe; notify restart if a task is currently active
+    hot_path_keys = [k for k in ("work_dir", "bo_runs_dir", "configs_dir") if k in updates and updates[k] != str(current.get(k) or "").strip()]
+    deferred_due_to_running_task = False
+    if hot_path_keys:
+        if not _sync_live_runtime_paths(rebind_db_to=None):
+            deferred_due_to_running_task = True
+            for key in hot_path_keys:
+                if key not in restart_fields:
+                    restart_fields.append(key)
+    if "addons" in updates:
+        mount_addon_paths()
+    if "cst_install_dir" in updates or "cst_python_path" in updates:
+        invalidate_cst_probe()
+        await get_cst_probe(force=True)
+
+    if deferred_due_to_running_task:
+        msg = "设置已保存（当前有仿真任务正在运行，路径更改将在重启应用后生效）"
+    elif restart_fields:
+        msg = "设置已保存（部分路径更改将在重启应用后生效）"
+    else:
+        msg = "设置已保存"
+
+    return {
+        "status": "success",
+        "message": msg,
+        "restart_required": bool(restart_fields),
+        "restart_fields": restart_fields,
+        "cst_verification": cst_verification,
+    }
+
+
+def _resolve_llm_target(raw_req_url: str, raw_req_key: str) -> tuple:
+    """这次请求该用哪个地址、哪把密钥，返回 (规范化地址, 密钥, 不能用时的原因)。
+
+    已存的密钥只发给它绑定的那个地址：请求里没带密钥时，只有地址和已存的完全一样才借用。
+    """
+    saved = read_llm_config() or {}
+    try:
+        target_url = normalize_http_url((raw_req_url or "").strip() or str(saved.get("base_url") or "").strip())
+    except ValueError as exc:
+        return "", "", str(exc)
+    if not target_url:
+        return "", "", "请先填写 Base URL 和 API Key。"
+    if raw_req_key:
+        return target_url, raw_req_key, ""
+    saved_norm = ""
+    if saved.get("base_url"):
+        try:
+            saved_norm = normalize_http_url(str(saved["base_url"]).strip())
+        except ValueError:
+            saved_norm = ""
+    if not saved_norm or target_url != saved_norm:
+        return target_url, "", (
+            "修改 API Base URL 时必须重新输入对应的 API Key"
+            "（出于安全策略，不会将已保存的密钥发送至其他地址）。"
+        )
+    return target_url, str(saved.get("api_key") or "").strip(), ""
+
+
+@settings_router.post("/settings/test_llm", dependencies=[Depends(require_settings_auth)])
+async def api_test_llm(req: TestLlmRequest):
+    base_url, api_key, problem = _resolve_llm_target(req.base_url, req.api_key)
+    if problem:
+        return JSONResponse(status_code=400, content={"status": "error", "message": problem})
+
+    if not api_key:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "请先填写 API Key。"},
+        )
+
+    model = (req.model or (read_llm_config() or {}).get("model") or "gpt-4o-mini").strip()
+
+    def _probe_llm():
+        url = base_url.rstrip("/") + "/chat/completions"
+        body = json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 8,
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        t0 = time.monotonic()
+        with urllib.request.urlopen(request, timeout=12) as resp:
+            status_code = getattr(resp, "status", 200)
+            resp.read(512)
+        return status_code, round((time.monotonic() - t0) * 1000)
+
+    try:
+        code, latency_ms = await asyncio.to_thread(_probe_llm)
+        return {
+            "status": "success",
+            "message": f"LLM 接口连接成功（HTTP {code}，耗时 {latency_ms} ms，模型：{model}）",
+            "latency_ms": latency_ms,
+        }
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read(300).decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "message": f"接口返回 HTTP {exc.code}：{detail or exc.reason}",
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": f"连接失败：{exc}"},
+        )
+
+
+@settings_router.post("/settings/list_models", dependencies=[Depends(require_settings_auth)])
+async def api_list_models(req: ListModelsRequest):
+    """模型下拉框的选项：先向厂商要（GET /models），要不到就只剩内置的常用型号。
+
+    密钥的用法和“测试连通”一样，只发给它绑定的地址。返回的 models 是并集，去重、排好序。
+    """
+    target_url, api_key, problem = _resolve_llm_target(req.base_url, req.api_key)
+    if problem and not target_url:
+        return JSONResponse(status_code=400, content={"status": "error", "message": problem})
+
+    provider = _provider_for_url(target_url) if target_url else None
+    merged = sorted(set((provider or {}).get("models") or []), key=str.lower)
+    no_key = {
+        "status": "success",
+        "base_url": target_url,
+        "remote": False,
+        "remote_count": 0,
+        "models": merged,
+        "reason": "这个地址还没有可用的 API Key，填好后再点“刷新列表”",
+    }
+    if problem or not api_key:
+        return no_key
+
+    try:
+        remote = await asyncio.to_thread(_fetch_remote_models, target_url, api_key)
+    except urllib.error.HTTPError as exc:
+        return {
+            **no_key,
+            "reason": f"厂商接口返回 HTTP {exc.code}（密钥不对，或这家厂商不支持列出模型）",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {**no_key, "reason": f"连不上厂商接口（{type(exc).__name__}）"}
+
+    merged = sorted(set(remote) | set(merged), key=str.lower)
+    return {
+        "status": "success",
+        "base_url": target_url,
+        "remote": True,
+        "remote_count": len(remote),
+        "models": merged,
+        "reason": "",
+    }
+
+
+@settings_router.post("/browse_dir", dependencies=[Depends(require_settings_auth)])
+def api_browse_dir(req: BrowseDirRequest):
+    return _open_tk_dialog("dir", req.title, req.initial_dir)
+
+
+@settings_router.post("/browse_file", dependencies=[Depends(require_settings_auth)])
+def api_browse_file(req: BrowseFileRequest):
+    filetypes = None
+    if req.extensions:
+        patterns = " ".join(f"*.{ext.lstrip('.')}" for ext in req.extensions)
+        filetypes = [("Supported Files", patterns), ("All Files", "*.*")]
+    return _open_tk_dialog("file", req.title, req.initial_dir, filetypes=filetypes)
+
+
+@settings_router.post("/desktop/check_update", dependencies=[Depends(require_settings_auth)])
+async def api_desktop_check_update(payload: Optional[Dict[str, Any]] = None):
+    body = payload if isinstance(payload, dict) else {}
+    settings = read_settings()
+    desktop_cfg = settings.get("desktop") or {}
+    preferred_url = str(
+        body.get("update_url")
+        if body.get("update_url") is not None
+        else desktop_cfg.get("update_url") or ""
+    ).strip()
+    allow_fallback = bool(body.get("allow_fallback", True))
+    current_version = get_app_version()
+    result = await asyncio.to_thread(
+        desktop_updater.check_for_update,
+        current_version,
+        preferred_url or desktop_updater.GITHUB_UPDATE_URL,
+        allow_fallback,
+    )
+    return result
+
+
+@settings_router.post("/desktop/install_update", dependencies=[Depends(require_settings_auth)])
+async def api_desktop_install_update(payload: Dict[str, Any]):
+    download_url = str(payload.get("download_url") or "").strip()
+    version = str(payload.get("version") or "").strip()
+    expected_sha256 = str(payload.get("sha256") or "").strip()
+    if not download_url:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "缺少安装包下载地址。"},
+        )
+    if get_running_task_id():
+        return JSONResponse(
+            status_code=409,
+            content={"status": "error", "message": "当前仍有正在运行的仿真任务，请先停止或等待完成后再安装更新。"},
+        )
+    try:
+        result = await asyncio.to_thread(
+            desktop_updater.download_and_launch_installer,
+            download_url,
+            version,
+            expected_sha256,
+            True,
+        )
+        return result
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            status_code=502,
+            content={"status": "error", "message": f"下载或启动更新包失败：{exc}"},
+        )

@@ -1,0 +1,151 @@
+name: Release Desktop (Windows Full Installer)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（例如 0.6.0；留空则读取仓库 VERSION 文件）"
+        required: false
+        default: ""
+      notes:
+        description: "可选更新说明（留空则自动汇总最近提交）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-windows:
+    name: Build & Publish Windows Full Package
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version & notes
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          $ver = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME.TrimStart("v", "V")
+          } elseif ($env:INPUT_VERSION) {
+            $ver = $env:INPUT_VERSION.Trim().TrimStart("v", "V")
+          } elseif (Test-Path "VERSION") {
+            $ver = (Get-Content -Raw "VERSION").Trim().TrimStart("v", "V")
+          } else {
+            throw "Unable to determine release version"
+          }
+          $tag = "v$ver"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $notesText = $env:INPUT_NOTES
+          if (-not $notesText) {
+            $prevTag = git describe --tags --abbrev=0 "$tag^" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $prevTag) {
+              $commits = git log "$prevTag..HEAD" --pretty=format:"- %s" --no-merges
+            } else {
+              $commits = git log -n 15 --pretty=format:"- %s" --no-merges
+            }
+            if ($commits) {
+              $notesText = ($commits -join "`n")
+            } else {
+              $notesText = "HPM-OPT Lab $tag Windows 完整安装包发布。"
+            }
+          }
+          $enc = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path $PWD "release_notes.md"), $notesText, $enc)
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: hpm-frontend/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust / Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Run frontend unit tests
+        working-directory: hpm-frontend
+        shell: pwsh
+        run: |
+          npm ci
+          node --test tests/task-views.test.cjs tests/point-analysis-and-rules.test.cjs
+
+      - name: Build Windows NSIS full-package installer & manifests
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File desktop\build_release.ps1 `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -NotesFile "release_notes.md"
+
+      - name: Compose full release notes with SHA256 & install guide
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $sums = (Get-Content -Raw "release_out\SHA256SUMS.txt").Trim()
+          $rawNotes = (Get-Content -Raw "release_notes.md").Trim()
+          $body = @"
+          ## HPM-OPT Lab $tag（Windows 整包安装版）
+
+          ### 本次更新内容
+          $rawNotes
+
+          ---
+
+          ### 安装与校验说明
+          - 本安装包已内置精简 Python 运行时与前端工作台，无需单独配置 Python 环境；覆盖安装将完整保留用户的历史数据库与配置。
+          - 首次在 Windows 上运行未签名安装包时，如弹出 Microsoft Defender SmartScreen 提示，点击 **「更多信息」→「仍要运行」** 即可。
+          - 校验码（SHA256）：
+          ``````text
+          $sums
+          ``````
+          "@
+          $enc = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path $PWD "release_body.md"), $body, $enc)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: HPM-OPT Lab ${{ steps.meta.outputs.tag }}
+          body_path: release_body.md
+          draft: false
+          prerelease: false
+          files: |
+            release_out/HPM-OPT-Lab_*_x64-setup.exe
+            release_out/latest.json
+            release_out/SHA256SUMS.txt
+
+      - name: Mirror Release to Gitee (optional via GITEE_TOKEN secret)
+        shell: pwsh
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          $exe = (Get-ChildItem "release_out\HPM-OPT-Lab_*_x64-setup.exe" | Select-Object -First 1).FullName
+          python tools\sync_gitee_release.py `
+            --owner "HPM-ZTTT" `
+            --repo "ZTTT-SAEA-Platform" `
+            --tag "${{ steps.meta.outputs.tag }}" `
+            --name "HPM-OPT Lab ${{ steps.meta.outputs.tag }}" `
+            --body-file "release_body.md" `
+            --target-branch "${{ github.event.repository.default_branch || 'main' }}" `
+            --files "$exe" "release_out\latest-gitee.json" "release_out\SHA256SUMS.txt"

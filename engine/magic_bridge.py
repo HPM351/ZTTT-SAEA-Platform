@@ -21,11 +21,34 @@ from pathlib import Path
 
 import numpy as np
 
+from typing import Optional
+from project_config import get_magic_config
+
 logger = logging.getLogger(__name__)
 
-MAGIC_EXE = r"F:\Magic\magic3d_Dbl.exe"
-TEMPLATE_DIR = Path(r"F:\magic files")
+_magic_defaults = get_magic_config()
+MAGIC_EXE = _magic_defaults["exe"]
+TEMPLATE_DIR: Optional[Path] = (
+    Path(_magic_defaults["template_dir"]) if _magic_defaults["template_dir"] else None
+)
 TEMPLATE_NAME = "CTX12_pic_1M.m3d"
+
+
+def _resolve_magic_exe() -> str:
+    configured = get_magic_config()["exe"]
+    exe = configured or MAGIC_EXE
+    if not exe:
+        raise FileNotFoundError("未配置 MAGIC 可执行文件路径，请在“设置 -> 仿真软件路径”中填写 MAGIC 路径。")
+    return exe
+
+
+def _resolve_template_dir() -> Path:
+    configured = get_magic_config()["template_dir"]
+    if configured:
+        return Path(configured)
+    if TEMPLATE_DIR is not None:
+        return TEMPLATE_DIR
+    raise FileNotFoundError("未配置 MAGIC 模板目录，请在“设置 -> 仿真软件路径”中填写模板目录。")
 
 # deck 中参数名到模板行的映射（跟 source_and_validation.json 一致）
 DECK_PARAMS = {
@@ -46,7 +69,7 @@ def generate_deck(params: dict, output_dir: Path) -> Path:
     params: 物理单位参数 dict（与 policy.physical() 输出同格式）。
     返回生成的 .m3d 文件路径。
     """
-    template = TEMPLATE_DIR / TEMPLATE_NAME
+    template = _resolve_template_dir() / TEMPLATE_NAME
     if not template.exists():
         raise FileNotFoundError(f"MAGIC 模板不存在: {template}")
 
@@ -106,7 +129,10 @@ def run_magic(deck_path: Path, timeout: int = 14400) -> dict:
                 "log_path": None}
 
     # 启动 MAGIC
-    cmd = [MAGIC_EXE, deck_path.name]
+    magic_exe = _resolve_magic_exe()
+    if not Path(magic_exe).is_file():
+        return {"completed": False, "error": f"MAGIC 可执行文件不存在: {magic_exe}", "log_path": None}
+    cmd = [magic_exe, deck_path.name]
     logger.info("启动 MAGIC: %s (工作目录 %s)", " ".join(cmd), work_dir)
     process = subprocess.Popen(cmd, cwd=str(work_dir),
                                stdout=subprocess.DEVNULL,

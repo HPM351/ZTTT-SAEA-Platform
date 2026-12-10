@@ -7,12 +7,9 @@ import os
 import json
 import traceback
 
-cst_lib_path = os.getenv(
-    "CST_PYTHON_PATH",
-    r"D:\CST Studio Suite 2024\AMD64\python_cst_libraries"
-)
-if cst_lib_path not in sys.path:
-    sys.path.append(cst_lib_path)
+from project_config import ensure_cst_on_sys_path, get_error_packages_dir
+
+ensure_cst_on_sys_path()
 
 # 从同级目录导入 evaluator
 from .evaluator import (analyze_spectrum, analyze_time_spectrum, extract_bandwidth,
@@ -489,7 +486,7 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
         try:
             ErrorPackager(
                 name=env_cfg.get('jobName', 'cst_run'),
-                out=os.getenv('ERRPACK_OUT_DIR', 'error_packages'),
+                out=str(get_error_packages_dir()),
                 cfg={'params': param_dict, 'env_cfg': env_cfg},
                 project=os.path.splitext(cst_path)[0],
                 extra={'cst_path': cst_path, 'failed_param': failed_param},

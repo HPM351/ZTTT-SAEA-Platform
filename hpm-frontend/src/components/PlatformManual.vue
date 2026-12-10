@@ -132,21 +132,7 @@
                     :data-manual-id="chart.title"
                   >
                     <h4>{{ chart.title }}</h4>
-                    <p>{{ chart.purpose }}</p>
-                    <div class="manual-readout">
-                      <strong>重点看</strong>
-                      <span>{{ chart.reading }}</span>
-                    </div>
-                    <button
-                      v-if="chart.page"
-                      type="button"
-                      class="manual-jump"
-                      :aria-label="`去看这张图：${chart.title}`"
-                      @click="goToChart(chart)"
-                    >
-                      <ArrowUpRight :size="13" :stroke-width="1.9" aria-hidden="true" />
-                      <span>去看这张图{{ route.name === chart.page ? "" : "（新开一页）" }}</span>
-                    </button>
+                    <p>{{ chart.desc }}</p>
                   </article>
                 </div>
               </section>
@@ -161,16 +147,12 @@
 
 <script setup>
 import { ref, computed, inject, watch, nextTick } from "vue";
-import { useRoute, useRouter } from "vue-router";
-import { ArrowUpRight, BookOpen, Search } from "lucide-vue-next";
+import { BookOpen, Search } from "lucide-vue-next";
 import { manualGuideSections, manualChartSections } from "@/content/platformManual";
 
 // 全局的开关和“打开后落到哪一节”的目标由 App 提供：顶栏的按钮、首页的入口都只改这两个值
 const visible = inject("globalDocsVisible", ref(false));
 const manualTarget = inject("manualTarget", ref(null));
-const focusPageElement = inject("focusPageElement", null);
-const route = useRoute();
-const router = useRouter();
 
 const activeTab = ref("guide");
 const query = ref("");
@@ -178,11 +160,11 @@ const GUIDE_TAB = "guide";
 
 const normalize = (text) => String(text ?? "").toLowerCase();
 
-// 搜索：一条问答的标题、摘要、要点，一张图表的标题、用途、看法，任一处含关键词就算命中
+// 搜索：一条问答的标题、摘要、要点，一张图表的标题、描述，任一处含关键词就算命中
 const itemMatches = (item, word) =>
   !word || [item.title, item.summary, ...(item.points || [])].some((text) => normalize(text).includes(word));
 const chartMatches = (chart, word) =>
-  !word || [chart.title, chart.purpose, chart.reading].some((text) => normalize(text).includes(word));
+  !word || [chart.title, chart.desc].some((text) => normalize(text).includes(word));
 
 const filterSections = (sections, matches, word) =>
   sections
@@ -200,10 +182,10 @@ const hitSummary = computed(() =>
     ? `找到 ${guideCount.value + chartCount.value} 条：运行指南 ${guideCount.value} · 图表解读 ${chartCount.value}`
     : "两页都没有匹配的内容");
 
-// 问答默认全部展开：抽屉有 760px 宽、每条答案只有三四行，折叠起来反而要一条条点
+// 问答默认全部收起：先只看问题，想看哪条再点开（右上角的按钮可以一次全展开）
 const everyItem = manualGuideSections.flatMap((section) => section.items);
 const everyId = everyItem.map((item) => item.id);
-const expandedNames = ref([...everyId]);
+const expandedNames = ref([]);
 const allOpen = computed(() => expandedNames.value.length === everyId.length);
 const shownExpanded = computed(() => (
   word.value ? guideSections.value.flatMap((section) => section.items.map((item) => item.id)) : expandedNames.value
@@ -242,17 +224,6 @@ const scrollToPending = async () => {
   void el.offsetWidth;
   el.classList.add("is-focus-flash");
   window.setTimeout(() => el.classList.remove("is-focus-flash"), 1800);
-};
-
-// “去看这张图”：在它所在的页上就把手册收起、滚过去；别的页新开一个标签页，免得把当前页没保存的配置弄丢
-const goToChart = (chart) => {
-  if (route.name === chart.page) {
-    visible.value = false;
-    if (chart.focus && focusPageElement) focusPageElement(chart.focus);
-    return;
-  }
-  const target = router.resolve({ name: chart.page, query: chart.focus ? { focus: chart.focus } : {} });
-  window.open(target.href, "_blank", "noopener");
 };
 </script>
 
@@ -333,6 +304,7 @@ const goToChart = (chart) => {
   padding: 18px 20px;
   border-radius: var(--radius-card);
   background-color: var(--surface-card);
+  background-image: var(--card-face-tint);
   box-shadow: var(--shadow-card);
 }
 
@@ -462,63 +434,6 @@ const goToChart = (chart) => {
   font-size: 13px;
   line-height: 1.6;
   color: var(--text-secondary);
-}
-
-.manual-drawer .manual-readout {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 8px;
-  margin-top: auto;
-  padding-top: 8px;
-  border-top: 1px solid var(--table-divider);
-}
-
-.manual-drawer .manual-readout strong {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--accent-primary);
-}
-
-.manual-drawer .manual-readout span {
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-
-/* 小按钮：和图解里的快捷示例同一套立体感 */
-.manual-drawer .manual-jump {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  align-self: flex-start;
-  height: 28px;
-  margin-top: 4px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: var(--radius-pill);
-  background-color: var(--surface-card);
-  box-shadow: var(--shadow-subtle);
-  color: var(--accent-primary);
-  font-family: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition:
-    background-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out);
-}
-
-.manual-drawer .manual-jump:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-
-@media (hover: hover) {
-  .manual-drawer .manual-jump:hover {
-    background-color: var(--pill-active-bg);
-    color: var(--pill-active-text);
-  }
 }
 
 @media (max-width: 640px) {

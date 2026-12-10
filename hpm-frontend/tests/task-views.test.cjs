@@ -158,6 +158,10 @@ test("stored BO switches load into the page's shape whatever their age", () => {
   // the sensitivity source chosen for a run comes back with its stored config
   const sourced = page.normalizeBo({ llmAssist: { enabled: true, warmStart: { count: 4, sensitivitiesFrom: "sim_ax" } } });
   assert.equal(sourced.llmAssist.warmStart.sensitivitiesFrom, "sim_ax");
+  // the "LLM designs after the spread points" switch is off unless the stored config says true
+  assert.equal(fresh.llmAssist.warmStart.afterSpread, false);
+  assert.equal(sourced.llmAssist.warmStart.afterSpread, false);
+  assert.equal(page.normalizeBo({ llmAssist: { enabled: true, warmStart: { count: 4, afterSpread: true } } }).llmAssist.warmStart.afterSpread, true);
   // a GA or PSO run stores an empty BO section: that is "no settings", not an error
   assert.deepEqual(snapshot(page.normalizeBo(null)), snapshot(fresh));
   assert.deepEqual(snapshot(page.normalizeBo(undefined)), snapshot(fresh));
@@ -212,6 +216,11 @@ test("the page sends the engine only the keys it reads", () => {
   assert.equal(page.buildConfigPayload().algo.bo.llmAssist.warmStart.sensitivitiesFrom, "sim_ax");
   config.algo.bo.llmAssist.warmStart.sensitivitiesFrom = null;
   assert.equal("sensitivitiesFrom" in page.buildConfigPayload().algo.bo.llmAssist.warmStart, false);
+  // opening designs after the spread points: off = not sent (the old order); on = sent as true
+  assert.equal("afterSpread" in page.buildConfigPayload().algo.bo.llmAssist.warmStart, false);
+  config.algo.bo.llmAssist.warmStart.afterSpread = true;
+  assert.equal(page.buildConfigPayload().algo.bo.llmAssist.warmStart.afterSpread, true);
+  config.algo.bo.llmAssist.warmStart.afterSpread = false;
   // joint probes switched off: a spread-only opening; back on: not sent
   config.algo.bo.jointPerturbation = false;
   assert.equal(page.buildConfigPayload().algo.bo.jointPerturbation, false);
@@ -905,7 +914,21 @@ test("what the home page says matches what it does", () => {
   assert.ok(source.includes('{{ recentWindow.total }}<span class="kpi-unit">条</span>'));
   assert.ok(source.includes('<span class="count-pill tabular-nums">{{ recentWindow.total }}</span>'));
   assert.ok(source.includes(':title="cstDetail || null"'));                // the CST verdict can be inspected
-  assert.ok(source.includes("fetchTubeRecords();"));                       // asked again on "重连"
+  assert.ok(source.includes("fetchTubeRecords();"));                       // asked again on “刷新状态”
+  // the header button next to “刷新状态” was removed on 12-08 (the top bar already links to the optimization page);
+  // “重新检测” makes the backend probe CST now instead of reading its 5-second cache
+  assert.ok(!/<header class="page-head">[\s\S]*?<\/header>/.test(source) || !/<header class="page-head">[\s\S]*?<\/header>/.exec(source)[0].includes("发起联合优化"));
+  assert.ok(source.includes('params: force ? { force: 1 } : {}'));
+  // 12-08 的教训：给“刷新状态”的处理函数改名时漏了页面加载时那一处调用，首页加载后什么都没取。
+  // 加载时调用的每个函数都必须还声明着
+  const script = source.split("<script setup>")[1].split("</script>")[0];
+  const mounted = /onMounted\(\(\) => \{([\s\S]*?)\n\}\);/.exec(script)[1];
+  const called = [...new Set([...mounted.matchAll(/(?<![.\w$])([a-zA-Z_$][\w$]*)\s*\(/g)].map((m) => m[1]))]
+    .filter((name) => !["if"].includes(name));
+  assert.ok(called.length >= 5, "the mount hook was not read");
+  for (const name of called) {
+    assert.ok(new RegExp("(?:const|let|function)\\s+" + name + "\\b").test(script), "the page calls " + name + " when it mounts but it is not declared");
+  }
   assert.ok(/\.table-scroll\s*\{[^}]*max-height:\s*384px/.test(source));   // a long week scrolls inside the card
   // the scoring tab and old sandbox were replaced by the aligned manual + hybrid BO strategy guide
   assert.ok(!source.includes("ScoreSandbox"));
@@ -945,38 +968,91 @@ const guideBindings = () => ({
   Workflow: {}, Compass: {}, Crosshair: {}, Gauge: {}, Lock: {}, Sparkles: {}, Target: {}, Trophy: {}, Anchor: {},
 });
 
-test("the trust-region demo grows, shrinks and restarts the way the engine does", () => {
-  const page = loadHandlers("BoStrategyGuide", ["TRUST_RULE", "trustFresh", "fmtRadius", "trustAdvance"], guideBindings(), "components");
-  // one improvement only counts; the second in a row grows the radius by 1.5 and resets the counter
-  const state = page.trustFresh();
-  assert.deepEqual(snapshot([state.radius, state.successes, state.failures]), [0.35, 0, 0]);
-  assert.equal(page.trustAdvance(state, true).event, null);
-  assert.deepEqual(snapshot([state.successes, state.radius]), [1, 0.35]);
-  assert.equal(page.trustAdvance(state, true).event, "grow");
-  assert.ok(Math.abs(state.radius - 0.525) < 1e-12);
-  assert.equal(state.successes, 0);
-  // ...and it stops at 0.85
-  for (let i = 0; i < 4; i++) page.trustAdvance(state, true);
-  assert.ok(Math.abs(state.radius - 0.85) < 1e-12);
-  // a success throws the failure count back to zero, and the other way round
-  const stalled = page.trustFresh();
-  for (let i = 0; i < 3; i++) page.trustAdvance(stalled, false);
-  page.trustAdvance(stalled, true);
-  assert.deepEqual(snapshot([stalled.failures, stalled.successes, stalled.radius]), [0, 1, 0.35]);
-  page.trustAdvance(stalled, false);
-  assert.deepEqual(snapshot([stalled.failures, stalled.successes]), [1, 0]);
-  // four misses in a row halve it; sixteen bring it under 0.035, which puts it back to 0.35 and queues a restart
-  const falling = page.trustFresh();
+test("the trust-region demo keeps the radius and switches centre after four misses, the way the engine does", () => {
+  const page = loadHandlers("BoStrategyGuide", [
+    "TRUST_RULE", "TRUST_CENTER_OPTIONS", "trustFresh", "trustSnapshot", "trustResult", "trustAdvance", "trustInSession", "trustCloseSession",
+  ], guideBindings(), "components");
+  // one fixed radius for the main search, one session radius per kind of centre, and nothing counted at the start
+  assert.deepEqual(snapshot(page.TRUST_RULE), { radius: 0.35, stall: 4, maxFailed: 3, steps: 3, blockedRadius: 0.175, jumpRadius: 0.0875 });
+  assert.deepEqual(snapshot(page.trustFresh()), { failures: 0, sessionsFailed: 0, session: null });
+  // a miss counts and an improvement throws the count back to zero; neither moves any radius
+  const state = { ...page.trustFresh(), centerKind: "blocked" };
+  page.trustAdvance(state, false);
+  page.trustAdvance(state, false);
+  assert.equal(state.failures, 2);
+  page.trustAdvance(state, true);
+  assert.deepEqual(snapshot([state.failures, state.session]), [0, null]);
+  // four misses in a row are a stall: the next step is a session around a blocked point, three steps, never counted as a miss
   const events = [];
-  for (let i = 0; i < 16; i++) events.push(page.trustAdvance(falling, false).event);
-  assert.deepEqual(events.filter((event) => event), ["shrink", "shrink", "shrink", "restart"]);
-  assert.deepEqual(snapshot([falling.radius, falling.restart]), [0.35, true]);
-  // the restart lasts one step: the result of that step clears it whatever it is
-  assert.equal(page.trustAdvance(falling, false).wasRestart, true);
-  assert.equal(falling.restart, false);
-  // the radius is written without dropping digits (0.2625 would come out as 0.262 with three decimals)
-  assert.equal(page.fmtRadius(0.2625), "0.2625");
-  assert.equal(page.fmtRadius(0.35), "0.35");
+  for (let i = 0; i < 4; i++) events.push(page.trustAdvance(state, false).event);
+  assert.deepEqual(events, [null, null, null, "stuck"]);
+  assert.deepEqual(snapshot([state.failures, state.session.kind, state.session.left]), [4, "blocked", 3]);
+  // a session around a blocked point ends the moment it finds a better point
+  page.trustInSession(state, false);
+  assert.deepEqual(snapshot([state.failures, state.session.left]), [4, 2]);
+  page.trustInSession(state, true);
+  assert.deepEqual(snapshot([state.failures, state.sessionsFailed, state.session]), [0, 0, null]);
+  // three sessions in a row that find nothing: the first two hand over to the next centre, the third clears the count
+  for (let i = 0; i < 4; i++) page.trustAdvance(state, false);
+  const closes = [];
+  for (let session = 1; session <= 3; session++) {
+    const steps = [];
+    for (let i = 0; i < 3; i++) steps.push(page.trustInSession(state, false));
+    closes.push(steps[2].event);
+    // the stalled count only moves when the third session clears it
+    if (session < 3) {
+      assert.equal(state.failures, 4);
+      assert.deepEqual(snapshot([state.sessionsFailed, state.session.kind, state.session.left]), [session, "blocked", 3]);
+    }
+  }
+  assert.deepEqual(closes, ["chain", "chain", "pause"]);
+  assert.deepEqual(snapshot([state.failures, state.sessionsFailed, state.session]), [0, 0, null]);
+  // back on the regular search it takes four misses again before the next session
+  for (let i = 0; i < 3; i++) assert.equal(page.trustAdvance(state, false).event, null);
+  assert.equal(state.session, null);
+  assert.equal(page.trustAdvance(state, false).event, "stuck");
+  // a session around an LLM landing runs its three steps even when one of them improves the best point
+  state.failures = 3;
+  state.centerKind = "llm";
+  assert.equal(page.trustAdvance(state, false).event, "stuck");
+  assert.equal(state.session.kind, "llm");
+  page.trustInSession(state, false);
+  page.trustInSession(state, true);
+  assert.deepEqual(snapshot([state.failures, state.sessionsFailed, state.session.left, state.session.hit]), [0, 0, 1, true]);
+  // ...and when it runs out having improved, it is not a failed session and there is no next one
+  assert.equal(page.trustInSession(state, false).event, null);
+  assert.deepEqual(snapshot([state.failures, state.sessionsFailed, state.session]), [0, 0, null]);
+  // the snapshot taken before each step puts everything back for the undo button
+  const saved = page.trustSnapshot(state);
+  page.trustAdvance(state, false);
+  Object.assign(state, saved);
+  assert.deepEqual(snapshot([state.failures, state.session]), [0, null]);
+});
+
+test("the trust-region demo draws the fixed box, and inside a session a smaller box around another centre, both inside the chart", () => {
+  const page = loadHandlers("BoStrategyGuide", [
+    "TRUST_RULE", "TRUST_PLOT", "TRUST_EVALUATED", "TRUST_DIRECTIONS", "TRUST_SCALES", "TRUST_PICKED", "TRUST_SESSION_CENTER",
+    "vanDerCorput", "TRUST_COVER", "trustFresh", "trustState", "trustVisual",
+  ], guideBindings(), "components");
+  const inside = (point) => point.x >= 40 && point.x <= 432 && point.y >= 28 && point.y <= 264;
+  const boxInside = (box) => box.x >= 40 && box.x + box.w <= 432 && box.y >= 28 && box.y + box.h <= 264;
+  // regular search: the box is the fixed radius around the middle of the chart
+  const regular = page.trustVisual.value;
+  assert.equal(regular.inSession, false);
+  assert.ok(Math.abs(regular.mainBox.x - (40 + 0.15 * 392)) < 1e-9 && Math.abs(regular.mainBox.w - 0.7 * 392) < 1e-9);
+  assert.equal(regular.coverage.length, 44);
+  assert.ok(inside(regular.picked));
+  // a session: the main box stays where it was and a smaller one goes around the new centre
+  for (const [kind, radius, points] of [["blocked", 0.175, 24], ["llm", 0.0875, 12]]) {
+    Object.assign(page.trustState, page.trustFresh(), { session: { kind, left: 3, hit: false } });
+    const view = page.trustVisual.value;
+    assert.equal(view.inSession, true);
+    assert.ok(Math.abs(view.box.w - 2 * radius * 392) < 1e-9 && Math.abs(view.box.h - 2 * radius * 236) < 1e-9, kind);
+    assert.equal(view.coverage.length, points);
+    assert.ok(boxInside(view.box) && boxInside(view.mainBox) && inside(view.picked) && inside(view.sessionCenter), kind + " session leaves the chart");
+    // the session centre sits at least a fifth of the range from the main centre, like a landing the engine would accept
+    assert.ok(Math.max(...page.TRUST_SESSION_CENTER.map(Math.abs)) >= 0.2);
+  }
 });
 
 test("the guide's tabs walk in the order they are shown and deep links land on a tab", () => {
@@ -1130,17 +1206,15 @@ const loadManualContent = () => {
   return vm.runInNewContext(`${source}\n;({ manualGuideSections, manualChartSections })`, {});
 };
 
-test("every chart the manual describes is marked on its page, and the stale wording is gone", () => {
+test("every chart the manual describes has one description, starts collapsed, and the stale wording is gone", () => {
   const content = loadManualContent();
-  const sources = {};
-  const sourceOf = (view) => sources[view] ??= fs.readFileSync(path.join(__dirname, "../src", "views", view + ".vue"), "utf8");
+  const sourceOf = (view) => fs.readFileSync(path.join(__dirname, "../src", "views", view + ".vue"), "utf8");
   const charts = content.manualChartSections.flatMap((section) => section.items);
   assert.ok(charts.length >= 15);
   for (const chart of charts) {
-    assert.ok(sourceOf(chart.page).length > 0, "no page " + chart.page);
-    if (chart.focus) {
-      assert.ok(sourceOf(chart.page).includes(`data-focus-id="${chart.focus}"`), `nothing on ${chart.page} is marked "${chart.focus}" for "${chart.title}"`);
-    }
+    // what the chart is and what to read off it are one paragraph now: no separate “重点看”, no jump target
+    assert.ok(chart.title && chart.desc.includes("。"), "no description for " + chart.title);
+    assert.deepEqual(Object.keys(chart).sort(), ["desc", "title"]);
   }
   const manual = fs.readFileSync(path.join(__dirname, "../src/components/PlatformManual.vue"), "utf8");
   for (const stale of ["优胜个体", "或参数", "离群值"]) {
@@ -1151,6 +1225,11 @@ test("every chart the manual describes is marked on its page, and the stale word
   // the drawer is a global component now: it opens from any page and reads both tabs
   assert.ok(manual.includes('tab="运行指南"') && manual.includes('tab="图表解读"'));
   assert.ok(manual.includes("inject(\"globalDocsVisible\"") && manual.includes("inject(\"manualTarget\""));
+  // the first visit shows the questions only; “去看这张图” was removed on 12-08 because it had no use
+  assert.ok(manual.includes("const expandedNames = ref([]);"));
+  for (const gone of ["重点看", "去看这张图", "goToChart", "manual-jump", "manual-readout"]) {
+    assert.ok(!manual.includes(gone), "the manual still has " + gone);
+  }
 });
 
 test("the manual's search reads titles, purposes and bullets and drops the sections left empty", () => {
@@ -1162,22 +1241,8 @@ test("the manual's search reads titles, purposes and bullets and drops the secti
   assert.deepEqual(snapshot(page.filterSections(sections, page.itemMatches, "")), sections);   // an empty query shows everything
   assert.deepEqual(snapshot(page.filterSections(sections, page.itemMatches, "混合 bo")).map((section) => section.id), ["a"]);
   assert.equal(page.filterSections(sections, page.itemMatches, "没有的词").length, 0);
-  assert.equal(page.chartMatches({ title: "热力图", purpose: "Pearson", reading: "" }, "pearson"), true);
-  assert.equal(page.chartMatches({ title: "热力图" }, "散点"), false);
-});
-
-test("the manual's jump link closes the drawer on the same page and opens a new tab for another page", () => {
-  const calls = [];
-  const visible = ref(true);
-  const page = loadHandlers("PlatformManual", ["goToChart"], {
-    route: { name: "CstOpt" }, visible, focusPageElement: (id) => calls.push("focus " + id),
-    router: { resolve: (to) => ({ href: "/" + to.name + "?focus=" + to.query.focus }) },
-    window: { open: (...args) => calls.push(args) },
-  }, "components");
-  page.goToChart({ page: "CstOpt", focus: "opt-trend" });
-  assert.deepEqual([visible.value, calls[0]], [false, "focus opt-trend"]);
-  page.goToChart({ page: "NeuralNet", focus: "nn-heatmap" });
-  assert.deepEqual(calls[1], ["/NeuralNet?focus=nn-heatmap", "_blank", "noopener"]);
+  assert.equal(page.chartMatches({ title: "热力图", desc: "统计 Pearson 相关系数" }, "pearson"), true);
+  assert.equal(page.chartMatches({ title: "热力图", desc: "统计 Pearson 相关系数" }, "散点"), false);
 });
 
 // ---- NeuralNet: the correlation heatmap is labelled with the parameters and the output heads ----
@@ -1386,4 +1451,177 @@ test("taking a task over names it in the header pill instead of showing its id",
     assert.ok(source.includes(`islandState.${key}.filePath = resTask.data.cst_path || config.cstPath || "恢复中...";`), key);
     assert.ok(!source.includes(`islandState.${key}.taskName = activeTaskId;`), key);   // the placeholder that stayed
   }
+});
+
+test("manual trust of an unverified CST folder is tied to the folder the box was ticked for", async () => {
+  const sent = [];
+  const page = loadHandlers("Settings", ["onCstTrustToggled", "cstPathEdited", "resetCstTrust", "verifyCurrentCst"], {
+    form: { cst_install_dir: "D:/CST A", cst_python_path: "D:/CST A/AMD64/python_cst_libraries" },
+    cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(true), verifyingCst: ref(false),
+    cstCheckState: { ok: false, text: "" }, runtime: { cst_python_path: "" }, message,
+    axios: { post: async (url, body) => {
+      sent.push(body);
+      return { data: { valid: true, requires_confirm: false, detail: "ok", install_dir: "D:/CST A", python_path: "D:/CST A/AMD64/python_cst_libraries" } };
+    } },
+  });
+  // 勾选时记下当前目录；验证请求把这份信任连同目录一起发出
+  page.onCstTrustToggled(true);
+  assert.equal(page.cstTrustPath.value, "D:/CST A");
+  await page.verifyCurrentCst();
+  // 页面函数跑在另一个上下文里，对象原型不同，按 JSON 比较
+  assert.equal(JSON.stringify(sent[0]), JSON.stringify({ path: "D:/CST A", allow_unverified: true, trust_path: "D:/CST A" }));
+  // 用户一改目录：上次的勾选作废、提醒行收起
+  page.form.cst_install_dir = "D:/CST B";
+  page.cstPathEdited();
+  assert.equal(page.cstTrustPath.value, "");
+  assert.equal(page.cstNeedsUnverifiedConfirm.value, false);
+  await page.verifyCurrentCst();
+  assert.equal(JSON.stringify(sent[1]), JSON.stringify({ path: "D:/CST B", allow_unverified: false, trust_path: "" }));
+  // 取消勾选同样清掉
+  page.onCstTrustToggled(true);
+  page.onCstTrustToggled(false);
+  assert.equal(page.cstTrustPath.value, "");
+});
+
+test("saving after typing a new CST folder sends that folder, not the previously resolved library path", async () => {
+  const sent = [];
+  const form = {
+    cst_install_dir: "D:/CST B", cst_python_path: "",
+    magic_exe_path: "", magic_template_dir: "", data_dir: "", db_path: "", work_dir: "",
+    embedding_model_dir: "", embedding_kb_dir: "",
+    llm: { base_url: "", model: "", api_key: "", fallback_models: [] },
+    desktop: {}, addons: {},
+  };
+  const page = loadHandlers("Settings", ["cstPathEdited", "resetCstTrust", "saveAllSettings"], {
+    form, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    clearKeyPending: ref(false), restartRequired: ref(false),
+    message, fetchSettings: async () => {},
+    axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
+  });
+  // 输入框改成新目录之前，表单里还留着上一个目录解析出的库路径
+  form.cst_python_path = "D:/CST A/AMD64/python_cst_libraries";
+  page.cstPathEdited();
+  await page.saveAllSettings();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].cst_install_dir, "D:/CST B");
+  assert.equal(sent[0].cst_python_path, "");
+});
+
+// a computed the test can also write to
+const writableComputed = spec => Object.defineProperty({}, "value", { get: spec.get || spec, set: spec.set });
+
+test("the model dropdown is filled from the provider's list and never drops what is already filled in", async () => {
+  const sent = [];
+  let reply = { data: { remote: true, remote_count: 2, models: ["glm-5.4", "glm-5.5", "glm-4.7"], reason: "" } };
+  const form = { llm: { base_url: "https://api.z.ai/api/paas/v4", api_key: "", model: "glm-5.4", fallback_models: ["glm-4.7-flash"] } };
+  const llmProviders = ref([{ label: "DeepSeek", base_url: "https://api.deepseek.com/v1", models: ["deepseek-flash"] }]);
+  const llmModelList = ref([]);
+  const page = loadHandlers("Settings", ["trimUrl", "providerOf", "llmProvider", "fallbackModel", "uniqueModels", "llmModelOptions", "fetchLlmModels", "onLlmKeyEdited"], {
+    form, llmProviders, llmModelList, llmModelState: {}, computed: writableComputed, message, CUSTOM_PROVIDER: "__custom__",
+    axios: { post: async (url, body) => { sent.push([url, body]); return reply; } },
+    llmModelsFetchedFor: "", llmModelRequest: 0,
+  });
+  // the stored address is not one of the known providers: the provider box says so and leaves the address alone
+  assert.equal(page.llmProvider.value, "__custom__");
+  // on entering the page the list is asked for once with the stored address; what is filled in stays at the top
+  await page.fetchLlmModels();
+  assert.equal(JSON.stringify(sent[0]), JSON.stringify(["/api/settings/list_models", { base_url: "https://api.z.ai/api/paas/v4", api_key: "" }]));
+  assert.deepEqual(snapshot(page.llmModelOptions.value.map((item) => item.value)), ["glm-5.4", "glm-4.7-flash", "glm-5.5", "glm-4.7"]);
+  await page.fetchLlmModels();
+  assert.equal(sent.length, 1);                                           // same address and key: no second request
+  await page.fetchLlmModels(true);
+  assert.equal(sent.length, 2);                                           // “刷新列表” asks again
+  // a key typed on this page is sent for the same address
+  form.llm.api_key = "sk-typed-0000000000";
+  page.onLlmKeyEdited();
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2][1].api_key, "sk-typed-0000000000");
+  // the backup model is one choice; it is stored as a one-item list
+  page.fallbackModel.value = "glm-5.5";
+  assert.deepEqual(snapshot(form.llm.fallback_models), ["glm-5.5"]);
+  page.fallbackModel.value = null;
+  assert.deepEqual(snapshot(form.llm.fallback_models), []);
+});
+
+test("picking another provider clears what belonged to the old one and ignores a late list for the old address", async () => {
+  const pending = [];
+  const form = { llm: { base_url: "https://api.z.ai/api/paas/v4", api_key: "sk-typed-0000000000", model: "glm-5.4", fallback_models: ["glm-4.7"] } };
+  const llmProviders = ref([
+    { label: "Z.ai", base_url: "https://api.z.ai/api/paas/v4", models: ["glm-5.4"] },
+    { label: "DeepSeek", base_url: "https://api.deepseek.com/v1", models: ["deepseek-flash"] },
+  ]);
+  const llmModelList = ref(["glm-5.4"]);
+  const page = loadHandlers("Settings", ["trimUrl", "providerOf", "llmProvider", "fallbackModel", "uniqueModels", "llmModelOptions", "fetchLlmModels"], {
+    form, llmProviders, llmModelList, llmModelState: {}, computed: writableComputed, message, CUSTOM_PROVIDER: "__custom__",
+    axios: { post: url => new Promise(resolve => pending.push(resolve)) },
+    llmModelsFetchedFor: "", llmModelRequest: 0,
+  });
+  assert.equal(page.llmProvider.value, "https://api.z.ai/api/paas/v4");   // a known address shows the provider's name
+  const oldRequest = page.fetchLlmModels();
+  page.llmProvider.value = "https://api.deepseek.com/v1";                  // clears the old provider's fields and asks for its list
+  assert.deepEqual(snapshot(form.llm), { base_url: "https://api.deepseek.com/v1", api_key: "", model: "", fallback_models: [] });
+  assert.deepEqual(snapshot(page.llmModelOptions.value), []);              // the old provider's list is gone while the new one loads
+  assert.equal(page.llmProvider.value, "https://api.deepseek.com/v1");
+  pending[1]({ data: { remote: true, remote_count: 1, models: ["deepseek-flash", "deepseek-new"], reason: "" } });
+  await new Promise(resolve => setImmediate(resolve));
+  pending[0]({ data: { remote: true, remote_count: 1, models: ["glm-5.4", "glm-stale"], reason: "" } });   // the old answer arrives late
+  await oldRequest;
+  assert.deepEqual(snapshot(page.llmModelOptions.value.map((item) => item.value)), ["deepseek-flash", "deepseek-new"]);
+  assert.equal(page.llmModelState.loading, false);
+});
+
+test("when the provider cannot list its models the built-in ones stay and the reason is shown", async () => {
+  const form = { llm: { base_url: "https://api.deepseek.com/v1", api_key: "", model: "", fallback_models: [] } };
+  const llmProviders = ref([{ label: "DeepSeek", base_url: "https://api.deepseek.com/v1", models: ["deepseek-flash", "deepseek-v4-pro"] }]);
+  const llmModelList = ref([]);
+  const page = loadHandlers("Settings", ["trimUrl", "fetchLlmModels", "fallbackModel", "uniqueModels", "llmModelOptions", "llmModelHint"], {
+    form, llmProviders, llmModelList, llmModelState: {}, computed: writableComputed, message,
+    axios: { post: async () => ({ data: { remote: false, remote_count: 0, models: ["deepseek-flash", "deepseek-v4-pro"], reason: "这个地址还没有可用的 API Key" } }) },
+    llmModelsFetchedFor: "", llmModelRequest: 0,
+  });
+  await page.fetchLlmModels();
+  assert.deepEqual(snapshot(page.llmModelOptions.value.map((item) => item.value)), ["deepseek-flash", "deepseek-v4-pro"]);
+  assert.ok(page.llmModelHint.value.includes("还没有可用的 API Key"));
+  assert.ok(page.llmModelHint.value.includes("直接输入模型名"));
+});
+
+test("saving sends one backup model, a cleared model as an empty string, and no update channel", async () => {
+  const sent = [];
+  const form = {
+    cst_install_dir: "", cst_python_path: "", magic_exe_path: "", magic_template_dir: "", data_dir: "", db_path: "", work_dir: "",
+    embedding_model_dir: "", embedding_kb_dir: "",
+    llm: { base_url: "https://x.invalid/v1", model: null, api_key: "", fallback_models: ["a", "b"] },
+    desktop: { minimize_to_tray: false, update_channel: "beta", update_url: "" }, addons: {},
+  };
+  const page = loadHandlers("Settings", ["saveAllSettings"], {
+    form, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    clearKeyPending: ref(false), restartRequired: ref(false), message, fetchSettings: async () => {},
+    axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
+  });
+  await page.saveAllSettings();
+  assert.equal(JSON.stringify(sent[0].llm), JSON.stringify({ base_url: "https://x.invalid/v1", model: "", fallback_models: ["a"], api_key: "", clear_api_key: false }));
+  assert.equal(JSON.stringify(sent[0].desktop), JSON.stringify({ minimize_to_tray: false, update_url: "" }));
+  // the page offers providers, a refresh button and a single backup model; the update channel box is gone
+  const source = fs.readFileSync(path.join(__dirname, "../src/views/Settings.vue"), "utf8");
+  assert.ok(source.includes('v-model:value="llmProvider"') && source.includes("刷新列表") && source.includes('v-model:value="fallbackModel"'));
+  assert.ok(!source.includes('class="field-label">更新通道') && !source.includes("channelOptions"));
+});
+
+test("the first-run wizard sends the folder its trust box was ticked for and forgets it when the folder changes", async () => {
+  const sent = [];
+  const page = loadHandlers("CstSetupModal", ["onTrustToggled", "onPathEdited", "testPath"], {
+    selectedPath: ref("D:/CST A"), verifying: ref(false), allowUnverifiedCst: ref(false),
+    unverifiedTrustPath: ref(""), verifyFeedback: ref(null),
+    axios: { post: async (url, body) => {
+      sent.push(body);
+      return { data: { valid: true, requires_confirm: false, detail: "ok", install_dir: "D:/CST A" } };
+    } },
+  }, "components");
+  page.onTrustToggled(true);
+  assert.equal(page.unverifiedTrustPath.value, "D:/CST A");
+  await page.testPath();
+  assert.equal(JSON.stringify(sent[0]), JSON.stringify({ path: "D:/CST A", allow_unverified: true, trust_path: "D:/CST A" }));
+  page.selectedPath.value = "D:/CST B";
+  page.onPathEdited();
+  assert.equal(page.allowUnverifiedCst.value, false);
 });

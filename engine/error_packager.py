@@ -48,10 +48,14 @@ def _recent_logs(project, minutes=60, exts=(".log", ".txt", ".msg")):
 
 
 class ErrorPackager:
-    def __init__(self, name="job", out="error_packages", cfg=None, project=None,
+    def __init__(self, name="job", out=None, cfg=None, project=None,
                  tail=200, transport=None, extra=None):
         self.name = name
-        self.out = out
+        if out is None:
+            from project_config import get_error_packages_dir
+            self.out = str(get_error_packages_dir())
+        else:
+            self.out = str(out)
         self.cfg = cfg
         self.project = project
         self.tail = tail

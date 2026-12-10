@@ -1,6 +1,7 @@
 """首页的两块数据和 CST 探针（engine/home_summary.py、/api/health）：最近几天的任务、这根管子的纪录、在线的判定。"""
 import os
 import sys
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -260,6 +261,24 @@ class HealthProbeTests(unittest.TestCase):
         with patch.object(main, "_probe_cst", side_effect=RuntimeError("线程池出问题了")):
             again = self.client.get("/api/health").json()
         self.assertEqual((again["cst_alive"], again["cst_detail"]), (True, "上一次的结论"))
+
+    def test_recheck_probes_now_and_waits_for_an_import_that_is_slower_than_a_poll(self):
+        # 头一次导入 cst.interface 常常超过轮询时等的 2 秒：轮询沿用旧结论，点了“重新检测”才等到新结论
+        def slow_probe():
+            time.sleep(0.2)
+            return True, "能调用"
+
+        with patch.object(main, "CST_PROBE_TIMEOUT", 0.05), patch.object(main, "CST_RECHECK_TIMEOUT", 5.0), \
+                patch.object(main, "_probe_cst", side_effect=slow_probe) as probe:
+            first = self.client.get("/api/health").json()
+            polled = self.client.get("/api/health").json()
+            rechecked = self.client.get("/api/health?force=1").json()
+            again = self.client.get("/api/health").json()
+        self.assertEqual((first["cst_alive"], first["cst_detail"]), (None, "还没检测"))
+        self.assertEqual(polled["cst_alive"], None)                         # 还在 5 秒的缓存期里，没有再试
+        self.assertEqual((rechecked["cst_alive"], rechecked["cst_detail"]), (True, "能调用"))
+        self.assertEqual(again["cst_alive"], True)
+        self.assertEqual(probe.call_count, 2)                               # 轮询试了一次、重新检测试了一次
 
     def test_the_real_import_on_this_machine(self):
         alive, detail = main._probe_cst()

@@ -97,6 +97,11 @@ def warm_start_prompt(policy, cfg):
               "灵敏度方向只在该变量标注的实测范围内有效，取值出了范围就是外推，要在 reason 里写明。", "",
               "输出 JSON: {\"designs\": [{\"params\": {\"变量名\": 数值}, \"reason\": \"...\", \"confidence\": \"low|medium|high\", "
               "\"expected_freq\": 预期工作频率(GHz), \"expected_eff\": 预期效率(%)}], \"rationale\": \"...\"}"]
+    if (cfg or {}).get("evaluated"):
+        # 建议点排在铺开点和联合扰动点之后（12-09）：它已经看到了上面这些点的实测
+        at = next(i for i, line in enumerate(lines) if line.startswith("输出 JSON"))
+        lines.insert(at - 1, "9. “开局已评估的点”是本次运行已经仿真的点：你的设计不要和它们重复；从它们推断频率随参数怎么变时只用起振了的点"
+                             "（没起振的点的频率读数是噪声峰，没有意义），保险设计从其中起振了、离约束最近的点出发做最小改动。")
     return "\n".join(lines)
 
 
@@ -136,6 +141,56 @@ def parse_warm_designs(policy, payload):
     return points
 
 
+def warm_start_explanation(policy, info, initial):
+    """开局设计这次调用的结果怎么被采用，给任务库留痕：(一段可读的说明, 第一个排进开局的点号或 None, 结构化的细节)。
+    逐个设计对回开局点表（或点记录）：排进了第几个点；没排进去的是缺变量 / 越界被丢弃，还是和已评估的点重复、槽位换回了铺开点。
+    模型没给出设计时说明里写清原因。"""
+    info = info or {}
+    designs = [d if isinstance(d, dict) else {} for d in info.get("designs") or []]
+    items, seen = [], set()
+    for n, design in enumerate(designs, 1):
+        item = {"n": n, "params": design.get("params"), "expected_freq": design.get("expected_freq"),
+                "expected_eff": design.get("expected_eff"), "confidence": design.get("confidence"), "reason": design.get("reason")}
+        x = _landing(policy, design.get("params"))
+        key = policy._point_key(x) if x is not None else None
+        if x is None:
+            item.update(used="dropped", why="缺变量、非数值或越界，丢弃")
+        elif key == policy._point_key(policy.anchor) or key in seen:
+            item.update(used="dropped", why="和基准点或前面的设计重复，丢弃")
+        else:
+            seen.add(key)
+            # 留下来的设计按顺序占建议点槽位；槽位上的点就是它，说明排进去了，槽位上换成了别的点就是和已评估的点重复
+            point = next((k + 1 for k, p in enumerate(initial)
+                          if p.get("label") == "开局建议" and policy._point_key(p["x"]) == key), None)
+            if point is None:
+                item.update(used="replaced", why="和已评估的点重复，这个槽位换回了铺开点")
+            else:
+                item.update(used="adopted", point_index=point)
+        items.append(item)
+    adopted = [it["point_index"] for it in items if it.get("point_index")]
+    if not designs:
+        head = "开局设计：模型没有给出能用的设计，开局按纯铺开" + (f"（{info.get('error')}）" if info.get("error") else "") + "。"
+    else:
+        head = (f"开局设计：模型给了 {len(designs)} 个设计，{len(adopted)} 个排进开局"
+                + (f"，是第 {'、'.join(map(str, adopted))} 个点" if adopted else "") + "。")
+    lines = [head]
+    for it in items:
+        where = f"排进开局，是第 {it['point_index']} 个点" if it.get("point_index") else it["why"]
+        expect = "、".join(f"{label} {it[k]:.4g}" for label, k in (("预期频率", "expected_freq"), ("预期效率", "expected_eff"))
+                        if isinstance(it[k], (int, float)))
+        lines.append(f"  设计 {it['n']}：{where}" + (f"；{expect}" if expect else "")
+                     + (f"；把握 {it['confidence']}" if it.get("confidence") else "")
+                     + (f"；理由：{it['reason']}" if it.get("reason") else ""))
+    if info.get("rationale"):
+        lines.append(f"  总体思路：{info['rationale']}")
+    return "\n".join(lines), (adopted[0] if adopted else None), {"designs": items, "rationale": info.get("rationale")}
+
+
+def _params_text(policy, physical):
+    return "，".join(f"{k} {physical[k] / 1e3:.0f} kV" if k == policy.roles["voltage"] else f"{k} {physical[k]:.3g}"
+                     for k in policy.names)
+
+
 def _measured_point_text(policy, metrics, physical):
     """一个实测点的完整文本：主指标、波动、杂模比（带内外标注）和全部参数，不做任何挑选。"""
     parts = []
@@ -148,9 +203,7 @@ def _measured_point_text(policy, metrics, physical):
         if limit is not None and isfinite(limit.low) and isfinite(limit.high):
             text += f"（{'在带内' if limit.low <= value <= limit.high else '在带外'}，要求 {limit.low:g}–{limit.high:g}）"
         parts.append(text)
-    params = "，".join(f"{k} {physical[k] / 1e3:.0f} kV" if k == policy.roles["voltage"] else f"{k} {physical[k]:.3g}"
-                         for k in policy.names)
-    return f"{'，'.join(parts)}；参数 {params}"
+    return f"{'，'.join(parts)}；参数 {_params_text(policy, physical)}"
 
 
 def baseline_context_text(policy, record):
@@ -160,6 +213,31 @@ def baseline_context_text(policy, record):
         return None
     return (f"基准点实测（本次优化的第 1 次仿真，各参数取基准值）："
             f"{_measured_point_text(policy, record['metrics'], policy.physical(record['x']))}。除这一个点外没有别的实测信息给你。")
+
+
+def opening_context_text(policy, records):
+    """开局建议点排在铺开点和联合扰动点之后时（policy.warm_last）给 LLM 的实测：本次运行到这时为止已评估的全部点，
+    按评估顺序一点一行，基准点在最前。活点的写法同基准点实测；没起振的点写明没起振，它的频率读数标明是噪声峰。
+    先验来源 = 无的试验用：不查归档，这些点本来就计在本臂的预算里。没有点时返回 None。"""
+    if not records:
+        return None
+    lines = []
+    for r in records:
+        head = f"#{r['index']} " + ("基准点" if r.get("label") == "基准" else str(r.get("label") or "点"))
+        physical = policy.physical(r["x"])
+        metrics = r.get("metrics") or {}
+        if not metrics:
+            lines.append(f"{head}：{r.get('status') or '没有读数'}（仿真出错，没有实测）")
+        elif policy.is_alive(r, records):
+            lines.append(f"{head}：{_measured_point_text(policy, metrics, physical)}")
+        else:
+            reading = policy._value(r)
+            noise = metrics.get(policy.frequency)
+            lines.append((f"{head}：没起振（主目标读数 {reading:.4g}，不到本次最大值的 5%）" if reading is not None
+                          else f"{head}：没起振")
+                         + (f"；频率读数 {noise:.3g} 是噪声峰，不能当作工作频率" if noise is not None else "")
+                         + f"；参数 {_params_text(policy, physical)}")
+    return "\n".join(lines) + "\n以上都是本次运行已经仿真的点，计在本臂的预算里；此外没有别的实测信息给你。"
 
 
 def run_warm_start(policy, advisor, cfg, info=None):
@@ -180,8 +258,10 @@ def run_warm_start(policy, advisor, cfg, info=None):
                          retries=1, tag="warm_start", want_json=True)
     if info is not None:
         meta = (result or {}).get("meta") or {}
+        payload = (result or {}).get("json") or {}
         info.update({"model": meta.get("model"), "fell_back": bool(meta.get("fell_back")), "prompt_chars": len(prompt),
-                     "designs": ((result or {}).get("json") or {}).get("designs"), "error": (result or {}).get("error")})
+                     "designs": payload.get("designs"), "rationale": payload.get("rationale"),
+                     "error": (result or {}).get("error"), "call_id": meta.get("call_id")})
     if not result:
         return []
     return parse_warm_designs(policy, result["json"])
@@ -286,11 +366,36 @@ def inrun_prompt(policy, state, cfg):
     if quota:
         # 名额制：三个候选只有一个会被直接仿真，告诉它执行的是哪个角色，最想验证的设计要放在这个角色里
         role = quota["role"]
-        lines += [f"6. 这一次是你的名额（第 {quota['ordinal']} 个，共 {quota['count']} 个）：三个候选里只有一个会被直接仿真，不经过 GP 筛选。"
-                  + ("现在还没有可行点，执行的是“修正”那个候选。" if role == "repair"
-                     else f"执行的是“{ROLE_CN.get(role, role)}”那个候选。")
-                  + "把你最愿意花一次仿真去验证的设计放在这个角色里，其余两个角色照常给出。",
-                  "7. 名额点不经过工作比窗口的筛选，给出前自己核对：工作比在管型节给的窗口内。"]
+        head = (f"6. 这一次是你的名额（第 {quota['ordinal']} 个，共 {quota['count']} 个）：三个候选里只有一个会被直接仿真，不经过 GP 筛选。"
+                if quota.get("ordinal") else
+                "6. 这一次是你的名额：三个候选里只有一个会被直接仿真，不经过 GP 筛选。")
+        if role == "jump":
+            # 卡住后的换片区（12-10）：执行“探索”那个候选，要求它离开当前这片。离多远由引擎的 minJump 把关
+            where = ("优化器已经连续 {stall} 步没能刷新最佳可行点，判断为停在当前这片局部最优。这一次执行“探索”那个候选，它要换一片区域："
+                     "离开当前最优可行点所在的片区" if best else
+                     "优化器还没有找到可行点，并且已经连续 {stall} 步没能更接近可行。这一次执行“探索”那个候选，它要换一片区域："
+                     "离开离约束最近的那个点所在的片区")
+            lines += [head + where.format(stall=quota.get("stall")) + f"（至少有一个变量要移出全量程的 {policy.challenger['minJump']:.0%}），"
+                      "在规律和管型允许的范围内，选一片还没评估过、你认为最可能起振并且带内可行的区域，给出其中你预期最好的一个完整设计。"
+                      "已评估点里主目标读数高、只是因为频率不对或工作比不够而没可行的那些，可以先想清楚它们各差在哪、再组合它们的长处；"
+                      "表里标了“你的换片区落点”的片区不要再回去。把你最愿意花一次仿真去验证的设计放在这个角色里，其余两个角色照常给出。",
+                      "7. 名额点不经过工作比窗口的筛选，给出前自己核对：工作比在管型节给的窗口内。"]
+        elif role == "settle":
+            # 换片区成功之后的第一个名额（12-10 用户定）：不按改进 / 探索轮换。执行“改进”那个候选，出发点换成刚换到的点
+            landing = last_landing(records)
+            where = (f"上一次换片区的落点是第 {landing['index']} 个点（主目标 {round(landing['objective'], 4):g}），它起振并且在带内。"
+                     if landing is not None and landing.get("objective") is not None else
+                     "上一次换片区已经换到新的片区，落点起振并且在带内。")
+            lines += [head + where + "这一次执行“改进”那个候选，但出发点是它，不是原来的最优可行点："
+                      "在它所在的这片新区里，找一个既起振、在目标带内、主目标又比它和当前最优可行点都更高的设计。"
+                      "这既是在新片区里继续探索，也是在往上改进：方向和步长参考落点和它附近那几个点的实测（哪边涨、哪边掉），不要回到原来的片区。"
+                      "把你最愿意花一次仿真去验证的设计放在这个角色里，其余两个角色照常给出。",
+                      "7. 名额点不经过工作比窗口的筛选，给出前自己核对：工作比在管型节给的窗口内。"]
+        else:
+            lines += [head + ("现在还没有可行点，执行的是“修正”那个候选。" if role == "repair"
+                              else f"执行的是“{ROLE_CN.get(role, role)}”那个候选。")
+                      + "把你最愿意花一次仿真去验证的设计放在这个角色里，其余两个角色照常给出。",
+                      "7. 名额点不经过工作比窗口的筛选，给出前自己核对：工作比在管型节给的窗口内。"]
     lines += ["", "输出 JSON: {\"diagnosis\": \"对当前状态的一句判断\", \"candidates\": [{\"role\": \"improve|repair|explore\", "
               "\"params\": {\"变量名\": 数值}, \"expected_freq\": 数值, \"expected_eff\": 数值, \"expected_power\": 数值, "
               "\"oscillate\": \"yes|likely|unlikely\", \"feasible\": \"yes|likely|no\", \"confidence\": \"low|medium|high\", "
@@ -313,14 +418,21 @@ def parse_inrun_candidates(policy, payload):
     return out
 
 
-ROLE_CN = {"improve": "改进", "repair": "修正", "explore": "探索"}
+ROLE_CN = {"improve": "改进", "repair": "修正", "explore": "探索", "jump": "换片区", "settle": "扎根"}
 ROLE_ORDER = ("improve", "repair", "explore")
 
 
+def last_landing(records):
+    """最近一次换片区的落点（记录里带 quota.role == jump 的最后一个），没有就 None。"""
+    return next((r for r in reversed(records) if (r.get("quota") or {}).get("role") == "jump"), None)
+
+
 def proposal_mark(record):
-    """已评估表里的标记：这个点是 LLM 自己的开局设计还是它的名额点（成绩单的入口）。"""
+    """已评估表里的标记：这个点是 LLM 自己的开局设计、它的名额点（成绩单的入口），还是卡住后换片区的落点。"""
     quota = record.get("quota") or {}
     if quota.get("proposer") == "llm":
+        if quota.get("role") == "jump":
+            return "（你的换片区落点）"
         return f"（你的名额·{ROLE_CN.get(quota.get('role'), quota.get('role'))}）"
     return "（你的开局设计）" if record.get("label") == "开局建议" else ""
 
@@ -337,10 +449,63 @@ def _power_name(policy):
 
 
 def quota_target_role(policy, state, step):
-    """名额的取舍规则：还没有可行点时执行“修正”那个候选；之后奇数序号的名额执行“改进”、偶数序号执行“探索”。"""
+    """周期名额问什么：还没有可行点时执行“修正”那个候选；之后“改进”“探索”轮换——上一次执行的是探索，这一次改进；
+    上一次是改进，这一次探索（LLM 没给出点的名额不算）。一次都还没有执行过时按序号：奇数改进、偶数探索。
+    例外（12-10 用户定）：上一次是换片区、落点起振并且在带内，这一个名额按“扎根”问——以刚换到的点为出发点，
+    在那片里找主目标更高的设计，探索和改进两个意图合在一起；扎根算在改进那一侧，之后接着轮换。落点没站住的照常改进。"""
     if policy.best(state["records"]) is None:
         return "repair"
+    done = [r.get("quota") or {} for r in state["records"]
+            if r.get("phase") == "search" and (r.get("quota") or {}).get("proposer") == "llm"]
+    if done:
+        last = done[-1].get("role")
+        if last == "jump":
+            landing = last_landing(state["records"])
+            return "settle" if landing is not None and policy.landing_ok(landing, state["records"]) else "improve"
+        if last == "explore":
+            return "improve"
+        if last in ("improve", "settle"):
+            return "explore"
     return "explore" if step % 2 == 0 else "improve"
+
+
+def quota_explanation(policy, entry, pick, step):
+    """名额建议这次调用的结果怎么被采用，给任务库留痕：(一段可读的说明, 落到的点号或 None, 结构化的细节)。
+    取舍规则同 quota_target_role：还没有可行点时执行“修正”，之后改进、探索轮换；该角色缺失时按 改进 → 修正 → 探索 取第一个有的。
+    卡住后的换片区（target_role 是 jump）：执行“探索”候选里离当前中心和之前的落点都够远的那一个。
+    换片区成功之后的第一个名额（target_role 是 settle）：扎根，出发点换成落点。
+    pick 为空就是这次没有采纳（原因在 entry['fallback']）。"""
+    entry, pick = entry or {}, pick or {}
+    role = entry.get("target_role") or pick.get("target_role")
+    if role == "jump":
+        rule = (f"连续 {entry.get('stuck') or policy.challenger['stall']} 步没刷新最佳，卡住后第 {entry.get('attempt')} 次换片区"
+                + ("（同时是这一步的周期名额）" if entry.get("ordinal") else ""))
+    elif role == "settle":
+        rule = (f"第 {entry.get('ordinal', step)} 个名额，换片区成功之后的第一个：按“{ROLE_CN['settle']}”执行"
+                "（以换片区的落点为出发点，在那片里找既起振带内、主目标又更高的设计）")
+    else:
+        rule = ("还没有可行点，执行“修正”那个候选" if role == "repair" else
+                f"第 {entry.get('ordinal', step)} 个名额，执行“{ROLE_CN.get(role, role)}”那个候选" if role else
+                f"第 {entry.get('ordinal', step)} 个名额")
+    meta = {"ordinal": entry.get("ordinal", step), "target_role": role, "candidates": entry.get("candidates"),
+            "diagnosis": entry.get("diagnosis"), "fallback": entry.get("fallback"),
+            **{k: entry.get(k) for k in ("trigger", "stuck", "attempt", "jump_fallback") if entry.get(k) is not None}}
+    if not pick:
+        # fallback 是运行器写的原因（里面已经说了“这一步退回采集函数选点”）
+        return (f"名额建议：{rule}。没有采纳：{entry.get('fallback') or '模型没有给出可用的候选，这一步退回采集函数选点'}。",
+                None, meta)
+    item = pick.get("item") or {}
+    expect = "、".join(f"{label} {number(item.get(k)):.4g}" for label, k in (
+        ("预期频率", "expected_freq"), ("预期效率", "expected_eff"), ("预期功率", "expected_power")) if number(item.get(k)) is not None)
+    judged = "、".join(f"{label} {item.get(k)}" for label, k in (("起振把握", "oscillate"), ("可行把握", "feasible"),
+                                                                  ("confidence", "confidence")) if item.get(k))
+    text = (f"名额建议：{rule}。采纳了模型的“{ROLE_CN.get(pick.get('role'), pick.get('role'))}”候选"
+            + (f"，是第 {entry['index']} 个点" if entry.get("index") else "")
+            + (f"；{expect}" if expect else "") + (f"；{judged}" if judged else "")
+            + (f"；理由：{item.get('reason')}" if item.get("reason") else "")
+            + (f"。它对当前状态的判断：{entry.get('diagnosis')}" if entry.get("diagnosis") else "") + "。")
+    meta.update(picked_role=pick.get("role"), item=item)
+    return text, entry.get("index"), meta
 
 
 def quota_transcript_text(policy, state):
@@ -400,16 +565,21 @@ def quota_transcript_text(policy, state):
     return "\n".join(lines)
 
 
-def run_quota_proposal(policy, state, advisor, cfg, step, info=None):
+def run_quota_proposal(policy, state, advisor, cfg, step, info=None, role=None, fallback=None):
     """名额制的 LLM 提议入口。返回 {"x", "label", "role", "item", "target_role"}；LLM 不可用、回答解析失败、
     候选全部落不了地或与已评估点重复时返回 None（这一步退回采集函数选点）。
-    取舍：执行 quota_target_role 指定角色的候选；该角色缺失时按 改进 → 修正 → 探索 取第一个有的。
+    取舍：执行 role 指定角色的候选（不给就是 quota_target_role 的规则）；该角色缺失时按 改进 → 修正 → 探索 取第一个有的。
+    role 是 "jump"（卡住后的换片区）：只看“探索”候选，取第一个离当前中心和之前的落点都够远的（policy.jump_far）；
+    一个都不够远时，fallback 给了（这一步本来轮到周期名额）就按 fallback 的角色取，没给就返回 None。
+    role 是 "settle"（换片区成功之后的第一个名额）：提示词里要求把“改进”候选的出发点换成落点，取的就是“改进”候选，记的角色是扎根。
     info 是 dict 时写入模型、是否回退、提示词长度、LLM 的全部候选和诊断，供运行记录留痕。"""
     if advisor is None:
         return None
     cfg = dict(cfg or {})
-    role = quota_target_role(policy, state, step)
+    role = role or quota_target_role(policy, state, step)
     cfg["quota"] = {"ordinal": step, "count": (policy.quota or {}).get("count"), "role": role}
+    if role == "jump":
+        cfg["quota"]["stall"] = policy.challenger["stall"]
     prompt = inrun_prompt(policy, state, cfg)
     result = advisor.ask(INRUN_SYSTEM, prompt, thinking=cfg.get("thinking", "enabled"), effort=cfg.get("effort", "high"),
                          model=cfg.get("model"), max_tokens=int(cfg.get("maxTokens", 65536)), timeout=int(cfg.get("timeout", 900)),
@@ -419,7 +589,7 @@ def run_quota_proposal(policy, state, advisor, cfg, step, info=None):
         meta = (result or {}).get("meta") or {}
         info.update({"model": meta.get("model"), "fell_back": bool(meta.get("fell_back")), "prompt_chars": len(prompt),
                      "candidates": payload.get("candidates"), "diagnosis": payload.get("diagnosis"),
-                     "error": (result or {}).get("error")})
+                     "error": (result or {}).get("error"), "call_id": meta.get("call_id")})
     if not result:
         return None
     seen = {policy._point_key(r["x"]) for r in state["records"]}
@@ -428,14 +598,33 @@ def run_quota_proposal(policy, state, advisor, cfg, step, info=None):
         if info is not None:
             info["fallback"] = "候选全部落不了地或与已评估点重复，这一步退回采集函数选点"
         return None
-    order = [role] + [r for r in ROLE_ORDER if r != role]
+    if role == "jump":
+        far = [pair for pair in pairs if str((pair[1] or {}).get("role")) == "explore" and policy.jump_far(state, pair[0])]
+        if far:
+            x, item = far[0]
+            return {"x": [float(v) for v in x], "label": "换片区·LLM", "role": "jump", "item": item, "target_role": "jump"}
+        if fallback is None:
+            if info is not None:
+                info["fallback"] = (f"没有离当前最佳和之前的落点都不少于 {policy.challenger['minJump']:g} 的“探索”候选，"
+                                    "这一步退回采集函数选点")
+            return None
+        if info is not None:
+            info["jump_fallback"] = "没有够远的“探索”候选，按这一步原本的名额角色取"
+        # 这一步是按换片区问的，模型没看到“扎根”的说明：退回时按普通的改进取
+        role = "improve" if fallback == "settle" else fallback
+    # 扎根执行的是“改进”那个候选（提示词里已经把出发点换成落点），记的角色仍是扎根
+    wanted = "improve" if role == "settle" else role
+    order = [wanted] + [r for r in ROLE_ORDER if r != wanted]
 
     def rank(pair):
         r = str((pair[1] or {}).get("role"))
         return order.index(r) if r in order else len(order)
 
     x, item = min(pairs, key=rank)
-    picked = str(item.get("role")) if item.get("role") in ROLE_CN else role
+    if role == "settle":
+        return {"x": [float(v) for v in x], "label": f"名额·LLM·{ROLE_CN['settle']}", "role": "settle", "item": item,
+                "target_role": "settle"}
+    picked = str(item.get("role")) if item.get("role") in ROLE_ORDER else role
     return {"x": [float(v) for v in x], "label": f"名额·LLM·{ROLE_CN[picked]}", "role": picked, "item": item,
             "target_role": role}
 

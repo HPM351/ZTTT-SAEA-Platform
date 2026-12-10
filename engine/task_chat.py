@@ -1,6 +1,9 @@
-"""Read-only web conversations about the selected task's saved progress."""
+"""Read-only web conversations about the selected task's saved progress (sync + SSE streaming)."""
+from __future__ import annotations
+
 import json
 from threading import Lock
+from typing import Any, Dict, Generator, Iterable, List, Tuple
 
 from .optimization_agent import _get_llm
 
@@ -8,39 +11,242 @@ from .optimization_agent import _get_llm
 class TaskConversation:
     def __init__(self):
         self.lock = Lock()
-        self.messages = []
+        self.messages: List[Dict[str, Any]] = []
 
 
-_sessions = {}
+_sessions: Dict[str, TaskConversation] = {}
 _sessions_lock = Lock()
 
 
-def history(task_id):
+def _get_or_create_session(task_id: str) -> TaskConversation:
+    with _sessions_lock:
+        if task_id not in _sessions:
+            _sessions[task_id] = TaskConversation()
+        return _sessions[task_id]
+
+
+def history(task_id: str) -> List[Dict[str, Any]]:
     with _sessions_lock:
         session = _sessions.get(task_id)
     # A completed turn is published as one list; readers need not wait for the model.
     return list(session.messages) if session else []
 
 
-def discuss(task_id, snapshot, question):
+def clear_history(task_id: str) -> bool:
+    with _sessions_lock:
+        session = _sessions.get(task_id)
+    if session is None:
+        return False
+    with session.lock:
+        session.messages = []
+    return True
+
+
+def _extract_chunk_parts(chunk: Any) -> Tuple[str, str]:
+    """Extract (content_delta, reasoning_delta) from a LangChain AIMessage / AIMessageChunk."""
+    content_delta = ""
+    reasoning_delta = ""
+
+    raw_content = getattr(chunk, "content", None)
+    if isinstance(raw_content, str):
+        content_delta = raw_content
+    elif isinstance(raw_content, list):
+        text_parts: List[str] = []
+        think_parts: List[str] = []
+        for block in raw_content:
+            if isinstance(block, str):
+                text_parts.append(block)
+            elif isinstance(block, dict):
+                btype = str(block.get("type") or "").lower()
+                if btype in {"thinking", "reasoning"}:
+                    think_parts.append(str(block.get("thinking") or block.get("reasoning") or block.get("text") or ""))
+                elif "text" in block:
+                    text_parts.append(str(block.get("text") or ""))
+        content_delta = "".join(text_parts)
+        reasoning_delta = "".join(think_parts)
+
+    extra = getattr(chunk, "additional_kwargs", None)
+    if isinstance(extra, dict):
+        rc = extra.get("reasoning_content") or extra.get("reasoning")
+        if isinstance(rc, str) and rc:
+            reasoning_delta += rc
+
+    return content_delta, reasoning_delta
+
+
+def _summarize_snapshot_facts(snapshot: Dict[str, Any]) -> List[str]:
+    """Build concise, human-readable inspection chips describing what task facts were provided."""
+    facts: List[str] = []
+    name = snapshot.get("名称") or snapshot.get("任务 ID")
+    status = snapshot.get("状态")
+    if name:
+        facts.append(f"任务：{name}" + (f"（{status}）" if status else ""))
+    samples = snapshot.get("已保存的样本数")
+    valid = snapshot.get("有效样本数")
+    batches = snapshot.get("已保存的批次数")
+    if samples is not None:
+        if valid is not None:
+            facts.append(f"样本记录：共 {samples} 个（有效 {valid} 个）")
+        else:
+            facts.append(f"样本记录：{samples} 个")
+    if batches is not None:
+        facts.append(f"迭代批次：{batches} 轮")
+    algo = (snapshot.get("算法与配置摘要") or {}).get("算法") if isinstance(snapshot.get("算法与配置摘要"), dict) else None
+    if algo:
+        facts.append(f"优化算法：{algo}")
+    top_n = len(snapshot.get("最优样本 Top 5") or [])
+    if top_n > 0:
+        facts.append(f"已载入 Top {top_n} 最优样本参数与指标")
+    recent_n = len(snapshot.get("最近 5 条评估记录") or [])
+    if recent_n > 0:
+        facts.append(f"已载入最近 {recent_n} 步评估轨迹")
+    return facts or ["已读取当前任务快照"]
+
+
+def _build_prompt(snapshot: Dict[str, Any], messages: List[Dict[str, Any]], question: str) -> List[Tuple[str, str]]:
+    context = json.dumps(snapshot, ensure_ascii=False)
+    system_prompt = (
+        "你是 HPM-OPT Lab 高功率微波仿真与优化工作台的只读任务分析助手。\n"
+        "请严格依据下方提供的任务快照数据，用简洁、专业的中文回答用户问题：\n"
+        "1. 优先使用清晰的 Markdown 结构（小标题、要点列表、参数/指标对比表格、行内代码包裹参数名）方便阅读；\n"
+        "2. 涉及数值、参数与最优解对比时直接引用快照中的真实数字，不要编造快照里不存在的数据；\n"
+        "3. 快照缺失的信息请坦诚说明「当前快照中未记录」；\n"
+        "4. 你处于只读模式，不直接改动实验配置，但可以给出具体的参数范围、约束或策略调整建议。\n"
+        "当前任务快照：" + context
+    )
+    prompt: List[Tuple[str, str]] = [("system", system_prompt)]
+    for m in messages[-24:]:
+        role = m.get("role", "user")
+        content = str(m.get("content") or "")
+        if content:
+            prompt.append((role, content))
+    prompt.append(("user", question))
+    return prompt
+
+
+def discuss(task_id: str, snapshot: Dict[str, Any], question: str) -> Dict[str, Any]:
+    """Synchronous turn used by POST /api/llm/discuss (backwards-compatible)."""
     model = _get_llm()
     if model is None:
-        return {"reply": "AI 助手尚未配置。", "error": True}
-    with _sessions_lock:
-        if task_id not in _sessions:
-            _sessions[task_id] = TaskConversation()
-        session = _sessions[task_id]
+        return {"reply": "AI 助手尚未配置，请先在「设置 → 大模型」填写 API Key 与模型。", "error": True}
+    session = _get_or_create_session(task_id)
+    facts = _summarize_snapshot_facts(snapshot)
     with session.lock:
         messages = session.messages
-        context = json.dumps(snapshot, ensure_ascii=False)
-        prompt = [("system", "你是实验工作台的只读任务助手。根据本次查询的任务快照，"
-                   "用中文解释状态、进度和记录数量。缺失的信息请说明未知。"
-                   "只讨论记录与软件操作。\n当前任务快照：" + context)]
-        prompt.extend((m["role"], m["content"]) for m in messages[-24:])
-        reply = model.invoke([*prompt, ("user", question)]).content
-        if isinstance(reply, list):
-            reply = "".join(block if isinstance(block, str) else block.get("text", "")
-                            for block in reply if isinstance(block, (str, dict)))
-        session.messages = [*messages, {"role": "user", "content": question},
-                            {"role": "ai", "content": reply}]
-        return {"reply": reply, "history_count": len(session.messages)}
+        prompt = _build_prompt(snapshot, messages, question)
+        response = model.invoke(prompt)
+        reply, reasoning = _extract_chunk_parts(response)
+        ai_entry: Dict[str, Any] = {
+            "role": "ai",
+            "content": reply,
+            "contextFacts": facts,
+        }
+        if reasoning:
+            ai_entry["reasoning"] = reasoning
+        session.messages = [
+            *messages,
+            {"role": "user", "content": question},
+            ai_entry,
+        ]
+        return {
+            "reply": reply,
+            "history_count": len(session.messages),
+            "actions": [{"tool": f} for f in facts],
+        }
+
+
+def discuss_stream(
+    task_id: str,
+    snapshot: Dict[str, Any],
+    question: str,
+) -> Generator[Dict[str, Any], None, None]:
+    """Stream a read-only conversation turn as structured events for SSE."""
+    model = _get_llm()
+    if model is None:
+        yield {
+            "event": "error",
+            "data": {"message": "AI 助手尚未配置，请先在「设置 → 大模型」填写 API Key 与模型。"},
+        }
+        return
+
+    session = _get_or_create_session(task_id)
+    facts = _summarize_snapshot_facts(snapshot)
+    yield {
+        "event": "status",
+        "data": {
+            "stage": "context",
+            "label": f"已查阅任务快照（{len(facts)} 项上下文）",
+            "facts": facts,
+        },
+    }
+
+    with session.lock:
+        messages = session.messages
+        prompt = _build_prompt(snapshot, messages, question)
+        reply_parts: List[str] = []
+        reasoning_parts: List[str] = []
+
+        try:
+            stream_fn = getattr(model, "stream", None)
+            if callable(stream_fn):
+                chunks: Iterable[Any] = stream_fn(prompt)
+                for chunk in chunks:
+                    c_delta, r_delta = _extract_chunk_parts(chunk)
+                    if r_delta:
+                        reasoning_parts.append(r_delta)
+                        yield {"event": "reasoning", "data": {"delta": r_delta}}
+                    if c_delta:
+                        reply_parts.append(c_delta)
+                        yield {"event": "token", "data": {"delta": c_delta}}
+            else:
+                response = model.invoke(prompt)
+                c_delta, r_delta = _extract_chunk_parts(response)
+                if r_delta:
+                    reasoning_parts.append(r_delta)
+                    yield {"event": "reasoning", "data": {"delta": r_delta}}
+                if c_delta:
+                    reply_parts.append(c_delta)
+                    yield {"event": "token", "data": {"delta": c_delta}}
+        except Exception as exc:
+            # If the user already received partial tokens before disconnect/error, keep them intact
+            partial = "".join(reply_parts).strip()
+            if partial:
+                ai_entry: Dict[str, Any] = {
+                    "role": "ai",
+                    "content": partial,
+                    "contextFacts": facts,
+                }
+                if reasoning_parts:
+                    ai_entry["reasoning"] = "".join(reasoning_parts)
+                session.messages = [
+                    *messages,
+                    {"role": "user", "content": question},
+                    ai_entry,
+                ]
+            yield {"event": "error", "data": {"message": f"模型响应中断：{exc}"}}
+            return
+
+        reply_text = "".join(reply_parts)
+        reasoning_text = "".join(reasoning_parts)
+        ai_entry = {
+            "role": "ai",
+            "content": reply_text,
+            "contextFacts": facts,
+        }
+        if reasoning_text:
+            ai_entry["reasoning"] = reasoning_text
+
+        session.messages = [
+            *messages,
+            {"role": "user", "content": question},
+            ai_entry,
+        ]
+        yield {
+            "event": "done",
+            "data": {
+                "reply": reply_text,
+                "reasoning": reasoning_text,
+                "context_facts": facts,
+                "history_count": len(session.messages),
+            },
+        }

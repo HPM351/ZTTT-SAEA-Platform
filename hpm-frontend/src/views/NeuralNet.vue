@@ -19,6 +19,17 @@
       </div>
 
       <n-scrollbar style="flex: 1; min-height: 0; padding-right: 16px">
+        <div v-if="!torchAddonAvailable" class="addon-banner">
+          <div class="addon-banner-title">
+            {{ torchAddonInstalled ? "PyTorch 可选组件已禁用" : "未安装 PyTorch 可选组件" }}
+          </div>
+          <div class="addon-banner-desc">
+            神经网络代理推理、3D 扫描与在线演化依赖 PyTorch 选装包，其余 CST 优化和数据库功能不受影响。
+          </div>
+          <router-link :to="{ name: 'Settings' }">
+            <n-button size="tiny" secondary type="warning">前往设置查看组件</n-button>
+          </router-link>
+        </div>
         <n-form label-placement="top" :show-feedback="false">
           <router-link :to="{ name: 'CstOpt', query: { bo: 'online' } }">
             <n-button block secondary type="primary" style="margin-bottom: 12px">新建混合代理 BO</n-button>
@@ -48,10 +59,17 @@
                 代理初筛 + CST 真实物理校验，结合经验回放机制微调网络权重。
               </div>
               <n-form-item label="CST 项目路径 (用于真机校验)">
-                <n-input
-                  v-model:value="config.online.cstPath"
-                  placeholder="请输入完整的 .cst 路径"
-                />
+                <n-input-group>
+                  <n-input
+                    v-model:value="config.online.cstPath"
+                    placeholder="请输入完整的 .cst 路径"
+                    clearable
+                  />
+                  <n-button type="primary" secondary @click="browseOnlineCstPath">
+                    <template #icon><n-icon><FolderOpen /></n-icon></template>
+                    浏览
+                  </n-button>
+                </n-input-group>
               </n-form-item>
 
               <n-form-item label="任务自定义名称 (留空则自动生成)">
@@ -119,10 +137,12 @@
                   均匀(探索) -> 布雷德(局部) -> 降低变异率(微调)
                 </n-tooltip></template
               >
-              <n-switch v-model:value="config.algo.useAdaptiveMut">
-                <template #checked>自适应阶段切换: 开</template>
-                <template #unchecked>自适应阶段切换: 关</template>
-              </n-switch>
+              <SegmentedToggle
+                v-model="config.algo.useAdaptiveMut"
+                :options="ADAPTIVE_MUT_OPTIONS"
+                size="small"
+                aria-label="自适应变异机制"
+              />
             </n-form-item>
             <div
               v-if="config.algo.useAdaptiveMut"
@@ -509,9 +529,9 @@
           v-if="!isRunning"
           type="default"
           size="large"
+          class="clear-data-btn"
           @click="clearAllData"
           title="清空图表数据"
-          style="height: 50px"
         >
           <template #icon
             ><n-icon><Trash2 /></n-icon
@@ -560,12 +580,13 @@
         v-model:value="activeTab"
         type="segment"
         animated
+        class="nn-workspace-tabs"
         style="flex: 1; display: flex; flex-direction: column; min-height: 0"
       >
 <!-- ================= 模块 8: 视图 A - 代理反向演化监控台 (GA Inverse) ================= -->
         <n-tab-pane
           name="inverse"
-          tab=" 反向演化 (GA Inverse)"
+          tab="反向演化 (GA Inverse)"
           display-directive="show"
         >
           <div
@@ -788,18 +809,7 @@
                     >
                       微调终端 (Online Logs)
                     </div>
-                    <div
-                      style="
-                        background: var(--n-code-color);
-                        border-radius: 4px;
-                        padding: 6px;
-                        height: 90px;
-                        overflow-y: hidden;
-                        display: flex;
-                        flex-direction: column;
-                        justify-content: flex-end;
-                      "
-                    >
+                    <div class="online-log-box">
                       <div
                         v-for="(log, idx) in onlineLogs"
                         :key="idx"
@@ -933,26 +943,9 @@
                   >
                     <div
                       ref="correlationHeatmapRef"
-                      style="
-                        position: absolute;
-                        top: 0;
-                        left: 0;
-                        right: 0;
-                        bottom: 0;
-                        width: 100%;
-                        height: 100%;
-                        background: var(--n-code-color);
-                        border-radius: 0 0 8px 8px;
-                        overflow: hidden;
-                      "
+                      class="chart-surface-fill"
                     >
-                      <span
-                        style="
-                          color: gray;
-                          font-size: 13px;
-                          display: inline-block;
-                          padding: 12px;
-                        "
+                      <span class="chart-placeholder-text"
                         >图表占位区：等待 ECharts 渲染</span
                       >
                     </div>
@@ -1153,26 +1146,8 @@
                     v-for="(out, index) in currentModelConfig?.outputs"
                     :key="index"
                   >
-                    <div
-                      style="
-                        background: rgba(0, 0, 0, 0.15);
-                        border: 1px dashed var(--n-border-color);
-                        border-radius: 8px;
-                        padding: 16px;
-                        text-align: center;
-                        display: flex;
-                        flex-direction: column;
-                        justify-content: center;
-                        height: 100%;
-                      "
-                    >
-                      <div
-                        style="
-                          font-size: 14px;
-                          color: var(--n-text-color-3);
-                          margin-bottom: 8px;
-                        "
-                      >
+                    <div class="prediction-tile">
+                      <div class="prediction-tile-label">
                         {{
                           out.name === "Power"
                             ? out.display.replace("(W)", "")
@@ -1326,8 +1301,7 @@
                   </div>
                   <div
                     ref="surfaceChartRef"
-                    :class="'echarts-container'"
-                    style="flex: 1; background: var(--n-code-color)"
+                    class="echarts-container surface-stage"
                   ></div>
                 </n-card>
               </div>
@@ -1407,7 +1381,8 @@
                 <n-input-group>
                   <n-input-group-label>优化模式</n-input-group-label>
                   <n-select
-                    v-model:value="target.mode"
+                    :value="target.mode"
+                    @update:value="(val) => handleOnlineTargetModeChange(target, val)"
                     :options="[
                       { label: '最大化 (Maximize)', value: 'maximize' },
                       { label: '最小化 (Minimize)', value: 'minimize' },
@@ -1419,11 +1394,14 @@
               <n-gi>
                 <n-input-group>
                   <n-input-group-label>提取规则</n-input-group-label>
+                  <div v-if="target.mode === 'target'" class="fixed-extract-rule">
+                    寻找最大主峰（默认）
+                  </div>
                   <n-select
+                    v-else
                     v-model:value="target.extractMethod"
                     :options="[
                       { label: '稳态后求均值', value: 'time_mean' },
-                      { label: '寻找最大主峰', value: 'freq_peak' },
                       { label: '读取单值标量', value: '0d_scalar' },
                     ]"
                   />
@@ -1485,50 +1463,48 @@
                 <n-switch v-model:value="target.constraints.enable" />
               </div>
 
-              <div v-if="target.constraints.enable">
-                <n-grid :x-gap="16" :cols="2" :y-gap="12">
-                  <template v-if="target.mode !== 'target'">
-                    <n-gi>
-                      <n-input-number v-model:value="target.constraints.min" placeholder="无">
-                        <template #prefix><span class="text-sub" style="font-size: 14px">下限 (Min)</span></template>
-                      </n-input-number>
-                    </n-gi>
-                    <n-gi>
-                      <n-input-number v-model:value="target.constraints.max" placeholder="无">
-                        <template #prefix><span class="text-sub" style="font-size: 14px">上限 (Max)</span></template>
-                      </n-input-number>
-                    </n-gi>
-                  </template>
-                  <template v-else>
-                    <n-gi>
-                      <n-input-number v-model:value="target.constraints.max_diff" placeholder="无">
-                        <template #prefix><span class="text-sub" style="font-size: 14px">最大偏离容差 (Max Diff ±)</span></template>
-                      </n-input-number>
-                    </n-gi>
-                  </template>
-
-                  <n-gi v-if="target.extractMethod === 'time_mean'">
-                          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-                             <span class="text-sub" style="font-size: 14px">波动容差模式</span>
-                             <n-switch v-model:value="target.constraints.fluc_type" checked-value="relative" unchecked-value="absolute" size="small">
-                               <template #checked>百分比(相对)</template>
-                               <template #unchecked>物理量(绝对)</template>
-                             </n-switch>
-                          </div>
-                          <n-input-number v-model:value="target.constraints.max_fluc" placeholder="无(默认不限)">
-                            <template #prefix>
-                              <span class="text-sub" style="font-size: 14px">
-                                {{ target.constraints.fluc_type === 'relative' ? '最大波动 (±%)' : '最大波动 (绝对值)' }}
-                              </span>
-                            </template>
-                          </n-input-number>
-                        </n-gi>
-                  <n-gi v-if="target.extractMethod === 'freq_peak'">
-                    <n-input-number v-model:value="target.constraints.max_side_ratio" placeholder="无(默认10%)">
-                      <template #prefix><span class="text-sub" style="font-size: 14px">最大杂模占比 (%)</span></template>
+              <div v-if="target.constraints.enable" class="hard-constraint-grid">
+                <template v-if="target.mode !== 'target'">
+                  <div class="hard-constraint-cell">
+                    <n-input-number v-model:value="target.constraints.min" placeholder="无" style="width: 100%">
+                      <template #prefix><span class="text-sub" style="font-size: 14px">下限 (Min)</span></template>
                     </n-input-number>
-                  </n-gi>
-                </n-grid>
+                  </div>
+                  <div class="hard-constraint-cell">
+                    <n-input-number v-model:value="target.constraints.max" placeholder="无" style="width: 100%">
+                      <template #prefix><span class="text-sub" style="font-size: 14px">上限 (Max)</span></template>
+                    </n-input-number>
+                  </div>
+                </template>
+                <div v-else class="hard-constraint-cell">
+                  <n-input-number v-model:value="target.constraints.max_diff" placeholder="无" style="width: 100%">
+                    <template #prefix><span class="text-sub" style="font-size: 14px">最大偏离容差 (Max Diff ±)</span></template>
+                  </n-input-number>
+                </div>
+
+                <div v-if="target.extractMethod === 'time_mean'" class="hard-constraint-cell">
+                  <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
+                    <span class="text-sub" style="font-size: 14px">波动容差模式</span>
+                    <SegmentedToggle
+                      v-model="target.constraints.fluc_type"
+                      :options="FLUC_TYPE_OPTIONS"
+                      size="small"
+                      aria-label="波动容差模式"
+                    />
+                  </div>
+                  <n-input-number v-model:value="target.constraints.max_fluc" placeholder="无(默认不限)" style="width: 100%">
+                    <template #prefix>
+                      <span class="text-sub" style="font-size: 14px">
+                        {{ target.constraints.fluc_type === 'relative' ? '最大波动 (±%)' : '最大波动 (绝对值)' }}
+                      </span>
+                    </template>
+                  </n-input-number>
+                </div>
+                <div v-if="target.extractMethod === 'freq_peak'" class="hard-constraint-cell">
+                  <n-input-number v-model:value="target.constraints.max_side_ratio" placeholder="无(默认10%)" style="width: 100%">
+                    <template #prefix><span class="text-sub" style="font-size: 14px">带外峰值幅度比 (%)</span></template>
+                  </n-input-number>
+                </div>
               </div>
             </div>
           </div>
@@ -1558,6 +1534,17 @@ import {
   inject,
 } from "vue";
 import { useMessage, useDialog } from "naive-ui";
+import { browseFile, isTauriDesktop, onCstFileDropped } from "../utils/desktopBridge";
+import SegmentedToggle from "../components/SegmentedToggle.vue";
+
+const ADAPTIVE_MUT_OPTIONS = [
+  { label: "自适应阶段", value: true },
+  { label: "固定变异率", value: false },
+];
+const FLUC_TYPE_OPTIONS = [
+  { label: "绝对值", value: "absolute" },
+  { label: "相对 %", value: "relative" },
+];
 import {
   BrainCircuit,
   Activity,
@@ -1625,6 +1612,8 @@ const currentTaskId = ref(null);
 const showOnlineConfigModal = ref(false);
 const isModelLoaded = ref(false);
 const currentModelKey = ref(null);
+const torchAddonAvailable = ref(true);
+const torchAddonInstalled = ref(true);
 const API_BASE = "/api";
 const WS_PROTOCOL = window.location.protocol === "https:" ? "wss" : "ws";
 const WS_BASE = `${WS_PROTOCOL}://${window.location.host}/api/nn/ws`;
@@ -1632,13 +1621,36 @@ const onlineLogs = ref([]);
 const modalFrostedStyle = computed(() => ({
   width: '850px',
   maxWidth: '95vw',
-  backgroundColor: isDarkMode.value ? 'rgba(28, 28, 32, 0.65)' : 'rgba(255, 255, 255, 0.70)',
-  backdropFilter: 'blur(24px) saturate(150%)',
-  WebkitBackdropFilter: 'blur(24px) saturate(150%)',
-  border: isDarkMode.value ? '1px solid rgba(255, 255, 255, 0.12)' : '1px solid rgba(0, 0, 0, 0.08)',
-  boxShadow: '0 16px 48px rgba(0, 0, 0, 0.25)',
-  borderRadius: '14px'
+  backgroundColor: 'var(--surface-overlay)',
+  backdropFilter: 'blur(20px) saturate(150%)',
+  WebkitBackdropFilter: 'blur(20px) saturate(150%)',
+  border: 'none',
+  boxShadow: 'var(--shadow-overlay)',
+  borderRadius: '16px',
 }));
+
+const handleOnlineTargetModeChange = (target, mode) => {
+  target.mode = mode;
+  if (mode === "target") {
+    target.extractMethod = "freq_peak";
+  } else if (!["time_mean", "0d_scalar"].includes(target.extractMethod)) {
+    target.extractMethod = "time_mean";
+  }
+};
+
+const browseOnlineCstPath = async () => {
+  try {
+    const payload = isTauriDesktop()
+      ? await browseFile({ title: "选择 CST 工程文件", extensions: [".cst"] })
+      : await fetch(`${API_BASE}/browse_cst`).then((r) => r.json());
+    if (payload?.status === "success" && payload.path) {
+      config.online.cstPath = payload.path;
+      message.success("已填入 CST 工程路径");
+    }
+  } catch {
+    message.error("无法打开文件选择框");
+  }
+};
 
 
 const maskFrostedStyle = computed(() => ({
@@ -2201,6 +2213,12 @@ const fetchModelsList = async () => {
     const res = await fetch(`${API_BASE}/nn/models_list`);
     const data = await res.json();
     if (res.ok) {
+      if (typeof data.torch_available === "boolean") {
+        torchAddonAvailable.value = data.torch_available;
+      }
+      if (typeof data.torch_installed === "boolean") {
+        torchAddonInstalled.value = data.torch_installed;
+      }
       const registry = {};
       data.models.forEach((model) => {
         registry[model.model_id] = model;
@@ -2271,6 +2289,10 @@ const applyModelConfig = (configObj) => {
       path: "",
       mode: isFreq ? "target" : "maximize",
       extractMethod: isFreq ? "freq_peak" : "time_mean",
+      multiplier: 1.0,
+      reference_scale: isFreq ? (configObj.meta?.target_freq || 2.45) : 100.0,
+      target_val: isFreq ? (configObj.meta?.target_freq || 2.45) : 0.0,
+      tolerance: isFreq ? 0.05 : 0.0,
       weight: isLogit ? 0 : defaultWeight,
       constraints: {
         enable: true,
@@ -2301,7 +2323,7 @@ const applyModelConfig = (configObj) => {
   currentParams.value = configObj.input_features.map((p) => ({
     ...p,
     cstName: p.cst_name,
-    predValue: p.default || (p.min + p.max) / 2, // 如果没写 default 就取中间值
+    predValue: p.default ?? (p.min + p.max) / 2, // 支持 default 为 0
   }));
 
   // 更新仪表盘的元数据
@@ -2385,6 +2407,9 @@ const attachRunningTask = async (taskId) => {
 };
 
 const loadModel = async () => {
+  if (!torchAddonAvailable.value) {
+    return message.warning("PyTorch 可选组件未启用或未安装，请先在系统设置中检查组件状态");
+  }
   if (!currentModelKey.value) return message.warning("请选择模型！");
   const requestedModel = currentModelKey.value;
   message.loading("正在从服务器加载模型与预处理张量...");
@@ -2401,16 +2426,22 @@ const loadModel = async () => {
       applyModelConfig(modelRegistry.value[requestedModel]);
       message.success(`模型载入完毕: 识别到 ${data.input_dim} 维输入特征`);
       fetch(`${API_BASE}/nn/global_importance`)
-        .then((r) => r.json())
-        .then((res) => {
+        .then((r) => (r.ok ? r.json() : {}))
+        .then((imp) => {
           nextTick(() => {
             initAllCharts();
-            renderGlobalShap(res.importance);
+            if (imp?.importance) renderGlobalShap(imp.importance);
+            setTimeout(handleResize, 350);
+          });
+        })
+        .catch(() => {
+          nextTick(() => {
+            initAllCharts();
             setTimeout(handleResize, 350);
           });
         });
     } else {
-      message.error(data.detail);
+      message.error(data.detail || "模型加载失败");
     }
   } catch (err) {
     message.error("网络请求失败");
@@ -2433,7 +2464,11 @@ const axisFormatter = (value) => {
 
 const clearParallelBrush = () => {
   if (!parallelChart) return;
-  for (let i = 0; i <= 5; i++) {
+  const totalAxes = Math.max(
+    6,
+    selectedParallelInputs.value.length + selectedParallelOutputs.value.length,
+  );
+  for (let i = 0; i < totalAxes; i++) {
     parallelChart.dispatchAction({
       type: "axisAreaSelect",
       parallelAxisIndex: i,
@@ -2610,6 +2645,9 @@ const connectWebSocket = (taskId) => {
 };
 // 模拟演化流式数据生成
 const startOptimization = async () => {
+  if (!torchAddonAvailable.value) {
+    return message.warning("PyTorch 可选组件未启用或未安装，请先在系统设置中开启");
+  }
   if (!isModelLoaded.value) return message.warning("请先加载模型！");
   if (!currentParams.value.length) {
     return message.warning("当前模型没有可演化的输入参数！");
@@ -3446,9 +3484,15 @@ const handleFullscreenChange = () => {
   setTimeout(handleResize, 600); // 动画彻底结束后兜底
 };
 
+let unsubscribeNnCstDrop = null;
 onMounted(() => {
-  window.addEventListener("resize", handleResize);
-  document.addEventListener("fullscreenchange", handleFullscreenChange); 
+  document.addEventListener("fullscreenchange", handleFullscreenChange);
+  unsubscribeNnCstDrop = onCstFileDropped((droppedPath) => {
+    if (config.online.enable && droppedPath) {
+      config.online.cstPath = droppedPath;
+      message.success("已填入拖入的 CST 工程路径");
+    }
+  });
 });
 onUnmounted(() => {
   isPageUnmounting = true;
@@ -3457,6 +3501,10 @@ onUnmounted(() => {
   if (wsClient) {
     wsClient.close();
     wsClient = null;
+  }
+  if (unsubscribeNnCstDrop) {
+    unsubscribeNnCstDrop();
+    unsubscribeNnCstDrop = null;
   }
   window.removeEventListener("resize", handleResize);
   document.removeEventListener("fullscreenchange", handleFullscreenChange);
@@ -3548,6 +3596,17 @@ watch(isDarkMode, () => {
       tooltip,
     });
   }
+  if (onlineLossChart) {
+    onlineLossChart.setOption({
+      legend: { textStyle: { color: tc } },
+      xAxis: { axisLabel: { color: tc } },
+      yAxis: [
+        { splitLine: { lineStyle: { color: gc } } },
+        { splitLine: { show: false } },
+      ],
+      tooltip,
+    });
+  }
 });
 </script>
 
@@ -3579,6 +3638,7 @@ watch(isDarkMode, () => {
   border: none;
   border-radius: var(--radius-card-lg);
   background-color: var(--surface-card);
+  background-image: var(--card-face-tint);
   box-shadow: var(--shadow-card);
 }
 
@@ -3791,6 +3851,7 @@ watch(isDarkMode, () => {
   align-items: center;
   border-radius: var(--radius-card-lg);
   background-color: var(--surface-card);
+  background-image: var(--card-face-tint);
   box-shadow: var(--shadow-card);
   color: var(--text-secondary);
   font-size: 15px;
@@ -3839,8 +3900,136 @@ watch(isDarkMode, () => {
   color: var(--accent-primary);
 }
 
-/* Validation modal subpanels */
-/* Panels in the validation console are trays: no border line, inset shadow */
+.addon-banner {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  background-color: var(--accent-amber-soft);
+  box-shadow: var(--tray-shadow);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.addon-banner-title {
+  font-weight: 600;
+  color: var(--accent-amber);
+  margin-bottom: 4px;
+}
+
+.addon-banner-desc {
+  color: var(--text-secondary);
+  margin-bottom: 10px;
+}
+
+.clear-data-btn {
+  height: 44px !important;
+  flex-shrink: 0;
+}
+
+/* 与联合优化抽屉页签对齐的凹槽轨道 + 凸起深色胶囊 */
+.nn-workspace-tabs :deep(.n-tabs-rail) {
+  display: flex;
+  padding: 4px !important;
+  border-radius: 12px !important;
+  background-color: var(--tray-bg) !important;
+  box-shadow: var(--tray-shadow);
+}
+
+.nn-workspace-tabs :deep(.n-tabs-tab) {
+  flex: 1 1 0;
+  justify-content: center;
+  height: 36px;
+  font-weight: 500;
+}
+
+.nn-workspace-tabs :deep(.n-tabs-tab.n-tabs-tab--active) {
+  box-shadow: var(--ctl-lift) !important;
+  font-weight: 600;
+}
+
+.online-log-box {
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  border-radius: var(--radius-chip);
+  padding: 8px 10px;
+  height: 92px;
+  overflow-y: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.chart-surface-fill {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--tray-bg);
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+  overflow: hidden;
+}
+
+.surface-stage {
+  flex: 1;
+  background: var(--tray-bg);
+}
+
+.chart-placeholder-text {
+  color: var(--text-muted);
+  font-size: 13px;
+  display: inline-block;
+  padding: 12px;
+}
+
+.prediction-tile {
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  border: 0;
+  border-radius: var(--radius-control);
+  padding: 16px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  height: 100%;
+}
+
+.prediction-tile-label {
+  font-size: 14px;
+  color: var(--text-secondary);
+  margin-bottom: 8px;
+}
+
+.fixed-extract-rule {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 0 12px;
+  background-color: var(--ctl-bg);
+  color: var(--text-primary);
+  font-size: var(--fs-body);
+  font-weight: 500;
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+}
+
+.hard-constraint-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  align-items: end;
+}
+
+.hard-constraint-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+/* Validation modal subpanels — aligned with CstOpt semantic tinted trays */
 .validation-intro-panel,
 .validation-target-card,
 .validation-soft-panel,
@@ -3863,10 +4052,24 @@ watch(isDarkMode, () => {
 .validation-soft-panel,
 .validation-hard-panel {
   padding: 14px;
+  border-radius: var(--radius-chip);
 }
 
 .validation-soft-panel {
-  margin-bottom: 16px;
+  margin-bottom: 14px;
+  background-color: var(--accent-success-soft);
+}
+
+.validation-hard-panel {
+  background-color: var(--accent-amber-soft);
+}
+
+.dark-mode .validation-soft-panel {
+  background-color: rgba(45, 212, 191, 0.16);
+}
+
+.dark-mode .validation-hard-panel {
+  background-color: rgba(251, 113, 133, 0.24);
 }
 
 /* Fullscreen support */

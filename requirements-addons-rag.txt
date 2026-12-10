@@ -1,0 +1,8 @@
+# 可选组件 2：本地 Embedding 知识库（RAG）依赖（安装器勾选本地 Embedding 时装入 addons/embedding/site-packages）
+# 注：需同时配合 PyTorch 及本地模型 Qwen3-Embedding-0.6B 与 knowledge/kb_data 向量库
+chromadb==1.5.9
+sentence-transformers==6.3.0
+transformers==5.20.2
+tokenizers==0.23.3
+safetensors==0.8.0
+onnxruntime==1.23.2

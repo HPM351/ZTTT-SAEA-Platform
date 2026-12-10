@@ -5,36 +5,55 @@
       <div class="sider-header">
         <div class="archive-title-row">
           <n-h3 class="archive-title">
-            <n-icon color="#3b82f6"><Database /></n-icon> 任务归档
+            <n-icon color="var(--accent-primary)"><Database /></n-icon> 任务归档
           </n-h3>
-          <n-button quaternary circle size="small" @click="fetchTasks">
-            <n-icon><RefreshCw /></n-icon>
+          <n-button secondary circle size="small" @click="fetchTasks" title="刷新任务列表">
+            <template #icon><n-icon><RefreshCw /></n-icon></template>
           </n-button>
         </div>
-        <n-radio-group v-model:value="taskFilter" size="small" class="task-filter">
-          <n-radio-button value="all">全部</n-radio-button>
-          <n-radio-button value="opt">联合优化</n-radio-button>
-          <n-radio-button value="sweep">网格扫参</n-radio-button>
-          <n-radio-button value="nn">在线微调</n-radio-button>
-        </n-radio-group>
+
+        <!-- 对齐联合优化页的新拟态凹槽轨道 + 滑动凸起深色胶囊，四格等宽严格居中 -->
+        <div class="task-filter-rail" role="tablist" aria-label="任务类型筛选">
+          <span
+            class="task-filter-slider"
+            :style="taskFilterSliderStyle"
+            aria-hidden="true"
+          ></span>
+          <button
+            v-for="opt in TASK_FILTER_OPTIONS"
+            :key="opt.value"
+            type="button"
+            role="tab"
+            class="task-filter-pill"
+            :class="{ 'is-active': taskFilter === opt.value }"
+            :aria-selected="taskFilter === opt.value"
+            @click="taskFilter = opt.value"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
       </div>
 
-      <n-scrollbar class="task-scrollbar">
-        <n-list hoverable clickable class="task-list">
-          <n-list-item
-            v-for="task in filteredTasks"
-            :key="task.id"
-            :class="{ 'active-task': selectedTaskId === task.id }"
-            @click="selectTask(task)"
-          >
-            <n-thing class="task-thing" :title="task.name" :description="task.id">
+      <div class="task-list-tray">
+        <n-scrollbar class="task-scrollbar">
+          <div class="task-card-list">
+            <div
+              v-for="task in filteredTasks"
+              :key="task.id"
+              class="task-card-item"
+              :class="{ 'active-task': selectedTaskId === task.id }"
+              role="button"
+              tabindex="0"
+              @click="selectTask(task)"
+              @keydown.enter="selectTask(task)"
+            >
+              <div class="task-card-title" :title="task.name">{{ task.name }}</div>
+              <div class="task-card-id" :title="task.id">{{ task.id }}</div>
               <div class="task-meta">
-                <n-text depth="3" style="font-size: 13px">{{
-                  formatDate(task.created_at)
-                }}</n-text>
+                <span class="task-time">{{ formatDate(task.created_at) }}</span>
               </div>
               <div class="task-actions">
-                <n-tag :type="getStatusType(task.status)" size="tiny" :bordered="false">
+                <n-tag :type="getStatusType(task.status)" size="tiny" :bordered="false" round>
                   {{ task.status === "archived_logs" ? "仅存日志" : task.status }}
                 </n-tag>
                 <n-button
@@ -49,10 +68,14 @@
                   断点续跑
                 </n-button>
               </div>
-            </n-thing>
-          </n-list-item>
-        </n-list>
-      </n-scrollbar>
+            </div>
+
+            <div v-if="filteredTasks.length === 0" class="task-list-empty">
+              暂无符合条件的归档任务
+            </div>
+          </div>
+        </n-scrollbar>
+      </div>
     </div>
 
     <div class="main-content">
@@ -64,6 +87,17 @@
             <n-text v-if="!isLogArchive" depth="3" class="detail-path">项目路径: {{ selectedTask.cst_path }}</n-text>
           </div>
           <n-space>
+            <n-button
+              v-if="!isLogArchive"
+              type="info"
+              secondary
+              @click="aiPanelVisible = !aiPanelVisible"
+            >
+              <template #icon
+                ><n-icon><Sparkles /></n-icon
+              ></template>
+              AI 分析
+            </n-button>
             <n-button
               v-if="!isLogArchive"
               type="primary"
@@ -79,7 +113,7 @@
               <template #trigger>
                 <n-button
                   type="error"
-                  ghost
+                  secondary
                   :disabled="selectedTask.status === 'running'"
                 >
                   <template #icon
@@ -113,7 +147,7 @@
                 >
                   {{ formatScore(selectedTaskStats.topScore) }}
                 </span>
-                <div class="best-metrics">
+                <div v-if="Object.keys(selectedTaskStats.bestMetrics).length" class="best-metrics">
                   <span
                     v-for="(val, key) in selectedTaskStats.bestMetrics"
                     :key="key"
@@ -145,74 +179,224 @@
           </n-gi>
         </n-grid>
 <!-- ================= 模块 3: 多维度数据视图切换 (数据表/JSON/微调监控) ================= -->
-        <n-tabs
-          v-model:value="activeMainTab"
-          type="card"
-          animated
-          @update:value="handleMainTabChange"
-          class="data-tabs"
-        >
-          <n-tab-pane v-if="!isLogArchive" name="data" tab="详细数据列表" display-directive="show">
-            <n-data-table
-              :columns="columns"
-              :data="individualData"
-              :pagination="pagination"
-              :bordered="false"
-              style="padding: 0 16px 16px; box-sizing: border-box"
-            />
-          </n-tab-pane>
-          <n-tab-pane v-if="!isLogArchive" name="config" tab="原始配置快照 (JSON)">
-            <div class="json-code">
-              <pre>{{ JSON.stringify(selectedTask.config_json, null, 2) }}</pre>
-            </div>
-          </n-tab-pane>
-          <n-tab-pane v-if="isNnTask" name="monitor" tab="神经网络微调监控" display-directive="show">
-            <div ref="nnLogChartRef" style="height: 400px; width: 100%; padding: 16px; box-sizing: border-box;"></div>
-          </n-tab-pane>
-        </n-tabs>
-<!-- ================= 模块 4: 个体物理波形深度审查抽屉 (Waveform Drawer) ================= -->
+        <div class="data-tabs-card">
+          <n-tabs
+            v-model:value="activeMainTab"
+            type="segment"
+            animated
+            @update:value="handleMainTabChange"
+            class="data-tabs"
+          >
+            <n-tab-pane v-if="!isLogArchive" name="data" tab="详细数据列表" display-directive="show">
+              <div class="table-hint-bar">
+                点击任意数据行或右侧「详情 / 波形」，查看该点在本轮优化中的角色、各启用策略对它的影响与物理波形
+              </div>
+              <n-data-table
+                :columns="columns"
+                :data="individualData"
+                :pagination="pagination"
+                :bordered="false"
+                :row-props="tableRowProps"
+                class="archive-table"
+              />
+            </n-tab-pane>
+            <n-tab-pane v-if="!isLogArchive" name="config" tab="原始配置快照 (JSON)">
+              <div class="json-code-wrap">
+                <div class="json-code">
+                  <pre>{{ JSON.stringify(selectedTask.config_json, null, 2) }}</pre>
+                </div>
+              </div>
+            </n-tab-pane>
+            <n-tab-pane v-if="isNnTask" name="monitor" tab="神经网络微调监控" display-directive="show">
+              <div ref="nnLogChartRef" class="nn-log-chart"></div>
+            </n-tab-pane>
+          </n-tabs>
+        </div>
+<!-- ================= 模块 4: 个体角色、策略影响与物理波形深度审查抽屉 ================= -->
         <n-drawer
           v-model:show="showWaveformModal"
-          :width="720"
+          :width="780"
           placement="right"
-          class="cyber-drawer"
+          :class="['cyber-drawer', isDarkMode ? 'dark-mode' : 'light-mode']"
         >
           <n-drawer-content closable>
             <template #header>
-              <div style="display: flex; align-items: center; gap: 12px">
-                <n-icon size="24" color="#22a87a"><Activity /></n-icon>
-                <span
-                  >个体 #{{ currentViewingInd?.ind_index }} 深度仿真档案</span
-                >
+              <div class="drawer-header-title">
+                <n-icon size="22" color="var(--accent-success)"><Activity /></n-icon>
+                <span>
+                  第 {{ currentViewingInd?.gen_index ?? "--" }} 步 · 个体 #{{ currentViewingInd?.ind_index ?? "--" }} 深度档案
+                </span>
               </div>
             </template>
 
+            <!-- 1. 点角色与定位总览 -->
+            <n-card
+              v-if="currentPointAnalysis"
+              size="small"
+              title="点角色与优化定位"
+              class="drawer-section-card"
+            >
+              <div class="point-role-tags">
+                <n-tag type="info" :bordered="false" round>
+                  {{ currentPointAnalysis.phaseLabel }}
+                </n-tag>
+                <n-tag type="primary" :bordered="false" round>
+                  {{ currentPointAnalysis.roleBadge }}
+                </n-tag>
+                <n-tag :type="currentPointAnalysis.statusType" :bordered="false" round>
+                  {{ currentPointAnalysis.statusLabel }}
+                </n-tag>
+                <n-tag v-if="currentPointAnalysis.rankText !== '--'" type="default" :bordered="false" round>
+                  排名 {{ currentPointAnalysis.rankText }}
+                </n-tag>
+                <n-tag v-if="currentPointAnalysis.seconds" type="default" :bordered="false" round>
+                  耗时 {{ currentPointAnalysis.seconds }}
+                </n-tag>
+                <n-tag v-if="currentPointAnalysis.isTopChampion" type="success" :bordered="false" round>
+                  本轮全局冠军
+                </n-tag>
+                <n-tag v-else-if="currentPointAnalysis.isNewBest" type="success" :bordered="false" round>
+                  刷新历史最优
+                </n-tag>
+              </div>
+
+              <div class="point-role-note">
+                {{ currentPointAnalysis.roleNote }}
+              </div>
+
+              <div v-if="currentPointAnalysis.errorText" class="point-error-box">
+                异常记录：{{ currentPointAnalysis.errorText }}
+              </div>
+
+              <div v-if="currentPointAnalysis.measuredMetrics.length" class="point-metrics-tray">
+                <div
+                  v-for="item in currentPointAnalysis.measuredMetrics"
+                  :key="item.name"
+                  class="point-metric-pill"
+                >
+                  <span class="point-metric-name">{{ item.name }}</span>
+                  <strong class="point-metric-val">{{ item.value }}</strong>
+                </div>
+                <div v-if="currentViewingInd?.score != null" class="point-metric-pill">
+                  <span class="point-metric-name">综合得分</span>
+                  <strong class="point-metric-val is-score">{{ formatScore(currentViewingInd.score) }}</strong>
+                </div>
+              </div>
+            </n-card>
+
+            <!-- 2. 本轮启用策略对本点的影响 -->
+            <n-card
+              v-if="currentPointAnalysis && currentPointAnalysis.strategyImpacts.length"
+              size="small"
+              title="本轮启用策略对该点的影响"
+              class="drawer-section-card"
+            >
+              <div class="strategy-impact-tray">
+                <div
+                  v-for="item in currentPointAnalysis.strategyImpacts"
+                  :key="item.key"
+                  class="strategy-impact-card"
+                  :class="`is-${item.level}`"
+                >
+                  <div class="strategy-impact-head">
+                    <span class="strategy-impact-name">{{ item.name }}</span>
+                    <n-tag
+                      size="small"
+                      round
+                      :bordered="false"
+                      :type="getImpactTagType(item.level)"
+                    >
+                      {{ item.tag }}
+                    </n-tag>
+                  </div>
+                  <div class="strategy-impact-detail">{{ item.detail }}</div>
+                </div>
+              </div>
+            </n-card>
+
+            <!-- 3. 大模型本步建议 & GP 事后裁判（名额点时展示） -->
+            <n-card
+              v-if="currentPointAnalysis && (currentPointAnalysis.llmProposalRows.length || currentPointAnalysis.gpJudgeRows.length)"
+              size="small"
+              title="大模型建议与 GP 事后对照"
+              class="drawer-section-card"
+            >
+              <div v-if="currentPointAnalysis.llmProposalRows.length" class="detail-kv-tray">
+                <div class="detail-kv-heading">大模型这一步给出的分析</div>
+                <div
+                  v-for="(row, idx) in currentPointAnalysis.llmProposalRows"
+                  :key="`llm-${idx}`"
+                  class="detail-kv-row"
+                >
+                  <span class="detail-kv-key">{{ row.label }}</span>
+                  <span class="detail-kv-val">{{ row.value }}</span>
+                </div>
+              </div>
+
+              <div
+                v-if="currentPointAnalysis.gpJudgeRows.length"
+                class="detail-kv-tray"
+                :style="{ marginTop: currentPointAnalysis.llmProposalRows.length ? '12px' : '0' }"
+              >
+                <div class="detail-kv-heading">GP 代理对该名额点的事后裁判</div>
+                <div
+                  v-for="(row, idx) in currentPointAnalysis.gpJudgeRows"
+                  :key="`gp-${idx}`"
+                  class="detail-kv-row"
+                >
+                  <span class="detail-kv-key">{{ row.label }}</span>
+                  <span class="detail-kv-val">{{ row.value }}</span>
+                </div>
+              </div>
+            </n-card>
+
+            <!-- 4. 各项约束实测值 -->
+            <n-card
+              v-if="currentPointAnalysis && currentPointAnalysis.constraintRows.length"
+              size="small"
+              title="各项约束实测值"
+              class="drawer-section-card"
+            >
+              <div class="detail-kv-tray">
+                <div
+                  v-for="(row, idx) in currentPointAnalysis.constraintRows"
+                  :key="`cons-${idx}`"
+                  class="detail-kv-row"
+                >
+                  <span class="detail-kv-key">{{ row.label }}</span>
+                  <span class="detail-kv-val tabular-nums">{{ row.value }}</span>
+                </div>
+              </div>
+            </n-card>
+
+            <!-- 5. 优化案例结构参数 -->
             <n-card
               size="small"
               title="优化案例结构参数 (Params)"
-              style="margin-bottom: 16px"
+              class="drawer-section-card"
             >
-              <div style="display: flex; flex-wrap: wrap; gap: 8px">
+              <div class="params-tray">
                 <n-tag
                   v-for="(v, k) in currentViewingInd?.params_json"
                   :key="k"
                   type="info"
-                  bordered="false"
+                  :bordered="false"
+                  class="drawer-param-tag"
                 >
                   {{ k }}:
-                  <span style="font-weight: bold; margin-left: 4px">{{
-                    v
-                  }}</span>
+                  <span class="drawer-param-val">{{ v }}</span>
                 </n-tag>
               </div>
             </n-card>
 
-            <n-card size="small" title="时频域联合分析">
+            <!-- 6. 时频域联合分析波形 -->
+            <n-card size="small" title="时频域联合分析" class="drawer-section-card">
               <n-tabs
                 v-if="Object.keys(fetchedWaves).length > 0"
                 v-model:value="activeWaveTab"
                 type="segment"
                 animated
+                class="wave-tabs"
                 @update:value="renderSelectedWave"
               >
                 <n-tab-pane
@@ -223,25 +407,21 @@
                 ></n-tab-pane>
               </n-tabs>
 
-              <div
-                v-else
-                style="padding: 40px; text-align: center; color: gray"
-              >
-                该个体未记录任何波形数据
+              <div v-else class="wave-empty-tray">
+                {{ waveformLoading ? "正在读取物理波形序列..." : "该个体未记录波形数据（例如求解异常或未起振）" }}
               </div>
 
               <div
                 ref="waveformChartRef"
-                style="height: 400px; width: 100%; margin-top: 16px"
+                class="waveform-chart-box"
                 v-show="Object.keys(fetchedWaves).length > 0"
               ></div>
             </n-card>
 
             <template #footer>
-              <n-text depth="3" style="font-size: 13px"
-                >数据库 ID: {{ currentViewingInd?.id }} | 提取自 waveforms
-                表</n-text
-              >
+              <n-text depth="3" style="font-size: 13px">
+                数据库 ID: {{ currentViewingInd?.id }} | 策略元数据来自 individuals / tasks 表，波形来自 waveforms 表
+              </n-text>
             </template>
           </n-drawer-content>
         </n-drawer>
@@ -255,12 +435,21 @@
         </n-empty>
       </div>
     </div>
+    <AIPanel
+      :visible="aiPanelVisible"
+      :task-id="selectedTask?.id || ''"
+      :context-label="selectedTask?.name || selectedTask?.id || ''"
+      :show-floating-trigger="false"
+      @open="aiPanelVisible = true"
+      @close="aiPanelVisible = false"
+    />
   </div>
 </template>
 
 <script setup>
 import { NIcon, useMessage, NButton, NTag } from "naive-ui";
-import { ref, onMounted, reactive, h, nextTick, onUnmounted, computed, inject } from "vue";
+import { ref, onMounted, reactive, h, nextTick, onUnmounted, computed, inject, watch } from "vue";
+import { useRoute } from "vue-router";
 import {
   Database,
   RefreshCw,
@@ -268,28 +457,59 @@ import {
   Trash2,
   Activity,
   RotateCcw,
+  Sparkles,
 } from "lucide-vue-next";
+import AIPanel from "../components/AIPanel.vue";
 import axios from "axios";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
+import { analyzePoint, BO_STATUS_META } from "../utils/boPointAnalysis";
+
+const TASK_FILTER_OPTIONS = [
+  { value: "all", label: "全部" },
+  { value: "opt", label: "联合优化" },
+  { value: "sweep", label: "网格扫参" },
+  { value: "nn", label: "在线微调" },
+];
 
 const message = useMessage();
+const route = useRoute();
 const isDarkMode = inject("globalTheme", ref(true));
 const API_BASE = "/api";
-const tooltipFrostedGlass = {
-  backgroundColor: "rgba(27, 30, 40, 0.94)",
-  borderColor: "rgba(236, 238, 242, 0.14)",
+
+const getChartTextColor = () => (isDarkMode.value ? "#a7adba" : "#4b5568");
+const getChartGridColor = () =>
+  isDarkMode.value ? "rgba(236, 238, 242, 0.08)" : "rgba(31, 36, 58, 0.08)";
+const getTooltipStyle = () => ({
+  backgroundColor: isDarkMode.value
+    ? "rgba(25, 27, 32, 0.94)"
+    : "rgba(255, 255, 255, 0.96)",
+  borderColor: isDarkMode.value
+    ? "rgba(236, 238, 242, 0.14)"
+    : "rgba(31, 36, 58, 0.12)",
   borderWidth: 1,
-  textStyle: { color: "#eceef2", fontSize: 13 },
+  textStyle: { color: isDarkMode.value ? "#eceef2" : "#1a1c22", fontSize: 13 },
   extraCssText:
-    "box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28); border-radius: 10px;",
-};
+    "box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22); border-radius: 10px;",
+});
+
 const pagination = ref({ pageSize: 15 });
 const tasks = ref([]);
 const taskFilter = ref("all");
+const taskFilterSliderStyle = computed(() => {
+  const idx = Math.max(
+    0,
+    TASK_FILTER_OPTIONS.findIndex((opt) => opt.value === taskFilter.value),
+  );
+  return {
+    transform: `translate3d(${idx * 100}%, 0, 0)`,
+  };
+});
 const selectedTaskId = ref(null);
 const selectedTask = ref(null);
+const aiPanelVisible = ref(false);
+let consumedRouteTaskId = "";
 let taskRequest;
 let waveformRequest;
 let taskListRequest;
@@ -297,19 +517,31 @@ const individualData = ref([]);
 const selectedTaskStats = reactive({
   totalGens: 0,
   topScore: 0,
-  bestMetrics: {}, //替代以前写死的 topEff 等
+  bestMetrics: {},
   totalInds: 0,
   storage: 0,
 });
 
 const showWaveformModal = ref(false);
+const waveformLoading = ref(false);
 const waveformChartRef = ref(null);
 const currentViewingInd = ref(null);
 let waveformChart = null;
 
+const currentPointAnalysis = computed(() =>
+  analyzePoint(currentViewingInd.value, selectedTask.value, individualData.value),
+);
+
+const getImpactTagType = (level) => {
+  if (level === "primary") return "primary";
+  if (level === "modified") return "warning";
+  if (level === "active") return "info";
+  return "default";
+};
+
 const fetchedWaves = ref({});
 const activeWaveTab = ref("");
-const activeMainTab = ref("data"); 
+const activeMainTab = ref("data");
 const handleMainTabChange = (val) => {
   activeMainTab.value = val;
   if (val === "monitor") {
@@ -324,6 +556,11 @@ const isSweepTask = computed(() => selectedTask.value?.id?.startsWith("sweep_") 
 const isNnTask = computed(() => selectedTask.value?.id?.startsWith("nn_") || false);
 const isLogArchive = computed(() => selectedTask.value?.status === "archived_logs");
 const columns = ref([]);
+
+const tableRowProps = (row) => ({
+  style: "cursor: pointer;",
+  onClick: () => fetchAndShowWaveform(row),
+});
 
 const filteredTasks = computed(() => {
   if (taskFilter.value === "all") return tasks.value;
@@ -351,23 +588,55 @@ const fetchAndRenderNnLogs = async (taskId, signal) => {
         if (nnLogChart) nnLogChart.dispose();
         nnLogChart = echarts.init(nnLogChartRef.value, CHART_THEME);
 
-        const gens = res.data.map(d => `G${d.gen_index}`);
-        const losses = res.data.map(d => d.loss);
-        const errors = res.data.map(d => d.error);
+        const gens = res.data.map((d) => `G${d.gen_index}`);
+        const losses = res.data.map((d) => d.loss);
+        const errors = res.data.map((d) => d.error);
+        const tc = getChartTextColor();
+        const gc = getChartGridColor();
 
         nnLogChart.setOption({
-          tooltip: { trigger: 'axis', ...tooltipFrostedGlass },
-          legend: { data: ['反向传播 Loss', '预测误差 (vs CST)'], textStyle: { color: '#e2e8f0' } },
-          grid: { left: '5%', right: '5%', bottom: '10%', top: '15%', containLabel: true },
-          xAxis: { type: 'category', data: gens, axisLabel: { color: '#e2e8f0' } },
+          tooltip: { trigger: "axis", ...getTooltipStyle() },
+          legend: { data: ["反向传播 Loss", "预测误差 (vs CST)"], textStyle: { color: tc } },
+          grid: { left: "5%", right: "5%", bottom: "10%", top: "15%", containLabel: true },
+          xAxis: { type: "category", data: gens, axisLabel: { color: tc } },
           yAxis: [
-            { type: 'value', name: 'Loss', position: 'left', splitLine: { lineStyle: { color: 'rgba(255,255,255,0.1)' } }, axisLabel: { color: '#f59e0b' }, nameTextStyle: { color: '#f59e0b' } },
-            { type: 'value', name: 'Error', position: 'right', splitLine: { show: false }, axisLabel: { color: '#ef4444' }, nameTextStyle: { color: '#ef4444' } }
+            {
+              type: "value",
+              name: "Loss",
+              position: "left",
+              splitLine: { lineStyle: { color: gc } },
+              axisLabel: { color: "#f59e0b" },
+              nameTextStyle: { color: "#f59e0b" },
+            },
+            {
+              type: "value",
+              name: "Error",
+              position: "right",
+              splitLine: { show: false },
+              axisLabel: { color: "#ef4444" },
+              nameTextStyle: { color: "#ef4444" },
+            },
           ],
           series: [
-            { name: '反向传播 Loss', type: 'line', smooth: true, itemStyle: { color: '#f59e0b' }, lineStyle: { width: 3 }, areaStyle: { color: 'rgba(245, 158, 11, 0.1)' }, data: losses },
-            { name: '预测误差 (vs CST)', type: 'line', smooth: true, yAxisIndex: 1, itemStyle: { color: '#ef4444' }, lineStyle: { width: 3 }, data: errors }
-          ]
+            {
+              name: "反向传播 Loss",
+              type: "line",
+              smooth: true,
+              itemStyle: { color: "#f59e0b" },
+              lineStyle: { width: 3 },
+              areaStyle: { color: "rgba(245, 158, 11, 0.1)" },
+              data: losses,
+            },
+            {
+              name: "预测误差 (vs CST)",
+              type: "line",
+              smooth: true,
+              yAxisIndex: 1,
+              itemStyle: { color: "#ef4444" },
+              lineStyle: { width: 3 },
+              data: errors,
+            },
+          ],
         });
       });
     }
@@ -380,33 +649,45 @@ const fetchAndShowWaveform = async (row) => {
   waveformRequest?.abort();
   waveformRequest = new AbortController();
   const { signal } = waveformRequest;
-  showWaveformModal.value = false;
   currentViewingInd.value = row;
   fetchedWaves.value = {};
   activeWaveTab.value = "";
+  showWaveformModal.value = true;
+
+  if (waveformChart != null) {
+    waveformChart.dispose();
+    waveformChart = null;
+  }
+
+  if (row.has_waveform === false) {
+    waveformLoading.value = false;
+    return;
+  }
+
+  waveformLoading.value = true;
   try {
-    message.loading("正在解析物理波形序列...", { duration: 800 });
-    const res = await axios.get(
-      `${API_BASE}/individuals/${row.id}/waveform`, { signal },
-    );
+    const res = await axios.get(`${API_BASE}/individuals/${row.id}/waveform`, { signal });
 
     if (!signal.aborted && res.data.status === "success") {
-      fetchedWaves.value = res.data.waveforms || {}; // 收纳后端全量动态波形字典
+      fetchedWaves.value = res.data.waveforms || {};
       const availableKeys = Object.keys(fetchedWaves.value);
       if (availableKeys.length > 0) activeWaveTab.value = availableKeys[0];
 
-      showWaveformModal.value = true;
-
       nextTick(() => {
-        if (!signal.aborted && waveformChartRef.value) {
+        if (!signal.aborted && waveformChartRef.value && availableKeys.length > 0) {
           if (waveformChart != null) waveformChart.dispose();
           waveformChart = echarts.init(waveformChartRef.value, CHART_THEME);
-          if (availableKeys.length > 0) renderSelectedWave(activeWaveTab.value);
+          renderSelectedWave(activeWaveTab.value);
         }
       });
     }
   } catch (e) {
-    if (!signal.aborted) message.error("波形库调取失败 (可能未起振或提取异常)");
+    if (!signal.aborted) {
+      // 波形不存在时依然保留点角色与策略分析抽屉，只轻提示无波形
+      fetchedWaves.value = {};
+    }
+  } finally {
+    if (!signal.aborted) waveformLoading.value = false;
   }
 };
 
@@ -417,7 +698,6 @@ const renderSelectedWave = (type) => {
   let timeData = [];
   let valueData = [];
 
-  // 泛化解析 {x: [...], y: [...]}
   if (data && data.x && data.y && Array.isArray(data.x)) {
     timeData = data.x;
     valueData = data.y;
@@ -427,6 +707,8 @@ const renderSelectedWave = (type) => {
     type.toLowerCase().includes("freq") || type.toLowerCase().includes("fft");
   const xName = isFreq ? "Frequency (GHz)" : "Time (ns)";
   const yName = isFreq ? "幅度 (Amplitude)" : type;
+  const tc = getChartTextColor();
+  const gc = getChartGridColor();
 
   waveformChart.clear();
   waveformChart.setOption(
@@ -434,7 +716,7 @@ const renderSelectedWave = (type) => {
       tooltip: {
         trigger: "axis",
         axisPointer: { type: "cross" },
-        ...tooltipFrostedGlass,
+        ...getTooltipStyle(),
       },
       grid: {
         left: "8%",
@@ -449,12 +731,16 @@ const renderSelectedWave = (type) => {
         name: xName,
         nameLocation: "middle",
         nameGap: 25,
+        nameTextStyle: { color: tc },
+        axisLabel: { color: tc },
         data: timeData,
       },
       yAxis: {
         type: "value",
         name: yName,
-        splitLine: { lineStyle: { type: "dashed", color: "#333" } },
+        nameTextStyle: { color: tc },
+        axisLabel: { color: tc },
+        splitLine: { lineStyle: { type: "dashed", color: gc } },
         scale: true,
       },
       series: [
@@ -463,11 +749,11 @@ const renderSelectedWave = (type) => {
           data: valueData,
           smooth: true,
           showSymbol: false,
-          lineStyle: { width: 3, color: "#22a87a" },
+          lineStyle: { width: 2.5, color: "#22a87a" },
           areaStyle: {
             color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: "#22a87a60" },
-              { offset: 1, color: "#22a87a00" },
+              { offset: 0, color: "rgba(34, 168, 122, 0.32)" },
+              { offset: 1, color: "rgba(34, 168, 122, 0.0)" },
             ]),
           },
         },
@@ -477,13 +763,38 @@ const renderSelectedWave = (type) => {
   );
 };
 
+watch(isDarkMode, () => {
+  const tc = getChartTextColor();
+  const gc = getChartGridColor();
+  const tooltip = getTooltipStyle();
+  if (waveformChart) {
+    waveformChart.setOption({
+      tooltip,
+      xAxis: { nameTextStyle: { color: tc }, axisLabel: { color: tc } },
+      yAxis: {
+        nameTextStyle: { color: tc },
+        axisLabel: { color: tc },
+        splitLine: { lineStyle: { type: "dashed", color: gc } },
+      },
+    });
+  }
+  if (nnLogChart) {
+    nnLogChart.setOption({
+      tooltip,
+      legend: { textStyle: { color: tc } },
+      xAxis: { axisLabel: { color: tc } },
+      yAxis: [{ splitLine: { lineStyle: { color: gc } } }, { splitLine: { show: false } }],
+    });
+  }
+});
+
 const resumeTask = async (task) => {
   try {
     message.loading(`正在恢复 [${task.name}]...`);
     const res = await axios.post(`${API_BASE}/resume_optimization/${task.id}`);
     if (res.data.status === "success") {
       message.success(res.data.message || `[${task.name}] 已恢复运行`);
-      fetchTasks(); // 刷新列表，状态会变成 running
+      fetchTasks();
     }
   } catch (e) {
     const detail = e.response?.data || "未知错误";
@@ -500,8 +811,25 @@ const fetchTasks = async () => {
     const res = await axios.get(`${API_BASE}/tasks`, { signal });
     if (signal.aborted) return;
     tasks.value = res.data.tasks ? res.data.tasks : res.data;
+    const requestedId = String(route.query.taskId || "").trim();
+    if (requestedId && requestedId !== consumedRouteTaskId) {
+      const target = tasks.value.find((task) => String(task.id) === requestedId);
+      if (target) {
+        consumedRouteTaskId = requestedId;
+        if (taskFilter.value !== "all") {
+          taskFilter.value = "all";
+        }
+        await selectTask(target);
+        nextTick(() => {
+          document
+            .querySelector(".task-card-item.active-task")
+            ?.scrollIntoView({ block: "nearest" });
+        });
+        return;
+      }
+    }
     if (selectedTaskId.value) {
-      const latest = tasks.value.find(task => task.id === selectedTaskId.value);
+      const latest = tasks.value.find((task) => task.id === selectedTaskId.value);
       if (latest) selectedTask.value = latest;
       else selectTask(null);
     }
@@ -519,7 +847,11 @@ const selectTask = async (task) => {
   individualData.value = [];
   columns.value = [];
   Object.assign(selectedTaskStats, {
-    totalGens: 0, topScore: null, bestMetrics: {}, totalInds: 0, storage: 0,
+    totalGens: 0,
+    topScore: null,
+    bestMetrics: {},
+    totalInds: 0,
+    storage: 0,
   });
   currentViewingInd.value = null;
   fetchedWaves.value = {};
@@ -547,23 +879,21 @@ const selectTask = async (task) => {
       selectedTaskStats.storage = res.data.stats.storage;
     }
 
-
     const baseCols = [
       { title: "代数", key: "gen_index", width: 72, sorter: "default" },
-      { 
-        title: "追踪标识", 
-        key: "id", 
-        width: 96, 
+      {
+        title: "追踪标识",
+        key: "id",
+        width: 96,
         render: (row) => {
-          const safeId = String(row.id || '--');
+          const safeId = String(row.id || "--");
           const displayId = safeId.length > 8 ? safeId.substring(0, 8) : safeId;
-          
           return h(
             NTag,
             { size: "small", type: "default", bordered: false, class: "archive-id-tag" },
-            { default: () => displayId }
+            { default: () => displayId },
           );
-        }
+        },
       },
       {
         title: "优化参数 (Params)",
@@ -571,16 +901,16 @@ const selectTask = async (task) => {
         width: 220,
         render(row) {
           if (!row.params_json)
-            return h("span", { style: "color: gray" }, "--");
+            return h("span", { style: "color: var(--text-muted)" }, "--");
           const cfgParams = selectedTask.value?.config_json?.paramsList;
           const optNames = cfgParams
-            ? new Set(cfgParams.filter(p => isSweepTask.value ? p.isSweep : p.opt).map(p => p.name))
+            ? new Set(cfgParams.filter((p) => (isSweepTask.value ? p.isSweep : p.opt)).map((p) => p.name))
             : null;
           const entries = optNames
             ? Object.entries(row.params_json).filter(([k]) => optNames.has(k))
             : Object.entries(row.params_json);
           if (entries.length === 0)
-            return h("span", { style: "color: gray" }, "--");
+            return h("span", { style: "color: var(--text-muted)" }, "--");
           return h(
             "div",
             { style: "display: flex; gap: 4px; flex-wrap: wrap;" },
@@ -598,7 +928,7 @@ const selectTask = async (task) => {
         title: "综合得分",
         key: "score",
         width: 100,
-        render: (row) => row.score == null ? "--" : formatScore(row.score),
+        render: (row) => (row.score == null ? "--" : formatScore(row.score)),
         sorter: (row1, row2) => (row1.score ?? -1e12) - (row2.score ?? -1e12),
       },
     ];
@@ -607,23 +937,36 @@ const selectTask = async (task) => {
     if (inds.length > 0) {
       const metricKeys = new Set(inds.flatMap((i) => Object.keys(i.metrics_json || {})));
       const displayKeys = [...metricKeys].filter(
-        (k) => k !== "_bo" && !k.includes('_fluc') && !k.includes('_side_ratio')
+        (k) => k !== "_bo" && !k.includes("_fluc") && !k.includes("_side_ratio"),
       );
       if (metricKeys.has("_bo")) {
-        const statusLabels = { feasible: "达标", infeasible: "未达标", unavailable: "指标缺失",
-          solve_error: "求解失败", interrupted: "中断" };
         baseCols.push({
-          title: "仿真状态", key: "bo_status", width: 145,
+          title: "点角色 / 状态",
+          key: "bo_status",
+          width: 170,
           render: (row) => {
             const bo = row.metrics_json?._bo;
-            return bo ? `${bo.label} · ${statusLabels[bo.status]}` : "--";
+            if (!bo) return "--";
+            const st = BO_STATUS_META[bo.status] || { label: bo.status || "未知", type: "default" };
+            return h(
+              "div",
+              { style: "display: flex; align-items: center; gap: 6px; flex-wrap: wrap;" },
+              [
+                h("span", { style: "font-weight: 500;" }, bo.label || bo.phase || "--"),
+                h(
+                  NTag,
+                  { size: "tiny", type: st.type, bordered: false, round: true },
+                  { default: () => st.label },
+                ),
+              ],
+            );
           },
         });
       }
       dynamicCols = displayKeys.map((k) => ({
         title: k,
         key: `metrics_json.${k}`,
-        width: 86,
+        width: 88,
         render: (row) => {
           const val = row.metrics_json?.[k];
           return val !== undefined
@@ -632,14 +975,12 @@ const selectTask = async (task) => {
               : Number(val).toFixed(2)
             : "--";
         },
-        sorter: (a, b) =>
-          (a.metrics_json?.[k] || 0) - (b.metrics_json?.[k] || 0),
+        sorter: (a, b) => (a.metrics_json?.[k] || 0) - (b.metrics_json?.[k] || 0),
       }));
 
-      // 提取最佳分数和最佳指标
-      const bestInd = inds.filter((i) => i.score != null).reduce((prev, current) =>
-        !prev || current.score > prev.score ? current : prev, null,
-      );
+      const bestInd = inds
+        .filter((i) => i.score != null)
+        .reduce((prev, current) => (!prev || current.score > prev.score ? current : prev), null);
       selectedTaskStats.topScore = bestInd?.score ?? (metricKeys.has("_bo") ? null : 0);
       selectedTaskStats.bestMetrics = Object.fromEntries(
         Object.entries(bestInd?.metrics_json || {}).filter(
@@ -654,7 +995,7 @@ const selectTask = async (task) => {
     const actionCol = {
       title: "操作",
       key: "actions",
-      width: 80,
+      width: 102,
       fixed: "right",
       render(row) {
         return h(
@@ -663,10 +1004,12 @@ const selectTask = async (task) => {
             size: "small",
             type: "primary",
             secondary: true,
-            disabled: row.has_waveform === false,
-            onClick: () => fetchAndShowWaveform(row),
+            onClick: (e) => {
+              e.stopPropagation();
+              fetchAndShowWaveform(row);
+            },
           },
-          { default: () => "看波形" },
+          { default: () => "详情 / 波形" },
         );
       },
     };
@@ -708,12 +1051,38 @@ const deleteTask = async (id) => {
 
 const exportToExcel = (id) => {
   message.info("准备导出...");
-  window.open(`${API_BASE}/tasks/${id}/export`);
+  const link = document.createElement("a");
+  link.href = `${API_BASE}/tasks/${id}/export`;
+  link.setAttribute("download", "");
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
 };
 
 const getStatusType = (s) =>
   s === "completed" ? "success" : s === "error" ? "error" : "info";
-const formatDate = (d) => d ? new Date(d).toLocaleString() : "—";
+const formatDate = (d) => (d ? new Date(d).toLocaleString() : "—");
+
+watch(
+  () => route.query.taskId,
+  async (nextId) => {
+    const requestedId = String(nextId || "").trim();
+    if (!requestedId || requestedId === consumedRouteTaskId) return;
+    const target = tasks.value.find((task) => String(task.id) === requestedId);
+    if (!target) return;
+    consumedRouteTaskId = requestedId;
+    if (taskFilter.value !== "all") {
+      taskFilter.value = "all";
+    }
+    await selectTask(target);
+    nextTick(() => {
+      document
+        .querySelector(".task-card-item.active-task")
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  },
+);
 
 onMounted(() => {
   fetchTasks();
@@ -722,13 +1091,13 @@ onMounted(() => {
 
 <style scoped>
 /* ==========================================================================
-   DataCenter — Unified Borderless Elevated Card Layout (Tokens-Driven)
+   DataCenter — Aligned with CstOpt Three-Layer Neumorphic System
+   (Card -> Recessed Tray -> Raised Control)
    ========================================================================== */
 .data-center-container {
   display: flex;
   gap: var(--gap-card);
   height: calc(100vh - var(--app-header-height));
-  /* 这一页是宽表格页，左右留白比首页窄，主区才放得下详情表格 */
   padding: var(--pad-page-y) 24px;
   box-sizing: border-box;
   overflow: hidden;
@@ -737,7 +1106,7 @@ onMounted(() => {
 }
 
 .sidebar {
-  flex: 0 0 340px;
+  flex: 0 0 344px;
   min-width: 0;
   height: 100%;
   display: flex;
@@ -747,13 +1116,15 @@ onMounted(() => {
   border: none;
   border-radius: var(--radius-card-lg);
   background-color: var(--surface-card);
+  background-image: var(--card-sheen);
   box-shadow: var(--shadow-card);
 }
 
 .sider-header {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 14px;
-  padding: 22px 24px 18px;
+  padding: 20px 20px 16px;
   border-bottom: 1px solid var(--table-divider);
 }
 
@@ -777,27 +1148,89 @@ onMounted(() => {
   color: var(--text-primary);
 }
 
-.task-filter {
-  display: flex !important;
-  width: 100%;
-  min-width: 0;
+/* 凹槽轨道 + 滑动凸起深色胶囊，四格严格等宽居中 */
+.task-filter-rail {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 4px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
 }
 
-:deep(.task-filter .n-radio-button) {
-  flex: 1 1 0 !important;
-  min-width: 0 !important;
-  text-align: center;
+.task-filter-slider {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc((100% - 8px) / 4);
+  border-radius: 8px;
+  background-color: var(--pill-active-bg);
+  box-shadow: var(--ctl-lift);
+  pointer-events: none;
+  z-index: 0;
+  transition: transform 240ms var(--ease-out);
 }
 
-:deep(.task-filter .n-radio-button__label) {
-  display: block;
-  min-width: 0;
-  padding: 0 6px !important;
-  overflow: hidden;
+.task-filter-pill {
+  position: relative;
+  z-index: 1;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
   font-size: 13px;
-  font-weight: 600;
-  text-overflow: ellipsis;
+  font-weight: 500;
+  line-height: 1;
+  text-align: center;
   white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+
+.task-filter-pill:active {
+  transform: scale(0.96);
+}
+
+@media (hover: hover) {
+  .task-filter-pill:hover:not(.is-active) {
+    color: var(--text-primary);
+  }
+}
+
+.task-filter-pill.is-active {
+  color: var(--pill-active-text);
+  font-weight: 600;
+}
+
+.task-filter-pill:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* 左侧任务列表：外凹槽 + 内凸起卡片，对齐 CstOpt 任务记录抽屉 */
+.task-list-tray {
+  flex: 1;
+  min-height: 0;
+  margin: 12px 14px 14px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .task-scrollbar {
@@ -805,42 +1238,70 @@ onMounted(() => {
   min-height: 0;
 }
 
-.task-list {
+.task-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   padding: 10px;
-  background: transparent;
 }
 
-.task-list :deep(.n-list-item) {
-  min-width: 0;
-  margin-bottom: 6px;
-  padding: 12px 14px !important;
+.task-card-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  background-color: var(--ctl-bg);
+  box-shadow: var(--ctl-shadow), 0 0 0 1px var(--ctl-ring);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+@media (hover: hover) {
+  .task-card-item:hover {
+    box-shadow: var(--ctl-lift);
+    transform: translateY(-1px);
+  }
+}
+
+.task-card-item:active {
+  transform: scale(0.985);
+  box-shadow: var(--ctl-pressed);
+}
+
+.task-card-item.active-task {
+  background-color: var(--accent-primary-soft);
+  box-shadow: var(--ctl-shadow), 0 0 0 1px var(--accent-primary);
+}
+
+.task-card-title {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-primary);
   overflow: hidden;
-  border: none !important;
-  border-radius: var(--radius-control) !important;
-  transition: background-color var(--dur-fast) var(--ease-out);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.task-list :deep(.n-list-item:hover) {
-  background-color: var(--surface-subtle) !important;
-}
-
-.task-list :deep(.n-list-item__main),
-.task-list :deep(.n-thing-header-wrapper),
-.task-list :deep(.n-thing),
-.task-list :deep(.n-thing-main),
-.task-list :deep(.n-thing-main__content) {
-  min-width: 0;
-}
-
-.task-list :deep(.n-thing-header__title),
-.task-list :deep(.n-thing-main__description) {
+.task-card-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .task-meta {
-  margin-top: 6px;
+  margin-top: 2px;
+}
+
+.task-time {
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 .task-actions {
@@ -851,9 +1312,11 @@ onMounted(() => {
   margin-top: 6px;
 }
 
-.active-task {
-  background-color: var(--accent-primary-soft) !important;
-  border-radius: var(--radius-control) !important;
+.task-list-empty {
+  padding: 32px 12px;
+  text-align: center;
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
 }
 
 /* Main content */
@@ -921,6 +1384,7 @@ onMounted(() => {
   border: none !important;
   border-radius: var(--radius-card) !important;
   background-color: var(--surface-card) !important;
+  background-image: var(--card-sheen);
   box-shadow: var(--shadow-card) !important;
   text-align: center;
 }
@@ -965,16 +1429,6 @@ onMounted(() => {
   font-variant-numeric: tabular-nums;
 }
 
-.text-neon-orange {
-  color: var(--accent-amber);
-  font-variant-numeric: tabular-nums;
-}
-
-.text-neon-blue {
-  color: var(--accent-primary);
-  font-variant-numeric: tabular-nums;
-}
-
 .champion-content {
   display: flex;
   flex: 1;
@@ -992,8 +1446,12 @@ onMounted(() => {
   justify-content: center;
   gap: 4px 10px;
   width: 100%;
-  max-height: 46px;
-  margin-top: 6px;
+  max-height: 52px;
+  margin-top: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius-chip);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
   overflow-y: auto;
   font-family: var(--font-mono);
 }
@@ -1001,19 +1459,54 @@ onMounted(() => {
 .metric-chip {
   max-width: 100%;
   overflow: hidden;
-  font-size: 13px;
+  font-size: 12px;
   line-height: 1.35;
   text-align: center;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.data-tabs {
+/* 数据标签页卡片：对齐联合优化的新拟态轨道与圆角 */
+.data-tabs-card {
   overflow: hidden;
   border: none;
   border-radius: var(--radius-card-lg);
   background-color: var(--surface-card);
+  background-image: var(--card-sheen);
   box-shadow: var(--shadow-card);
+}
+
+.data-tabs :deep(.n-tabs-nav) {
+  padding: 16px 20px 10px;
+  background: transparent;
+}
+
+.data-tabs :deep(.n-tabs-rail) {
+  max-width: 460px;
+  padding: 4px !important;
+  border-radius: 12px !important;
+  background-color: var(--tray-bg) !important;
+  box-shadow: var(--tray-shadow);
+}
+
+.data-tabs :deep(.n-tabs-tab) {
+  justify-content: center;
+  height: 36px;
+  font-weight: 500;
+  border-radius: 8px !important;
+  border: none !important;
+}
+
+/* 选中的页签：浅色下用全局的镜片滑块（带切边，文字深色），这里只补字重和投影；
+   深色下保持原样，页签自己画倒置胶囊 */
+.data-tabs :deep(.n-tabs-tab.n-tabs-tab--active) {
+  font-weight: 600;
+  box-shadow: var(--ctl-lift) !important;
+}
+
+.dark-mode .data-tabs :deep(.n-tabs-tab.n-tabs-tab--active) {
+  background-color: var(--pill-active-bg) !important;
+  color: var(--pill-active-text) !important;
 }
 
 .detail-container :deep(.n-tabs-pane-wrapper) {
@@ -1024,21 +1517,19 @@ onMounted(() => {
   padding-bottom: 12px;
 }
 
-.data-tabs :deep(.n-tabs-nav) {
-  padding: 12px 16px 10px;
-  background: transparent;
+.table-hint-bar {
+  margin: 0 20px 12px;
+  padding: 8px 14px;
+  border-radius: var(--radius-chip);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  font-size: 13px;
+  color: var(--text-secondary);
 }
 
-/* 选中的标签页沿用全站样式的黑底白字，这里不再改底色，否则会变成浅底白字 */
-.data-tabs :deep(.n-tabs-tab) {
-  border-radius: var(--radius-chip) !important;
-  background: transparent !important;
-  border: none !important;
-}
-
-.data-tabs :deep(.n-tabs-tab--active) {
-  background-color: var(--pill-active-bg) !important;
-  font-weight: 600;
+.archive-table {
+  padding: 0 16px 12px;
+  box-sizing: border-box;
 }
 
 .data-tabs :deep(.n-data-table),
@@ -1049,7 +1540,7 @@ onMounted(() => {
 
 .data-tabs :deep(.n-data-table-th) {
   border-bottom: 1px solid var(--table-divider) !important;
-  background-color: var(--surface-subtle) !important;
+  background-color: var(--tray-bg) !important;
   color: var(--text-secondary) !important;
 }
 
@@ -1070,7 +1561,8 @@ onMounted(() => {
 .data-tabs :deep(.archive-id-tag) {
   font-family: var(--font-mono);
   font-weight: 600;
-  background-color: var(--surface-subtle);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
 }
 
 .data-tabs :deep(.archive-param-tag) {
@@ -1085,14 +1577,30 @@ onMounted(() => {
   white-space: nowrap;
 }
 
+.json-code-wrap {
+  padding: 4px 20px 16px;
+}
+
 .json-code {
   padding: 16px 20px;
-  border-radius: 0 0 var(--radius-card-lg) var(--radius-card-lg);
-  background-color: var(--surface-code);
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
   font-family: var(--font-mono);
   font-size: 13px;
   color: var(--text-primary);
   overflow-x: auto;
+}
+
+.json-code pre {
+  margin: 0;
+}
+
+.nn-log-chart {
+  height: 400px;
+  width: 100%;
+  padding: 16px;
+  box-sizing: border-box;
 }
 
 .empty-placeholder {
@@ -1103,7 +1611,239 @@ onMounted(() => {
   justify-content: center;
   border-radius: var(--radius-card-lg);
   background-color: var(--surface-card);
+  background-image: var(--card-sheen);
   box-shadow: var(--shadow-card);
+}
+
+/* Drawer interior styling */
+.drawer-header-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+}
+
+.drawer-section-card {
+  margin-bottom: 16px;
+}
+
+.drawer-section-card:last-child {
+  margin-bottom: 0;
+}
+
+.point-role-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.point-role-note {
+  font-size: var(--fs-body);
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.point-error-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-chip);
+  background-color: var(--accent-danger-soft);
+  color: var(--accent-danger);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.point-metrics-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.point-metric-pill {
+  flex: 1 1 120px;
+  min-width: 110px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 12px;
+  border-radius: var(--radius-chip);
+  background-color: var(--ctl-bg);
+  box-shadow: var(--ctl-shadow), 0 0 0 1px var(--ctl-ring);
+}
+
+.point-metric-name {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.point-metric-val {
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.point-metric-val.is-score {
+  color: var(--accent-primary);
+}
+
+/* 策略影响矩阵：外凹槽 + 内凸起卡片 */
+.strategy-impact-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.strategy-impact-card {
+  padding: 11px 14px;
+  border-radius: var(--radius-chip);
+  background-color: var(--ctl-bg);
+  box-shadow: var(--ctl-shadow), 0 0 0 1px var(--ctl-ring);
+  border-left: 3px solid transparent;
+}
+
+.strategy-impact-card.is-primary {
+  border-left-color: var(--accent-primary);
+}
+
+.strategy-impact-card.is-modified {
+  border-left-color: var(--accent-amber);
+}
+
+.strategy-impact-card.is-active {
+  border-left-color: var(--accent-cyan);
+}
+
+.strategy-impact-card.is-idle {
+  opacity: 0.78;
+}
+
+.strategy-impact-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.strategy-impact-name {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.strategy-impact-detail {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.detail-kv-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.detail-kv-heading {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 2px;
+}
+
+.detail-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 6px;
+  border-top: 1px solid var(--table-divider);
+  font-size: 13px;
+}
+
+.detail-kv-row:first-of-type {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.detail-kv-key {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+
+.detail-kv-val {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: right;
+  color: var(--text-primary);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.params-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+}
+
+.drawer-param-tag {
+  font-family: var(--font-mono);
+}
+
+.drawer-param-val {
+  font-weight: 700;
+  margin-left: 4px;
+}
+
+.wave-tabs :deep(.n-tabs-rail) {
+  padding: 4px !important;
+  border-radius: 10px !important;
+  background-color: var(--tray-bg) !important;
+  box-shadow: var(--tray-shadow);
+}
+
+.wave-tabs :deep(.n-tabs-tab.n-tabs-tab--active) {
+  box-shadow: var(--ctl-lift) !important;
+  font-weight: 600;
+}
+
+.wave-empty-tray {
+  padding: 36px 16px;
+  text-align: center;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.waveform-chart-box {
+  height: 360px;
+  width: 100%;
+  margin-top: 14px;
+  border-radius: var(--radius-control);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  padding: 8px;
+  box-sizing: border-box;
 }
 
 @media (max-width: 1100px) {
@@ -1125,7 +1865,6 @@ onMounted(() => {
 <style>
 .cyber-drawer.n-drawer {
   background-color: var(--bg-base) !important;
-  /* 抽屉和页面用同一块底面 */
   background-image: var(--bg-canvas) !important;
   box-shadow: var(--shadow-overlay) !important;
 }
@@ -1141,6 +1880,7 @@ onMounted(() => {
 
 .cyber-drawer .n-card {
   background-color: var(--surface-card) !important;
+  background-image: var(--card-sheen);
   border: none !important;
   border-radius: var(--radius-card) !important;
   box-shadow: var(--shadow-card) !important;

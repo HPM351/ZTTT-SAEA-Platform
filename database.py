@@ -1,23 +1,64 @@
 import os
 from datetime import datetime
-from sqlalchemy import create_engine, event, text, Column, Integer, String, Float, Boolean, JSON, DateTime, ForeignKey
+from sqlalchemy import create_engine, event, text, Column, Integer, String, Float, Boolean, JSON, DateTime, ForeignKey, Text
 from sqlalchemy.orm import declarative_base, sessionmaker
-from project_config import PROJECT_ROOT
+from project_config import get_db_path
 
-# 1. 数据库文件路径
-DB_PATH = str(PROJECT_ROOT / "saea_data.db")
-# 优先读取环境变量，默认回退到当前目录下的 db 文件
-SQLALCHEMY_DATABASE_URL = os.getenv("DB_PATH", f"sqlite:///{DB_PATH}")
+# 1. 数据库文件路径（开发模式指向项目根目录；桌面模式指向安装时选定的数据/数据库目录）
+_RAW_DB_ENV = os.getenv("DB_PATH", "").strip()
+DB_PATH = str(get_db_path())
+Path_DB = os.path.dirname(DB_PATH)
+if Path_DB:
+    os.makedirs(Path_DB, exist_ok=True)
+# 优先兼容直接传入 sqlite:/// URL 的环境变量，否则使用规范化后的本地文件路径
+SQLALCHEMY_DATABASE_URL = (
+    _RAW_DB_ENV if _RAW_DB_ENV.lower().startswith("sqlite:///") else f"sqlite:///{DB_PATH}"
+)
+
+def _create_sqlite_engine(url: str):
+    eng = create_engine(url, connect_args={"check_same_thread": False})
+
+    @event.listens_for(eng, "connect")
+    def _on_connect(connection, _record):
+        _enable_foreign_keys(connection, _record)
+
+    return eng
+
+
+def _enable_foreign_keys(connection, _record):
+    connection.execute("PRAGMA foreign_keys=ON")
+    try:
+        connection.execute("PRAGMA busy_timeout=10000")
+    except Exception:
+        pass
+
 
 # 2. 创建数据库引擎
-engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
+engine = _create_sqlite_engine(SQLALCHEMY_DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
-@event.listens_for(engine, "connect")
-def _enable_foreign_keys(connection, _record):
-    connection.execute("PRAGMA foreign_keys=ON")
+def rebind_database(new_db_path: str) -> str:
+    """Hot-switch the active SQLite file (e.g. after setup wizard or workspace import)."""
+    global DB_PATH, SQLALCHEMY_DATABASE_URL, engine
+    normalized = os.path.normpath(os.path.abspath(str(new_db_path)))
+    parent = os.path.dirname(normalized)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    new_url = f"sqlite:///{normalized}"
+    old_engine = engine
+    new_engine = _create_sqlite_engine(new_url)
+    DB_PATH = normalized
+    SQLALCHEMY_DATABASE_URL = new_url
+    engine = new_engine
+    SessionLocal.configure(bind=new_engine)
+    try:
+        old_engine.dispose()
+    except Exception:
+        pass
+    init_db()
+    return normalized
 
 # ==========================================
 # 3. 定义数据表结构 (去物理化版本)
@@ -80,6 +121,32 @@ class Checkpoint(Base):
     gen = Column(Integer, nullable=False)
     state_json = Column(JSON, nullable=False)  # Chrom, FitnV, cache 等运行时状态
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+# ==========================================
+# 5. 大模型调用记录 — LlmCall 表（12-09）
+# ==========================================
+class LlmCall(Base):
+    """大模型的一次调用（开跑前体检、开局设计、名额建议、收尾复盘）：给了它什么、它怎么想、回了什么、结果怎么被采用。
+    任务归档目录里的 llm_log.jsonl 照旧写（页面上的“任务记录”读它）；这里和点记录放在一处，按任务回溯每一步的原因。
+    task_id 不设外键：体检那一条在建任务之前就有暂存目录名。"""
+    __tablename__ = "llm_calls"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(String, index=True)
+    ts = Column(Float)                      # 这条记录写入的时刻（epoch 秒）
+    tag = Column(String)                    # precheck / warm_start / quota / review / review_agent
+    model = Column(String)
+    latency_s = Column(Float)
+    fell_back = Column(Boolean)
+    error = Column(Text)                    # 出错、被限流、回复解析不了的原因；正常调用为空
+    system = Column(Text)                   # 给了它什么：系统提示词
+    prompt = Column(Text)                   # 给了它什么：用户提示词全文
+    reasoning = Column(Text)                # 它的推理过程（思考模式的 reasoning）
+    response = Column(Text)                 # 它的回复
+    usage = Column(JSON)
+    point_index = Column(Integer)           # 结果落到了第几个点（一次给几个设计时逐个见 meta）
+    explanation = Column(Text)              # 结果怎么被采用：一段可读的说明
+    meta = Column(JSON)                     # 结构化的细节：设计清单、候选、取舍规则、导入标记
 
 
 def init_db():

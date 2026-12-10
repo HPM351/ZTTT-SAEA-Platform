@@ -5,7 +5,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1] / "backups" / "task_projects"
+from project_config import get_task_projects_dir
+
+PROJECT_ROOT = get_task_projects_dir()
+
+
+def refresh_project_root() -> Path:
+    global PROJECT_ROOT
+    PROJECT_ROOT = get_task_projects_dir()
+    return PROJECT_ROOT
 
 
 def working_project(task_id: str, source_path: str) -> str:

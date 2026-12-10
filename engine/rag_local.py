@@ -12,13 +12,14 @@
 import json
 from pathlib import Path
 
-KB_DIR = Path(__file__).resolve().parents[1] / "knowledge" / "kb_data"
+from project_config import get_rag_kb_dir, get_rag_model_dir, is_addon_enabled, mount_addon_paths
+
+KB_DIR = get_rag_kb_dir()
 COLLECTION = "magnetron_handbook"
-# 2026-12-04: 模型正本落盘项目内（原 HF repo ID 依赖 ~/.cache，缓存曾被误删），不再依赖 HF 缓存；
-# 用项目相对路径，文件夹整体拷走也能用
-MODEL = str(Path(__file__).resolve().parents[1] / "models" / "embedding" / "Qwen3-Embedding-0.6B")
+MODEL = str(get_rag_model_dir())
 
 _MODEL = None
+_MODEL_PATH = None
 
 
 def collection_pointer(directory):
@@ -33,22 +34,31 @@ def active_collection(directory):
 
 
 def _get_model():
-    global _MODEL
-    if _MODEL is None:
+    global _MODEL, _MODEL_PATH
+    model_path = str(get_rag_model_dir())
+    if _MODEL is None or _MODEL_PATH != model_path:
+        mount_addon_paths()
         import torch
         from sentence_transformers import SentenceTransformer  # 懒加载，失败由 search 降级兜底
-        _MODEL = SentenceTransformer(MODEL, model_kwargs={"dtype": torch.float32})
+        _MODEL = SentenceTransformer(model_path, model_kwargs={"dtype": torch.float32})
+        _MODEL_PATH = model_path
     return _MODEL
 
 
 def search(query, top_k=4):
     """语义检索手册/论文片段。返回 [{content, source, chapter, page, score}]；任何失败返回 []。"""
+    if not is_addon_enabled("embedding"):
+        return []
     try:
+        mount_addon_paths()
         import chromadb
+        kb_dir = get_rag_kb_dir()
+        if not kb_dir.exists():
+            return []
         vec = _get_model().encode([query], prompt_name="query",
                                   normalize_embeddings=True).tolist()[0]
-        client = chromadb.PersistentClient(path=str(KB_DIR))
-        col = client.get_collection(active_collection(KB_DIR))
+        client = chromadb.PersistentClient(path=str(kb_dir))
+        col = client.get_collection(active_collection(kb_dir))
         results = col.query(query_embeddings=[vec], n_results=top_k)
         docs = (results.get("documents") or [[]])[0]
         metas = (results.get("metadatas") or [[]])[0]
