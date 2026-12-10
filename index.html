@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HPM-OPT Lab 下载</title>
+<meta name="description" content="HPM-OPT Lab Windows 桌面版安装包下载：最新版本、安装步骤和 SHA256 校验码。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232563eb'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
+<style>
+* { box-sizing: border-box; }
+:root {
+  --font-sans: "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "SF Mono", "Consolas", ui-monospace, monospace;
+  --glow:
+    radial-gradient(860px 540px at 8% 0%, rgba(164, 204, 246, 0.26) 0%, rgba(164, 204, 246, 0) 68%),
+    radial-gradient(820px 520px at 94% 6%, rgba(198, 208, 244, 0.22) 0%, rgba(198, 208, 244, 0) 68%),
+    linear-gradient(180deg, #f5f7fc 0%, #ecf0f7 100%);
+  --card: #ffffff;
+  --well: rgba(26, 28, 34, 0.045);
+  --text: #1a1c22;
+  --muted: #4b5568;
+  --accent: #2563eb;
+  --accent-deep: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --on-accent: #ffffff;
+  --edge: rgba(26, 28, 34, 0.1);
+  --shadow: 0 1px 2px rgba(20, 30, 60, 0.06), 0 12px 32px rgba(20, 30, 60, 0.08);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --glow: radial-gradient(900px 600px at 12% 0%, rgba(96, 165, 250, 0.12) 0%, rgba(96, 165, 250, 0) 70%), #090a0c;
+    --card: #15171b;
+    --well: #20232a;
+    --text: #eceef2;
+    --muted: #a7adba;
+    --accent: #60a5fa;
+    --accent-deep: #93c5fd;
+    --accent-soft: rgba(96, 165, 250, 0.14);
+    --on-accent: #0b1220;
+    --edge: rgba(255, 255, 255, 0.12);
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    color-scheme: dark;
+  }
+}
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--text);
+  font: 15px/1.75 var(--font-sans);
+  background: var(--glow);
+}
+.wrap { max-width: 720px; margin: 0 auto; padding: 64px 24px 48px; }
+.brand { display: flex; align-items: center; gap: 14px; }
+.mark {
+  position: relative; flex: none; width: 44px; height: 44px; border-radius: 13px;
+  background: linear-gradient(145deg, var(--accent), var(--accent-deep));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 6px 14px rgba(37, 99, 235, 0.28);
+}
+.mark::after {
+  content: ""; position: absolute; inset: 12px; border-radius: 50%;
+  border: 3px solid #ffffff; opacity: 0.92;
+}
+h1 { margin: 0; font-size: 22px; line-height: 1.3; font-weight: 600; }
+.tagline { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
+.card {
+  margin-top: 16px; padding: 28px; border-radius: 20px;
+  background: var(--card); box-shadow: var(--shadow);
+}
+main > .card:first-child { margin-top: 28px; }
+h2 { margin: 0 0 12px; font-size: 16px; font-weight: 600; }
+.version-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.version { font-size: 30px; line-height: 1.2; font-weight: 600; }
+.meta { color: var(--muted); font-size: 14px; }
+.lead { margin: 10px 0 0; color: var(--muted); }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+.btn {
+  display: inline-flex; flex-direction: column; align-items: center; justify-content: center;
+  min-height: 50px; padding: 0 22px; border-radius: 12px;
+  color: var(--text); font-size: 15px; font-weight: 500; line-height: 1.4; text-align: center; text-decoration: none;
+  transition: transform 150ms, box-shadow 150ms, background-color 150ms;
+}
+.btn small { font-size: 12px; font-weight: 400; opacity: 0.8; }
+.btn-primary {
+  color: var(--on-accent); background: var(--accent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 8px 18px rgba(37, 99, 235, 0.28);
+}
+.btn-primary:hover { background: var(--accent-deep); transform: translateY(-1px); }
+.btn-ghost { background: var(--card); box-shadow: inset 0 0 0 1px var(--edge), 0 2px 6px rgba(20, 30, 60, 0.06); }
+.btn-ghost:hover { transform: translateY(-1px); }
+.btn:active { transform: translateY(0); }
+.file { margin: 14px 0 0; color: var(--muted); font: 13px/1.6 var(--font-mono); word-break: break-all; }
+.steps { margin: 0; padding: 0; list-style: none; counter-reset: step; }
+.steps li { position: relative; padding-left: 36px; counter-increment: step; }
+.steps li + li { margin-top: 12px; }
+.steps li::before {
+  content: counter(step); position: absolute; left: 0; top: 4px; width: 24px; height: 24px;
+  border-radius: 8px; background: var(--accent-soft); color: var(--accent-deep);
+  font-size: 13px; font-weight: 600; line-height: 24px; text-align: center;
+}
+.hint { margin: 12px 0 0; color: var(--muted); font-size: 14px; }
+.hint code { padding: 1px 6px; border-radius: 6px; background: var(--well); color: var(--text); font: 13px var(--font-mono); }
+.hash { display: flex; gap: 10px; align-items: stretch; margin-top: 12px; }
+.hash code {
+  flex: 1; min-width: 0; margin: 0; padding: 12px 14px; border-radius: 12px; background: var(--well);
+  color: var(--text); font: 13px/1.6 var(--font-mono); word-break: break-all; user-select: all;
+}
+.copy {
+  flex: none; min-width: 76px; padding: 0 16px; border: 0; border-radius: 12px;
+  background: var(--accent); color: var(--on-accent); font: 500 14px var(--font-sans); cursor: pointer;
+}
+.copy:hover { background: var(--accent-deep); }
+.notes ul { margin: 0; padding-left: 20px; }
+.notes li + li { margin-top: 6px; }
+.notes h3 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
+.notes h3 + ul { margin-top: 4px; }
+.notes p { margin: 0 0 8px; }
+.foot { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 28px; color: var(--muted); font-size: 13px; }
+.foot a { color: inherit; text-decoration: none; border-bottom: 1px solid var(--edge); }
+.foot a:hover { color: var(--accent-deep); border-bottom-color: var(--accent-deep); }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.foot { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 28px; color: var(--muted); font-size: 13px; }
+@media (max-width: 560px) {
+  .wrap { padding: 40px 16px 32px; }
+  .card { padding: 22px 18px; border-radius: 16px; }
+  .actions { flex-direction: column; align-items: stretch; }
+  .hash { flex-direction: column; }
+  .copy { min-height: 44px; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="brand">
+    <div class="mark" aria-hidden="true"></div>
+    <div>
+      <h1>HPM-OPT Lab</h1>
+      <p class="tagline">高功率微波优化实验平台的 Windows 桌面版</p>
+    </div>
+  </header>
+  <main>
+    <section class="card">
+      <div class="version-line">
+        <span class="version">安装包整理中</span>
+      </div>
+      <p class="lead">第一个版本发布后，这里会出现下载按钮。</p>
+      <div class="actions">
+        <a class="btn btn-ghost" href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases" target="_blank" rel="noopener noreferrer">GitHub 发布记录</a>
+        <a class="btn btn-ghost" href="https://gitee.com/HPM-ZTTT/ZTTT-SAEA-Platform/releases" target="_blank" rel="noopener noreferrer">Gitee 发布记录</a>
+      </div>
+    </section>
+
+  </main>
+  <footer class="foot">
+    <span>安装包每次发布后，本页自动更新。</span>
+  </footer>
+</div>
+<script>
+(function () {
+  var button = document.getElementById("copy-sha");
+  var code = document.getElementById("sha");
+  if (!button || !code) return;
+  function done(ok) {
+    var previous = button.textContent;
+    button.textContent = ok ? "已复制" : "复制失败";
+    setTimeout(function () { button.textContent = previous; }, 1600);
+  }
+  button.addEventListener("click", function () {
+    var text = code.textContent.trim();
+    var finished = false;
+    function finish(ok) { if (!finished) { finished = true; done(ok); } }
+    function bySelection() {
+      var range = document.createRange();
+      range.selectNodeContents(code);
+      var selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+      selection.removeAllRanges();
+      finish(ok);
+    }
+    function byClipboardApi() {
+      if (!(navigator.clipboard && navigator.clipboard.writeText)) return false;
+      function fallback() { if (!finished) bySelection(); }
+      navigator.clipboard.writeText(text).then(function () { finish(true); }, fallback);
+      // Embedded browsers may never settle this promise; do not leave the button silent.
+      setTimeout(fallback, 400);
+      return true;
+    }
+    if (!byClipboardApi()) bySelection();
+  });
+})();
+</script>
+</body>
+</html>
