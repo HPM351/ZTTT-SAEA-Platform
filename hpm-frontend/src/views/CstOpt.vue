@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div class="cst-container" :class="isDarkMode ? 'dark-mode' : 'light-mode'">
     <div class="sidebar">
       <div class="sidebar-header">
@@ -9,12 +9,12 @@
         </n-space>
         <n-space align="center">
           <n-tag
-            :type="isRunning ? (pauseState === 'paused' ? 'warning' : 'primary') : 'default'"
+            :type="isRunning ? (pauseState === 'none' ? 'primary' : 'warning') : 'default'"
             round
             :bordered="false"
             size="large"
           >
-            {{ isRunning ? (pauseState === 'paused' ? "引擎已暂停" : "引擎运转中") : "系统空闲" }}
+            {{ !isRunning ? "系统空闲" : pauseState === "paused" ? "引擎已暂停" : controlLabels[pauseState] || "引擎运转中" }}
           </n-tag>
         </n-space>
       </div>
@@ -41,7 +41,7 @@
                   secondary
                   class="resume-btn"
                   :loading="isResuming"
-                  :disabled="isRunning || isLoadingHistory"
+                  :disabled="isRunning || isLoadingHistory || displayedTaskId !== config.selectedHistoryTask"
                   @click="resumeTask"
                 >从断点续跑</n-button>
               </div>
@@ -426,7 +426,7 @@
                     <div class="switch-row is-sub">
                       <span class="switch-copy">
                         <b>开跑前体检<a class="switch-guide" :href="guideLink('llm.precheck')" target="_blank" rel="noopener">图解</a></b>
-                        <span>点“启动”之后先体检再建任务，不多花仿真：大模型读管型描述，认出按名字认不出的那几个物理角色；脚本算上下界次序、电压范围够不够得着工作比窗口、基准值贴不贴边。有发现就弹窗，由你选跳过还是回去修改。只报告，不改配置</span>
+                        <span>点“启动”之后先体检再建任务，不多花仿真：大模型读管型描述，认出按名字认不出的那几个物理角色；脚本算上下界次序、电压范围够不够得着工作比窗口、基准值贴不贴边。已识别的角色会回填到“物理角色”。有发现时可以跳过，或选择“回去修改”并留在配置页。</span>
                       </span>
                         <n-switch v-model:value="config.algo.bo.llmAssist.precheck" />
                       </div>
@@ -1386,11 +1386,11 @@
             size="large"
             class="start-btn pause-btn"
             :type="pauseState === 'paused' ? 'primary' : 'default'"
-            :loading="pauseState === 'pending'"
-            :disabled="!currentTaskId"
+            :aria-busy="pauseState === 'pending'"
+            :disabled="!currentTaskId || pauseState === 'stopping' || pauseState === 'resuming'"
             @click="togglePause"
           >
-            {{ pauseState === 'paused' ? '继续运行' : '暂停' }}
+            {{ pauseState === 'paused' ? '继续运行' : pauseState === 'pending' ? '撤销暂停' : pauseState === 'resuming' ? '正在继续' : '暂停' }}
           </n-button>
           <n-button
             type="error"
@@ -1398,9 +1398,9 @@
             class="start-btn"
             style="flex: 1"
             @click="stopOptimization"
-            :disabled="!currentTaskId"
+            :disabled="!currentTaskId || pauseState === 'stopping'"
           >
-            强制终止
+            {{ pauseState === "stopping" ? "正在停止" : "强制终止" }}
           </n-button>
         </template>
         <n-button
@@ -1424,10 +1424,10 @@
           <div class="status-item status-progress">
             <div class="status-label">
               <span>{{ isColdBo ? '仿真进度' : '优化进度 (Gen)' }}</span>
-              <span v-if="isColdBo && boPhaseLabel" class="status-phase">
+              <span v-if="(isRunning && pauseState !== 'none') || (isColdBo && boPhaseLabel)" class="status-phase">
                 <n-tag v-if="isRunning && pauseState !== 'none'" size="small" :bordered="false"
                   :type="pauseState === 'paused' ? 'warning' : 'info'">
-                  {{ pauseState === 'paused' ? '已暂停' : '本点算完后暂停' }}
+                  {{ controlLabels[pauseState] }}
                 </n-tag>
                 <n-tag v-else size="small" :bordered="false" type="info">{{ boPhaseLabel }}</n-tag>
                 <span>{{ boPhaseDetail }}</span>
@@ -1792,7 +1792,7 @@
         <div v-show="logOpen" class="log-window" ref="logWindowRef">
           <div v-for="(log, index) in logs" :key="index" class="log-item">
             <span class="log-prefix">root@saea:~$</span>
-            <span v-html="log"></span>
+            <span>{{ log }}</span>
           </div>
         </div>
       </n-card>
@@ -1850,7 +1850,7 @@
                     size="small"
                     aria-label="调用记录视图切换"
                   />
-                  <n-tag v-if="activeRecord.fell_back" size="small" type="warning" :bordered="false">限流后换了备用模型</n-tag>
+                  <n-tag v-if="activeRecord.fell_back" size="small" type="warning" :bordered="false">自动切换到备用模型</n-tag>
                 </div>
                 <div class="record-scroll">
                   <div v-if="recordPart === 'response' && activeRecordBlocks" class="record-body">
@@ -1945,7 +1945,9 @@ import { useRoute, useRouter } from "vue-router";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
+import { mergeMonitorPoints, mergeMonitorTrends } from "../utils/monitorSnapshot";
 import { rawScoreLabel } from "../utils/boScore";
+import { controlFromSnapshot, controlLabels, setIslandControl } from "../utils/taskControl";
 import axios from "axios";
 import AIPanel from "@/components/AIPanel.vue";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
@@ -2057,7 +2059,7 @@ const stopOptimization = async () => {
   }
   try {
     logs.value.push(
-      "<span style='color:#ef4444;'>[INFO]</span> 正在发送强制终止指令...",
+      "[INFO] 正在发送强制终止指令...",
     );
     scrollToBottom();
 
@@ -2066,7 +2068,10 @@ const stopOptimization = async () => {
     );
 
     if (res.data.status === "success") {
-      message.success("终止指令已下发，正在中止当前这次仿真，算完的点都会保留...");
+      if (currentTaskId.value === targetTaskId && res.data.task_status === "stopping") {
+        setPageControl("stopping");
+      }
+      message.success(res.data.message || "终止指令已下发");
     } else {
       message.error(res.data.message);
     }
@@ -2702,13 +2707,20 @@ const generateInjectTemplate = () => {
   message.success("变量模板已生成，请在此基础上修改数值");
 };
 
+let configRequest = 0;
 const tryLoadConfig = async (path) => {
+  const request = ++configRequest;
   if (!path) return;
   try {
     const res = await axios.post(`${API_BASE}/load_config`, {
       cstPath: path,
       configType: "optimization",
     });
+    if (request !== configRequest || config.cstPath !== path || isPageUnmounting) return;
+    if (res.data.status === "error") {
+      message.error(res.data.message || "读取工程配置失败");
+      return;
+    }
     if (res.data.status === "success") {
       const saved = res.data.config;
 
@@ -2829,12 +2841,12 @@ const guessRange = (value) => {
   return value > 0 ? [value * 0.5, value * 1.5] : [value * 1.5, value * 0.5];
 };
 const readFromCST = async () => {
-  if (!config.cstPath) return message.warning("请先填写 CST 项目路径！");
+  const path = config.cstPath;
+  if (!path) return message.warning("请先填写 CST 项目路径！");
   message.loading("正在扫描 CST 变量...");
   try {
-    const res = await axios.post(`${API_BASE}/parse_cst_params`, {
-      cstPath: config.cstPath,
-    });
+    const res = await axios.post(`${API_BASE}/parse_cst_params`, { cstPath: path });
+    if (config.cstPath !== path) return;
     if (res.data.status === "success") {
       const params = Object.entries(res.data.params);
       const names = new Set(params.map(([name]) => name));
@@ -2864,7 +2876,9 @@ const readFromCST = async () => {
       message.warning(res.data.message);
     }
   } catch (err) {
-    message.error("请求失败，请确保后台已启动");
+    if (config.cstPath === path) {
+      message.error(err.response?.data?.message || "变量读取失败，请检查后端连接");
+    }
   }
 };
 
@@ -2880,7 +2894,7 @@ const saveConfig = async () => {
       message.success("该配置已保存！");
     }
   } catch (err) {
-    message.error("保存失败，请检查后端状态。");
+    message.error(`保存失败：${errorText(err, err.message)}`);
   }
 };
 
@@ -3213,6 +3227,7 @@ const createScatterChart = () => {
 };
 
 const initCharts = () => {
+  if (isPageUnmounting) return;
   const textColor = getThemeColor();
   const gridLineColor = getGridColor();
   const echartsGridConfig = { top: 40, right: 40, bottom: 40, left: 60 };
@@ -3587,30 +3602,30 @@ const scrollToBottom = async () => {
   if (logWindowRef.value)
     logWindowRef.value.scrollTop = logWindowRef.value.scrollHeight;
 };
+let previewRequest = 0;
+const clearModelPreview = () => {
+  if (modelImageUrl.value) URL.revokeObjectURL(modelImageUrl.value);
+  modelImageUrl.value = "";
+};
 const fetchModelPreview = async () => {
-  if (!config.cstPath) return;
-
-  isFetchingImage.value = true;
+  const request = ++previewRequest;
+  const path = config.cstPath;
+  clearModelPreview();
+  isFetchingImage.value = Boolean(path);
+  if (!path) return;
   try {
-    // 向后端发送 GET 请求，必须指定 responseType 为 blob 来接收二进制图片流
     const response = await axios.get(`${API_BASE}/get_model_image`, {
-      params: { cst_path: config.cstPath },
-      responseType: "blob",
+      params: { cst_path: path }, responseType: "blob",
     });
-
-    // 释放旧的 URL 内存（防止多次加载导致内存泄漏）
-    if (modelImageUrl.value) {
-      URL.revokeObjectURL(modelImageUrl.value);
+    if (request === previewRequest && config.cstPath === path && !isPageUnmounting) {
+      modelImageUrl.value = URL.createObjectURL(response.data);
     }
-
-    // 将二进制 Blob 数据转换为浏览器可直接渲染的本地 URL
-    modelImageUrl.value = URL.createObjectURL(response.data);
   } catch (error) {
-    console.error("加载模型预览图失败:", error);
-    // 如果返回 404，说明还没有 .dib 文件，清空之前的旧图
-    modelImageUrl.value = "";
+    if (request === previewRequest && error.response?.status !== 404 && !isPageUnmounting) {
+      message.error("读取工程预览图失败");
+    }
   } finally {
-    isFetchingImage.value = false;
+    if (request === previewRequest) isFetchingImage.value = false;
   }
 };
 
@@ -3646,171 +3661,70 @@ onMounted(async () => {
   //数据抢救逻辑：尝试找回后台运行的任务
   try {
     const resTask = await axios.get(`${API_BASE}/get_running_task`);
+    if (isPageUnmounting) return;
     if (resTask.data.status === "success") {
       const activeTaskId = resTask.data.task_id; // 先保存查到的活跃任务 ID
 
       // 核心改变：不再强行接管，而是弹窗询问用户
       if (activeTaskId.startsWith("sim_")) {
+        const stopping = resTask.data.task_status === "stopping";
         dialog.warning({
-          title: "发现运行中的后台任务",
-          content: `系统检测到后台正在运行任务 [${activeTaskId}]。您是要接管该任务的监控台，还是强制终止它并开启新任务？`,
+          title: stopping ? "后台任务正在停止" : "发现运行中的后台任务",
+          content: stopping ? `任务 [${activeTaskId}] 正在收尾，可接管监控台查看进度。`
+            : `任务 [${activeTaskId}] 正在运行。可以接管监控台，也可以向后台提交停止请求。`,
           positiveText: "接管监控台",
-          negativeText: "强制终止它",
+          negativeText: stopping ? "关闭" : "请求停止",
           // 用户点击接管：执行原有的恢复图表逻辑
           onPositiveClick: async () => {
+            if (isPageUnmounting) return;
+            let live;
+            try {
+              live = (await axios.get(`${API_BASE}/get_running_task`)).data;
+            } catch {
+              message.error("未能确认当前任务状态，请重新进入监控台");
+              return;
+            }
+            if (isPageUnmounting) return;
+            if (live.status !== "success" || live.task_id !== activeTaskId) {
+              message.info("该任务已退出，可在历史记录中查看");
+              return;
+            }
             currentTaskId.value = activeTaskId;
             displayedTaskId.value = activeTaskId;
             isRunning.value = true;
             // 接手时任务可能正停在软暂停上
-            pauseState.value = resTask.data.paused ? "paused" : "none";
-            connectWebSocket(activeTaskId);
+            const globalTask = islandState?.CstOpt;
+            const snapshotControl = controlFromSnapshot(live);
+            pauseState.value = globalTask?.taskId === activeTaskId && globalTask.controlState === "stopping"
+              ? "stopping" : snapshotControl;
+            connectWebSocket(activeTaskId, true);
 
             // 接管任务时，同步通知外层 App.vue 唤醒灵动岛；任务名和工程路径用当前任务接口报的，拿不到才临时显示任务编号
             if (islandState) {
               islandState.CstOpt.isRunning = true;
               islandState.CstOpt.taskId = activeTaskId;
+              setIslandControl(islandState.CstOpt, pauseState.value);
               islandState.CstOpt.taskName = resTask.data.task_name || activeTaskId;
               islandState.CstOpt.filePath = resTask.data.cst_path || config.cstPath || "恢复中...";
               islandState.CstOpt.progress = 0;
             }
 
-            message.loading("正在从数据库恢复历史波形与图表...");
-            const resData = await axios.get(
-              `${API_BASE}/get_task_data/${currentTaskId.value}`,
-            );
-            if (resData.data.status === "success") {
-              const d = resData.data;
-              runtimeTotal.value = d.total_gen || 0;
 
-              // 优先全量恢复配置面板，如果没有老配置，再退化回只改总代数
-              if (d.config_json) {
-                const saved = d.config_json;
-                if (saved.taskName) config.taskName = saved.taskName;
-                if (saved.paramsList && Array.isArray(saved.paramsList)) {
-                  config.paramsList = saved.paramsList.map((p) => ({
-                    ...p,
-                    id: p.id || generateId(),
-                  }));
-                }
-                if (saved.env) {
-                  config.env = {
-                    ...config.env,
-                    ...saved.env,
-                    mainMode: {
-                      ...config.env.mainMode,
-                      ...(saved.env.mainMode || {}),
-                    },
-                  };
-                }
-                applySavedAlgo(saved.algo);
-                if (saved.targetsList && Array.isArray(saved.targetsList)) {
-                  config.targetsList = saved.targetsList.map((t) => ({
-                    ...t,
-                    // 确保新参数有默认值
-                    bw_threshold: t.bw_threshold ?? -10.0,
-                    bw_compare: t.bw_compare || "less",
-                    bw_freq_range: t.bw_freq_range || null,
-                    target_freq: t.target_freq ?? 2.45,
-                    freq_interp: t.freq_interp !== undefined ? t.freq_interp : true,
-                    require_extremum: t.require_extremum !== undefined ? t.require_extremum : false,
-                    extremum_type: t.extremum_type || "min",
-                    constraints: t.constraints || {
-                      enable: false,
-                      min: null,
-                      max: null,
-                      max_diff: null,
-                      max_fluc: null,
-                      max_side_ratio: null,
-                    },
-                  }));
-                }
-                if (saved.cstPath) config.cstPath = saved.cstPath;
-              } else {
-                config.algo.nGen = d.total_gen || 50;
-              }
-
-              initCharts();
-              Object.assign(allDataPool, d.all_data_pool);
-              scatterDataArrayRaw.splice(
-                0,
-                scatterDataArrayRaw.length,
-                ...d.scatter_data,
-              );
-              indexColdBoPoints(d.scatter_data);
-              if (autoTrackLatest.value) selectLatestColdBoPoint();
-              setDefaultScatterAxes();
-              updateScatterBounds();
-              refreshScatterFilter();
-              trendAxisData.splice(
-                0,
-                trendAxisData.length,
-                ...d.trend_data.axis,
-              );
-
-              // 2. 动态恢复所有目标的趋势线数据
-              config.targetsList.forEach((t) => {
-                if (!trendSeriesData[t.name]) trendSeriesData[t.name] = [];
-                trendSeriesData[t.name].splice(
-                  0,
-                  trendSeriesData[t.name].length,
-                  ...(d.trend_data[t.name] ||
-                    Array(d.trend_data.axis.length).fill(0)),
-                );
-              });
-
-              // 3. 动态重绘趋势图
-              if (trendChart) {
-                const dynamicSeries = config.targetsList.map((t) => ({
-                  name: t.name,
-                  data: trendSeriesData[t.name],
-                }));
-                trendChart.setOption({
-                  xAxis: { data: trendAxisData },
-                  series: dynamicSeries,
-                });
-              }
-
-              // 4. 动态恢复顶部发光指标卡片的最新值
-              if (trendAxisData.length > 0) {
-                currentGen.value = trendAxisData[trendAxisData.length - 1];
-                config.targetsList.forEach((t) => {
-                  if (
-                    trendSeriesData[t.name] &&
-                    trendSeriesData[t.name].length > 0
-                  ) {
-                    bestMetrics[t.name] =
-                      trendSeriesData[t.name][
-                        trendSeriesData[t.name].length - 1
-                      ];
-                  }
-                });
-
-                // 接管任务时，同步唤醒灵动岛的进度，避免因全局状态落后而卡在 0%
-                if (islandState && islandState.CstOpt.isRunning) {
-                  islandState.CstOpt.progress = Math.round(
-                    (currentGen.value / (totalGen.value || 1)) * 100,
-                  );
-                }
-              }
-              message.success("历史数据已从数据库无损恢复！");
-              fetchModelPreview();
-              updateInspectorChart();
-            } else {
-              message.error(`数据恢复失败: ${resData.data.message}`);
-            }
           },
           // 用户点击终止：发送终止指令，后台中止当前这次求解后退出；退出之前任务仍占着 CST，这时启动新任务会被挡回
           onNegativeClick: async () => {
-            message.loading("正在强制终止后台任务...");
+            if (isPageUnmounting || stopping) return;
+            message.loading("正在提交停止请求...");
             try {
-              await axios.post(`${API_BASE}/stop_optimization/${activeTaskId}`);
-              message.success("终止指令已发送，等任务退出后就可以启动新任务。");
+              const { data } = await axios.post(`${API_BASE}/stop_optimization/${activeTaskId}`);
+              if (data.status !== "success") throw new Error(data.message);
+              if (islandState?.CstOpt.taskId === activeTaskId && data.task_status === "stopping") {
+                setIslandControl(islandState.CstOpt, "stopping");
+              }
+              message.success(data.message || "终止指令已发送");
             } catch (e) {
               message.error("发送终止指令失败，请检查后端状态。");
             }
-            isRunning.value = false;
-            pauseState.value = "none";
-            if (islandState) islandState.CstOpt.isRunning = false; // 释放页面状态
           },
         });
       } else {
@@ -3818,11 +3732,13 @@ onMounted(async () => {
       }
     }
   } catch (err) {
-    // 后台无任务，正常静默
+    if (!isPageUnmounting) message.warning("未能查询后台任务状态");
   }
 });
 onUnmounted(() => {
   isPageUnmounting = true;
+  previewRequest++;
+  clearModelPreview();
   if (reconnectTimer) window.clearTimeout(reconnectTimer);
   if (recordsTimer) window.clearInterval(recordsTimer);
   if (varSettleTimer) window.clearTimeout(varSettleTimer);
@@ -3965,7 +3881,7 @@ const updateScatterBounds = () => {
   }
 };
 
-const TASK_STATUS_LABELS = { running: "运行中", completed: "已完成", stopped: "已停止", error: "出错", archived_logs: "已归档" };
+const TASK_STATUS_LABELS = { running: "运行中", stopping: "正在停止", completed: "已完成", stopped: "已停止", error: "出错", archived_logs: "已归档" };
 const fetchHistoryTasks = async () => {
   try {
     // 全部任务都取：下拉里要标出哪些停在半路可以续跑，路径小入口也要用到它们的项目路径
@@ -3987,8 +3903,13 @@ const fetchHistoryTasks = async () => {
   }
 };
 
+let historyRequest = 0;
 const loadHistoricalTask = async (taskId) => {
-  if (!taskId) return;
+  const request = ++historyRequest;
+  if (!taskId) {
+    isLoadingHistory.value = false;
+    return;
+  }
   displayedTaskId.value = "";
   isLoadingHistory.value = true;
   message.loading(`正在还原任务 [${taskId}] 的完整视图...`);
@@ -3996,7 +3917,7 @@ const loadHistoricalTask = async (taskId) => {
     const resData = await axios.get(`${API_BASE}/get_task_data/${taskId}`, {
       params: { include_waveforms: false },
     });
-    if (isRunning.value || config.selectedHistoryTask !== taskId || isPageUnmounting) return;
+    if (request !== historyRequest || isRunning.value || config.selectedHistoryTask !== taskId || isPageUnmounting) return;
     if (resData.data.status === "success") {
       const d = resData.data;
       displayedTaskId.value = taskId;
@@ -4052,20 +3973,7 @@ const loadHistoricalTask = async (taskId) => {
       initCharts();
 
       // 2. 只建立个体索引；波形在审查台选中时按需加载。
-      Object.keys(allDataPool).forEach((key) => delete allDataPool[key]);
-      (d.scatter_data || []).forEach((item) => {
-        const genKey = String(item.gen);
-        const indKey = String(item.ind);
-        if (!allDataPool[genKey]) allDataPool[genKey] = {};
-        allDataPool[genKey][indKey] = {
-          db_id: item.id,
-          params: item.params || {},
-          metrics: item.metrics || {},
-          score: item.score,
-          has_waveform: item.has_waveform,
-          waveform_loaded: false,
-        };
-      });
+      indexArchivedIndividuals(d.scatter_data);
       scatterDataArrayRaw.splice(
         0,
         scatterDataArrayRaw.length,
@@ -4082,7 +3990,7 @@ const loadHistoricalTask = async (taskId) => {
         trendSeriesData[t.name].splice(
           0,
           trendSeriesData[t.name].length,
-          ...(d.trend_data[t.name] || Array(d.trend_data.axis.length).fill(0)),
+          ...(d.trend_data[t.name] || Array(d.trend_data.axis.length).fill(null)),
         );
       });
 
@@ -4134,18 +4042,20 @@ const loadHistoricalTask = async (taskId) => {
       // 回顾任务时，右侧一栏也能看到这个任务的结构
       fetchModelPreview();
 
-      message.success("历史仿真界面已完整复原");
+      if (request === historyRequest && !isPageUnmounting) message.success("已载入历史任务");
+    } else {
+      throw new Error(resData.data.message || "历史任务读取失败");
     }
   } catch (err) {
-    message.error("恢复数据时发生错误");
+    if (request === historyRequest && !isPageUnmounting) message.error(errorText(err, err.message));
   } finally {
-    isLoadingHistory.value = false;
+    if (request === historyRequest) isLoadingHistory.value = false;
   }
 };
 
 // ====== 从断点续跑：左栏选中的任务停在半路、还留着断点时出现 ======
 // 跑完的任务断点已经删了；正在跑的（或在别处跑的）谈不上续跑
-const isResumable = (task) => !!task.has_checkpoint && !["running", "completed"].includes(task.status);
+const isResumable = (task) => !!task.has_checkpoint && !["running", "stopping", "completed"].includes(task.status);
 const isResuming = ref(false);
 const isLoadingHistory = ref(false);
 const resumableTask = computed(() => historyTasks.value.find(
@@ -4153,7 +4063,7 @@ const resumableTask = computed(() => historyTasks.value.find(
 ) || null);
 const resumeTask = async () => {
   const task = resumableTask.value;
-  if (!task || isRunning.value) return;
+  if (!task || displayedTaskId.value !== task.id || isRunning.value || isResuming.value) return;
   isResuming.value = true;
   try {
     const res = await axios.post(`${API_BASE}/resume_optimization/${task.id}`);
@@ -4175,7 +4085,7 @@ const resumeTask = async () => {
         taskName: config.taskName || task.name, filePath: config.cstPath,
       });
     }
-    logs.value.push(`<span style='color:#22a87a;'>[SYSTEM]</span> ${res.data.message || "已从断点续跑"}`);
+    logs.value.push(`[SYSTEM] ${res.data.message || "已从断点续跑"}`);
     scrollToBottom();
     connectWebSocket(task.id);
     fetchHistoryTasks();
@@ -4192,15 +4102,31 @@ const resumeTask = async () => {
 // ====== 软暂停 / 继续 ======
 // none：没在暂停；pending：暂停请求已经发出，等当前这个点算完；paused：引擎已经停在点间隙
 const pauseState = ref("none");
+const setPageControl = (control) => {
+  if (pauseState.value === "stopping" && control !== "stopping") return;
+  pauseState.value = control;
+  if (islandState?.CstOpt.taskId === currentTaskId.value && currentTaskId.value) {
+    setIslandControl(islandState.CstOpt, control);
+  }
+};
+if (islandState) {
+  watch(() => [islandState.CstOpt.taskId, islandState.CstOpt.controlState], ([taskId, control]) => {
+    if (taskId && taskId === currentTaskId.value && isRunning.value) setPageControl(control || "none");
+  });
+}
 const togglePause = async () => {
   const taskId = currentTaskId.value;
-  if (!taskId) return;
-  const releasing = pauseState.value === "paused";
+  if (!taskId || pauseState.value === "stopping" || pauseState.value === "resuming") return;
+  const releasing = pauseState.value !== "none";
   try {
     const res = await axios.post(`${API_BASE}/${releasing ? "resume_pause" : "pause_optimization"}/${taskId}`);
     if (res.data.status === "success") {
-      pauseState.value = releasing ? "none" : "pending";
-      logs.value.push(`<span style='color:#3b82f6;'>[SYSTEM]</span> ${res.data.message}`);
+      if (currentTaskId.value !== taskId || pauseState.value === "stopping") return;
+      const reported = res.data.pause_state;
+      if (res.data.task_status === "stopping") setPageControl("stopping");
+      else if (releasing) setPageControl(reported || "none");
+      else if (pauseState.value !== "paused") setPageControl(reported || "pending");
+      logs.value.push(`[SYSTEM] ${res.data.message}`);
       scrollToBottom();
     } else {
       message.error(res.data.message);
@@ -4254,7 +4180,7 @@ let recordsTimer = null;
 const recordStageLabel = (rec) => RECORD_STAGES[rec.tag] || rec.tag || "调用";
 const recordTime = (ts) => {
   const ms = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts);
-  return Number.isFinite(ms) ? new Date(ms).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+  return Number.isFinite(ms) ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "";
 };
 const recordMetaText = (rec) => [
   recordTime(rec.ts),
@@ -4263,14 +4189,16 @@ const recordMetaText = (rec) => [
   rec.tokens ? `${rec.tokens} token` : "",
 ].filter(Boolean).join(" · ");
 
+let recordsRequest = 0;
 const loadTaskRecords = async () => {
+  const request = ++recordsRequest;
   const taskId = displayedTaskId.value;
   if (!taskId) return;
   recordsLoading.value = true;
   try {
     const res = await axios.get(`${API_BASE}/llm/records/${taskId}`);
     if (res.data.status !== "success") throw new Error(res.data.message);
-    if (displayedTaskId.value !== taskId) return;
+    if (request !== recordsRequest || isPageUnmounting || displayedTaskId.value !== taskId) return;
     taskRecords.value = res.data.records || [];
     // 默认停在最新的一条（体检之后多半是想看复盘），目录跟着滚到底
     if (!taskRecords.value.some((rec) => rec.id === activeRecordId.value)) {
@@ -4281,9 +4209,11 @@ const loadTaskRecords = async () => {
       if (recordsListRef.value) recordsListRef.value.scrollTop = recordsListRef.value.scrollHeight;
     }
   } catch (e) {
-    message.error(typeof e.response?.data === "string" ? e.response.data : "任务记录读取失败");
+    if (request === recordsRequest && !isPageUnmounting && displayedTaskId.value === taskId) {
+      message.error(errorText(e, e.message || "任务记录读取失败"));
+    }
   } finally {
-    recordsLoading.value = false;
+    if (request === recordsRequest) recordsLoading.value = false;
   }
 };
 // 选中的那条：正文单独取一次，取过的不再取
@@ -4291,17 +4221,23 @@ watch(activeRecordId, async (id) => {
   recordPart.value = "response";
   activeRecord.value = recordCache.get(id) || null;
   if (!id || recordCache.has(id)) return;
+  const taskId = displayedTaskId.value;
   try {
-    const res = await axios.get(`${API_BASE}/llm/records/${displayedTaskId.value}/${id}`);
+    const res = await axios.get(`${API_BASE}/llm/records/${taskId}/${id}`);
+    if (isPageUnmounting || displayedTaskId.value !== taskId) return;
     if (res.data.status !== "success") throw new Error(res.data.message);
     recordCache.set(id, res.data);
     if (activeRecordId.value === id) activeRecord.value = res.data;
   } catch (e) {
-    message.error("这一条记录的正文没有读到");
+    if (!isPageUnmounting && displayedTaskId.value === taskId && activeRecordId.value === id) {
+      message.error(errorText(e, e.message || "这一条记录的正文没有读到"));
+    }
   }
 });
 // 换了任务就清掉上一个任务的记录
 watch(displayedTaskId, () => {
+  recordsRequest++;
+  recordsLoading.value = false;
   recordCache.clear();
   taskRecords.value = [];
   activeRecordId.value = null;
@@ -4577,7 +4513,29 @@ const handleFullscreenChange = () => {
 // ========================================================
 // 新增：WebSocket 专属房间通信逻辑
 // ========================================================
-let ws = null; // 全局保存 WebSocket 实例
+let ws = null;
+let pendingSnapshot = null;
+const indexArchivedIndividuals = (rows, keepLive = false) => {
+  if (!keepLive) Object.keys(allDataPool).forEach((key) => delete allDataPool[key]);
+  (rows || []).forEach((item) => {
+    const genKey = String(item.gen);
+    const indKey = String(item.ind);
+    if (!allDataPool[genKey]) allDataPool[genKey] = {};
+    if (keepLive && allDataPool[genKey][indKey]) {
+      allDataPool[genKey][indKey].db_id = item.id;
+      allDataPool[genKey][indKey].has_waveform = item.has_waveform;
+      return;
+    }
+    allDataPool[genKey][indKey] = {
+      db_id: item.id,
+      params: item.params || {},
+      metrics: item.metrics || {},
+      score: item.score,
+      has_waveform: item.has_waveform,
+      waveform_loaded: false,
+    };
+  });
+};
 let reconnectTimer = null;
 let isPageUnmounting = false;
 
@@ -4598,11 +4556,12 @@ const resetOptimizationRuntime = () => {
   if (islandState && islandState.CstOpt.taskId === taskId) {
     islandState.CstOpt.isRunning = false;
     islandState.CstOpt.taskId = null;
+    setIslandControl(islandState.CstOpt, "none");
     islandState.CstOpt.progress = 0;
   }
 };
 
-const scheduleWebSocketReconnect = (taskId) => {
+const scheduleWebSocketReconnect = (taskId, attaching) => {
   if (
     isPageUnmounting ||
     !isRunning.value ||
@@ -4611,21 +4570,160 @@ const scheduleWebSocketReconnect = (taskId) => {
     return;
   }
   if (reconnectTimer) window.clearTimeout(reconnectTimer);
-  reconnectTimer = window.setTimeout(() => connectWebSocket(taskId), 1500);
+  reconnectTimer = window.setTimeout(() => connectWebSocket(taskId, attaching), 1500);
 };
 
 if (islandState) {
   watch(
     () => islandState.CstOpt.isRunning,
-    (active) => {
+    async (active) => {
       if (!active && isRunning.value && currentTaskId.value) {
-        resetOptimizationRuntime();
+        const taskId = currentTaskId.value;
+        await restoreMonitorSnapshot(taskId, ws, false);
+        if (currentTaskId.value === taskId && !isPageUnmounting && !islandState.CstOpt.isRunning) resetOptimizationRuntime();
       }
     },
   );
 }
 
-const connectWebSocket = (taskId) => {
+const restoreMonitorSnapshot = async (taskId, socket, attaching) => {
+  if (attaching) message.loading("正在载入历史任务记录...");
+  try {
+    const resData = await axios.get(
+      `${API_BASE}/get_task_data/${taskId}`, { params: { include_waveforms: false }, timeout: 10000 },
+    );
+    if (ws !== socket || isPageUnmounting || currentTaskId.value !== taskId) return;
+    if (resData.data.status === "success") {
+      const d = resData.data;
+      runtimeTotal.value = d.total_gen || 0;
+
+      // 优先全量恢复配置面板，如果没有老配置，再退化回只改总代数
+      if (attaching && d.config_json) {
+        const saved = d.config_json;
+        if (saved.taskName) config.taskName = saved.taskName;
+        if (saved.paramsList && Array.isArray(saved.paramsList)) {
+          config.paramsList = saved.paramsList.map((p) => ({
+            ...p,
+            id: p.id || generateId(),
+          }));
+        }
+        if (saved.env) {
+          config.env = {
+            ...config.env,
+            ...saved.env,
+            mainMode: {
+              ...config.env.mainMode,
+              ...(saved.env.mainMode || {}),
+            },
+          };
+        }
+        applySavedAlgo(saved.algo);
+        if (saved.targetsList && Array.isArray(saved.targetsList)) {
+          config.targetsList = saved.targetsList.map((t) => ({
+            ...t,
+            // 确保新参数有默认值
+            bw_threshold: t.bw_threshold ?? -10.0,
+            bw_compare: t.bw_compare || "less",
+            bw_freq_range: t.bw_freq_range || null,
+            target_freq: t.target_freq ?? 2.45,
+            freq_interp: t.freq_interp !== undefined ? t.freq_interp : true,
+            require_extremum: t.require_extremum !== undefined ? t.require_extremum : false,
+            extremum_type: t.extremum_type || "min",
+            constraints: t.constraints || {
+              enable: false,
+              min: null,
+              max: null,
+              max_diff: null,
+              max_fluc: null,
+              max_side_ratio: null,
+            },
+          }));
+        }
+        if (saved.cstPath) config.cstPath = saved.cstPath;
+      } else if (attaching) {
+        config.algo.nGen = d.total_gen || 50;
+      }
+
+      if (attaching) initCharts();
+      indexArchivedIndividuals(d.scatter_data, !attaching);
+      scatterDataArrayRaw.splice(
+        0,
+        scatterDataArrayRaw.length,
+        ...(attaching ? d.scatter_data : mergeMonitorPoints(d.scatter_data, scatterDataArrayRaw)),
+      );
+      indexColdBoPoints(d.scatter_data);
+      if (autoTrackLatest.value) selectLatestColdBoPoint();
+      if (attaching) setDefaultScatterAxes();
+      updateScatterBounds();
+      refreshScatterFilter();
+      const trends = attaching ? d.trend_data : mergeMonitorTrends(d.trend_data, trendAxisData, trendSeriesData);
+      trendAxisData.splice(
+        0,
+        trendAxisData.length,
+        ...trends.axis,
+      );
+
+      // 2. 动态恢复所有目标的趋势线数据
+      config.targetsList.forEach((t) => {
+        if (!trendSeriesData[t.name]) trendSeriesData[t.name] = [];
+        trendSeriesData[t.name].splice(
+          0,
+          trendSeriesData[t.name].length,
+          ...(trends[t.name] ||
+            Array(trends.axis.length).fill(null)),
+        );
+      });
+
+      // 3. 动态重绘趋势图
+      if (trendChart) {
+        const dynamicSeries = config.targetsList.map((t) => ({
+          name: t.name,
+          data: trendSeriesData[t.name],
+        }));
+        trendChart.setOption({
+          xAxis: { data: trendAxisData },
+          series: dynamicSeries,
+        });
+      }
+
+      // 4. 动态恢复顶部发光指标卡片的最新值
+      if (trendAxisData.length > 0) {
+        currentGen.value = Math.max(attaching ? 0 : currentGen.value, trendAxisData[trendAxisData.length - 1]);
+        config.targetsList.forEach((t) => {
+          if (
+            trendSeriesData[t.name] &&
+            trendSeriesData[t.name].length > 0
+          ) {
+            bestMetrics[t.name] =
+              trendSeriesData[t.name][
+                trendSeriesData[t.name].length - 1
+              ];
+          }
+        });
+
+        // 接管任务时，同步唤醒灵动岛的进度，避免因全局状态落后而卡在 0%
+        if (islandState && islandState.CstOpt.isRunning) {
+          islandState.CstOpt.progress = Math.round(
+            (currentGen.value / (totalGen.value || 1)) * 100,
+          );
+        }
+      }
+      if (attaching) message.success("已载入历史任务记录");
+      if (attaching) fetchModelPreview();
+      updateInspectorChart();
+      return true;
+    } else {
+      if (attaching) message.error(`数据恢复失败: ${resData.data.message}`);
+    }
+  } catch (error) {
+    if (ws === socket && !isPageUnmounting && currentTaskId.value === taskId) {
+      message.error("历史记录读取失败，监控台继续接收实时消息");
+    }
+  }
+};
+
+const connectWebSocket = (taskId, attaching = false) => {
+  if (isPageUnmounting) return;
   // 1. 如果之前有连接，先切断（防止重复点击产生多个监听）
   if (ws) {
     const previousSocket = ws;
@@ -4637,15 +4735,17 @@ const connectWebSocket = (taskId) => {
   const socket = new WebSocket(`${WS_BASE}/progress/${taskId}`);
   ws = socket;
   // 3. 监听后端发来的消息
-  socket.onmessage = (event) => {
+  socket.onmessage = async (event) => {
+    if (pendingSnapshot) await pendingSnapshot;
     if (ws !== socket || currentTaskId.value !== taskId || isPageUnmounting) return;
     const data = JSON.parse(event.data);
     if (data.type === "individual_progress") {
       // 1. 打印终端日志 (动态读取第一个目标)
       const firstName = config.targetsList[0]?.name || "Value";
-      const firstVal = data.metrics[firstName] || 0;
+      const firstVal = data.metrics?.[firstName];
+      const valueLabel = firstVal != null && Number.isFinite(Number(firstVal)) ? Number(firstVal).toFixed(2) : "—";
       logs.value.push(
-        `<span style='color:#3b82f6;'>[SYSTEM]</span> 正在计算 Gen ${data.gen} ... [${data.ind}/${data.total_ind}] 完成 | ${firstName}: ${Number(firstVal).toFixed(2)}`,
+        `[SYSTEM] 正在计算 Gen ${data.gen} ... [${data.ind}/${data.total_ind}] 完成 | ${firstName}: ${valueLabel}`,
       );
       scrollToBottom();
 
@@ -4659,7 +4759,8 @@ const connectWebSocket = (taskId) => {
         updateInspectorChart();
       }
 
-      // 3. 散点图全量推入字典
+      // 已经从快照载入的记录无需重复追加。
+      if (scatterDataArrayRaw.some((point) => point.gen === data.gen && point.ind === data.ind)) return;
       scatterDataArrayRaw.push({
         gen: data.gen,
         ind: data.ind,
@@ -4670,7 +4771,7 @@ const connectWebSocket = (taskId) => {
       refreshScatterFilter();
     } else if (data.type === "progress") {
       //1. 更新顶部发光卡片
-      currentGen.value = data.gen;
+      currentGen.value = Math.max(currentGen.value, data.gen);
       if (data.total_gen) runtimeTotal.value = data.total_gen;
       Object.assign(bestMetrics, data.best_metrics); // 字典无缝覆盖
 
@@ -4688,14 +4789,14 @@ const connectWebSocket = (taskId) => {
       }
 
       logs.value.push(
-        `<span style='color:#22a87a;'>[SYSTEM]</span> ${data.message}`,
+        `[SYSTEM] ${data.message}`,
       );
       scrollToBottom();
 
       // 不带点的进度消息（暂停、恢复、体检、复盘）：只进日志，不动图表里的点
       if (!Array.isArray(data.batch_logs) || data.batch_logs.length === 0) {
-        if (data.telemetry?.["阶段"] === "已暂停") pauseState.value = "paused";
-        else if (data.telemetry?.["阶段"] === "已恢复") pauseState.value = "none";
+        if (data.telemetry?.["阶段"] === "已暂停" && pauseState.value !== "resuming") setPageControl("paused");
+        else if (data.telemetry?.["阶段"] === "已恢复") setPageControl("none");
         return;
       }
 
@@ -4703,10 +4804,11 @@ const connectWebSocket = (taskId) => {
       allDataPool[data.gen] = data.waves_dict;
 
       //3. 动态绘制趋势图折线
-      trendAxisData.push(data.gen);
+      let position = trendAxisData.indexOf(data.gen);
+      if (position < 0) position = trendAxisData.push(data.gen) - 1;
       config.targetsList.forEach((t) => {
         if (!trendSeriesData[t.name]) trendSeriesData[t.name] = [];
-        trendSeriesData[t.name].push(data.best_metrics[t.name] ?? (isColdBo.value ? null : 0));
+        trendSeriesData[t.name][position] = data.best_metrics?.[t.name] ?? null;
       });
 
       if (trendChart) {
@@ -4744,11 +4846,11 @@ const connectWebSocket = (taskId) => {
       if (data.total_gen) runtimeTotal.value = data.total_gen;
       resetOptimizationRuntime();
       logs.value.push(
-        `<span style='color:#3b82f6;'>[SYSTEM]</span> ${data.message}`,
+        `[SYSTEM] ${data.message}`,
       );
       if (boReviewExpected()) {
         logs.value.push(
-          `<span style='color:#3b82f6;'>[SYSTEM]</span> 收尾复盘报告在后台生成，稍后在“任务记录”里看`,
+          `[SYSTEM] 收尾复盘报告在后台生成，稍后在“任务记录”里看`,
         );
       }
       scrollToBottom();
@@ -4756,11 +4858,11 @@ const connectWebSocket = (taskId) => {
     } else if (data.type === "stopped") {
       resetOptimizationRuntime();
       logs.value.push(
-        `<span style='color:#f59e0b;'>[STOPPED]</span> ${data.message || "任务已安全停止，可从断点继续"}`,
+        `[STOPPED] ${data.message || "任务已安全停止，可从断点继续"}`,
       );
       if (boReviewExpected()) {
         logs.value.push(
-          `<span style='color:#3b82f6;'>[SYSTEM]</span> 收尾复盘报告在后台生成，稍后在“任务记录”里看`,
+          `[SYSTEM] 收尾复盘报告在后台生成，稍后在“任务记录”里看`,
         );
       }
       scrollToBottom();
@@ -4768,7 +4870,7 @@ const connectWebSocket = (taskId) => {
     } else if (data.type === "error") {
       resetOptimizationRuntime();
       logs.value.push(
-        `<span style='color:#ef4444;'>[ERROR]</span> 引擎中断: ${data.message}`,
+        `[ERROR] 引擎中断: ${data.message}`,
       );
       scrollToBottom();
       fetchHistoryTasks();
@@ -4776,8 +4878,14 @@ const connectWebSocket = (taskId) => {
   };
 
   socket.onopen = () => {
+    if (ws !== socket || isPageUnmounting) return;
+    const snapshot = restoreMonitorSnapshot(taskId, socket, attaching);
+    pendingSnapshot = snapshot;
+    snapshot.then(restored => { if (restored) attaching = false; }).finally(() => {
+      if (pendingSnapshot === snapshot) pendingSnapshot = null;
+    });
     logs.value.push(
-      `<span style='color:#3b82f6;'>[SYSTEM]</span> 数据遥测通道已建立 (Room: ${taskId})`,
+      `[SYSTEM] 数据遥测通道已建立 (Room: ${taskId})`,
     );
     scrollToBottom();
   };
@@ -4788,7 +4896,7 @@ const connectWebSocket = (taskId) => {
     console.log(`通道 ${taskId} 已关闭`);
     if (isRunning.value) {
       message.warning("WebSocket 连接已断开，正在尝试恢复监控");
-      scheduleWebSocketReconnect(taskId);
+      scheduleWebSocketReconnect(taskId, attaching);
     }
   };
 
@@ -4826,7 +4934,7 @@ const errorText = (error, fallback) => {
 // 只对混合 BO、大模型助手和体检开关都开着时做。点“启动”之后、清图表和锁界面之前跑在后端：不建任务、不仿真。
 // precheckBeforeStart 返回 { decision, note }：decision 是 "passed"（没有发现）、"skipped"（有发现，用户选了跳过），
 // 或者 null（这次没体检或没跑成，照常启动）；note 是写进日志的一句话。
-// 用户选“回去修改”时 decision 是 "back"，启动流程就停在那里，表单原样保留。
+// 用户选“回去修改”时 decision 是 "back"，启动流程就停在那里，保留已经回填的角色。
 const prechecking = ref(false);
 
 // 体检认出来的角色填进“物理角色”一栏：和引擎默认名一样的不用填，别的填上，下次启动时随配置发给后端
@@ -4862,7 +4970,7 @@ const askPrecheckDecision = (report) => new Promise((resolve) => {
         f.text,
       ])),
       report.notes?.length ? h("p", { class: "precheck-note" }, `没跑成的步骤：${report.notes.join("；")}`) : null,
-      h("p", { class: "precheck-foot" }, "体检只报告，不改配置。认出的角色已经填进“物理角色”。选“跳过”照常启动；选“回去修改”停在这一步，改完再点启动会重新体检。"),
+      h("p", { class: "precheck-foot" }, "识别结果已回填到“物理角色”。选择“回去修改”时不会启动任务。"),
     ].filter(Boolean)),
     positiveText: "跳过，照常跑",
     negativeText: "回去修改",
@@ -4899,6 +5007,7 @@ const precheckBeforeStart = async () => {
 };
 
 const startOptimization = async () => {
+  if (isRunning.value || prechecking.value || isResuming.value) return;
   // 1. 基础校验 (防呆设计)
   if (!config.cstPath) {
     message.error("请先选择或填写 CST 项目路径！");
@@ -4914,41 +5023,22 @@ const startOptimization = async () => {
     return;
   }
 
-  // 开跑前体检：在清图表、锁界面之前做。有发现就弹窗等用户选；选“回去修改”就停在这里，表单原样保留
+  // 开跑前体检：在清图表、锁界面之前做。有发现就弹窗等用户选；选“回去修改”就停在这里，并保留回填的角色
   prechecking.value = true;
   const precheck = await precheckBeforeStart();
   prechecking.value = false;
+  if (isPageUnmounting) return;
   if (precheck.decision === "back") {
-    logs.value.push(`<span style='color:#3b82f6;'>[SYSTEM]</span> ${precheck.note}`);
+    logs.value.push(`[SYSTEM] ${precheck.note}`);
     scrollToBottom();
     return;
   }
-
-  currentGen.value = 0;
-  runtimeTotal.value = 0;
-  Object.keys(bestMetrics).forEach((k) => delete bestMetrics[k]);
-  trendAxisData.length = 0;
-  Object.keys(trendSeriesData).forEach((k) => (trendSeriesData[k] = []));
-  scatterDataArrayRaw.length = 0;
-  for (const key in allDataPool) delete allDataPool[key]; // 清空波形池
-  for (const key in telemetryData) delete telemetryData[key]; //清空旧遥测数据
-  logs.value = []; // 清空日志
-  if (precheck.note) logs.value.push(`<span style='color:#3b82f6;'>[SYSTEM]</span> ${precheck.note}`);
-
-  if (isColdBo.value) {
-    autoTrackLatest.value = true;
-    inspectGen.value = inspectInd.value = 1;
-  }
-  setDefaultScatterAxes();
-  // 强制重置 Echarts 画面
-  initCharts();
-  if (inspectorChart) inspectorChart.setOption({ series: [] });
 
   // 2. 界面状态锁定，开始请求
   isRunning.value = true;
   pauseState.value = "none";
   logs.value.push(
-    "<span style='color:#22a87a;'>[INFO]</span> 正在将配置发送至后台引擎...",
+    "[INFO] 正在将配置发送至后台引擎...",
   );
   scrollToBottom();
 
@@ -4959,36 +5049,56 @@ const startOptimization = async () => {
     if (precheck.decision) payload.algo.bo.precheckDecision = precheck.decision;
     const response = await axios.post(`${API_BASE}/start_optimization`, payload);
 
-    // 4. 后端接收成功，下发 Task ID
-    if (response.data.status === "success") {
-      config.selectedHistoryTask = null;
-      message.success("引擎指令下发成功！");
-      const newTaskId = response.data.task_id;
-      currentTaskId.value = newTaskId;
-      displayedTaskId.value = newTaskId;
-      runtimeTotal.value = response.data.total_gen || 0;
-      if (islandState) Object.assign(islandState.CstOpt, {
-        isRunning: true, taskId: newTaskId, progress: 0,
-        taskName: config.taskName || newTaskId, filePath: config.cstPath,
-      });
-      logs.value.push(
-        `<span style='color:#3b82f6;'>[SYSTEM]</span> 任务 ID: ${newTaskId}`,
-      );
-      logs.value.push(
-        `<span style='color:#22a87a;'>[SYSTEM]</span> ${response.data.message}`,
-      );
-      scrollToBottom();
-
-      // 5. 连接该任务的专属 WebSocket 数据流
-      connectWebSocket(newTaskId);
+    if (response.data.status !== "success" || !response.data.task_id) {
+      throw new Error(response.data.message || "后台未返回有效的任务编号");
     }
+    // 4. 后端接收成功，下发 Task ID
+    currentGen.value = 0;
+    runtimeTotal.value = 0;
+    Object.keys(bestMetrics).forEach((k) => delete bestMetrics[k]);
+    trendAxisData.length = 0;
+    Object.keys(trendSeriesData).forEach((k) => (trendSeriesData[k] = []));
+    scatterDataArrayRaw.length = 0;
+    for (const key in allDataPool) delete allDataPool[key]; // 清空波形池
+    for (const key in telemetryData) delete telemetryData[key]; //清空旧遥测数据
+    logs.value = []; // 清空日志
+    if (precheck.note) logs.value.push(`[SYSTEM] ${precheck.note}`);
+
+    if (isColdBo.value) {
+      autoTrackLatest.value = true;
+      inspectGen.value = inspectInd.value = 1;
+    }
+    setDefaultScatterAxes();
+    // 强制重置 Echarts 画面
+    initCharts();
+    if (inspectorChart) inspectorChart.setOption({ series: [] });
+    config.selectedHistoryTask = null;
+    message.success("引擎指令下发成功！");
+    const newTaskId = response.data.task_id;
+    currentTaskId.value = newTaskId;
+    displayedTaskId.value = newTaskId;
+    runtimeTotal.value = response.data.total_gen || 0;
+    if (islandState) Object.assign(islandState.CstOpt, {
+      isRunning: true, taskId: newTaskId, progress: 0,
+      taskName: config.taskName || newTaskId, filePath: config.cstPath,
+    });
+    logs.value.push(
+      `[SYSTEM] 任务 ID: ${newTaskId}`,
+    );
+    logs.value.push(
+      `[SYSTEM] ${response.data.message}`,
+    );
+    scrollToBottom();
+
+    // 5. 连接该任务的专属 WebSocket 数据流
+    connectWebSocket(newTaskId);
   } catch (error) {
     // 如果连 POST 请求都发不过去（比如后端没开）
     console.error("请求失败:", error);
     const detail = errorText(error, error.message);
     message.error(`任务启动失败: ${detail}`);
     logs.value.push(
-      `<span style='color:#ef4444;'>[ERROR]</span> 连接失败: ${error.message}`,
+      `[ERROR] 任务启动失败: ${detail}`,
     );
     resetOptimizationRuntime();
     scrollToBottom();

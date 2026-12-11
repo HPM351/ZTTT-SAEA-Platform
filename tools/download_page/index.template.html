@@ -720,7 +720,7 @@
       </nav>
       <div class="nav-right">
         <a class="nav-gh" href="$project_url" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a class="nav-cta" id="nav-download" href="#download"><svg aria-hidden="true"><use href="#windows-icon"></use></svg>下载</a>
+        <a class="nav-cta" id="nav-download" href="$nav_download_url"$nav_download_target><svg aria-hidden="true"><use href="#windows-icon"></use></svg>$nav_download_label</a>
       </div>
     </header>
   </div>
@@ -731,12 +731,12 @@
 
     <div class="hero-inner">
       <h1 class="hero-title" id="product-title">HPM-OPT Lab<br>高功率微波优化平台</h1>
-      <p class="hero-sub">集成 CST 联合扫参、混合贝叶斯优化与数据归档。<br>内置 Python 运行时，开箱即用的桌面工作台。</p>
+      <p class="hero-sub">集成 CST 联合扫参、混合贝叶斯优化与数据归档。<br>桌面版内置 Python 3.11 运行时。</p>
 
       <div class="download-cluster">
         $download
         <button class="detail-pill" type="button" id="open-details">
-          <span id="detail-pill-text">安装指南与版本说明</span>
+          <span id="detail-pill-text">$details_label</span>
           <svg aria-hidden="true"><use href="#arrow-right"></use></svg>
         </button>
       </div>
@@ -746,7 +746,7 @@
   <div class="sheet-backdrop" id="details-sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-heading" aria-hidden="true">
     <div class="sheet">
       <div class="sheet-head">
-        <span class="sheet-title" id="sheet-heading">安装指南 · 校验与版本说明</span>
+        <span class="sheet-title" id="sheet-heading">$details_label</span>
         <button class="sheet-close" type="button" id="close-details" aria-label="关闭说明面板">
           <svg aria-hidden="true"><use href="#close-icon"></use></svg>
         </button>
@@ -755,7 +755,7 @@
         <div class="env-strip" aria-label="运行环境要求">
           <span class="env-tag">Windows 10 / 11 x64</span>
           <span class="env-tag">内置 Python 运行时</span>
-          <span class="env-tag">需本地 CST Studio Suite 2024+</span>
+          <span class="env-tag">运行仿真需本地 CST，推荐 2024 及以上版本</span>
         </div>
 
         <section id="install" aria-labelledby="install-title">
@@ -790,26 +790,6 @@
       const brandImg = document.querySelector(".brand img");
       if (brandImg) {
         document.getElementById("favicon").href = brandImg.src;
-      }
-
-      /* Topbar CTA triggers primary installer link when present */
-      const navDownload = document.getElementById("nav-download");
-      const primaryDownload = document.querySelector(".btn-primary, .btn-record");
-      if (navDownload && primaryDownload) {
-        navDownload.addEventListener("click", (event) => {
-          event.preventDefault();
-          primaryDownload.click();
-        });
-      }
-
-      /* Update bottom pill copy based on released vs placeholder sections */
-      const hasVerify = Boolean(document.getElementById("verify-title"));
-      const hasNotes = Boolean(document.getElementById("notes-title"));
-      const pillText = document.getElementById("detail-pill-text");
-      if (pillText) {
-        if (hasVerify && hasNotes) pillText.textContent = "安装指南 · SHA256 校验 · 更新日志";
-        else if (hasNotes) pillText.textContent = "安装指南与更新日志";
-        else pillText.textContent = "运行环境与安装指南";
       }
 
       /* Minimal Frosted Overlay Sheet */

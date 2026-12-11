@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql import func
 from sqlalchemy import and_, case, or_, select, text
 
@@ -14,6 +15,7 @@ from database import SessionLocal, Task, Individual, Generation, Waveform, NnOnl
 
 from . import task_chat
 from .home_summary import bo_objective
+from .task_runtime import ACTIVE_TASK_STATUSES, displayed_task_status, task_status_flags
 
 router = APIRouter(prefix="/api", tags=["DataCenter"])
 
@@ -80,7 +82,7 @@ def get_tasks(db: Session = Depends(get_db)):
             "id": t.id,
             "name": t.name,
             "cst_path": t.cst_path,
-            "status": t.status,
+            "status": displayed_task_status(t.id, t.status),
             "created_at": str(t.created_at) if t.created_at else None,
             "config_json": t.config_json,
             "has_checkpoint": t.id in ckpt_ids,
@@ -127,7 +129,7 @@ def delete_task(task_id: str, db: Session = Depends(get_db)):
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    if task.status == "running":
+    if task.status in ACTIVE_TASK_STATUSES or task_status_flags.get(task_id) in ACTIVE_TASK_STATUSES:
         raise HTTPException(status_code=409, detail="运行中的任务不能删除，请先停止任务")
 
     db.query(Waveform).filter(Waveform.task_id == task_id).delete(synchronize_session=False)
@@ -141,9 +143,14 @@ def delete_task(task_id: str, db: Session = Depends(get_db)):
     db.delete(task)
     db.commit()
     task_chat.forget(task_id)               # 内存里这个任务的 AI 对话也丢掉
-    db.execute(text("VACUUM"))
-    db.commit()
-    return {"status": "success"}
+    # The deletion is already committed. A busy database can postpone compaction.
+    try:
+        db.execute(text("VACUUM"))
+        db.commit()
+    except OperationalError:
+        db.rollback()
+        return {"status": "success", "compacted": False, "message": "归档记录已删除，数据库文件暂未压缩。"}
+    return {"status": "success", "compacted": True, "message": "归档记录已删除，数据库文件已压缩。"}
 
 
 @router.get("/tasks/{task_id}/export")
@@ -171,9 +178,10 @@ def export_to_excel(task_id: str, db: Session = Depends(get_db)):
         for k, v in (ind.metrics_json or {}).items():
             if k == "_bo":
                 row["是否满足约束"] = row.pop("是否有效(起振)")
-                row.update({"阶段": v["phase"], "试算标签": v["label"], "结果状态": v["status"],
-                            "求解错误": v["error"], "仿真耗时(s)": v["seconds"], "选点模型": v["model"],
-                            "预测可行概率": v["feasibility"], "目标预测": v["prediction"]})
+                audit = v if isinstance(v, dict) else {}
+                row.update({"阶段": audit.get("phase"), "试算标签": audit.get("label"), "结果状态": audit.get("status"),
+                            "求解错误": audit.get("error"), "仿真耗时(s)": audit.get("seconds"), "选点模型": audit.get("model"),
+                            "预测可行概率": audit.get("feasibility"), "目标预测": audit.get("prediction")})
             else:
                 row[f"指标_{k}"] = v
 

@@ -8,13 +8,120 @@ import json
 import logging
 import time
 from threading import Lock
-from typing import Any, Dict, Generator, Iterable, List, Tuple
+from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple
 
 from database import SessionLocal, Task, TaskChatMessage
+from project_config import normalize_thinking_effort, resolve_chat_llm_config
 
 from .optimization_agent import _get_llm
 
 logger = logging.getLogger(__name__)
+_DEFAULT_GET_LLM = _get_llm
+_chat_llm_cache: Dict[Tuple[str, str, str, str], Any] = {}
+_chat_llm_cache_lock = Lock()
+
+_EFFORT_LABELS = {
+    "auto": "默认",
+    "off": "关闭",
+    "low": "低",
+    "high": "高",
+    "max": "极高",
+}
+
+
+def _build_chat_openai(base_url: str, api_key: str, model: str, effort: str) -> Any:
+    cache_key = (base_url, api_key, model, effort)
+    with _chat_llm_cache_lock:
+        cached = _chat_llm_cache.get(cache_key)
+        if cached is not None:
+            return cached
+    from langchain_openai import ChatOpenAI
+
+    kwargs: Dict[str, Any] = {
+        "model": model,
+        "api_key": api_key,
+        "base_url": base_url,
+        "temperature": 0,
+        "max_retries": 2,
+    }
+    if effort == "off":
+        kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+    elif effort in {"low", "high", "max"}:
+        kwargs["extra_body"] = {"thinking": {"type": "enabled"}, "reasoning_effort": effort}
+
+    inst = ChatOpenAI(**kwargs)
+    with _chat_llm_cache_lock:
+        if len(_chat_llm_cache) > 32:
+            _chat_llm_cache.clear()
+        _chat_llm_cache[cache_key] = inst
+    return inst
+
+
+def _resolve_chat_client(
+    provider_id: Optional[str] = None,
+    model: Optional[str] = None,
+    thinking_effort: Optional[str] = None,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Resolve LangChain chat client and metadata {model, thinking_effort, provider_id, fallback_models}."""
+    if _get_llm is not _DEFAULT_GET_LLM:
+        eff = normalize_thinking_effort(thinking_effort, default="auto")
+        return _get_llm(), {"model": str(model or ""), "thinking_effort": eff, "provider_id": str(provider_id or "")}
+
+    cfg = resolve_chat_llm_config(provider_id=provider_id, model=model)
+    if cfg is None:
+        return None, {}
+    base_url = str(cfg.get("base_url") or "").strip()
+    api_key = str(cfg.get("api_key") or "").strip()
+    resolved_model = str(cfg.get("model") or "glm-5.3-flash").strip()
+    eff = normalize_thinking_effort(
+        thinking_effort if (thinking_effort is not None and str(thinking_effort).strip()) else cfg.get("thinking_effort"),
+        default="auto",
+    )
+    client = _build_chat_openai(base_url, api_key, resolved_model, eff)
+    return client, {
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": resolved_model,
+        "thinking_effort": eff,
+        "provider_id": str(cfg.get("provider_id") or ""),
+        "fallback_models": [str(m).strip() for m in (cfg.get("fallback_models") or []) if str(m).strip()],
+    }
+
+
+def _chat_retry_plan(meta: Dict[str, Any], exc: BaseException) -> List[Tuple[str, str]]:
+    """主模型请求失败后按序重试的 (模型名, 思考强度)：
+    1. 参数不被接受（400 + thinking / reasoning_effort 字样）：先同一个模型关思考重试；
+    2. 再按设置页配的备用模型链换模型，全部用默认思考强度。
+    客户端由调用方要用时才建（不预建：同模型重试成了就不该构建备用）。不适用（没配备用、走的是
+    agent 的现成客户端）返回空。"""
+    plan: List[Tuple[str, str]] = []
+    if not str(meta.get("base_url") or "") or not str(meta.get("api_key") or ""):
+        return plan
+    if meta.get("thinking_effort") not in (None, "", "auto") and _looks_like_thinking_param_error(exc):
+        plan.append((str(meta.get("model") or ""), "auto"))
+    for fb in meta.get("fallback_models") or []:
+        model = str(fb or "").strip()
+        if not model or model == meta.get("model"):
+            continue
+        plan.append((model, "auto"))
+    return plan
+
+
+def _use_retry(meta: Dict[str, Any], model: str, effort: str, facts: List[str]) -> None:
+    """将模型和上下文标注切换到本次重试所用的模型。"""
+    meta["model"], meta["thinking_effort"] = model or meta.get("model"), effort
+    label = f"对话模型：{meta['model']}（思考强度：{_EFFORT_LABELS.get(meta['thinking_effort'], '默认')}）"
+    for i, fact in enumerate(facts):
+        if str(fact).startswith("对话模型："):
+            facts[i] = label
+            break
+
+
+def _looks_like_thinking_param_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return ("400" in msg or "invalid" in msg or "unrecognized" in msg or "unknown" in msg or "unsupported" in msg) and (
+        "thinking" in msg or "reasoning_effort" in msg or "reasoning" in msg
+    )
 
 
 class TaskConversation:
@@ -37,8 +144,8 @@ def _row_message(row: TaskChatMessage) -> Dict[str, Any]:
     return message
 
 
-def _load_messages(task_id: str) -> List[Dict[str, Any]]:
-    """库里这个任务以前的对话。只认任务库里有的任务；读不了就当没有，对话从空的开始。"""
+def _load_messages(task_id: str, *, allow_empty_on_error: bool = False) -> List[Dict[str, Any]]:
+    """An explicit history fetch reports storage errors; a new conversation may work in memory."""
     try:
         with SessionLocal() as db:
             if db.get(Task, task_id) is None:
@@ -46,6 +153,8 @@ def _load_messages(task_id: str) -> List[Dict[str, Any]]:
             rows = db.query(TaskChatMessage).filter(TaskChatMessage.task_id == task_id).order_by(TaskChatMessage.id).all()
             return [_row_message(row) for row in rows]
     except Exception as exc:  # noqa: BLE001 红线：库读不了不影响对话
+        if not allow_empty_on_error:
+            raise
         logger.warning("读 AI 对话记录失败，这次从空对话开始：%s", exc)
         return []
 
@@ -65,14 +174,10 @@ def _append_messages(task_id: str, messages: List[Dict[str, Any]]) -> None:
 
 
 def _delete_messages(task_id: str) -> bool:
-    """删掉库里这个任务的对话，返回有没有删到。失败只记日志（内存里的照清）。"""
-    try:
-        with SessionLocal.begin() as db:
-            return bool(db.query(TaskChatMessage).filter(TaskChatMessage.task_id == task_id)
-                        .delete(synchronize_session=False))
-    except Exception:  # noqa: BLE001
-        logger.exception("清空 AI 对话记录失败")
-        return False
+    """提交后才报告清空结果；失败由历史接口反馈给用户。"""
+    with SessionLocal.begin() as db:
+        return bool(db.query(TaskChatMessage).filter(TaskChatMessage.task_id == task_id)
+                    .delete(synchronize_session=False))
 
 
 def _get_or_create_session(task_id: str) -> TaskConversation:
@@ -80,7 +185,7 @@ def _get_or_create_session(task_id: str) -> TaskConversation:
         session = _sessions.get(task_id)
         if session is None:
             session = TaskConversation()
-            session.messages = _load_messages(task_id)        # 后端重启过：先把库里以前的对话读回来，这一问才接得上
+            session.messages = _load_messages(task_id, allow_empty_on_error=True)
             _sessions[task_id] = session
         return session
 
@@ -96,10 +201,13 @@ def history(task_id: str) -> List[Dict[str, Any]]:
 def clear_history(task_id: str) -> bool:
     with _sessions_lock:
         session = _sessions.get(task_id)
-    if session is not None:
-        with session.lock:
-            session.messages = []
-    return _delete_messages(task_id) or session is not None
+        if session is None:
+            # A first question must not load the old rows while the delete is committing.
+            return _delete_messages(task_id)
+    with session.lock:
+        removed = _delete_messages(task_id) or bool(session.messages)
+        session.messages = []
+        return removed
 
 
 def forget(task_id: str) -> None:
@@ -190,17 +298,41 @@ def _build_prompt(snapshot: Dict[str, Any], messages: List[Dict[str, Any]], ques
     return prompt
 
 
-def discuss(task_id: str, snapshot: Dict[str, Any], question: str) -> Dict[str, Any]:
+def discuss(
+    task_id: str,
+    snapshot: Dict[str, Any],
+    question: str,
+    *,
+    provider_id: Optional[str] = None,
+    model: Optional[str] = None,
+    thinking_effort: Optional[str] = None,
+) -> Dict[str, Any]:
     """Synchronous turn used by POST /api/llm/discuss (backwards-compatible)."""
-    model = _get_llm()
-    if model is None:
+    client, meta = _resolve_chat_client(provider_id=provider_id, model=model, thinking_effort=thinking_effort)
+    if client is None:
         return {"reply": "AI 助手尚未配置，请先在「设置 → 大模型」填写 API Key 与模型。", "error": True}
     session = _get_or_create_session(task_id)
     facts = _summarize_snapshot_facts(snapshot)
+    if meta.get("model"):
+        eff_label = _EFFORT_LABELS.get(meta.get("thinking_effort", "auto"), "默认")
+        facts.append(f"对话模型：{meta['model']}（思考强度：{eff_label}）")
     with session.lock:
         messages = session.messages
         prompt = _build_prompt(snapshot, messages, question)
-        response = model.invoke(prompt)
+        try:
+            response = client.invoke(prompt)
+        except Exception as exc:  # noqa: BLE001
+            response = None
+            for retry_model, retry_effort in _chat_retry_plan(meta, exc):
+                retry_client = _build_chat_openai(meta["base_url"], meta["api_key"], retry_model, retry_effort)
+                try:
+                    response = retry_client.invoke(prompt)
+                except Exception:  # noqa: BLE001 备用也不行：接着试下一个，全不行抛原始错误
+                    continue
+                _use_retry(meta, retry_model, retry_effort, facts)
+                break
+            if response is None:
+                raise
         reply, reasoning = _extract_chunk_parts(response)
         ai_entry: Dict[str, Any] = {
             "role": "ai",
@@ -210,11 +342,12 @@ def discuss(task_id: str, snapshot: Dict[str, Any], question: str) -> Dict[str, 
         if reasoning:
             ai_entry["reasoning"] = reasoning
         turn = [{"role": "user", "content": question}, ai_entry]
+        _append_messages(task_id, turn)
         session.messages = [*messages, *turn]
-    _append_messages(task_id, turn)
+        count = len(session.messages)
     return {
         "reply": reply,
-        "history_count": len(session.messages),
+        "history_count": count,
         "actions": [{"tool": f} for f in facts],
     }
 
@@ -223,10 +356,14 @@ def discuss_stream(
     task_id: str,
     snapshot: Dict[str, Any],
     question: str,
+    *,
+    provider_id: Optional[str] = None,
+    model: Optional[str] = None,
+    thinking_effort: Optional[str] = None,
 ) -> Generator[Dict[str, Any], None, None]:
     """Stream a read-only conversation turn as structured events for SSE."""
-    model = _get_llm()
-    if model is None:
+    client, meta = _resolve_chat_client(provider_id=provider_id, model=model, thinking_effort=thinking_effort)
+    if client is None:
         yield {
             "event": "error",
             "data": {"message": "AI 助手尚未配置，请先在「设置 → 大模型」填写 API Key 与模型。"},
@@ -235,12 +372,18 @@ def discuss_stream(
 
     session = _get_or_create_session(task_id)
     facts = _summarize_snapshot_facts(snapshot)
+    used_model = meta.get("model") or ""
+    used_effort = meta.get("thinking_effort") or "auto"
+    if used_model:
+        facts.append(f"对话模型：{used_model}（思考强度：{_EFFORT_LABELS.get(used_effort, '默认')}）")
     yield {
         "event": "status",
         "data": {
             "stage": "context",
             "label": f"已查阅任务快照（{len(facts)} 项上下文）",
-            "facts": facts,
+            "facts": facts.copy(),
+            "model": used_model,
+            "thinking_effort": used_effort,
         },
     }
 
@@ -250,8 +393,8 @@ def discuss_stream(
         reply_parts: List[str] = []
         reasoning_parts: List[str] = []
 
-        try:
-            stream_fn = getattr(model, "stream", None)
+        def _run_client(active_client: Any) -> Generator[Dict[str, Any], None, None]:
+            stream_fn = getattr(active_client, "stream", None)
             if callable(stream_fn):
                 chunks: Iterable[Any] = stream_fn(prompt)
                 for chunk in chunks:
@@ -263,7 +406,7 @@ def discuss_stream(
                         reply_parts.append(c_delta)
                         yield {"event": "token", "data": {"delta": c_delta}}
             else:
-                response = model.invoke(prompt)
+                response = active_client.invoke(prompt)
                 c_delta, r_delta = _extract_chunk_parts(response)
                 if r_delta:
                     reasoning_parts.append(r_delta)
@@ -271,22 +414,48 @@ def discuss_stream(
                 if c_delta:
                     reply_parts.append(c_delta)
                     yield {"event": "token", "data": {"delta": c_delta}}
+
+        try:
+            yield from _run_client(client)
         except Exception as exc:
-            # If the user already received partial tokens before disconnect/error, keep them intact
-            partial = "".join(reply_parts).strip()
-            if partial:
-                ai_entry: Dict[str, Any] = {
-                    "role": "ai",
-                    "content": partial,
-                    "contextFacts": facts,
-                }
-                if reasoning_parts:
-                    ai_entry["reasoning"] = "".join(reasoning_parts)
-                turn = [{"role": "user", "content": question}, ai_entry]
-                session.messages = [*messages, *turn]
-                _append_messages(task_id, turn)          # 已经收到一半的回答也给用户留住
-            yield {"event": "error", "data": {"message": f"模型响应中断：{exc}"}}
-            return
+            # 一个字都没发出去才重试，已经发出一半的照原样留住。顺序：参数不被接受先同模型关思考，
+            # 再按设置页配的备用模型链换模型（12-12 接线：chat_llm.fallback_models 之前只存不用）
+            if not reply_parts and not reasoning_parts:
+                for retry_model, retry_effort in _chat_retry_plan(meta, exc):
+                    label = ("对话模型不接受思考参数，自动关思考重试" if retry_model and retry_model == meta.get("model")
+                             else f"对话模型请求失败，自动改用备用模型（{retry_model or '备用'}）")
+                    _use_retry(meta, retry_model, retry_effort, facts)
+                    used_model, used_effort = meta["model"], retry_effort
+                    try:
+                        yield {"event": "status", "data": {"stage": "fallback", "label": label,
+                                                           "model": used_model, "facts": facts.copy(),
+                                                           "thinking_effort": used_effort}}
+                        retry_client = _build_chat_openai(meta["base_url"], meta["api_key"], retry_model, retry_effort)
+                        yield from _run_client(retry_client)
+                    except Exception as exc2:  # noqa: BLE001
+                        exc = exc2
+                        if reply_parts or reasoning_parts:
+                            break
+                        continue
+                    exc = None
+                    break
+
+            if exc is not None:
+                # If the user already received partial tokens before disconnect/error, keep them intact
+                partial = "".join(reply_parts).strip()
+                if partial:
+                    ai_entry: Dict[str, Any] = {
+                        "role": "ai",
+                        "content": partial,
+                        "contextFacts": facts,
+                    }
+                    if reasoning_parts:
+                        ai_entry["reasoning"] = "".join(reasoning_parts)
+                    turn = [{"role": "user", "content": question}, ai_entry]
+                    session.messages = [*messages, *turn]
+                    _append_messages(task_id, turn)          # 已经收到一半的回答也给用户留住
+                yield {"event": "error", "data": {"message": f"模型响应中断：{exc}"}}
+                return
 
         reply_text = "".join(reply_parts)
         reasoning_text = "".join(reasoning_parts)
@@ -299,14 +468,17 @@ def discuss_stream(
             ai_entry["reasoning"] = reasoning_text
 
         turn = [{"role": "user", "content": question}, ai_entry]
+        _append_messages(task_id, turn)
         session.messages = [*messages, *turn]
-    _append_messages(task_id, turn)                      # 出了锁再写库：库慢也不占着这个任务的会话
+        count = len(session.messages)
     yield {
         "event": "done",
         "data": {
             "reply": reply_text,
             "reasoning": reasoning_text,
             "context_facts": facts,
-            "history_count": len(session.messages),
+            "history_count": count,
+            "model": used_model,
+            "thinking_effort": used_effort,
         },
     }

@@ -100,9 +100,9 @@
           >
             <div class="mode-title">
               <Database :size="15" />
-              <span>新建空数据库</span>
+              <span>使用数据库目录</span>
             </div>
-            <div class="mode-sub">在指定目录自动建空表，适合新电脑首次使用</div>
+            <div class="mode-sub">首次使用时创建数据库，目录中已有同名库时沿用</div>
           </button>
 
           <button
@@ -142,6 +142,7 @@
               v-model:value="existingDbPath"
               placeholder="选择已有的 saea_data.db 文件路径"
               clearable
+              @update:value="dbInspect = null"
               @blur="inspectExistingDb"
             />
             <n-button secondary @click="browseExistingDbFile">
@@ -182,8 +183,8 @@
 
       <!-- 操作区 -->
       <div class="setup-footer">
-        <button type="button" class="skip-link" :disabled="submitting" @click="skipForNow">
-          暂不配置 CST，仅先浏览历史数据
+        <button type="button" class="skip-link" :disabled="submitting || (dbMode === 'existing' && !existingDbPath.trim())" @click="skipForNow">
+          保存数据库选择，暂不配置 CST
         </button>
         <div class="footer-actions">
           <n-button
@@ -236,7 +237,9 @@ const onTrustToggled = (checked) => {
 };
 
 const onPathEdited = () => {
+  verifyFeedback.value = null;
   allowUnverifiedCst.value = false;
+  unverifiedTrustPath.value = "";
 };
 
 // Database step state
@@ -245,6 +248,7 @@ const newDbDir = ref("");
 const existingDbPath = ref("");
 const dbInspect = ref(null);
 const linkSiblingWorkspace = ref(true);
+const initialDbSelection = ref(null);
 
 const isSamePath = (a, b) =>
   Boolean(a && b && a.trim().toLowerCase() === b.trim().toLowerCase());
@@ -261,8 +265,7 @@ const sourceLabel = (src) => {
 
 const pickDetected = (item) => {
   selectedPath.value = item.install_dir || item.python_path;
-  verifyFeedback.value = null;
-  allowUnverifiedCst.value = false;
+  onPathEdited();
 };
 
 const switchDbMode = (mode) => {
@@ -287,7 +290,10 @@ const loadStatus = async (forceOpen = false) => {
       selectedPath.value = detectedList.value[0].install_dir;
     }
 
-    newDbDir.value = data.default_data_dir || "";
+    newDbDir.value = data.db_path && data.db_mode !== "existing"
+      ? data.db_path.replace(/[\\/]saea_data\.db$/i, "")
+      : data.default_data_dir || "";
+    linkSiblingWorkspace.value = true;
     if (data.db_mode === "existing" && data.db_path) {
       dbMode.value = "existing";
       existingDbPath.value = data.db_path;
@@ -295,16 +301,19 @@ const loadStatus = async (forceOpen = false) => {
       dbMode.value = "new";
     }
 
+    initialDbSelection.value = data.setup_completed || data.cst_setup_skipped
+      ? { mode: dbMode.value, path: dbMode.value === "existing" ? existingDbPath.value : newDbDir.value }
+      : null;
     if (forceOpen || data.needs_cst_setup) {
-      verifyFeedback.value = null;
+      onPathEdited();
       dbInspect.value = null;
       visible.value = true;
       if (dbMode.value === "existing" && existingDbPath.value) {
         inspectExistingDb();
       }
     }
-  } catch {
-    // 后端未就绪时不阻塞界面
+  } catch (err) {
+    if (forceOpen) message.error(`无法打开环境配置：${err.response?.data?.detail || err.message}`);
   }
 };
 
@@ -337,8 +346,7 @@ const browseCstDir = async () => {
     });
     if (res.status === "success" && res.path) {
       selectedPath.value = res.path;
-      verifyFeedback.value = null;
-      allowUnverifiedCst.value = false;
+      onPathEdited();
       await testPath();
     } else if (res.status === "error") {
       message.warning(res.message || "无法打开目录选择框，请手动粘贴路径");
@@ -391,11 +399,13 @@ const inspectExistingDb = async () => {
   }
   try {
     const res = await axios.post("/api/setup/inspect_db", { path });
+    if (existingDbPath.value.trim() !== path || dbMode.value !== "existing") return;
     dbInspect.value = res.data;
     if (res.data.db_path) {
       existingDbPath.value = res.data.db_path;
     }
   } catch (err) {
+    if (existingDbPath.value.trim() !== path || dbMode.value !== "existing") return;
     dbInspect.value = {
       is_valid_sqlite: false,
       detail: err.response?.data?.message || err.message,
@@ -404,14 +414,16 @@ const inspectExistingDb = async () => {
 };
 
 const testPath = async () => {
-  if (!selectedPath.value.trim()) return;
+  const path = selectedPath.value.trim();
+  if (!path) return;
   verifying.value = true;
   try {
     const res = await axios.post("/api/setup/verify_cst", {
-      path: selectedPath.value.trim(),
+      path,
       allow_unverified: allowUnverifiedCst.value,
       trust_path: unverifiedTrustPath.value,
     });
+    if (selectedPath.value.trim() !== path) return;
     verifyFeedback.value = {
       valid: Boolean(res.data.valid),
       requiresConfirm: Boolean(res.data.requires_confirm),
@@ -421,6 +433,7 @@ const testPath = async () => {
       selectedPath.value = res.data.install_dir;
     }
   } catch (err) {
+    if (selectedPath.value.trim() !== path) return;
     verifyFeedback.value = {
       valid: false,
       requiresConfirm: Boolean(err.response?.data?.requires_confirm),
@@ -431,14 +444,18 @@ const testPath = async () => {
   }
 };
 
-const buildDbPayload = () => ({
-  db_mode: dbMode.value,
-  db_path: dbMode.value === "existing" ? existingDbPath.value.trim() : newDbDir.value.trim(),
-  link_sibling_workspace: Boolean(linkSiblingWorkspace.value),
-});
+const buildDbPayload = () => {
+  const mode = dbMode.value;
+  const path = mode === "existing" ? existingDbPath.value.trim() : newDbDir.value.trim();
+  const initial = initialDbSelection.value;
+  if (initial && initial.mode === mode && initial.path === path && linkSiblingWorkspace.value) {
+    return { db_mode: "keep" };
+  }
+  return { db_mode: mode, db_path: path, link_sibling_workspace: Boolean(linkSiblingWorkspace.value) };
+};
 
 const confirmAndEnter = async () => {
-  if (!selectedPath.value.trim()) return;
+  if (submitting.value || !selectedPath.value.trim() || (dbMode.value === "existing" && !existingDbPath.value.trim())) return;
   submitting.value = true;
   try {
     const res = await axios.post("/api/setup/complete_cst", {
@@ -453,7 +470,8 @@ const confirmAndEnter = async () => {
       requiresConfirm: false,
       detail: res.data.detail || "配置完成",
     };
-    message.success(res.data.message || "环境配置完成");
+    if (res.data.restart_required) message.warning("配置已保存，请重启应用以切换数据库。");
+    else message.success(res.data.message || "环境配置完成");
     visible.value = false;
     emit("completed", res.data);
   } catch (err) {
@@ -469,16 +487,14 @@ const confirmAndEnter = async () => {
 };
 
 const skipForNow = async () => {
+  if (submitting.value || (dbMode.value === "existing" && !existingDbPath.value.trim())) return;
   submitting.value = true;
   try {
-    const payload = { skip: true };
-    // Even if skipping CST, still honor database selection if user selected an existing DB
-    if (dbMode.value === "existing" && existingDbPath.value.trim()) {
-      Object.assign(payload, buildDbPayload());
-    }
-    const res = await axios.post("/api/setup/complete_cst", payload);
+    const res = await axios.post("/api/setup/complete_cst", { skip: true, ...buildDbPayload() });
     visible.value = false;
-    message.info(res.data.message || "已跳过首次引导，可随时在右上角「设置」中配置路径");
+    if (res.data.restart_required) message.warning("已跳过 CST 配置，请重启应用以切换数据库。");
+    else message.info(res.data.message || "已保存数据库选择，可随时在设置中配置 CST。");
+    emit("completed", res.data);
   } catch (err) {
     message.error(err.response?.data?.message || err.message);
   } finally {

@@ -3,15 +3,19 @@
 import asyncio
 import json
 import logging
+import os
+import subprocess
+import threading
 from pathlib import Path
 import shutil
-from time import monotonic
+from time import monotonic, sleep
 
 from database import Checkpoint, Generation, Individual, SessionLocal, Task, Waveform
 from . import llm_hooks, llm_store, lawlib, precheck, tube_describe
 from .bo_cold import ColdBO, number
 from .cst_wrapper import run_single_simulation
 from .llm_advisor import LLMAdvisor
+from .task_runtime import waiting_at_pause
 
 try:
     from .optimization_agent import run_agent, get_agent
@@ -169,6 +173,121 @@ def _start_failure(message):
     return any(s in text for s in ("could not be started", "already running", "未进入求解状态", "拒绝写入参数"))
 
 
+def _llm_wait_report(what, emit, gen, total):
+    """等大模型的时候给页面报进度：调用之前报一次，之后每满一分钟更新一次“已等几分钟”。
+    返回的函数交给 advisor.ask 的 on_wait（它每 30 秒调一次）。12-11：换片区的调用回了乱码，页面 30 分钟没有任何动静。"""
+    def say(seconds):
+        minutes = int(seconds) // 60
+        waited = f"（已等 {minutes} 分钟）" if minutes else ""
+        emit({"type": "progress", "gen": gen, "total_gen": total, "best_metrics": {},
+              "message": f"正在等大模型{what}{waited}…", "batch_logs": [], "waves_dict": {}})
+
+    say(0)
+    shown = [0]
+
+    def on_wait(seconds):
+        if int(seconds) // 60 > shown[0]:
+            shown[0] = int(seconds) // 60
+            say(seconds)
+
+    return on_wait
+
+
+CST_CLOSE_TIMEOUT = 120.0      # 关工程、断开环境各最多等这么久；超过就结束这个任务自己起的 CST 进程
+
+
+def _system_tool(name):
+    return str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / name)
+
+
+def _cst_image(pid):
+    """这个进程号现在是什么程序（小写的程序名，不带路径）。进程已经不在返回空串；查不了（tasklist 没跑起来、
+    没有输出）返回 None——调用方要分清“没了”和“不知道”。只查，不动。"""
+    try:
+        out = subprocess.run([_system_tool("tasklist.exe"), "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not (out or "").strip():
+        return None
+    for line in out.splitlines():              # 有这个进程时第一列是程序名；没有时是一句“没有匹配的任务”（随系统语言变）
+        if line.strip().startswith('"'):
+            return line.strip().split('","')[0].strip('"').lower()
+    return ""
+
+
+def _kill_cst(pid, task_id):
+    """结束这个任务自己起的 CST 进程，连同它带的求解器。只在关工程卡住时用。
+    动手之前先确认这个进程号还是 CST 的程序（进程号会被别的程序重新占用；查不清就不动）。
+    进程确实没了返回 True。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    name = _cst_image(pid)
+    if name is None:
+        logger.warning("[%s] 查不到进程 %d 是什么程序，不动它", task_id, pid)
+        return False
+    if name == "":
+        return True
+    if not name.startswith("cst"):
+        logger.warning("[%s] 进程 %d 现在是 %s，不是 CST，不动它", task_id, pid, name)
+        return False
+    logger.warning("[%s] 关工程超时，结束 CST 进程 %d（%s）", task_id, pid, name)
+    try:
+        subprocess.run([_system_tool("taskkill.exe"), "/PID", str(pid), "/T", "/F"],
+                       capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        logger.exception("[%s] 结束 CST 进程 %d 没成功", task_id, pid)
+        return False
+    for _ in range(10):
+        if _cst_image(pid) == "":
+            return True
+        sleep(1.0)
+    return False
+
+
+def _close_cst(resource, task_id, what, pid=None):
+    """关工程或者断开环境，最多等 CST_CLOSE_TIMEOUT 秒。
+    CST 的接口对象只在当前线程用，所以关是在当前线程关，另起一个线程盯着：到时间没关完，就结束这个任务自己起的
+    CST 进程（_kill_cst），卡住的 close() 随之报错返回。12-11：点了终止，求解器还在跑时去关工程，close() 一直不返回。
+    返回 "closed"（关上了，或者 close 报了错但进程还在）、"killed"（进程被结束了）、"hung"（没关上，也没有可结束的进程号）。"""
+    done, outcome = threading.Event(), ["closed"]
+
+    def watch():
+        if done.wait(CST_CLOSE_TIMEOUT):
+            return
+        outcome[0] = "hung"
+        if pid and _kill_cst(pid, task_id):
+            outcome[0] = "killed"
+
+    watcher = threading.Thread(target=watch, daemon=True, name="cst-close-watch")
+    watcher.start()
+    try:
+        resource.close()
+    except Exception:  # noqa: BLE001
+        if outcome[0] == "closed":
+            logger.exception("[%s] CST %s close failed", task_id, what)
+        else:
+            logger.warning("[%s] CST %s close failed（进程被结束之后带出来的报错）", task_id, what)
+    finally:
+        done.set()
+    if outcome[0] != "closed":
+        watcher.join(60.0)                  # 结束进程那边的结论要等到
+    return outcome[0]
+
+
+def _drop_stale_lock(work, task_id):
+    """CST 进程是被结束的：工作副本里的锁文件不会自己消失，下次打开工程会被占着。只动本任务归档目录里的这一个文件。"""
+    lock = work.with_suffix("") / "Model.lok"
+    try:
+        if lock.is_file() and ARCHIVE_ROOT.resolve() in lock.resolve().parents:
+            lock.unlink()
+            logger.warning("[%s] CST 进程被结束后，清掉工作副本里的锁文件 %s", task_id, lock)
+    except OSError:
+        logger.exception("[%s] 工作副本的锁文件 %s 清不掉，下次打开工程可能提示被占用", task_id, lock)
+
+
 def prepare_warm_start(policy, work, warm_cfg, task_id):
     """开局提示词里不依赖本次仿真的部分：管型节（含工作比窗口）、归档回归方向表；同时把管型描述里读到的管子参数
     （腔数、阳极内半径、磁场）交给策略对象，救活和工作比约束要用。只改 warm_cfg 和策略对象，返回归档轴向实验表（没有则 None）。
@@ -285,7 +404,8 @@ def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
         cfg["context"] = llm_hooks.baseline_context_text(policy, record)
         cfg["contextTitle"] = "基准点实测（本次优化的第 1 次仿真，计在本臂预算里）"
     try:
-        warm_points = llm_hooks.run_warm_start(policy, advisor, cfg, info)
+        on_wait = _llm_wait_report("给开局设计", emit, len(records), policy.max_calls)
+        warm_points = llm_hooks.run_warm_start(policy, advisor, cfg, info, on_wait=on_wait)
     except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
         logger.exception("[%s] LLM warm start failed, degrading", task_id)
         warm_points = []
@@ -306,14 +426,15 @@ def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
           "batch_logs": [], "waves_dict": {}})
 
 
-def quota_proposal(policy, state, advisor, inrun_cfg):
+def quota_proposal(policy, state, advisor, inrun_cfg, emit=None):
     """搜索阶段由 LLM 直接设计的步，不经采集函数裁决：
       周期名额  每 every 个搜索步 1 个：LLM 读完已评估表和成绩单后给的三个候选里，按 quota_target_role 的规则取一个；
       换片区    卡住时（policy.jump_wanted）请 LLM 换一片区域，取它“探索”候选里离当前中心和之前的落点都够远的那一个。
     两者落在同一步时只调一次：按换片区问，没有够远的候选再按这一步原本的名额角色取。换片区的落点也算一次 LLM 设计，
     周期名额的间隔从它重新数（policy.quota_step）。
     返回 (forced, 记录)；这一步轮不到时都是 None。LLM 给不出点（LLM 不可用、失败、全部落不了地）时 forced 为 None，
-    这一步退回采集函数选点，记录里写明原因。"""
+    这一步退回采集函数选点，记录里写明原因。
+    emit 给了的话，调大模型之前在页面上报一声“正在等”，等的过程中报已等了多久，拿到候选后报用了多久。"""
     step = policy.quota_step(state)
     jump = policy.jump_wanted(state) and advisor is not None and advisor.available
     if step is None and not jump:
@@ -324,9 +445,14 @@ def quota_proposal(policy, state, advisor, inrun_cfg):
         entry.update(trigger="stuck", stuck=int(policy.challenger["stall"]),
                      attempt=int(state.get("sessions_failed") or 0) + 1)
     if advisor is not None and advisor.available:
+        on_wait = None
+        if emit is not None:
+            # 这类调用开着思考，正常也要两到八分钟；不报的话页面这段时间没有任何动静
+            what = "换片区" if jump else f"给第 {step} 个名额的候选"
+            on_wait = _llm_wait_report(what, emit, len(state["records"]), policy.max_calls)
         try:
             pick = llm_hooks.run_quota_proposal(policy, state, advisor, inrun_cfg, step, entry,
-                                                role="jump" if jump else None, fallback=periodic)
+                                                role="jump" if jump else None, fallback=periodic, on_wait=on_wait)
         except Exception:  # noqa: BLE001 红线：LLM 失败绝不阻塞选点
             logger.exception("[%s] LLM quota proposal failed, degrading", entry["index"])
             pick = None
@@ -335,6 +461,15 @@ def quota_proposal(policy, state, advisor, inrun_cfg):
         if jump and (not pick or pick["role"] != "jump"):
             # 没换成片区（LLM 没给点，或者候选都不够远、改按这一步的周期名额取了）：算一场没换成的
             policy.jump_failed(state)
+        if pick and emit is not None:
+            took = entry.get("latency_s")
+            emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
+                  "best_metrics": {},
+                  "message": ("换片区：大模型给出了新片区的落点" if pick["role"] == "jump"
+                              else f"第 {step} 个名额：大模型给出了候选")
+                  + f"（{entry.get('model') or '大模型'}"
+                  + (f"，用时 {took:.0f} 秒" if isinstance(took, (int, float)) else "") + "）",
+                  "batch_logs": [], "waves_dict": {}})
         # 结果怎么被采用（采纳了哪个角色的候选、落到了第几个点；没采纳的原因）补到任务库里这次调用的记录上
         text, point, meta = llm_hooks.quota_explanation(
             policy, {**entry, "target_role": (pick or {}).get("target_role") or ("jump" if jump else periodic)}, pick, step)
@@ -363,14 +498,15 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
         # 软暂停：点间隙等待用户/Agent 指令（CST 保持打开，state 可被 agent 工具实时修改）
         _pause_file = ARCHIVE_ROOT / task_id / "pause_requested"
         if _pause_file.exists():
-            emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
-                  "best_metrics": {}, "telemetry": {"阶段": "已暂停"},
-                  "message": "优化已暂停（当前这个点算完后停下）。点页面上的“继续运行”接着算",
-                  "batch_logs": [], "waves_dict": {}})
-            logger.info("[%s] Soft pause engaged", task_id)
-            import time as _time
-            while _pause_file.exists() and not is_stopping():
-                _time.sleep(5)
+            with waiting_at_pause(task_id):
+                emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
+                      "best_metrics": {}, "telemetry": {"阶段": "已暂停"},
+                      "message": "优化已暂停（当前这个点算完后停下）。点页面上的“继续运行”接着算",
+                      "batch_logs": [], "waves_dict": {}})
+                logger.info("[%s] Soft pause engaged", task_id)
+                import time as _time
+                while _pause_file.exists() and not is_stopping():
+                    _time.sleep(5)
             if is_stopping():
                 break
             emit({"type": "progress", "gen": len(state["records"]), "total_gen": policy.max_calls,
@@ -387,7 +523,7 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
             except Exception:  # noqa: BLE001 红线：LLM 环节任何异常不阻塞任务
                 logger.exception("[%s] deferred LLM warm start failed, degrading", task_id)
             state["warm_done"] = True
-        forced, quota_entry = quota_proposal(policy, state, advisor, inrun_cfg)
+        forced, quota_entry = quota_proposal(policy, state, advisor, inrun_cfg, emit)
         if quota_entry is not None:
             state.setdefault("quota_log", []).append(quota_entry)
             if quota_entry.get("trigger") == "stuck":
@@ -465,6 +601,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
 
     status, message = "error", "CST 贝叶斯优化 BO 未完成"
     env = project = policy = state = None
+    work = None
     holder = {}                                  # 当前打开的 CST 工程和环境；求解器启动失败时会重开并替换
     advisor, llm_cfg = None, {}
     folder = ARCHIVE_ROOT / task_id
@@ -506,8 +643,12 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
 
             env = DesignEnvironment.new()
             env.set_quiet_mode(True)
+            try:
+                holder["pid"] = int(env.pid())       # 关工程卡住时要结束的就是这个进程
+            except Exception:  # noqa: BLE001 拿不到进程号就不做这一层保险
+                pass
             project = env.open_project(str(work))
-            holder = {"env": env, "project": project}
+            holder["env"], holder["project"] = env, project
             cfg = {**config_dict["env"], "task_id": task_id, "jobName": task_id, "requireFreshResults": True}
             if policy.parameter_decimals is not None:
                 names = [*policy.names, "slot_z1"] if policy.centered_slot else policy.names
@@ -524,13 +665,14 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                     holder["project"].model3d.abort_solver()
                 except Exception:  # noqa: BLE001
                     pass
-                for key in ("project", "env"):
+                killed = False
+                for key, what in (("project", "工程"), ("env", "环境")):
+                    # 进程已经被结束时不再去断开环境：接口对象已经失效，只会报错
                     resource = holder.pop(key, None)
-                    if resource is not None:
-                        try:
-                            resource.close()
-                        except Exception:  # noqa: BLE001
-                            logger.exception("[%s] CST close failed during reopen", task_id)
+                    if resource is not None and not killed:
+                        killed = _close_cst(resource, task_id, what, holder.get("pid")) == "killed"
+                if killed:
+                    _drop_stale_lock(work, task_id)
                 lock = work.with_suffix("") / "Model.lok"
                 waited = 0.0
                 while lock.exists() and waited < 90.0:
@@ -539,6 +681,10 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                 new_env = DesignEnvironment.new()
                 new_env.set_quiet_mode(True)
                 holder["env"] = new_env
+                try:
+                    holder["pid"] = int(new_env.pid())
+                except Exception:  # noqa: BLE001
+                    pass
                 holder["project"] = new_env.open_project(str(work))
 
             if advisor is not None and advisor.available and not warm_cfg.get("laws") and not decision:
@@ -585,12 +731,15 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
         logger.exception("[%s] Cold BO failed", task_id)
         status, message = "error", str(exc)
     finally:
-        for resource in (holder.get("project", project), holder.get("env", env)):
-            if resource is not None:
-                try:
-                    resource.close()
-                except Exception:
-                    logger.exception("[%s] CST close failed", task_id)
+        # 关工程、断开环境，带着超时：求解器还在跑、或者前端卡住时 close() 一直不返回（12-11 点了终止，CST 不退出，
+        # 后端一直停在 stopping）。到时间就结束这个任务自己起的 CST 进程，任务照常收尾。
+        killed = False
+        for resource, what in ((holder.get("project", project), "工程"), (holder.get("env", env), "环境")):
+            # 进程已经被结束时不再去断开环境：接口对象已经失效，只会报错
+            if resource is not None and not killed:
+                killed = _close_cst(resource, task_id, what, holder.get("pid")) == "killed"
+        if killed and work is not None:
+            _drop_stale_lock(work, task_id)
         if state is not None and folder.is_dir():
             try:
                 # In case a database write failed, export only the durable checkpoint.

@@ -104,7 +104,7 @@ def calls(task_id):
             return [_brief(row) for row in rows]
     except Exception:  # noqa: BLE001
         logger.exception("读大模型调用目录失败")
-        return []
+        raise
 
 
 def call(call_id):
@@ -118,7 +118,7 @@ def call(call_id):
                     "response": row.response, "usage": row.usage, "meta": row.meta}
     except Exception:  # noqa: BLE001
         logger.exception("读大模型调用记录失败")
-        return None
+        raise
 
 
 def import_archives(run_root, task_ids=None):

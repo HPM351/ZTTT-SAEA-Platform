@@ -424,5 +424,6 @@ def download_and_launch_installer(
         "verified": bool(expected),
         "bytes": total_bytes,
         "launched": launched,
-        "message": "新版安装包已校验通过并启动安装程序，当前窗口即将自动关闭以完成覆盖更新。",
+        "message": ("安装包已下载并通过 SHA256 校验。" if expected else "安装包已下载，发布源未提供 SHA256 校验码。")
+                   + ("安装程序已启动。" if launched else ""),
     }

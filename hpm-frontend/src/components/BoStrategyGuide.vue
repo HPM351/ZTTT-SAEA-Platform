@@ -2704,50 +2704,50 @@ const summarizeRun = (points) => {
 
 const realRun = reactive({ options: [], loadingList: false, loading: false, id: null, points: [], error: "", note: "" });
 
+let runRequest = 0;
 const loadRealRun = async (id) => {
-  realRun.id = id || null;
-  realRun.points = [];
-  realRun.error = "";
-  realRun.note = "";
+  const request = ++runRequest;
+  Object.assign(realRun, { id: id || null, points: [], error: "", note: "", loading: Boolean(id) });
   if (!id) return;
-  realRun.loading = true;
   try {
     const res = await fetch(`/api/get_task_data/${encodeURIComponent(id)}?include_waveforms=false`);
     const data = await res.json();
-    const config = (data && data.config_json) || {};
-    realRun.points = runPointsFrom(data && data.scatter_data, config.targetsList);
+    if (request !== runRequest) return;
+    if (!res.ok || data.status !== "success") throw new Error(data.message || `HTTP ${res.status}`);
+    realRun.points = runPointsFrom(data.scatter_data, data.config_json?.targetsList);
     if (!realRun.points.length) realRun.note = "这个任务还没有存下的点";
     else if (summarizeRun(realRun.points).plain === realRun.points.length) {
-      realRun.note = "记录里没有“这一步是谁出的”：不是混合 BO，或者是清洗前很早的任务";
+      realRun.note = "这些历史记录没有保存点的来源";
     }
-  } catch {
-    realRun.error = "任务数据没读到（后端没启动？）";
+  } catch (error) {
+    if (request === runRequest) realRun.error = `任务记录读取失败：${error.message}`;
   } finally {
-    realRun.loading = false;
+    if (request === runRequest) realRun.loading = false;
   }
 };
 
-// 列表只在总览页签第一次出现时读一次；默认选最近的一个任务
+// 只缓存成功的任务列表，重新进入总览时可以重试失败的请求。
 let runListLoaded = false;
 const loadRealRunList = async () => {
-  if (runListLoaded) return;
-  runListLoaded = true;
+  if (runListLoaded || realRun.loadingList) return;
   realRun.loadingList = true;
+  realRun.error = "";
   try {
     const res = await fetch("/api/recent_tasks?task_type=opt&days=60&limit=12");
     const data = await res.json();
-    realRun.options = tasksToOptions(data && data.tasks);
-    if (!realRun.options.length) realRun.note = "近 60 天没有优化任务";
+    if (!res.ok || data.status !== "success") throw new Error(data.message || `HTTP ${res.status}`);
+    realRun.options = tasksToOptions(data.tasks);
+    runListLoaded = true;
+    if (!realRun.options.length) realRun.note = "没有可查看的优化任务";
     else await loadRealRun(realRun.options[0].value);
-  } catch {
-    realRun.error = "任务列表没读到（后端没启动？）";
+  } catch (error) {
+    realRun.error = `任务列表读取失败：${error.message}`;
   } finally {
     realRun.loadingList = false;
   }
 };
 
 const runKindLabel = (kind) => (RUN_KINDS.find((k) => k.kind === kind) || { label: "没有记录" }).label;
-
 const runTip = (point) => {
   const parts = [`第 ${point.gen} 点：${runKindLabel(point.kind)}${point.label && point.label !== "锁频投影" ? "（" + point.label + "）" : ""}`];
   if (point.status) parts.push(RUN_STATUS[point.status] || point.status);

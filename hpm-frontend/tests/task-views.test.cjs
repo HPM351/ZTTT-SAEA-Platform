@@ -525,7 +525,8 @@ test("LLM replies are flattened into labelled rows and stay plain text", () => {
 test("pause and resume use the engine's soft-pause endpoints for the task on screen", async () => {
   const sent = [];
   const pauseState = ref("none");
-  const page = loadHandlers("CstOpt", ["togglePause"], {
+  const page = loadHandlers("CstOpt", ["setPageControl", "togglePause"], {
+    islandState: null,
     currentTaskId: ref("sim_1"), pauseState, logs: ref([]), scrollToBottom() {}, message,
     axios: { post: async url => { sent.push(url); return { data: { status: "success", message: "ok" } }; } },
   });
@@ -1491,16 +1492,49 @@ const islandStates = () => ({
   CstOpt: { isRunning: false, taskId: null, taskName: "", filePath: "", progress: 0 },
   NeuralNet: { isRunning: false, taskId: null, modelName: "", progress: 0, isOnlineLearning: false, filePath: "" },
 });
+let taskControl;
+test.before(async () => { taskControl = await import("../src/utils/taskControl.js"); });
 function headerSync(reply, states) {
   const islandState = states || islandStates();
   const urls = [];
   const page = loadHandlers("App", ["getRouteKeyForTask", "syncGlobalTaskState"], {
+    ...taskControl,
     islandState, pollInFlight: false,
     fetch: async url => { urls.push(url); return { ok: true, json: async () => reply }; },
   }, "");
   return { page, islandState, urls };
 }
 const running = { status: "success", task_id: "sim_live", task_name: "三臂C", cst_path: "x.cst", currentGen: 30, totalGen: 46 };
+
+test("header polling shows the worker acknowledgement and gives stopping priority", async () => {
+  const states = islandStates();
+  for (const [snapshot, label] of [
+    [{ task_status: "running", pause_state: "pending" }, "已请求暂停"],
+    [{ task_status: "running", pause_state: "paused" }, "已暂停"],
+    [{ task_status: "running", pause_state: "resuming" }, "正在继续"],
+    [{ task_status: "stopping", pause_state: "paused" }, "正在停止"],
+  ]) {
+    await headerSync({ ...running, ...snapshot }, states).page.syncGlobalTaskState();
+    assert.equal(states.CstOpt.phase, label);
+  }
+});
+
+test("late pause telemetry cannot change the task page after stop is acknowledged", async () => {
+  const pauseState = ref("paused");
+  const island = { CstOpt: { taskId: "sim_active" } };
+  const page = loadHandlers("CstOpt", ["setPageControl", "stopOptimization", "togglePause"], {
+    ...taskControl, currentTaskId: ref("sim_active"), pauseState, islandState: island, logs: ref([]),
+    message, scrollToBottom() {}, axios: { post: async url => {
+      assert.equal(url, "/api/stop_optimization/sim_active");
+      return { data: { status: "success", task_status: "stopping" } };
+    } },
+  });
+  await page.stopOptimization();
+  page.setPageControl("paused");
+  await page.togglePause();
+  assert.equal(pauseState.value, "stopping");
+  assert.equal(island.CstOpt.phase, "正在停止");
+});
 
 test("the header pill gets the task's name, project path and progress from the backend while its own page is closed", async () => {
   // what a takeover left behind: the id as the name, "恢复中..." as the path, the progress of the moment the page was left
@@ -1600,7 +1634,7 @@ test("saving after typing a new CST folder sends that folder, not the previously
     desktop: {}, addons: {},
   };
   const page = loadHandlers("Settings", ["cstPathEdited", "resetCstTrust", "saveAllSettings"], {
-    form, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
     clearKeyPending: ref(false), restartRequired: ref(false),
     message, fetchSettings: async () => {},
     axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
@@ -1612,6 +1646,7 @@ test("saving after typing a new CST folder sends that folder, not the previously
   assert.equal(sent.length, 1);
   assert.equal(sent[0].cst_install_dir, "D:/CST B");
   assert.equal(sent[0].cst_python_path, "");
+  assert.equal("desktop" in sent[0], false);
 });
 
 // a computed the test can also write to
@@ -1701,7 +1736,7 @@ test("saving sends one backup model, a cleared model as an empty string, and no 
     desktop: { minimize_to_tray: false, update_channel: "beta", update_url: "" }, addons: {},
   };
   const page = loadHandlers("Settings", ["saveAllSettings"], {
-    form, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    form, desktopWindow: true, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
     clearKeyPending: ref(false), restartRequired: ref(false), message, fetchSettings: async () => {},
     axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
   });
@@ -1731,4 +1766,56 @@ test("the first-run wizard sends the folder its trust box was ticked for and for
   page.selectedPath.value = "D:/CST B";
   page.onPathEdited();
   assert.equal(page.allowUnverifiedCst.value, false);
+});
+
+test("an import cannot switch to an unpreviewed source while the preview request is pending", async () => {
+  const importSourcePath = ref("path-A");
+  const importPreview = ref(null);
+  const requests = [];
+  let finish;
+  const page = loadHandlers("Settings", ["previewWorkspaceImport", "executeWorkspaceImport"], {
+    importSourcePath, importPreview, previewingImport: ref(false), importingWorkspace: ref(false), message,
+    axios: { post: (_url, body) => { requests.push(body); return new Promise(resolve => { finish = resolve; }); } },
+  });
+  const pending = page.previewWorkspaceImport();
+  importSourcePath.value = "path-B";
+  finish({ data: { same_db: false } });
+  await pending;
+  assert.equal(importPreview.value, null);
+  await page.executeWorkspaceImport();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].dry_run, true);
+});
+
+test("skipping CST applies an explicitly chosen database; reopening only for CST keeps the current database", async () => {
+  const requests = [];
+  const initialDbSelection = ref(null);
+  const page = loadHandlers("CstSetupModal", ["buildDbPayload", "skipForNow"], {
+    dbMode: ref("new"), existingDbPath: ref(""), newDbDir: ref("chosen-folder"),
+    linkSiblingWorkspace: ref(true), submitting: ref(false), visible: ref(true), initialDbSelection,
+    message: { ...message, info() {} }, emit() {},
+    axios: { post: async (_url, body) => { requests.push(body); return { data: {} }; } },
+  }, "components");
+  await page.skipForNow();
+  assert.equal(requests[0].skip, true);
+  assert.equal(requests[0].db_mode, "new");
+  assert.equal(requests[0].db_path, "chosen-folder");
+  initialDbSelection.value = { mode: "new", path: "chosen-folder" };
+  assert.equal(page.buildDbPayload().db_mode, "keep");
+});
+
+test("the desktop window only exits after the installer has launched", async () => {
+  let launched = false;
+  let exits = 0;
+  const page = loadHandlers("Settings", ["installAvailableUpdate"], {
+    desktopWindow: true, updateResult: ref({ download_url: "mock-installer" }), installingUpdate: ref(false),
+    message, window: { setTimeout: callback => callback() }, quitDesktopApp: () => { exits++; },
+    axios: { post: async () => ({ data: { status: "success", launched } }) },
+  });
+  await page.installAvailableUpdate();
+  assert.equal(exits, 0);
+  launched = true;
+  await page.installAvailableUpdate();
+  await page.installAvailableUpdate();
+  assert.equal(exits, 1);
 });

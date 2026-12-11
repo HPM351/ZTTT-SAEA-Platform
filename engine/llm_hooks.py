@@ -240,13 +240,14 @@ def opening_context_text(policy, records):
     return "\n".join(lines) + "\n以上都是本次运行已经仿真的点，计在本臂的预算里；此外没有别的实测信息给你。"
 
 
-def run_warm_start(policy, advisor, cfg, info=None):
+def run_warm_start(policy, advisor, cfg, info=None, on_wait=None):
     """开局建议入口：返回归一化坐标的点列表；LLM 不可用、回答无法解析或全部越界时返回空列表。
 
     默认值就是三根管的开局设计验证过的那一组（12-03 定稿）：思考开启、推理强度 high、预算 64k、等待 1500 s。
     三件套全给的提示词约 2.3 万字，high 档的推理常用到 4 万 token 以上，32k 会把输出预算烧空、回复为空（10 腔考题实测）；
     R2 那次 32k 能用是因为提示词短、没开 high。cfg 的 effort / maxTokens / timeout / thinking 可以覆盖。
-    info 是 dict 时写入实际使用的模型、是否回退、提示词长度和 LLM 原始设计（含预期值和理由），供运行记录留痕。
+    info 是 dict 时写入实际使用的模型、是否回退、提示词长度、LLM 原始设计（含预期值和理由）和这次调用的用时，供运行记录留痕。
+    on_wait：等的过程中每 30 秒被调一次（参数是已经等了的秒数），给页面报进度。
     """
     if advisor is None:
         return []
@@ -255,13 +256,14 @@ def run_warm_start(policy, advisor, cfg, info=None):
     result = advisor.ask(WARM_START_SYSTEM, prompt, thinking=thinking,
                          effort=(cfg or {}).get("effort", "high"),
                          max_tokens=int((cfg or {}).get("maxTokens", 65536)), timeout=int((cfg or {}).get("timeout", 1500)),
-                         retries=1, tag="warm_start", want_json=True)
+                         retries=1, tag="warm_start", want_json=True, on_wait=on_wait)
     if info is not None:
         meta = (result or {}).get("meta") or {}
         payload = (result or {}).get("json") or {}
         info.update({"model": meta.get("model"), "fell_back": bool(meta.get("fell_back")), "prompt_chars": len(prompt),
                      "designs": payload.get("designs"), "rationale": payload.get("rationale"),
-                     "error": (result or {}).get("error"), "call_id": meta.get("call_id")})
+                     "error": (result or {}).get("error"), "call_id": meta.get("call_id"),
+                     "latency_s": meta.get("latency_s")})
     if not result:
         return []
     return parse_warm_designs(policy, result["json"])
@@ -565,14 +567,15 @@ def quota_transcript_text(policy, state):
     return "\n".join(lines)
 
 
-def run_quota_proposal(policy, state, advisor, cfg, step, info=None, role=None, fallback=None):
+def run_quota_proposal(policy, state, advisor, cfg, step, info=None, role=None, fallback=None, on_wait=None):
     """名额制的 LLM 提议入口。返回 {"x", "label", "role", "item", "target_role"}；LLM 不可用、回答解析失败、
     候选全部落不了地或与已评估点重复时返回 None（这一步退回采集函数选点）。
     取舍：执行 role 指定角色的候选（不给就是 quota_target_role 的规则）；该角色缺失时按 改进 → 修正 → 探索 取第一个有的。
     role 是 "jump"（卡住后的换片区）：只看“探索”候选，取第一个离当前中心和之前的落点都够远的（policy.jump_far）；
     一个都不够远时，fallback 给了（这一步本来轮到周期名额）就按 fallback 的角色取，没给就返回 None。
     role 是 "settle"（换片区成功之后的第一个名额）：提示词里要求把“改进”候选的出发点换成落点，取的就是“改进”候选，记的角色是扎根。
-    info 是 dict 时写入模型、是否回退、提示词长度、LLM 的全部候选和诊断，供运行记录留痕。"""
+    info 是 dict 时写入模型、是否回退、提示词长度、LLM 的全部候选和诊断、这次调用的用时，供运行记录留痕。
+    on_wait：等的过程中每 30 秒被调一次（参数是已经等了的秒数），给页面报进度。"""
     if advisor is None:
         return None
     cfg = dict(cfg or {})
@@ -583,13 +586,14 @@ def run_quota_proposal(policy, state, advisor, cfg, step, info=None, role=None, 
     prompt = inrun_prompt(policy, state, cfg)
     result = advisor.ask(INRUN_SYSTEM, prompt, thinking=cfg.get("thinking", "enabled"), effort=cfg.get("effort", "high"),
                          model=cfg.get("model"), max_tokens=int(cfg.get("maxTokens", 65536)), timeout=int(cfg.get("timeout", 900)),
-                         retries=1, tag="quota", want_json=True)
+                         retries=1, tag="quota", want_json=True, on_wait=on_wait)
     payload = (result or {}).get("json") or {}
     if info is not None:
         meta = (result or {}).get("meta") or {}
         info.update({"model": meta.get("model"), "fell_back": bool(meta.get("fell_back")), "prompt_chars": len(prompt),
                      "candidates": payload.get("candidates"), "diagnosis": payload.get("diagnosis"),
-                     "error": (result or {}).get("error"), "call_id": meta.get("call_id")})
+                     "error": (result or {}).get("error"), "call_id": meta.get("call_id"),
+                     "latency_s": meta.get("latency_s")})
     if not result:
         return None
     seen = {policy._point_key(r["x"]) for r in state["records"]}

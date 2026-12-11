@@ -94,7 +94,7 @@
             <button
               type="button"
               class="inline-chip-btn"
-              title="现在重新试一次 CST 的调用，等它给出新结果（平时显示的是 5 秒内的检测结果）"
+              title="重新检查后台能否导入 CST 的 Python 接口"
               :disabled="cstProbing"
               @click="recheckService"
             >
@@ -108,18 +108,18 @@
               <span class="mini-chip-name">CST</span>
               <span
                 class="status-tag"
-                :class="cstStatus === 'running' ? 'is-online' : 'is-offline'"
+                :class="{ 'is-online': cstStatus === 'running', 'is-offline': cstStatus === 'error' }"
                 :title="cstDetail || null"
               >
                 <span class="dot" aria-hidden="true"></span>
-                <span>{{ cstStatus === "running" ? "在线" : "离线" }}</span>
+                <span>{{ cstStatus === "running" ? "在线" : cstStatus === "error" ? "离线" : "待检测" }}</span>
               </span>
             </div>
             <div class="mini-chip">
               <span class="mini-chip-name">后台</span>
-              <span class="status-tag" :class="apiStatus === 'running' ? 'is-online' : 'is-offline'">
+              <span class="status-tag" :class="{ 'is-online': apiStatus === 'running', 'is-offline': apiStatus === 'error' }">
                 <span class="dot" aria-hidden="true"></span>
-                <span>{{ apiStatus === "running" ? "在线" : "离线" }}</span>
+                <span>{{ apiStatus === "running" ? "在线" : apiStatus === "error" ? "离线" : "待检测" }}</span>
               </span>
             </div>
           </div>
@@ -150,13 +150,13 @@
             <div class="meter-head">
               <span class="meter-label">CPU 负载</span>
               <span class="meter-number tabular-nums" :style="{ color: cpuNumberColor }">
-                {{ cpuUsage }}<small>%</small>
+                {{ cpuUsage ?? "—" }}<small v-if="cpuUsage != null">%</small>
               </span>
             </div>
             <div class="meter-rail">
               <div
                 class="meter-fill"
-                :style="{ width: `${cpuUsage}%`, backgroundColor: cpuColor }"
+                :style="{ width: `${cpuUsage ?? 0}%`, backgroundColor: cpuColor }"
               ></div>
             </div>
           </div>
@@ -165,13 +165,13 @@
             <div class="meter-head">
               <span class="meter-label">内存占用</span>
               <span class="meter-number tabular-nums" :style="{ color: ramNumberColor }">
-                {{ ramUsage }}<small>%</small>
+                {{ ramUsage ?? "—" }}<small v-if="ramUsage != null">%</small>
               </span>
             </div>
             <div class="meter-rail">
               <div
                 class="meter-fill"
-                :style="{ width: `${ramUsage}%`, backgroundColor: ramColor }"
+                :style="{ width: `${ramUsage ?? 0}%`, backgroundColor: ramColor }"
               ></div>
             </div>
           </div>
@@ -204,7 +204,8 @@
             <div class="card-head-left">
               <h2>最近实验记录</h2>
               <span class="count-pill tabular-nums">{{ recentWindow.total }}</span>
-              <span v-if="recentWindow.fallback" class="count-note">近 {{ RECENT_DAYS }} 天没有实验，显示的是更早的</span>
+              <span v-if="recentWindow.error" class="count-note" role="status">任务列表更新失败</span>
+              <span v-else-if="recentWindow.fallback" class="count-note">近 {{ RECENT_DAYS }} 天没有实验，显示的是更早的</span>
             </div>
             <div class="card-head-actions">
               <button type="button" class="inline-chip-btn" @click="restoreTaskDisplay">
@@ -293,11 +294,26 @@
           <div v-else class="empty-bar">
             <span class="empty-text">
               {{
-                hasHiddenTasks
+                recentWindow.error
+                  ? "无法读取最近实验，请检查后台连接后刷新状态。"
+                  : recentWindow.total === "—" ? "正在读取最近实验…"
+                  : hasHiddenTasks
                   ? "当前列表为空（部分历史任务已在本地隐藏，可点击“恢复历史”重新显示）。"
                   : "暂无最近实验记录，启动扫参或优化任务后将在此显示。"
               }}
             </span>
+          </div>
+          <div v-if="convergenceMeta.taskId && !hasRealConvergence" class="curve-notice">
+            <span role="status">
+              <strong>{{ convergenceMeta.taskName }} · 迭代曲线</strong>
+              <span v-if="convergenceMeta.state === 'error'">{{ convergenceMeta.error }}</span>
+              <span v-else-if="convergenceMeta.state === 'empty'">尚未记录两个有效的迭代步。</span>
+              <span v-else>正在读取曲线数据…</span>
+            </span>
+            <button v-if="convergenceMeta.state !== 'loading'" class="inline-chip-btn" type="button"
+              :disabled="convergenceMeta.pending" @click="fetchLatestConvergence(true)">
+              重新读取
+            </button>
           </div>
         </article>
 
@@ -415,7 +431,7 @@ import { useMessage } from "naive-ui";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
-import { coldBoObjectiveName } from "../utils/boScore";
+import { coldBoObjective, isColdBoConfig, trueScore } from "../utils/boScore";
 import axios from "axios";
 import {
   ArrowRight,
@@ -486,10 +502,10 @@ const workspaceCards = computed(() => [
 ]);
 
 // ================= 系统探针真实状态 =================
-const apiStatus = ref("error");
-const cstStatus = ref("error");
-const cpuUsage = ref(0);
-const ramUsage = ref(0);
+const apiStatus = ref("unknown");
+const cstStatus = ref("unknown");
+const cpuUsage = ref(null);
+const ramUsage = ref(null);
 const showBoGuide = ref(false);
 
 // 联合优化页的开关旁点了「图解」会带着 ?guide=<页签> 回到首页：直接展开图解、滚到它那儿，页签由图解自己认
@@ -540,12 +556,14 @@ const cstShortName = computed(() => {
 });
 
 const serviceHeadlineText = computed(() => {
+  if (apiStatus.value === "unknown") return "检测中";
   if (apiStatus.value === "running" && cstStatus.value === "running") return "全部在线";
   if (apiStatus.value === "running") return "后台在线";
   return "未连接";
 });
 
 const serviceHeadlineClass = computed(() => {
+  if (apiStatus.value === "unknown") return "";
   if (apiStatus.value === "running" && cstStatus.value === "running") return "is-online-text";
   if (apiStatus.value === "running") return "is-warn-text";
   return "is-offline-text";
@@ -554,10 +572,12 @@ const serviceHeadlineClass = computed(() => {
 const fetchEnvInfo = async () => {
   try {
     const res = await axios.get(`${API_BASE}/env_info`);
-    if (res.data.status === "success") {
+    if (res.data.status === "success" && res.data.data) {
       sysEnv.python = res.data.data.python;
       sysEnv.pytorch = res.data.data.pytorch;
       sysEnv.cst = res.data.data.cst;
+    } else {
+      sysEnv.python = sysEnv.pytorch = sysEnv.cst = "获取失败";
     }
   } catch {
     sysEnv.python = "未连接";
@@ -574,6 +594,7 @@ const cstDetail = ref("");
 const refreshSystemStatus = async (force = false) => {
   try {
     const res = await axios.get(`${API_BASE}/health`, { params: force ? { force: 1 } : {} });
+    if (res.data?.status !== "ok") throw new Error("健康检查失败");
     apiStatus.value = "running";
     if (res.data.cst_alive === true || res.data.cst_alive === false) {
       cstStatus.value = res.data.cst_alive ? "running" : "error";
@@ -581,20 +602,20 @@ const refreshSystemStatus = async (force = false) => {
     }
   } catch {
     apiStatus.value = "error";
-    cstStatus.value = "error";
-    cstDetail.value = "";
+    cstStatus.value = "unknown";
+    cstDetail.value = "无法连接后台，暂时无法检测 CST";
   }
 };
 
 const fetchHardwareStatus = async () => {
   try {
     const res = await axios.get(`${API_BASE}/system_status`);
-    if (res.data.status === "success") {
-      cpuUsage.value = Math.round(res.data.cpu);
-      ramUsage.value = Math.round(res.data.ram);
-    }
+    const { status, cpu, ram } = res.data;
+    cpuUsage.value = status === "success" && Number.isFinite(cpu) ? Math.round(cpu) : null;
+    ramUsage.value = status === "success" && Number.isFinite(ram) ? Math.round(ram) : null;
   } catch {
-    // 离线时维持真实值
+    cpuUsage.value = null;
+    ramUsage.value = null;
   }
 };
 
@@ -625,7 +646,7 @@ const recheckService = async () => {
 const RECENT_DAYS = 7;
 const recentTasks = ref([]);
 const windowTasks = ref([]);
-const recentWindow = reactive({ total: 0, fallback: false });
+const recentWindow = reactive({ total: "—", fallback: false, error: false, loading: false, closed: false });
 const hasHiddenTasks = ref(false);
 
 const readHiddenIds = () => {
@@ -649,6 +670,7 @@ const taskTypeLabel = (type) => {
 const taskStatusLabel = (status) => {
   const map = {
     running: "运行中",
+    stopping: "正在停止",
     completed: "已完成",
     error: "异常中断",
     stopped: "已停止",
@@ -684,25 +706,28 @@ const windowCountSummary = (window, tasks, days) => {
   if (!window.total) return `近 ${days} 天还没有实验`;
   const count = (states) => tasks.filter((t) => states.includes(t.status)).length;
   const parts = [`运行中 ${count(["running"])}`, `已完成 ${count(["completed"])}`];
+  const stopping = count(["stopping"]);
+  if (stopping) parts.push(`正在停止 ${stopping}`);
   const broken = count(["error", "stopped"]);
   if (broken) parts.push(`中断 ${broken}`);
   return `近 ${days} 天 · ${parts.join(" · ")}`;
 };
 
 const runningTask = computed(() =>
-  recentTasks.value.find((t) => t.status === "running") || null,
+  windowTasks.value.find((t) => ["running", "stopping"].includes(t.status)) || null,
 );
 
 const primaryTask = computed(() => runningTask.value || recentTasks.value[0] || null);
 
 const primaryTaskLabel = computed(() =>
-  runningTask.value ? "正在运行" : "最近任务",
+  runningTask.value?.status === "stopping" ? "正在停止" : runningTask.value ? "正在运行" : "最近任务",
 );
 
 const primaryTaskStatusText = computed(() => {
   if (primaryTask.value) return taskStatusLabel(primaryTask.value.status);
   if (islandState && Object.values(islandState).some((s) => s.isRunning)) return "运行中";
-  return "空闲";
+  if (recentWindow.error) return "暂不可用";
+  return recentWindow.total === "—" ? "读取中" : "空闲";
 });
 
 // 已结束的任务不再显示进度，改显示结果：取该任务趋势数据的最后一个点
@@ -725,7 +750,7 @@ const primaryTaskResult = computed(() => {
 
 const primaryTaskBigValue = computed(() => {
   const task = primaryTask.value;
-  if (!task) return "空闲";
+  if (!task) return recentWindow.error || recentWindow.total === "—" ? "—" : "空闲";
   if (task.status === "error") return "中断";
   if (task.status === "stopped") return "已停";
   if (runningTask.value) return `${taskProgressPct(task)}%`;
@@ -755,24 +780,31 @@ const primaryTaskStats = computed(() => {
 });
 
 const primaryTaskSubtitle = computed(() => {
+  if (recentWindow.error) return "无法更新任务列表";
+  if (recentWindow.total === "—") return "正在读取任务列表";
   if (!primaryTask.value) return "当前没有运行中或可显示的任务";
   return `${primaryTask.value.name} · ${primaryTask.value.currentGen}/${primaryTask.value.totalGen}`;
 });
 
-const recentCountSummary = computed(() =>
-  windowCountSummary(recentWindow, windowTasks.value, RECENT_DAYS),
-);
+const recentCountSummary = computed(() => {
+  if (recentWindow.error) return recentWindow.total === "—" ? "任务数量暂不可用" : "更新失败，显示上次读取的数量";
+  if (recentWindow.total === "—") return "正在读取实验数量";
+  return windowCountSummary(recentWindow, windowTasks.value, RECENT_DAYS);
+});
 
 // ================= 这根管子的纪录（后端 /api/tube_records）=================
 // 最近一个任务那根管子上，全部混合 BO 任务的达标点里最高的效率和最大的功率，各记出自哪个任务
 const tubeRecords = ref(null);
+const recordLoadState = ref("loading");
 
 const fetchTubeRecords = async () => {
   try {
     const res = await axios.get(`${API_BASE}/tube_records`);
-    tubeRecords.value = res.data?.status === "success" ? res.data : null;
+    if (res.data?.status !== "success") throw new Error("读取纪录失败");
+    tubeRecords.value = res.data;
+    recordLoadState.value = "ready";
   } catch {
-    // 后端没应答时保持上一次的
+    recordLoadState.value = "error";
   }
 };
 
@@ -812,7 +844,15 @@ const recordCard = (data) => {
 };
 
 // 联合优化页不支持带着任务号跳转，只能到那一页，再从历史任务里选
-const recordView = computed(() => recordCard(tubeRecords.value));
+const recordView = computed(() => {
+  const card = recordCard(tubeRecords.value);
+  if (recordLoadState.value === "loading") return { ...card, chip: "读取中", subtitle: "正在读取任务纪录" };
+  if (recordLoadState.value === "error") return {
+    ...card, chip: "更新失败",
+    subtitle: tubeRecords.value ? "显示上次读取的纪录，可刷新重试" : "无法读取任务纪录，请刷新重试",
+  };
+  return card;
+});
 
 const openRecordTask = () => router.push({ name: "CstOpt" });
 
@@ -834,10 +874,14 @@ const openTaskData = (row) => {
 const convergenceChartRef = ref(null);
 let convergenceChart = null;
 let loadedConvergenceTaskId = null;
+let convergenceRequest = null;
 
 const convergenceMeta = reactive({
   taskId: "",
   taskName: "",
+  state: "",
+  error: "",
+  pending: false,
   seriesName: "",
   xName: "",
   axis: [],
@@ -923,28 +967,42 @@ const renderConvergenceChart = () => {
   });
 };
 
-const fetchLatestConvergence = async () => {
+const fetchLatestConvergence = async (force = false) => {
   const targetTask = recentTasks.value.find((t) => t.type === "opt" || t.type === "nn");
-  if (!targetTask) {
+  if (convergenceRequest) {
+    if (targetTask?.id === convergenceRequest.taskId) return;
+    convergenceRequest.controller.abort();
+    convergenceRequest = null;
+  }
+  const clearPlot = () => {
+    convergenceMeta.axis = [];
+    convergenceMeta.values = [];
+    convergenceChart?.dispose();
+    convergenceChart = null;
+  };
+  if (convergenceMeta.taskId !== (targetTask?.id || "")) {
+    clearPlot();
     loadedConvergenceTaskId = null;
     latestTrend.taskId = "";
     latestTrend.metrics = {};
-    convergenceMeta.axis = [];
-    convergenceMeta.values = [];
-    if (convergenceChart) {
-      convergenceChart.dispose();
-      convergenceChart = null;
-    }
-    return;
+    Object.assign(convergenceMeta, {
+      taskId: targetTask?.id || "", taskName: targetTask?.name || "",
+      state: targetTask ? "loading" : "", error: "", pending: false,
+    });
   }
-  if (loadedConvergenceTaskId === targetTask.id && targetTask.status !== "running") {
-    return;
-  }
+  if (!targetTask) return;
+  const terminal = !["running", "stopping"].includes(targetTask.status);
+  if (!force && terminal && loadedConvergenceTaskId === targetTask.id) return;
+  const controller = new AbortController();
+  convergenceRequest = { taskId: targetTask.id, controller };
+  convergenceMeta.pending = true;
   try {
     const res = await axios.get(`${API_BASE}/get_task_data/${encodeURIComponent(targetTask.id)}`, {
+      signal: controller.signal,
       params: { include_waveforms: false },
     });
-    if (res.data?.status !== "success") return;
+    if (controller.signal.aborted) return;
+    if (res.data?.status !== "success") throw new Error(res.data?.message || "未收到有效的任务数据");
 
     const trend = res.data.trend_data || {};
     latestTrend.taskId = targetTask.id;
@@ -952,13 +1010,13 @@ const fetchLatestConvergence = async () => {
       Object.entries(trend).filter(([key, value]) => key !== "axis" && Array.isArray(value)),
     );
 
-    // 收敛曲线画“截至每一步的最优值”：先取每步最高分，再逐步取历史最大值，曲线单调不降。
+    // 内部得分统一按越大越优选择，展示时转换为目标的真实量值。
     // 没有逐点得分时才退回趋势数据，并把画的指标写进标题。
     const scatter = Array.isArray(res.data.scatter_data) ? res.data.scatter_data : [];
     const bestPerStep = new Map();
     for (const item of scatter) {
-      if (typeof item?.score !== "number" || !Number.isFinite(item.score)) continue;
-      const step = item.gen ?? 0;
+      if (!Number.isFinite(item?.score) || !Number.isFinite(item.gen)) continue;
+      const step = item.gen;
       const prev = bestPerStep.get(step);
       if (prev === undefined || item.score > prev) bestPerStep.set(step, item.score);
     }
@@ -968,8 +1026,8 @@ const fetchLatestConvergence = async () => {
     // 逐点有得分的算法里只有混合 BO 的“得分”不是综合分：可行点记的是主目标的值（同 engine/task_bo.py 的 _record_attempt），
     // 图例和纵轴名里写明是哪个目标；别的算法才是综合得分。BO-ONLINE 是清洗前的名字，和 BO-COLD 是同一套引擎
     const taskConfig = res.data.config_json || {};
-    const isColdBo = ["BO-COLD", "BO-ONLINE"].includes(taskConfig.algo?.type);
-    let seriesName = isColdBo ? `最优可行点的${coldBoObjectiveName(taskConfig)}` : "最优得分";
+    const isColdBo = isColdBoConfig(taskConfig);
+    let seriesName = isColdBo ? `最优可行点的${coldBoObjective(taskConfig)?.name || "主目标"}` : "最优得分";
     let values = [];
     if (steps.length > 1) {
       let best = -Infinity;
@@ -988,52 +1046,79 @@ const fetchLatestConvergence = async () => {
       let carried = -Infinity;
       values = axis.map((step) => {
         carried = Math.max(carried, running.get(step) ?? -Infinity);
-        return carried;
+        return trueScore(carried, taskConfig);
       });
     } else {
-      axis = Array.isArray(trend.axis) ? trend.axis : [];
-      const metricKeys = Object.keys(latestTrend.metrics);
-      seriesName = metricKeys.length > 0 ? metricKeys[0] : "";
-      values = metricKeys.length > 0 ? latestTrend.metrics[seriesName] : [];
+      const positions = Array.isArray(trend.axis) ? trend.axis : [];
+      for (const [name, samples] of Object.entries(latestTrend.metrics)) {
+        const validSteps = new Set(positions.filter((step, i) => Number.isFinite(step) && Number.isFinite(samples[i])));
+        if (validSteps.size < 2) continue;
+        seriesName = name;
+        positions.forEach((step, i) => {
+          if (!Number.isFinite(step)) return;
+          axis.push(step);
+          values.push(Number.isFinite(samples[i]) ? samples[i] : null);
+        });
+        break;
+      }
     }
 
     if (axis.length > 1 && values.length > 1) {
-      convergenceMeta.taskId = targetTask.id;
-      convergenceMeta.taskName = targetTask.name;
+      convergenceMeta.state = "ready";
       convergenceMeta.seriesName = seriesName;
       // 混合 BO 的横轴是点号（一代只仿真一个点），别的算法是代数
       convergenceMeta.xName = isColdBo ? "仿真点序号" : "代数";
       convergenceMeta.axis = axis;
       convergenceMeta.values = values;
-      loadedConvergenceTaskId = targetTask.id;
       await nextTick();
+      if (controller.signal.aborted) return;
       renderConvergenceChart();
     } else {
-      convergenceMeta.axis = [];
-      convergenceMeta.values = [];
+      clearPlot();
+      convergenceMeta.state = "empty";
     }
-  } catch {
-    // 接口不可达时不渲染假曲线
+    loadedConvergenceTaskId = terminal ? targetTask.id : null;
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    clearPlot();
+    latestTrend.taskId = "";
+    latestTrend.metrics = {};
+    loadedConvergenceTaskId = null;
+    convergenceMeta.state = "error";
+    convergenceMeta.error = `读取迭代曲线失败：${error.response?.data?.message || error.message || "请检查后台连接"}`;
+  } finally {
+    if (!controller.signal.aborted) {
+      convergenceMeta.pending = false;
+      convergenceRequest = null;
+    }
   }
 };
 
 const fetchRecentTasks = async () => {
+  if (recentWindow.loading || recentWindow.closed) return;
+  recentWindow.loading = true;
   syncHiddenState();
   try {
     const res = await axios.get(`${API_BASE}/recent_tasks`, {
       params: { task_type: "all", days: RECENT_DAYS, limit: 0 },
     });
-    if (res.data.status === "success") {
-      const all = res.data.tasks || [];
+    if (recentWindow.closed) return;
+    if (res.data.status === "success" && Array.isArray(res.data.tasks)) {
+      recentWindow.error = false;
+      const all = res.data.tasks;
       windowTasks.value = all;
       recentWindow.total = res.data.total ?? all.length;
       recentWindow.fallback = !!res.data.fallback;
       const hiddenTaskIds = readHiddenIds();
       recentTasks.value = all.filter((t) => !hiddenTaskIds.includes(t.id));
       fetchLatestConvergence();
+    } else {
+      recentWindow.error = true;
     }
   } catch {
-    // 后端未启动时保持空态
+    recentWindow.error = true;
+  } finally {
+    recentWindow.loading = false;
   }
 };
 
@@ -1055,8 +1140,7 @@ const clearTaskDisplay = () => {
   localStorage.setItem(HIDDEN_TASKS_KEY, JSON.stringify(newHidden));
   syncHiddenState();
   recentTasks.value = [];
-  convergenceMeta.axis = [];
-  convergenceMeta.values = [];
+  fetchLatestConvergence();
   message.success("已清空列表显示，后台数据仍保留");
 };
 
@@ -1088,6 +1172,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  recentWindow.closed = true;
+  convergenceRequest?.controller.abort();
   if (pollInterval) window.clearInterval(pollInterval);
   window.removeEventListener("resize", handleResize);
   if (convergenceChart) {
@@ -1487,6 +1573,7 @@ onUnmounted(() => {
   color: var(--accent-success);
 }
 
+.status-tag.status-stopping,
 .status-tag.status-stopped {
   color: var(--accent-amber);
 }
@@ -1780,6 +1867,7 @@ onUnmounted(() => {
   background-color: var(--accent-success-soft);
 }
 
+.records-table .status-tag.status-stopping,
 .records-table .status-tag.status-stopped {
   background-color: var(--accent-amber-soft);
 }
@@ -1881,6 +1969,25 @@ onUnmounted(() => {
 .empty-text {
   font-size: var(--fs-body);
   color: var(--text-secondary);
+}
+
+.curve-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--table-divider);
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+  overflow-wrap: anywhere;
+}
+
+.curve-notice strong {
+  margin-inline-end: 8px;
+  color: var(--text-primary);
 }
 
 .chart-task-name {

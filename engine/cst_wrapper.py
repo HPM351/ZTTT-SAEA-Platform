@@ -138,6 +138,31 @@ def _verified_pic_run_id(project, result_dir, previous_writes):
         return None
 
 
+def _run_completed(result_dir, previous_writes):
+    """PIC 这一轮运行在 CST 自己写的记录里是不是正常算完的（12-11 加，停止指令发出后才用）：
+    Model.log 是启动这一轮时重写的，里面要有 “solver finished successfully”、没有出错；simulation_overview.json 是
+    追加的，最后一段是这一轮，return_code 得是 1。是返回 True，不是返回 False，读不出来返回 None（不下结论）。"""
+    try:
+        after = _file_timestamp(result_dir / "Model.log")
+        before = previous_writes.get("Model.log")
+        if after is None or (before is not None and after <= before):
+            return False
+        log = (result_dir / "Model.log").read_text(encoding="utf-8", errors="replace").lower()
+        if "solver finished successfully" not in log or "*** error ***" in log:
+            return False
+
+        # CST appends a separate JSON document for each saved parametric run.
+        decoder = json.JSONDecoder()
+        remaining = (result_dir / "simulation_overview.json").read_text(encoding="utf-8-sig").lstrip()
+        overview = {}
+        while remaining:
+            overview, end = decoder.raw_decode(remaining)
+            remaining = remaining[end:].lstrip()
+        return overview["solver_runs_and_tasks"]["solver_run"]["return_code"] == 1
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, cst_env=None):
     """
     执行单次 CST 仿真,提取特征并返回扁平化的物理量字典。
@@ -281,16 +306,19 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
 
         elapsed = 0.0
         timed_out = False
+        stopping = False
         _stop_task_id = env_cfg.get('task_id')
         while modeler.is_solver_running():
-            # 停止检查：前端急停指令到达后，无需等待看门狗超时，直接中止求解器
-            if _stop_task_id and task_status_flags.get(_stop_task_id) in {"stopping", "stopped"}:
+            # 停止检查：前端急停指令到达后，无需等待看门狗超时，直接中止求解器。
+            # 发出中止后不在这一圈里往上走，等求解器真的停下（12-11）：它刚启动时常常不理会中止、照常把这一点算完，
+            # 那样就照常读结果、记进记录；被中止的才算中断。最多等到看门狗上限
+            if not stopping and _stop_task_id and task_status_flags.get(_stop_task_id) in {"stopping", "stopped"}:
+                stopping = True
                 _log(f"  [CST] 收到停止指令({_stop_task_id})，中止求解器")
                 try:
                     modeler.abort_solver()
-                except Exception as abort_e:
+                except Exception as abort_e:  # noqa: BLE001
                     _log(f"  [CST] abort_solver() 失败(仅记录): {abort_e}")
-                raise InterruptedError("User stopped the task manually.")
             time.sleep(poll_interval)
             elapsed += poll_interval
             # Keep legacy live updates. Cold BO reads results after post-processing.
@@ -302,23 +330,38 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 _log(f"  [CST] ⚠️ 求解器运行 {elapsed:.0f}s 仍未结束, 判定疑似卡死, 中止求解器")
                 try:
                     modeler.abort_solver()
-                except Exception as abort_e:
+                except Exception as abort_e:  # noqa: BLE001
                     _log(f"  [CST] abort_solver() 失败(仅记录): {abort_e}")
                 break
 
         if timed_out:
+            if stopping:
+                raise InterruptedError("User stopped the task manually.")
             raise RuntimeError(f"CST 求解器疑似卡死(超过 {solver_timeout:.0f}s 未结束), 已中止")
+        if stopping and not fresh:
+            raise InterruptedError("User stopped the task manually.")
 
         result_wait = float(env_cfg.get('resultWaitTime', 3.0))
-        run_info = _wait_for_bo_postprocessing(modeler, result_wait) if fresh else {}
+        try:
+            run_info = _wait_for_bo_postprocessing(modeler, result_wait) if fresh else {}
+        except RuntimeError:
+            if stopping:                 # 停止之后后处理没等到头：和以前一样按中断算，不记成求解失败
+                raise InterruptedError("User stopped the task manually.") from None
+            raise
         _log(f"  [CST] 求解器结束 (耗时 {elapsed:.0f}s)，保存项目...")
         project.save()
         solver_state = run_info.get("state")
         solver_message = run_info.get("message") or f"CST 求解状态为 {solver_state}"
         verify_pic = (native_dir is not None and solver_state == "ERROR"
                       and solver_message.strip() == "Terminated on unknown error")
-        if solver_state in {"ERROR", "FAILED", "ABORTED", "CANCELLED"} and not verify_pic:
+        failed = solver_state in {"ERROR", "FAILED", "ABORTED", "CANCELLED"} and not verify_pic
+        if stopping and (failed or (native_dir is not None and _run_completed(native_dir, previous_writes) is False)):
+            # 中止生效了（接口报的是中止，或者 CST 自己的记录里没有这一轮算完的痕迹）：这一点算中断
+            raise InterruptedError("User stopped the task manually.")
+        if failed:
             raise RuntimeError(solver_message)
+        if stopping:
+            _log(f"  [CST] 停止指令到达后求解器没有理会中止、照常把这一点算完了（耗时 {elapsed:.0f}s），照常读结果")
 
         # 3. 等待 CST 将结果写入磁盘
         _log(f"  [CST] 等待 {result_wait}s 让结果写入磁盘...")

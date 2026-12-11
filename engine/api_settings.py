@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import platform
@@ -50,6 +52,9 @@ from project_config import (
     mount_addon_paths,
     normalize_cst_path,
     normalize_http_url,
+    normalize_thinking_effort,
+    read_chat_llm_config,
+    read_llm_accounts,
     read_llm_config,
     read_settings,
     verify_cst_path,
@@ -289,6 +294,69 @@ _NON_CHAT_MODEL_RE = re.compile(
     r"embed|rerank|tts|speech|audio|whisper|cogview|cogvideo|image|video|moderation|realtime|transcri|voice|music",
     re.IGNORECASE,
 )
+_REMOTE_MODELS_CACHE: Dict[tuple, Dict[str, Any]] = {}
+_REMOTE_MODELS_TTL = 600.0
+_REMOTE_MODELS_FAIL_TTL = 60.0
+
+
+def _cache_key_for_remote(norm_url: str, api_key: str) -> tuple:
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    return (norm_url, key_hash)
+
+
+def _cache_remote_models(norm_url: str, api_key: str, models: List[str], *, ok: bool = True) -> None:
+    if not norm_url or not api_key:
+        return
+    if ok and not models:
+        ok = False
+    if len(_REMOTE_MODELS_CACHE) > 64:
+        _REMOTE_MODELS_CACHE.clear()
+    _REMOTE_MODELS_CACHE[_cache_key_for_remote(norm_url, api_key)] = {
+        "ts": time.monotonic(),
+        "models": list(models) if ok else [],
+        "ok": ok,
+    }
+
+
+def _get_cached_remote_models(norm_url: str, api_key: str) -> Optional[List[str]]:
+    """Return cached model list if fresh (empty list if recent failure), or None if cache miss/expired."""
+    if not norm_url or not api_key:
+        return None
+    entry = _REMOTE_MODELS_CACHE.get(_cache_key_for_remote(norm_url, api_key))
+    if not entry:
+        return None
+    ttl = _REMOTE_MODELS_TTL if entry.get("ok") else _REMOTE_MODELS_FAIL_TTL
+    if time.monotonic() - float(entry.get("ts") or 0.0) > ttl:
+        return None
+    return list(entry.get("models") or [])
+
+
+def _fetch_remote_models_with_cache(
+    base_url: str,
+    api_key: str,
+    *,
+    force_refresh: bool = False,
+    timeout: float = 5.0,
+) -> List[str]:
+    if not base_url or not api_key:
+        return []
+    try:
+        norm = normalize_http_url(base_url)
+    except ValueError:
+        return []
+    if not norm:
+        return []
+    if not force_refresh:
+        cached = _get_cached_remote_models(norm, api_key)
+        if cached is not None:
+            return cached
+    try:
+        remote = _fetch_remote_models(norm, api_key, timeout=timeout)
+        _cache_remote_models(norm, api_key, remote, ok=bool(remote))
+        return remote
+    except Exception:  # noqa: BLE001
+        _cache_remote_models(norm, api_key, [], ok=False)
+        return []
 
 
 def _provider_for_url(normalized_url: str) -> Optional[Dict[str, Any]]:
@@ -301,13 +369,13 @@ def _provider_for_url(normalized_url: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _fetch_remote_models(base_url: str, api_key: str) -> List[str]:
+def _fetch_remote_models(base_url: str, api_key: str, timeout: float = 12.0) -> List[str]:
     """向厂商要模型列表（OpenAI 兼容的 GET /models），只认 data[].id。"""
     request = urllib.request.Request(
         base_url.rstrip("/") + "/models",
         headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=12) as resp:
+    with urllib.request.urlopen(request, timeout=timeout) as resp:
         payload = json.loads(resp.read(8 * 1024 * 1024).decode("utf-8", errors="replace"))
     items = payload.get("data") if isinstance(payload, dict) else None
     names: List[str] = []
@@ -540,11 +608,15 @@ class TestLlmRequest(BaseModel):
     base_url: str = ""
     api_key: str = ""
     model: str = ""
+    scope: str = "advisor"
+    account_id: str = ""
 
 
 class ListModelsRequest(BaseModel):
     base_url: str = ""
     api_key: str = ""
+    scope: str = "advisor"
+    account_id: str = ""
 
 
 def _cst_unverified_consent(
@@ -962,6 +1034,29 @@ async def api_get_settings():
     llm_cfg = settings.get("llm") or {}
     effective_key = str((effective_llm or {}).get("api_key") or "").strip()
 
+    chat_raw = settings.get("chat_llm") if isinstance(settings.get("chat_llm"), dict) else {}
+    chat_mode = str(chat_raw.get("mode") or "shared").strip().lower()
+    if chat_mode not in {"shared", "custom"}:
+        chat_mode = "shared"
+    effective_chat = read_chat_llm_config()
+    chat_own_key = str(chat_raw.get("api_key") or "").strip()
+    effective_chat_key = str((effective_chat or {}).get("api_key") or "").strip()
+    shown_chat_key = chat_own_key if chat_mode == "custom" else effective_chat_key
+
+    safe_accounts: List[Dict[str, Any]] = []
+    for acc in read_llm_accounts():
+        acc_key = str(acc.get("api_key") or "").strip()
+        safe_accounts.append({
+            "id": str(acc["id"]),
+            "name": str(acc.get("name") or "").strip(),
+            "base_url": str(acc.get("base_url") or "").strip(),
+            "models": [str(m).strip() for m in (acc.get("models") or []) if str(m).strip()],
+            "enabled": acc.get("enabled", True) is not False,
+            "api_key": "",
+            "has_api_key": bool(acc_key),
+            "api_key_masked": _mask_secret(acc_key),
+        })
+
     safe_settings = {
         **settings,
         "llm": {
@@ -976,6 +1071,25 @@ async def api_get_settings():
             "api_key_masked": _mask_secret(effective_key),
             "source": _detect_llm_source(effective_llm),
         },
+        "chat_llm": {
+            "mode": chat_mode,
+            "base_url": str(chat_raw.get("base_url") or ""),
+            "model": str(chat_raw.get("model") or ""),
+            "fallback_models": [
+                str(m).strip() for m in (chat_raw.get("fallback_models") or []) if str(m).strip()
+            ],
+            "thinking_effort": normalize_thinking_effort(chat_raw.get("thinking_effort"), default="auto"),
+            "api_key": "",
+            "has_api_key": bool(shown_chat_key),
+            "has_own_api_key": bool(chat_own_key),
+            "api_key_masked": _mask_secret(shown_chat_key),
+            "effective_base_url": str((effective_chat or {}).get("base_url") or ""),
+            "effective_model": str((effective_chat or {}).get("model") or ""),
+            "source": ("settings" if chat_own_key else "none")
+            if chat_mode == "custom"
+            else ("shared" if effective_chat else "none"),
+        },
+        "llm_accounts": safe_accounts,
     }
 
     active_db = Path(database.DB_PATH)
@@ -1097,9 +1211,12 @@ async def api_save_settings(payload: Dict[str, Any]):
         updates["embedding_kb_dir"] = str(payload.get("embedding_kb_dir") or "").strip()
 
     # 5. LLM config (bind stored API key strictly to its base_url; block 2-step key exfiltration)
-    if isinstance(payload.get("llm"), dict):
-        llm_in = payload["llm"]
-        llm_out = dict(current.get("llm") or {})
+    def _merge_llm_block(
+        llm_in: Dict[str, Any],
+        current_block: Dict[str, Any],
+        label: str = "LLM",
+    ) -> tuple:
+        llm_out = dict(current_block or {})
         old_raw_url = str(llm_out.get("base_url") or "").strip()
         old_key = str(llm_out.get("api_key") or "").strip()
         old_norm_url = ""
@@ -1117,10 +1234,7 @@ async def api_save_settings(payload: Dict[str, Any]):
             try:
                 new_norm_url = normalize_http_url(new_raw_url)
             except ValueError as exc:
-                return JSONResponse(
-                    status_code=400,
-                    content={"status": "error", "message": f"LLM Base URL 格式无效：{exc}"},
-                )
+                return None, f"{label} Base URL 格式无效：{exc}"
 
         new_key_input = str(llm_in.get("api_key") or "").strip()
         clear_key = bool(llm_in.get("clear_api_key"))
@@ -1136,17 +1250,12 @@ async def api_save_settings(payload: Dict[str, Any]):
                 key_norm_url = ""
 
         url_unchanged = "base_url" not in llm_in or new_raw_url == old_raw_url
-        # Critical security guard: changing base_url while keeping an old api_key is forbidden
         url_changed = bool(new_norm_url and old_key and not url_unchanged and new_norm_url != key_norm_url)
         if url_changed and not new_key_input and not clear_key:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "status": "error",
-                    "message": "修改 API Base URL 时必须重新输入对应的 API Key（或先清空已存密钥），禁止保留旧密钥供新地址使用。",
-                },
+            return (
+                None,
+                f"修改 {label} 的 API Base URL 时必须重新输入对应的 API Key（或先清空已存密钥），禁止保留旧密钥供新地址使用。",
             )
-        # 绑定对不上的密钥本来就生效不了，顺手清掉，免得页面显示“有密钥”而实际不能用
         stale_key = bool(old_key and not url_changed and not url_cleared and key_norm_url != new_norm_url)
 
         if "base_url" in llm_in:
@@ -1167,11 +1276,92 @@ async def api_save_settings(payload: Dict[str, Any]):
             llm_out["api_key"] = new_key_input
             llm_out["api_key_base_url"] = new_norm_url
         elif url_cleared or url_changed or stale_key:
-            # 清空地址时密钥一并作废：它只对原地址有效，留着只会让页面显示“有密钥”
             llm_out["api_key"] = ""
             llm_out["api_key_base_url"] = ""
 
+        return llm_out, ""
+
+    if isinstance(payload.get("llm"), dict):
+        llm_out, err = _merge_llm_block(payload["llm"], current.get("llm") or {}, "LLM")
+        if err:
+            return JSONResponse(status_code=400, content={"status": "error", "message": err})
         updates["llm"] = llm_out
+
+    if isinstance(payload.get("chat_llm"), dict):
+        chat_in = payload["chat_llm"]
+        current_chat = current.get("chat_llm") if isinstance(current.get("chat_llm"), dict) else {}
+        chat_mode = str(chat_in.get("mode") or current_chat.get("mode") or "shared").strip().lower()
+        if chat_mode not in {"shared", "custom"}:
+            chat_mode = "shared"
+        if chat_mode == "custom":
+            chat_out, err = _merge_llm_block(chat_in, current_chat, "前端助手")
+            if err:
+                return JSONResponse(status_code=400, content={"status": "error", "message": err})
+        else:
+            chat_out = dict(current_chat)
+            if "model" in chat_in:
+                chat_out["model"] = str(chat_in.get("model") or "").strip()
+            if "fallback_models" in chat_in:
+                raw_fb = chat_in.get("fallback_models")
+                if isinstance(raw_fb, str):
+                    chat_out["fallback_models"] = [s.strip() for s in raw_fb.split(",") if s.strip()]
+                elif isinstance(raw_fb, list):
+                    chat_out["fallback_models"] = [str(s).strip() for s in raw_fb if str(s).strip()]
+            if bool(chat_in.get("clear_api_key")):
+                chat_out["api_key"] = ""
+                chat_out["api_key_base_url"] = ""
+        chat_out["mode"] = chat_mode
+        if "thinking_effort" in chat_in or "thinking_effort" not in chat_out:
+            chat_out["thinking_effort"] = normalize_thinking_effort(
+                chat_in.get("thinking_effort", chat_out.get("thinking_effort")),
+                default="auto",
+            )
+        updates["chat_llm"] = chat_out
+
+    if isinstance(payload.get("llm_accounts"), list):
+        existing_map = {
+            str(acc["id"]): acc for acc in read_llm_accounts() if isinstance(acc, dict) and acc.get("id")
+        }
+        accounts_out: List[Dict[str, Any]] = []
+        seen_ids: set = set()
+        for idx, raw_acc in enumerate(payload["llm_accounts"]):
+            if not isinstance(raw_acc, dict):
+                continue
+            acc_id = str(raw_acc.get("id") or "").strip()
+            if not acc_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", acc_id):
+                acc_id = f"prov_{secrets.token_hex(4)}"
+            while acc_id in seen_ids:
+                acc_id = f"prov_{secrets.token_hex(4)}"
+            seen_ids.add(acc_id)
+            name = str(raw_acc.get("name") or "").strip() or f"厂商 {idx + 1}"
+            prev_acc = existing_map.get(acc_id) or {}
+            merged_acc, err = _merge_llm_block(raw_acc, prev_acc, f"厂商「{name}」")
+            if err:
+                return JSONResponse(status_code=400, content={"status": "error", "message": err})
+            raw_models = raw_acc.get("models")
+            models: List[str] = []
+            if isinstance(raw_models, list):
+                for m in raw_models:
+                    ms = str(m or "").strip()
+                    if ms and ms not in models:
+                        models.append(ms)
+            elif isinstance(raw_models, str):
+                for m in raw_models.split(","):
+                    ms = m.strip()
+                    if ms and ms not in models:
+                        models.append(ms)
+            elif isinstance(prev_acc.get("models"), list):
+                models = [str(m).strip() for m in prev_acc["models"] if str(m).strip()]
+            accounts_out.append({
+                "id": acc_id,
+                "name": name,
+                "base_url": str(merged_acc.get("base_url") or ""),
+                "api_key": str(merged_acc.get("api_key") or ""),
+                "api_key_base_url": str(merged_acc.get("api_key_base_url") or ""),
+                "models": models,
+                "enabled": raw_acc.get("enabled", True) is not False,
+            })
+        updates["llm_accounts"] = accounts_out
 
     # 6. Desktop & addon toggles
     if isinstance(payload.get("desktop"), dict):
@@ -1256,12 +1446,32 @@ async def api_save_settings(payload: Dict[str, Any]):
     }
 
 
-def _resolve_llm_target(raw_req_url: str, raw_req_key: str) -> tuple:
+def _saved_llm_for_scope(scope: str = "advisor", account_id: str = "") -> Dict[str, Any]:
+    sc = str(scope or "advisor").strip().lower()
+    if sc == "account" and account_id:
+        for acc in read_llm_accounts():
+            if str(acc.get("id") or "") == str(account_id).strip():
+                return acc
+        return {}
+    if sc == "chat":
+        raw_chat = read_settings().get("chat_llm")
+        if isinstance(raw_chat, dict) and str(raw_chat.get("mode") or "shared").strip().lower() == "custom":
+            return raw_chat
+        return read_chat_llm_config() or {}
+    return read_llm_config() or {}
+
+
+def _resolve_llm_target(
+    raw_req_url: str,
+    raw_req_key: str,
+    scope: str = "advisor",
+    account_id: str = "",
+) -> tuple:
     """这次请求该用哪个地址、哪把密钥，返回 (规范化地址, 密钥, 不能用时的原因)。
 
     已存的密钥只发给它绑定的那个地址：请求里没带密钥时，只有地址和已存的完全一样才借用。
     """
-    saved = read_llm_config() or {}
+    saved = _saved_llm_for_scope(scope, account_id)
     try:
         target_url = normalize_http_url((raw_req_url or "").strip() or str(saved.get("base_url") or "").strip())
     except ValueError as exc:
@@ -1271,9 +1481,10 @@ def _resolve_llm_target(raw_req_url: str, raw_req_key: str) -> tuple:
     if raw_req_key:
         return target_url, raw_req_key, ""
     saved_norm = ""
-    if saved.get("base_url"):
+    bound_or_saved_url = str(saved.get("api_key_base_url") or saved.get("base_url") or "").strip()
+    if bound_or_saved_url:
         try:
-            saved_norm = normalize_http_url(str(saved["base_url"]).strip())
+            saved_norm = normalize_http_url(bound_or_saved_url)
         except ValueError:
             saved_norm = ""
     if not saved_norm or target_url != saved_norm:
@@ -1284,9 +1495,182 @@ def _resolve_llm_target(raw_req_url: str, raw_req_key: str) -> tuple:
     return target_url, str(saved.get("api_key") or "").strip(), ""
 
 
+def build_chat_llm_options(*, fetch_remote: bool = True, force_refresh: bool = False) -> Dict[str, Any]:
+    """Build safe model & effort options for the frontend AI assistant composer (never leaks keys).
+
+    When fetch_remote=True, automatically fetches live GET /models from configured endpoints
+    (cached for 10 min) so users sharing Advisor's key or adding providers without manually
+    selecting models in Settings can immediately pick any available model directly in the frontend.
+    """
+    groups: List[Dict[str, Any]] = []
+    chat_cfg = read_chat_llm_config()
+    advisor_cfg = read_llm_config()
+    raw_chat = read_settings().get("chat_llm") if isinstance(read_settings().get("chat_llm"), dict) else {}
+    chat_mode = str(raw_chat.get("mode") or "shared").strip().lower()
+    default_effort = normalize_thinking_effort(raw_chat.get("thinking_effort"), default="auto")
+
+    # Collect enabled valid accounts up front so we can warm remote model lists concurrently
+    valid_accounts: List[Dict[str, Any]] = []
+    for acc in read_llm_accounts():
+        if acc.get("enabled", True) is False:
+            continue
+        acc_key = str(acc.get("api_key") or "").strip()
+        acc_url = str(acc.get("base_url") or "").strip()
+        if not acc_key or not acc_url:
+            continue
+        try:
+            norm_url = normalize_http_url(acc_url)
+        except ValueError:
+            continue
+        bound_raw = str(acc.get("api_key_base_url") or "").strip()
+        if bound_raw:
+            try:
+                if normalize_http_url(bound_raw) != norm_url:
+                    continue
+            except ValueError:
+                continue
+        valid_accounts.append(acc)
+
+    if fetch_remote:
+        targets: Dict[tuple, tuple] = {}
+
+        def _register_target(cfg: Optional[Dict[str, Any]], *, skip_if_explicit: bool = False) -> None:
+            if not isinstance(cfg, dict):
+                return
+            if skip_if_explicit and any(str(m).strip() for m in (cfg.get("models") or [])):
+                return
+            u = str(cfg.get("base_url") or "").strip()
+            k = str(cfg.get("api_key") or "").strip()
+            if not u or not k:
+                return
+            try:
+                nu = normalize_http_url(u)
+            except ValueError:
+                return
+            if not nu:
+                return
+            ck = _cache_key_for_remote(nu, k)
+            if force_refresh or _get_cached_remote_models(nu, k) is None:
+                targets[ck] = (nu, k)
+
+        _register_target(chat_cfg)
+        if chat_mode == "custom":
+            _register_target(advisor_cfg)
+        for acc in valid_accounts:
+            _register_target(acc, skip_if_explicit=True)
+
+        if len(targets) == 1:
+            nu, k = next(iter(targets.values()))
+            _fetch_remote_models_with_cache(nu, k, force_refresh=force_refresh)
+        elif len(targets) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+                futs = [
+                    pool.submit(_fetch_remote_models_with_cache, nu, k, force_refresh=force_refresh)
+                    for nu, k in targets.values()
+                ]
+                for fut in futs:
+                    try:
+                        fut.result(timeout=6.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    def _models_for_cfg(cfg: Dict[str, Any], *, explicit_only: bool = False) -> List[str]:
+        out: List[str] = []
+        explicit_models = [str(m).strip() for m in (cfg.get("models") or []) if str(m).strip()]
+        if explicit_only and explicit_models:
+            return list(dict.fromkeys(explicit_models))
+        primary = str(cfg.get("model") or "").strip()
+        if primary:
+            out.append(primary)
+        for fb in cfg.get("fallback_models") or []:
+            s = str(fb or "").strip()
+            if s and s not in out:
+                out.append(s)
+        for extra in explicit_models:
+            if extra not in out:
+                out.append(extra)
+        try:
+            norm = normalize_http_url(str(cfg.get("base_url") or ""))
+        except ValueError:
+            norm = ""
+        api_key = str(cfg.get("api_key") or "").strip()
+        for m in (_get_cached_remote_models(norm, api_key) or []):
+            if m not in out:
+                out.append(m)
+        provider = _provider_for_url(norm) if norm else None
+        for m in (provider or {}).get("models") or []:
+            if m not in out:
+                out.append(m)
+        return out
+
+    def _provider_name(base_url: str, fallback: str) -> str:
+        try:
+            norm = normalize_http_url(str(base_url or ""))
+        except ValueError:
+            norm = ""
+        provider = _provider_for_url(norm) if norm else None
+        return str((provider or {}).get("label") or fallback)
+
+    default_provider_id = ""
+    default_model = ""
+
+    if chat_cfg:
+        pname = _provider_name(chat_cfg.get("base_url", ""), "自定义接口")
+        label = f"助手默认（共用顾问 · {pname}）" if chat_mode != "custom" else f"助手默认（独立 · {pname}）"
+        models = _models_for_cfg(chat_cfg)
+        groups.append({
+            "provider_id": "chat_default",
+            "label": label,
+            "models": models,
+        })
+        default_provider_id = "chat_default"
+        default_model = str(chat_cfg.get("model") or (models[0] if models else ""))
+
+    # When chat uses custom config, also expose Advisor's provider as an option if configured
+    if chat_mode == "custom" and advisor_cfg:
+        pname = _provider_name(advisor_cfg.get("base_url", ""), "自定义接口")
+        adv_models = _models_for_cfg(advisor_cfg)
+        if adv_models:
+            groups.append({
+                "provider_id": "advisor",
+                "label": f"后端顾问（{pname}）",
+                "models": adv_models,
+            })
+
+    # Multi-provider pool entries
+    for acc in valid_accounts:
+        acc_url = str(acc.get("base_url") or "").strip()
+        models = _models_for_cfg(acc, explicit_only=True)
+        if not models:
+            continue
+        groups.append({
+            "provider_id": str(acc["id"]),
+            "label": str(acc.get("name") or _provider_name(acc_url, str(acc["id"]))),
+            "models": models,
+        })
+        if not default_provider_id:
+            default_provider_id = str(acc["id"])
+            default_model = models[0]
+
+    return {
+        "available": bool(groups),
+        "default_provider_id": default_provider_id,
+        "default_model": default_model,
+        "default_effort": default_effort,
+        "efforts": [
+            {"value": "auto", "label": "默认"},
+            {"value": "off", "label": "关闭"},
+            {"value": "low", "label": "低"},
+            {"value": "high", "label": "高"},
+            {"value": "max", "label": "极高"},
+        ],
+        "groups": groups,
+    }
+
+
 @settings_router.post("/settings/test_llm", dependencies=[Depends(require_settings_auth)])
 async def api_test_llm(req: TestLlmRequest):
-    base_url, api_key, problem = _resolve_llm_target(req.base_url, req.api_key)
+    base_url, api_key, problem = _resolve_llm_target(req.base_url, req.api_key, req.scope, req.account_id)
     if problem:
         return JSONResponse(status_code=400, content={"status": "error", "message": problem})
 
@@ -1296,7 +1680,10 @@ async def api_test_llm(req: TestLlmRequest):
             content={"status": "error", "message": "请先填写 API Key。"},
         )
 
-    model = (req.model or (read_llm_config() or {}).get("model") or "gpt-4o-mini").strip()
+    saved_scope = _saved_llm_for_scope(req.scope, req.account_id)
+    saved_models = saved_scope.get("models") if isinstance(saved_scope.get("models"), list) else []
+    fallback_m = saved_scope.get("model") or (saved_models[0] if saved_models else "") or "gpt-4o-mini"
+    model = (req.model or fallback_m).strip()
 
     def _probe_llm():
         url = base_url.rstrip("/") + "/chat/completions"
@@ -1352,7 +1739,7 @@ async def api_list_models(req: ListModelsRequest):
 
     密钥的用法和“测试连通”一样，只发给它绑定的地址。返回的 models 是并集，去重、排好序。
     """
-    target_url, api_key, problem = _resolve_llm_target(req.base_url, req.api_key)
+    target_url, api_key, problem = _resolve_llm_target(req.base_url, req.api_key, req.scope, req.account_id)
     if problem and not target_url:
         return JSONResponse(status_code=400, content={"status": "error", "message": problem})
 
@@ -1379,6 +1766,7 @@ async def api_list_models(req: ListModelsRequest):
     except Exception as exc:  # noqa: BLE001
         return {**no_key, "reason": f"连不上厂商接口（{type(exc).__name__}）"}
 
+    _cache_remote_models(target_url, api_key, remote)
     merged = sorted(set(remote) | set(merged), key=str.lower)
     return {
         "status": "success",
@@ -1427,6 +1815,8 @@ async def api_desktop_check_update(payload: Optional[Dict[str, Any]] = None):
 
 @settings_router.post("/desktop/install_update", dependencies=[Depends(require_settings_auth)])
 async def api_desktop_install_update(payload: Dict[str, Any]):
+    if not is_desktop_mode():
+        return JSONResponse(status_code=409, content={"status": "error", "message": "请在桌面应用中安装更新。"})
     download_url = str(payload.get("download_url") or "").strip()
     version = str(payload.get("version") or "").strip()
     expected_sha256 = str(payload.get("sha256") or "").strip()

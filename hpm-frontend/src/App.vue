@@ -86,7 +86,7 @@
                     @click="isIslandExpanded = !isIslandExpanded"
                   >
                     <Activity :size="14" :stroke-width="1.9" class="task-pill-icon" aria-hidden="true" />
-                    <span class="task-pill-text">任务运行中</span>
+                    <span class="task-pill-text">{{ activeTaskPhase || "任务运行中" }}</span>
                     <span class="task-pill-dot" aria-hidden="true"></span>
                   </button>
 
@@ -129,14 +129,15 @@
                             </template>
                           </div>
                           <div class="task-popover-actions">
+                            <span v-if="state.phase" class="task-popover-sub">{{ state.phase }}</span>
                             <n-button
                               size="tiny"
                               type="error"
                               quaternary
-                              :disabled="!state.taskId"
+                              :disabled="!state.taskId || state.controlState === 'stopping'"
                               @click="stopTaskById(state.taskId)"
                             >
-                              终止
+                              {{ state.controlState === "stopping" ? "正在停止" : "终止" }}
                             </n-button>
                             <span
                               v-if="stopFeedback?.id === state.taskId"
@@ -240,11 +241,13 @@
               </n-tag>
             </div>
             <pre v-if="pendingUpdate.notes" class="update-modal-notes">{{ pendingUpdate.notes }}</pre>
-            <p v-else class="update-modal-hint">点击下方按钮下载完整安装包并覆盖更新，个人数据与实验记录将完整保留。</p>
+            <p v-else class="update-modal-hint">下载 Windows 安装包后，按安装向导完成更新。</p>
+            <p v-if="installerLaunched" class="update-modal-hint" role="status">安装程序已启动。如果窗口仍然打开，请退出应用后继续安装。</p>
+            <p v-if="updateInstallError" role="alert" class="update-modal-hint">{{ updateInstallError }}</p>
             <div class="update-modal-actions">
-              <n-button secondary @click="updatePromptVisible = false">稍后提醒</n-button>
+              <n-button secondary :disabled="installingAutoUpdate" @click="updatePromptVisible = false">{{ installerLaunched ? "关闭提示" : "暂不更新" }}</n-button>
               <n-button
-                v-if="pendingUpdate.download_url"
+                v-if="pendingUpdate.download_url && !installerLaunched"
                 type="primary"
                 :loading="installingAutoUpdate"
                 @click="startAutoUpdateInstall"
@@ -252,7 +255,7 @@
                 立即下载并安装
               </n-button>
               <n-button
-                v-else-if="pendingUpdate.release_page_url"
+                v-else-if="!installerLaunched && pendingUpdate.release_page_url"
                 type="primary"
                 tag="a"
                 :href="pendingUpdate.release_page_url"
@@ -282,6 +285,7 @@ import {
 } from "vue";
 import { useRoute } from "vue-router";
 import { darkTheme } from "naive-ui";
+import { controlFromSnapshot, setIslandControl } from "./utils/taskControl";
 import PlatformManual from "./components/PlatformManual.vue";
 import CstSetupModal from "./components/CstSetupModal.vue";
 import { STRUCT_OPT_ENABLED } from "./featureFlags";
@@ -544,6 +548,7 @@ const isGlobalRunning = computed(() => {
   return Object.values(islandState).some((state) => state.isRunning);
 });
 provide("isGlobalRunning", isGlobalRunning);
+const activeTaskPhase = computed(() => Object.values(islandState).find((state) => state.isRunning)?.phase);
 
 const isIslandExpanded = ref(false);
 
@@ -564,6 +569,10 @@ const stopTaskById = async (taskId) => {
       throw new Error(data.message || "停止请求失败");
     }
     stopFeedback.value = { id: taskId, text: data.message || "已发送停止请求" };
+    const state = islandState[getRouteKeyForTask(taskId)];
+    if (state?.taskId === taskId && data.task_status === "stopping") {
+      setIslandControl(state, "stopping");
+    }
   } catch (error) {
     stopFeedback.value = { id: taskId, text: error.message };
   }
@@ -574,6 +583,7 @@ const syncGlobalTaskState = async () => {
   if (pollInFlight) return;
   pollInFlight = true;
   const previousIds = Object.values(islandState).map((state) => state.taskId);
+  const previousControls = Object.fromEntries(Object.entries(islandState).map(([key, state]) => [key, state.controlState]));
   try {
     const response = await fetch("/api/get_running_task");
     if (!response.ok) return;
@@ -581,6 +591,7 @@ const syncGlobalTaskState = async () => {
     if (Object.values(islandState).some((state, index) => state.taskId !== previousIds[index])) {
       return;
     }
+    if (data.status !== "none" && !(data.status === "success" && data.task_id)) return;
     const activeTaskId = data.status === "success" ? data.task_id : null;
 
     Object.values(islandState).forEach((state) => {
@@ -588,6 +599,7 @@ const syncGlobalTaskState = async () => {
         state.isRunning = false;
         state.taskId = null;
         state.progress = 0;
+        setIslandControl(state, "none");
       }
     });
 
@@ -614,9 +626,13 @@ const syncGlobalTaskState = async () => {
     }
     state.isRunning = true;
     state.taskId = activeTaskId;
+    // A command or acknowledgement may have arrived after this poll started.
+    if (isNew || data.task_status === "stopping" || state.controlState === previousControls[routeKey]) {
+      setIslandControl(state, controlFromSnapshot(data));
+    }
     const total = Number(data.totalGen);
     if (total > 0) {
-      const percent = Math.round(((Number(data.currentGen) || 0) / total) * 100);
+      const percent = Math.min(100, Math.max(0, Math.round(((Number(data.currentGen) || 0) / total) * 100)));
       // 轮询到的可能比页面刚收到的消息旧一点：同一个任务内只往前走，不往回退
       state.progress = isNew ? percent : Math.max(state.progress, percent);
     }
@@ -661,6 +677,8 @@ let themeResizeObserver = null;
 const updatePromptVisible = ref(false);
 const pendingUpdate = ref(null);
 const installingAutoUpdate = ref(false);
+const installerLaunched = ref(false);
+const updateInstallError = ref("");
 
 const runStartupUpdateCheck = async () => {
   if (!isTauriDesktop()) return;
@@ -683,19 +701,24 @@ const runStartupUpdateCheck = async () => {
 
 const startAutoUpdateInstall = async () => {
   const info = pendingUpdate.value;
-  if (!info?.download_url) return;
+  if (!info?.download_url || installingAutoUpdate.value || installerLaunched.value) return;
+  updateInstallError.value = "";
   installingAutoUpdate.value = true;
   try {
-    await axios.post("/api/desktop/install_update", {
+    const { data } = await axios.post("/api/desktop/install_update", {
       download_url: info.download_url,
       version: info.latest_version,
       sha256: info.sha256 || "",
     });
+    if (data?.status !== "success" || !data.launched) {
+      throw new Error(data?.message || "安装程序尚未启动。");
+    }
+    installerLaunched.value = true;
     window.setTimeout(() => {
       quitDesktopApp();
     }, 900);
-  } catch {
-    updatePromptVisible.value = false;
+  } catch (error) {
+    updateInstallError.value = error.response?.data?.message || error.message || "更新失败，请重试。";
   } finally {
     installingAutoUpdate.value = false;
   }

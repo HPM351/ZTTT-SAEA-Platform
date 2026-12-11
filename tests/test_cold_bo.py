@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 import main
 from database import Base, Checkpoint, Individual, Task, Waveform
 from engine.bo_cold import ColdBO, gp, log_interval_probability
-from engine.cst_wrapper import run_single_simulation
+from engine.cst_wrapper import _file_timestamp, _run_completed, run_single_simulation
 from engine.evaluator import analyze_time_spectrum
 from engine import task_bo
 from engine.tube_describe import v_bh
@@ -309,6 +309,276 @@ class ColdBOPolicyTests(unittest.TestCase):
         self.assertEqual(len(curve["x"]), len(curve["y"]))
 
 
+class SolverStopTests(unittest.TestCase):
+    """点了终止之后（12-11）：中止发出后等求解器真的停下，不立刻往上走去关工程。
+    没理会中止、照常算完的这一点照常读结果；被中止的、或者看不出算完的，才算中断。"""
+
+    def pic_run(self, folder, running, states, finished=True, return_code=1):
+        """一个 PIC 运行的现场：假的结果接口，加上求解器启动后 CST 自己写的记录（Model.log、simulation_overview.json）。"""
+        project_path = Path(folder) / "point.cst"
+        result_dir = project_path.with_suffix("") / "Result"
+        result_dir.mkdir(parents=True)
+        modeler = Mock()
+        modeler.is_solver_running.side_effect = running              # 按调用次序依次返回
+        modeler.GetNumberOfParameters.return_value = 1
+        modeler.GetParameterName.return_value = "Va"
+        modeler.GetParameterNValue.return_value = 500000
+        modeler.get_active_solver_name.return_value = "PT PIC"
+        modeler.get_solver_run_info.side_effect = states
+        project = Mock(model3d=modeler)
+
+        def write_native_results():
+            (result_dir / "Model.log").write_text(
+                "PIC solver finished successfully" if finished else "Solver aborted by user", encoding="utf-8")
+            (result_dir / "simulation_overview.json").write_text(json.dumps(
+                {"solver_runs_and_tasks": {"solver_run": {"opt_par_run_id": 1, "return_code": return_code}}}),
+                encoding="utf-8")
+        modeler.start_solver.side_effect = write_native_results
+        cst_results = SimpleNamespace(ProjectFile=Mock())
+        tree = cst_results.ProjectFile.return_value.get_3d.return_value
+        tree.get_parameter_combination.return_value = {"Va": 500000}
+        curve = tree.get_result_item.return_value
+        curve.get_xdata.return_value = np.arange(61)
+        curve.get_ydata.return_value = np.full(61, 1.4e9)
+        target = {"name": "Power", "path": r"Tables\\1D Results\\Power", "multiplier": 1e-9}
+        return project, str(project_path), target, cst_results, modeler
+
+    def solve(self, project, path, target, cst_results, cfg):
+        cfg = {"requireFreshResults": True, "stableTime": 30, "paramSettle": 0, "pollInterval": 1, "task_id": "t1", **cfg}
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch("engine.cst_wrapper.time.sleep"))
+        stack.enter_context(patch("engine.cst_wrapper.ErrorPackager"))
+        stack.enter_context(patch.dict("sys.modules", {"cst": SimpleNamespace(results=cst_results), "cst.results": cst_results}))
+        stack.enter_context(patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "stopping"}))
+        return run_single_simulation(project, {"Va": 500000}, [target], cfg, path)
+
+    def test_a_run_that_ignores_the_abort_and_finishes_keeps_its_result(self):
+        with TemporaryDirectory() as folder:
+            # 写参数前空闲；启动确认；停止指令到了还在跑；再过一轮算完了
+            project, path, target, cst_results, modeler = self.pic_run(
+                folder, [False, True, True, False], [{"state": "FINISHED", "message": "ok"}])
+            result = self.solve(project, path, target, cst_results, {})
+        modeler.abort_solver.assert_called_once_with()
+        project.save.assert_called_once()
+        self.assertAlmostEqual(result["Power"], 1.4)                # 结果照常读出来，没有当成中断
+        self.assertNotIn("error", result)
+
+    def test_an_aborted_run_is_an_interruption(self):
+        for states, finished, code in (([{"state": "ABORTED", "message": "Solver aborted"}], True, 1),        # 接口报的是中止
+                                       ([{"state": "FINISHED", "message": "ok"}], False, 0),                   # 接口没报，记录里没有算完的痕迹
+                                       ([{"state": "FINISHED", "message": "ok"}], True, 0)):                  # 有完成的那句话，退出码却不对
+            with self.subTest(states=states, finished=finished, code=code), TemporaryDirectory() as folder:
+                project, path, target, cst_results, modeler = self.pic_run(
+                    folder, [False, True, True, False], states, finished=finished, return_code=code)
+                with patch("engine.cst_wrapper.ErrorPackager") as packager, self.assertRaises(InterruptedError):
+                    self.solve(project, path, target, cst_results, {})
+                packager.assert_not_called()                       # 停止不是求解失败：不打包报错
+                project.save.assert_called_once()                   # 工程照常保存，之前的点不受影响
+
+    def test_an_abort_is_waited_for_before_anything_else_happens(self):
+        modeler = Mock()
+        modeler.GetNumberOfParameters.return_value = 0
+        modeler.is_solver_running.side_effect = [False, True, True, True, False]
+        modeler.get_solver_run_info.return_value = {"state": "ABORTED", "message": "Solver aborted"}
+        with patch("engine.cst_wrapper.time.sleep"), patch("engine.cst_wrapper.ErrorPackager"), \
+                patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "stopping"}), self.assertRaises(InterruptedError):
+            run_single_simulation(Mock(model3d=modeler), {}, [], {
+                "requireFreshResults": True, "paramSettle": 0, "pollInterval": 1, "task_id": "t1"}, "dummy.cst")
+        modeler.abort_solver.assert_called_once_with()
+        self.assertEqual(modeler.is_solver_running.call_count, 5)  # 以前中止一发出就出循环；现在等它真的停下
+
+    def test_without_native_records_the_interface_state_decides(self):
+        # 不是 PIC（没有 CST 自己写的完成记录可查）：接口说算完就算完，说中止就中断
+        for state, outcome in (("FINISHED", "kept"), ("ABORTED", "interrupted"), ("CANCELLED", "interrupted")):
+            with self.subTest(state=state):
+                modeler = Mock()
+                modeler.GetNumberOfParameters.return_value = 0
+                modeler.is_solver_running.side_effect = [False, True, True, False]
+                modeler.get_solver_run_info.return_value = {"state": state, "message": "m"}
+                project = Mock(model3d=modeler)
+                cst_results = SimpleNamespace(ProjectFile=Mock())
+                with patch("engine.cst_wrapper.time.sleep"), patch("engine.cst_wrapper.ErrorPackager") as packager, \
+                        patch.dict("sys.modules", {"cst": SimpleNamespace(results=cst_results),
+                                                   "cst.results": cst_results}), \
+                        patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "stopping"}):
+                    if outcome == "kept":                          # 没有被当成中断：照常往下走去读结果
+                        self.assertEqual(run_single_simulation(project, {}, [], {
+                            "requireFreshResults": True, "paramSettle": 0, "pollInterval": 1, "task_id": "t1"},
+                            "dummy.cst"), {})
+                    else:
+                        with self.assertRaises(InterruptedError):
+                            run_single_simulation(project, {}, [], {
+                                "requireFreshResults": True, "paramSettle": 0, "pollInterval": 1, "task_id": "t1"},
+                                "dummy.cst")
+                project.save.assert_called_once()
+                packager.assert_not_called()
+
+    def test_watchdog_timeout_while_stopping_is_an_interruption(self):
+        modeler = Mock()
+        modeler.GetNumberOfParameters.return_value = 0
+        modeler.is_solver_running.side_effect = [False] + [True] * 20
+        with patch("engine.cst_wrapper.time.sleep"), patch("engine.cst_wrapper.ErrorPackager") as packager, \
+                patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "stopping"}), self.assertRaises(InterruptedError):
+            run_single_simulation(Mock(model3d=modeler), {}, [], {
+                "requireFreshResults": True, "paramSettle": 0, "pollInterval": 1, "solverTimeout": 2, "task_id": "t1"},
+                "dummy.cst")
+        packager.assert_not_called()
+
+    def test_older_optimizers_are_interrupted_once_the_solver_stops(self):
+        modeler = Mock()
+        modeler.is_solver_running.side_effect = [False, True, True, False]
+        with patch("engine.cst_wrapper.time.sleep"), patch("engine.cst_wrapper.ErrorPackager"), \
+                patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "stopping"}), self.assertRaises(InterruptedError):
+            run_single_simulation(Mock(model3d=modeler), {"Va": 1}, [], {"pollInterval": 1, "task_id": "t1"}, "dummy.cst")
+        modeler.abort_solver.assert_called_once_with()
+        self.assertEqual(modeler.is_solver_running.call_count, 4)
+
+    def test_stop_flag_that_never_comes_changes_nothing(self):
+        modeler = Mock()
+        modeler.GetNumberOfParameters.return_value = 0
+        modeler.is_solver_running.side_effect = [False, True, True, False]
+        modeler.get_solver_run_info.return_value = {"state": "ERROR", "message": "No valid mesh available"}
+        project = Mock(model3d=modeler)
+        with patch("engine.cst_wrapper.time.sleep"), patch("engine.cst_wrapper.ErrorPackager"), \
+                patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "running"}, clear=True):
+            result = run_single_simulation(project, {}, [], {
+                "requireFreshResults": True, "paramSettle": 0, "pollInterval": 1, "task_id": "t1"}, "dummy.cst")
+        self.assertEqual(result, {"error": "No valid mesh available"})
+        modeler.abort_solver.assert_not_called()
+
+
+class RunCompletedTests(unittest.TestCase):
+    """CST 自己写的记录里，这一轮 PIC 是不是正常算完的（停止指令发出后才查）。"""
+
+    def write(self, folder, log, return_code, with_overview=True):
+        result = Path(folder) / "Result"
+        result.mkdir()
+        (result / "Model.log").write_text(log, encoding="utf-8")
+        if with_overview:
+            (result / "simulation_overview.json").write_text("\n".join(json.dumps(
+                {"solver_runs_and_tasks": {"solver_run": {"opt_par_run_id": i, "return_code": code}}})
+                for i, code in enumerate([1, return_code], start=1)), encoding="utf-8")     # 追加的：最后一段是这一轮
+        return result
+
+    def test_the_incident_of_12_11_counts_as_finished(self):
+        with TemporaryDirectory() as folder:
+            result = self.write(folder, "2026-12-11 19:37:23   Maximum excitation signal time simulated, solver finished "
+                                        "successfully. More...\n2026-12-11 19:37:23   Solver finished at: 2026-12-11 19:37:23\n", 1)
+            before = _file_timestamp(result / "Model.log") - 10
+            self.assertIs(_run_completed(result, {"Model.log": before}), True)      # 这一轮重写过 Model.log
+
+    def test_unfinished_or_failed_runs_do_not_count(self):
+        cases = {
+            "aborted": ("Solver aborted by user\n", 1, True),
+            "error": ("solver finished successfully\n*** error *** something broke\n", 1, True),
+            "bad_return_code": ("solver finished successfully\n", 0, True),
+        }
+        for case, (log, code, overview) in cases.items():
+            with self.subTest(case=case), TemporaryDirectory() as folder:
+                result = self.write(folder, log, code, overview)
+                self.assertIs(_run_completed(result, {}), False)
+
+    def test_a_log_older_than_the_run_does_not_count_and_missing_files_are_inconclusive(self):
+        with TemporaryDirectory() as folder:
+            result = self.write(folder, "solver finished successfully\n", 1)
+            after = _file_timestamp(result / "Model.log")
+            self.assertIs(_run_completed(result, {"Model.log": after}), False)      # 这一轮没有重写 Model.log
+        with TemporaryDirectory() as folder:
+            self.assertIs(_run_completed(Path(folder) / "Result", {}), False)       # 连 Model.log 都没有：这一轮没有算完
+        with TemporaryDirectory() as folder:
+            result = self.write(folder, "solver finished successfully\n", 1)
+            (result / "simulation_overview.json").write_text("{not json", encoding="utf-8")
+            self.assertIs(_run_completed(result, {}), None)                          # 记录读不出来：不下结论
+
+
+class CstCloseTests(unittest.TestCase):
+    """关工程带着超时（12-11）：卡住就结束这个任务自己起的 CST 进程，任务照常收尾。"""
+
+    def test_closing_normally(self):
+        resource = Mock()
+        with patch.object(task_bo, "_kill_cst") as kill:
+            self.assertEqual(task_bo._close_cst(resource, "t", "工程", 4242), "closed")
+        resource.close.assert_called_once_with()
+        kill.assert_not_called()
+
+    def test_a_hanging_close_ends_with_the_cst_process_killed(self):
+        release = Event()
+
+        def close():                          # 求解器还在跑或者前端卡着：close() 不返回，进程被结束后才报错回来
+            release.wait(5)
+            raise RuntimeError("RPC server unavailable")
+        resource = Mock()
+        resource.close.side_effect = close
+        killed = []
+
+        def kill(pid, task_id):
+            killed.append((pid, task_id))
+            release.set()
+            return True
+        with patch.object(task_bo, "CST_CLOSE_TIMEOUT", 0.2), patch.object(task_bo, "_kill_cst", side_effect=kill):
+            self.assertEqual(task_bo._close_cst(resource, "t", "工程", 4242), "killed")
+        self.assertEqual(killed, [(4242, "t")])
+
+    def test_without_a_process_number_a_hanging_close_just_waits(self):
+        resource = Mock()
+        resource.close.side_effect = lambda: time.sleep(0.4)
+        with patch.object(task_bo, "CST_CLOSE_TIMEOUT", 0.1), patch.object(task_bo, "_kill_cst") as kill:
+            self.assertEqual(task_bo._close_cst(resource, "t", "工程"), "hung")
+        kill.assert_not_called()
+
+    def test_kill_only_touches_cst_processes(self):
+        with patch.object(task_bo.subprocess, "run") as run:
+            with patch.object(task_bo, "_cst_image", return_value="notepad.exe"):
+                self.assertFalse(task_bo._kill_cst(4242, "t"))       # 进程号被别的程序占了：不动
+            with patch.object(task_bo, "_cst_image", return_value=None):
+                self.assertFalse(task_bo._kill_cst(4242, "t"))       # 查不清是什么程序：也不动
+            with patch.object(task_bo, "_cst_image", return_value=""):
+                self.assertTrue(task_bo._kill_cst(4242, "t"))        # 已经退出
+        run.assert_not_called()
+        self.assertFalse(task_bo._kill_cst(None, "t"))
+        self.assertFalse(task_bo._kill_cst("not a pid", "t"))
+
+    def test_kill_ends_the_process_tree_and_waits_for_it_to_go(self):
+        names = ["cst design environment.exe", ""]
+        with patch.object(task_bo, "_cst_image", side_effect=lambda pid: names.pop(0)), \
+                patch.object(task_bo.subprocess, "run") as run:
+            self.assertTrue(task_bo._kill_cst(4242, "t"))
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][1:], ["/PID", "4242", "/T", "/F"])
+
+    def test_image_name_is_read_from_tasklist(self):
+        reply = Mock(stdout='"CST DESIGN ENVIRONMENT.exe","4242","Console","1","123,456 K"\n')
+        with patch.object(task_bo.subprocess, "run", return_value=reply) as run:
+            self.assertEqual(task_bo._cst_image(4242), "cst design environment.exe")
+        self.assertEqual(run.call_args.args[0][1:], ["/FI", "PID eq 4242", "/FO", "CSV", "/NH"])
+        # 没有这个进程号：tasklist 答一句随系统语言变的话，没有带引号的那一行；这和“查不了”要分开
+        with patch.object(task_bo.subprocess, "run", return_value=Mock(stdout="信息: 没有运行的任务匹配指定标准。\r\n")):
+            self.assertEqual(task_bo._cst_image(4242), "")
+        with patch.object(task_bo.subprocess, "run", return_value=Mock(stdout="INFO: No tasks are running which match the specified criteria.\r\n")):
+            self.assertEqual(task_bo._cst_image(4242), "")
+        with patch.object(task_bo.subprocess, "run", return_value=Mock(stdout="")):
+            self.assertIsNone(task_bo._cst_image(4242))
+        with patch.object(task_bo.subprocess, "run", side_effect=OSError("no tasklist")):
+            self.assertIsNone(task_bo._cst_image(4242))
+
+    def test_the_stale_lock_is_removed_only_inside_the_task_archive(self):
+        with TemporaryDirectory() as name:
+            runs = Path(name) / "runs"
+            (runs / "t" / "original").mkdir(parents=True)
+            lock = runs / "t" / "original" / "Model.lok"
+            lock.write_text("locked")
+            elsewhere = Path(name) / "somewhere else"
+            elsewhere.mkdir()
+            other = elsewhere / "Model.lok"
+            other.write_text("keep")
+            with patch.object(task_bo, "ARCHIVE_ROOT", runs):
+                task_bo._drop_stale_lock(runs / "t" / "original.cst", "t")
+                task_bo._drop_stale_lock(elsewhere / "original.cst", "t")
+            self.assertFalse(lock.exists())
+            self.assertTrue(other.exists())
+
+
 class ColdBOApiTests(unittest.TestCase):
     def setUp(self):
         # 临时文件库，每个会话各用各的连接，和正式环境一样。不用内存库：那种建法所有线程共用一个连接，
@@ -404,6 +674,37 @@ class ColdBOApiTests(unittest.TestCase):
         submitted = [call.args[1]["Va"] for call in self.run.call_args_list]
         self.assertEqual(len(set(submitted)), 4)
 
+    def test_a_hanging_close_ends_with_the_cst_process_killed_and_the_task_finished(self):
+        # 12-11：点了终止，关工程时求解器还在跑，close() 一直不返回，后端一直停在 stopping
+        self.run.side_effect = [{"Eff": 51, "Freq": 5.8}] * 4
+        self.cst.new.return_value.pid.return_value = 4242
+        release, locks = Event(), []
+
+        def close():
+            # 关工程卡住；这时工作副本里还留着 CST 的锁文件
+            lock = next((self.folder / "runs").glob("*/original.cst")).with_suffix("") / "Model.lok"
+            lock.parent.mkdir(exist_ok=True)
+            lock.write_text("locked")
+            locks.append(lock)
+            release.wait(10)
+        project = self.cst.new.return_value.open_project.return_value
+        project.close.side_effect = close
+        killed = []
+
+        def kill(pid, task_id):
+            killed.append((pid, task_id))
+            release.set()
+            return True
+        with patch.object(task_bo, "CST_CLOSE_TIMEOUT", 0.2), patch.object(task_bo, "_kill_cst", side_effect=kill):
+            task_id = self.launch("BO-COLD")
+        self.assertEqual(killed, [(4242, task_id)])
+        self.assertEqual(len(locks), 1)
+        self.assertFalse(locks[0].exists())                    # 锁文件清掉了，下次打开工程不会被占着
+        self.cst.new.return_value.close.assert_not_called()    # 进程被结束后不再去断开环境
+        with self.session() as db:
+            self.assertEqual(db.get(Task, task_id).status, "completed")     # 任务照常收尾
+        self.assertTrue((self.folder / "runs" / task_id / "summary.json").is_file())
+
     def test_llm_records_endpoint_serves_the_call_log_and_the_review_file(self):
         task_id = self.launch("BO-COLD")
         llm = self.folder / "runs" / task_id / "llm"
@@ -466,14 +767,15 @@ class ColdBOApiTests(unittest.TestCase):
             worker.start()
             self.assertTrue(reached.wait(10))
             running = self.client.get("/api/get_running_task").json()
-            self.assertEqual((running["status"], running["paused"]), ("success", True))
-            self.assertEqual(self.client.post(f"/api/resume_pause/{running['task_id']}").json()["message"], "已恢复优化")
+            self.assertEqual((running["status"], running["pause_requested"], running["paused"]), ("success", True, False))
+            self.assertEqual(self.client.post(f"/api/resume_pause/{running['task_id']}").json()["message"], "已撤销暂停请求")
             self.assertFalse(self.client.get("/api/get_running_task").json()["paused"])
             go_on.set()
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and not self.client.get("/api/get_running_task").json()["paused"]:
                 Event().wait(0.02)                     # 等最后一个点算完、引擎停在点间隙
-            self.assertTrue(self.client.get("/api/get_running_task").json()["paused"])
+            paused = self.client.get("/api/get_running_task").json()
+            self.assertEqual((paused["pause_state"], paused["paused"]), ("paused", True))
             # 停着的时候强制终止：任务结束后那个没解除的暂停请求要清掉，不然下次续跑一上来就停
             self.assertEqual(self.client.post(f"/api/stop_optimization/{running['task_id']}").json()["status"], "success")
             worker.join(15)
@@ -1480,6 +1782,59 @@ class StuckJumpTests(unittest.TestCase):
         self.assertEqual((state["sessions_failed"], state["failures"]), (0, 0))   # 连着 3 次没换成：卡住的计数清零
         self.assertFalse(policy.jump_wanted(state))                   # 先让常规搜索走满 4 步，再开下一批
         self.assertEqual(len(prompts), 3)
+
+    def test_waiting_for_the_llm_is_reported_on_the_page(self):
+        policy = self._policy()
+        template = policy.physical(policy.anchor)
+        calls = []
+
+        def ask(system, prompt, **kwargs):
+            calls.append(kwargs["on_wait"])
+            for seconds in (31.0, 62.0, 93.0, 120.0):
+                kwargs["on_wait"](seconds)
+            return {"json": {"diagnosis": "D", "candidates": [
+                {"role": "improve", "params": template, "expected_freq": 5.78, "expected_eff": 48, "reason": "r"},
+                {"role": "explore", "params": {**template, "cathode_r": 8.3, "Va": 400000},
+                 "expected_freq": 5.78, "expected_eff": 48, "reason": "r"}]},
+                "meta": {"model": "glm-5.4", "latency_s": 128.4, "fell_back": False}}
+        messages = []
+        forced, _ = task_bo.quota_proposal(policy, self._stuck(policy), SimpleNamespace(available=True, ask=ask), {},
+                                           lambda payload: messages.append(payload))
+        self.assertEqual(forced[1], "换片区·LLM")
+        self.assertEqual([m["message"] for m in messages], [
+            "正在等大模型换片区…",                                  # 调用之前先报一声
+            "正在等大模型换片区（已等 1 分钟）…",                    # 每满一分钟更新
+            "正在等大模型换片区（已等 2 分钟）…",
+            "换片区：大模型给出了新片区的落点（glm-5.4，用时 128 秒）"])
+        self.assertTrue(all(m["type"] == "progress" and m["batch_logs"] == [] for m in messages))   # 只进日志，不动图表里的点
+        task_bo.quota_proposal(policy, self._stuck(policy), SimpleNamespace(available=True, ask=ask), {})   # 没给 emit：照常工作
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[1])
+
+    def test_a_periodic_quota_and_a_silent_llm_report_waiting_too(self):
+        policy = self._policy(quota={"count": 5, "every": 5}, challengers=False)
+        template = policy.physical(policy.anchor)
+        answer = {"json": {"diagnosis": "D", "candidates": [
+            {"role": "improve", "params": {**template, "anode_cavity_r": 28.9}, "expected_freq": 5.78,
+             "expected_eff": 48, "reason": "r"}]}, "meta": {"model": "glm-5.4", "latency_s": 200.0}}
+        for outcome in (answer, None):
+            with self.subTest(answered=outcome is not None):
+                messages = []
+
+                def ask(system, prompt, **kwargs):
+                    self.assertIsNotNone(kwargs["on_wait"])
+                    kwargs["on_wait"](65.0)
+                    return outcome
+                forced, entry = task_bo.quota_proposal(
+                    policy, self._stuck(policy, search_done=4), SimpleNamespace(available=True, ask=ask), {},
+                    lambda payload: messages.append(payload["message"]))
+                self.assertEqual(messages[:2], ["正在等大模型给第 1 个名额的候选…", "正在等大模型给第 1 个名额的候选（已等 1 分钟）…"])
+                if outcome:
+                    self.assertEqual(forced[1], "名额·LLM·改进")
+                    self.assertEqual(messages[2:], ["第 1 个名额：大模型给出了候选（glm-5.4，用时 200 秒）"])
+                else:
+                    self.assertIsNone(forced)                  # 没给点：后面由 execute_cold_bo 提醒“没生效”
+                    self.assertEqual(len(messages), 2)
 
     def test_a_nearby_candidate_or_a_silent_llm_does_not_become_a_jump(self):
         policy = self._policy(quota={"count": 5, "every": 5})

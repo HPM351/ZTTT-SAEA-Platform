@@ -134,7 +134,7 @@ def _placeholder_block() -> str:
         'GitHub 发布记录<svg aria-hidden="true"><use href="#external-icon"></use></svg></a>'
         f'<a class="btn btn-ghost" href="{GITEE_RELEASES}" target="_blank" rel="noopener noreferrer">'
         'Gitee 发布记录<svg aria-hidden="true"><use href="#external-icon"></use></svg></a></div>'
-        '<p class="release-meta"><span class="pending">安装包整理中</span><span>首次发布后开放下载</span></p>'
+        '<p class="release-meta"><span class="pending">安装包整理中</span><span>可在发布记录中查看已有版本</span></p>'
     )
 
 
@@ -177,11 +177,13 @@ def render_page(
     ) if asset]
 
     verify_card = notes_card = notes_nav = ""
+    details_label = "运行环境与安装指南"
     if sources:
         manifest = latest if sources[0][2] is github else gitee_latest
         download = _download_block(sources, manifest or {})
         asset = sources[0][2]
         verify_card = _verification_card(asset["sha256"], asset["file"])
+        details_label = "安装指南 · SHA256 校验 · 更新日志" if verify_card else "安装指南与更新日志"
         notes = _notes_html((manifest or {}).get("notes")) or "<p>此版本的更新详情可查阅发布记录。</p>"
         notes_nav = '<a href="#notes">更新日志</a>'
         notes_card = f"""
@@ -208,6 +210,10 @@ def render_page(
     return template.substitute(
         icon=_data_uri(APP_ICON, "image/png"),
         project_url=f"https://github.com/{GITHUB_REPO}",
+        nav_download_url=html.escape(sources[0][2]["url"], quote=True) if sources else GITHUB_RELEASES,
+        nav_download_label="下载" if sources else "发布记录",
+        nav_download_target="" if sources else ' target="_blank" rel="noopener noreferrer"',
+        details_label=details_label,
         download=download,
         verify_card=verify_card,
         notes_card=notes_card,

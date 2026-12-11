@@ -87,7 +87,7 @@ jobs:
         shell: pwsh
         run: |
           npm ci
-          node --test tests/task-views.test.cjs tests/point-analysis-and-rules.test.cjs
+          npm test
 
       - name: Build Windows NSIS full-package installer & manifests
         shell: pwsh

@@ -7,7 +7,7 @@
           <n-h3 class="archive-title">
             <n-icon color="var(--accent-primary)"><Database /></n-icon> 任务归档
           </n-h3>
-          <n-button secondary circle size="small" @click="fetchTasks" title="刷新任务列表">
+          <n-button secondary circle size="small" :loading="taskListLoading" @click="fetchTasks" title="刷新任务列表">
             <template #icon><n-icon><RefreshCw /></n-icon></template>
           </n-button>
         </div>
@@ -54,14 +54,16 @@
               </div>
               <div class="task-actions">
                 <n-tag :type="getStatusType(task.status)" size="tiny" :bordered="false" round>
-                  {{ task.status === "archived_logs" ? "仅存日志" : task.status }}
+                  {{ taskStatusLabels[task.status] || task.status }}
                 </n-tag>
                 <n-button
-                  v-if="task.has_checkpoint && task.status !== 'running'"
+                  v-if="isResumable(task)"
                   size="tiny"
                   type="warning"
                   secondary
                   :bordered="false"
+                  :disabled="!!resumingTaskId"
+                  :loading="resumingTaskId === task.id"
                   @click.stop="resumeTask(task)"
                 >
                   <template #icon><n-icon :size="14"><RotateCcw /></n-icon></template>
@@ -70,7 +72,9 @@
               </div>
             </div>
 
-            <div v-if="filteredTasks.length === 0" class="task-list-empty">
+            <div v-if="taskListError" class="task-list-empty" role="status">{{ taskListError }}</div>
+            <div v-else-if="taskListLoading && !tasks.length" class="task-list-empty">正在读取任务归档…</div>
+            <div v-else-if="filteredTasks.length === 0" class="task-list-empty">
               暂无符合条件的归档任务
             </div>
           </div>
@@ -102,6 +106,9 @@
               v-if="!isLogArchive"
               type="primary"
               secondary
+              :disabled="!individualData.length || !!exportingTaskId"
+              :loading="exportingTaskId === selectedTask.id"
+              :title="individualData.length ? '下载 Excel 工作簿' : '任务需要有已保存的样本才能导出'"
               @click="exportToExcel(selectedTask.id)"
             >
               <template #icon
@@ -114,7 +121,7 @@
                 <n-button
                   type="error"
                   secondary
-                  :disabled="selectedTask.status === 'running'"
+                  :disabled="['running', 'stopping'].includes(selectedTask.status)"
                 >
                   <template #icon
                     ><n-icon><Trash2 /></n-icon
@@ -122,15 +129,15 @@
                   彻底删除
                 </n-button>
               </template>
-              确定彻底删除该任务吗？数据库里它的仿真点、波形、断点、在线学习日志、大模型调用记录和 AI 对话记录会一起删掉，并压缩数据库释放磁盘空间（磁盘上的任务归档文件夹不动）。此操作不可逆。
+              确定彻底删除该任务吗？该任务在数据库中的迭代记录、样本、波形、断点、在线学习日志、大模型调用和 AI 对话记录将一并删除，无法恢复。磁盘上的任务归档文件夹会保留。删除后会尝试压缩数据库文件，操作结果将显示压缩是否完成。
             </n-popconfirm>
           </n-space>
         </div>
 
         <n-grid v-if="!isLogArchive" :x-gap="24" :y-gap="24" :cols="isSweepTask ? 3 : 4" class="stats-grid">
           <n-gi>
-            <n-card size="small" title="总迭代代数" class="stat-card">
-              <span class="stat-value">{{ selectedTaskStats.totalGens }}</span>
+            <n-card size="small" title="最新记录代数" class="stat-card">
+              <span class="stat-value">{{ selectedTaskStats.totalInds ? (selectedTaskStats.totalGens ?? "—") : "—" }}</span>
             </n-card>
           </n-gi>
 
@@ -169,12 +176,12 @@
 
           <n-gi>
             <n-card size="small" title="样本总数" class="stat-card">
-              <span class="stat-value">{{ selectedTaskStats.totalInds }}</span>
+              <span class="stat-value">{{ selectedTaskStats.totalInds ?? "—" }}</span>
             </n-card>
           </n-gi>
           <n-gi>
             <n-card size="small" title="数据库占用" class="stat-card">
-              <span class="stat-value">{{ selectedTaskStats.storage }} MB</span>
+              <span class="stat-value">{{ selectedTaskStats.storage == null ? "—" : selectedTaskStats.storage + " MB" }}</span>
             </n-card>
           </n-gi>
         </n-grid>
@@ -189,8 +196,12 @@
             class="data-tabs"
           >
             <n-tab-pane v-if="!isLogArchive" name="data" tab="详细数据列表" display-directive="show">
-              <div class="table-hint-bar">
-                点击任意数据行或右侧「详情 / 波形」，查看该点在本轮优化中的角色、各启用策略对它的影响与物理波形
+              <div v-if="selectedTaskStats.error" class="table-hint-bar" role="status">{{ selectedTaskStats.error }}</div>
+              <div v-else-if="!individualData.length" class="table-hint-bar">
+                {{ selectedTaskStats.totalInds == null ? "正在读取任务样本…" : "这个任务还没有保存样本。" }}
+              </div>
+              <div v-else class="table-hint-bar">
+                点击数据行或「详情 / 波形」可查看样本详情。已保存波形的样本可在详情中切换曲线。
               </div>
               <n-data-table
                 :columns="columns"
@@ -209,7 +220,8 @@
               </div>
             </n-tab-pane>
             <n-tab-pane v-if="isNnTask" name="monitor" tab="神经网络微调监控" display-directive="show">
-              <div ref="nnLogChartRef" class="nn-log-chart"></div>
+              <div v-if="nnLogNotice" class="table-hint-bar" role="status">{{ nnLogNotice }}</div>
+              <div v-show="!nnLogNotice" ref="nnLogChartRef" class="nn-log-chart"></div>
             </n-tab-pane>
             <!-- 大模型调用：这个任务里大模型每次调用的输入和输出。正文按排版显示（回复、提示词是 markdown，
                  剖面图、点表、公式画出来，JSON 回复排成卡片）；先转义再排版，大模型写的网页代码一律当文字；
@@ -238,7 +250,7 @@
                     <div class="llm-toolbar">
                       <div v-if="activeLlmCall.imported || activeLlmCall.fell_back" class="llm-tags">
                         <n-tag v-if="activeLlmCall.imported" size="small" :bordered="false">从任务归档导入的旧记录</n-tag>
-                        <n-tag v-if="activeLlmCall.fell_back" size="small" type="warning" :bordered="false">限流后换了备用模型</n-tag>
+                        <n-tag v-if="activeLlmCall.fell_back" size="small" type="warning" :bordered="false">自动切换到备用模型</n-tag>
                       </div>
                       <SegmentedToggle
                         v-model="llmView"
@@ -545,7 +557,7 @@
               </n-tabs>
 
               <div v-else class="wave-empty-tray">
-                {{ waveformLoading ? "正在读取物理波形序列..." : "该个体未记录波形数据（例如求解异常或未起振）" }}
+                {{ waveformLoading ? "正在读取物理波形序列…" : waveformError || "该样本没有已保存的波形。" }}
               </div>
 
               <div
@@ -639,6 +651,9 @@ const getTooltipStyle = () => ({
 
 const pagination = ref({ pageSize: 15 });
 const tasks = ref([]);
+const taskListLoading = ref(true);
+const taskListError = ref("");
+const exportingTaskId = ref(null);
 const taskFilter = ref("all");
 const taskFilterSliderStyle = computed(() => {
   const idx = Math.max(
@@ -658,15 +673,17 @@ let waveformRequest;
 let taskListRequest;
 const individualData = ref([]);
 const selectedTaskStats = reactive({
-  totalGens: 0,
-  topScore: 0,
+  totalGens: null,
+  topScore: null,
   bestMetrics: {},
-  totalInds: 0,
-  storage: 0,
+  totalInds: null,
+  storage: null,
+  error: "",
 });
 
 const showWaveformModal = ref(false);
 const waveformLoading = ref(false);
+const waveformError = ref("");
 const waveformChartRef = ref(null);
 const currentViewingInd = ref(null);
 let waveformChart = null;
@@ -733,12 +750,15 @@ const filteredTasks = computed(() => {
   return tasks.value;
 });
 const nnLogChartRef = ref(null);
+const nnLogNotice = ref("");
 let nnLogChart = null;
 const fetchAndRenderNnLogs = async (taskId, signal) => {
+  nnLogNotice.value = "正在读取微调日志…";
   try {
     const res = await axios.get(`${API_BASE}/tasks/${taskId}/nn_logs`, { signal });
     if (signal.aborted) return;
     if (!res.data || res.data.length === 0) {
+      nnLogNotice.value = "这个任务没有保存微调日志。";
       if (nnLogChart) {
         nnLogChart.dispose();
         nnLogChart = null;
@@ -746,6 +766,7 @@ const fetchAndRenderNnLogs = async (taskId, signal) => {
       return;
     }
     if (res.data && res.data.length > 0) {
+      nnLogNotice.value = "";
       nextTick(() => {
         if (signal.aborted || !nnLogChartRef.value) return;
         if (nnLogChart) nnLogChart.dispose();
@@ -804,7 +825,9 @@ const fetchAndRenderNnLogs = async (taskId, signal) => {
       });
     }
   } catch (e) {
-    if (!signal.aborted) console.warn("暂无微调日志或后端未提供接口");
+    if (!signal.aborted) nnLogNotice.value = e.response?.status === 404
+      ? "这个任务没有保存微调日志。"
+      : "读取微调日志失败，请重新选择任务后重试。";
   }
 };
 
@@ -813,6 +836,7 @@ const fetchAndShowWaveform = async (row) => {
   waveformRequest = new AbortController();
   const { signal } = waveformRequest;
   currentViewingInd.value = row;
+  waveformError.value = "";
   fetchedWaves.value = {};
   activeWaveTab.value = "";
   showWaveformModal.value = true;
@@ -831,7 +855,8 @@ const fetchAndShowWaveform = async (row) => {
   try {
     const res = await axios.get(`${API_BASE}/individuals/${row.id}/waveform`, { signal });
 
-    if (!signal.aborted && res.data.status === "success") {
+    if (!signal.aborted && res.data.status !== "success") throw new Error("读取波形失败");
+    if (!signal.aborted) {
       fetchedWaves.value = res.data.waveforms || {};
       const availableKeys = Object.keys(fetchedWaves.value);
       if (availableKeys.length > 0) activeWaveTab.value = availableKeys[0];
@@ -846,7 +871,7 @@ const fetchAndShowWaveform = async (row) => {
     }
   } catch (e) {
     if (!signal.aborted) {
-      // 波形不存在时依然保留点角色与策略分析抽屉，只轻提示无波形
+      if (e.response?.status !== 404) waveformError.value = "读取波形失败，请关闭窗口后重试。";
       fetchedWaves.value = {};
     }
   } finally {
@@ -951,18 +976,21 @@ watch(isDarkMode, () => {
   }
 });
 
+const isResumable = (task) => !!task.has_checkpoint && !["running", "stopping", "completed"].includes(task.status);
+const resumingTaskId = ref(null);
 const resumeTask = async (task) => {
+  if (!isResumable(task) || resumingTaskId.value) return;
+  resumingTaskId.value = task.id;
   try {
-    message.loading(`正在恢复 [${task.name}]...`);
-    const res = await axios.post(`${API_BASE}/resume_optimization/${task.id}`);
-    if (res.data.status === "success") {
-      message.success(res.data.message || `[${task.name}] 已恢复运行`);
-      fetchTasks();
-    }
+    const res = await axios.post(`${API_BASE}/resume_optimization/${encodeURIComponent(task.id)}`);
+    if (res.data?.status !== "success") throw new Error(res.data?.message || "后台未确认恢复");
+    message.success(res.data.message || `[${task.name}] 已恢复运行`);
+    await fetchTasks();
   } catch (e) {
-    const detail = e.response?.data || "未知错误";
-    const msg = typeof detail === "string" ? detail : JSON.stringify(detail);
-    message.error(`恢复失败: ${msg}`);
+    const body = e.response?.data;
+    message.error(`恢复失败：${(typeof body === "string" ? body : body?.message || body?.detail) || e.message}`);
+  } finally {
+    resumingTaskId.value = null;
   }
 };
 
@@ -970,10 +998,14 @@ const fetchTasks = async () => {
   taskListRequest?.abort();
   taskListRequest = new AbortController();
   const { signal } = taskListRequest;
+  taskListLoading.value = true;
+  taskListError.value = "";
   try {
     const res = await axios.get(`${API_BASE}/tasks`, { signal });
     if (signal.aborted) return;
-    tasks.value = res.data.tasks ? res.data.tasks : res.data;
+    const rows = Array.isArray(res.data) ? res.data : res.data?.tasks;
+    if (!Array.isArray(rows)) throw new Error("任务列表格式异常");
+    tasks.value = rows;
     const requestedId = String(route.query.taskId || "").trim();
     if (requestedId && requestedId !== consumedRouteTaskId) {
       const target = tasks.value.find((task) => String(task.id) === requestedId);
@@ -997,7 +1029,11 @@ const fetchTasks = async () => {
       else selectTask(null);
     }
   } catch (e) {
-    if (!signal.aborted) message.error("数据获取失败");
+    if (!signal.aborted) taskListError.value = tasks.value.length
+      ? "任务列表更新失败，当前显示上次读取的归档。"
+      : "读取任务列表失败，请点击刷新重试。";
+  } finally {
+    if (!signal.aborted) taskListLoading.value = false;
   }
 };
 
@@ -1139,11 +1175,12 @@ const selectTask = async (task) => {
   activeLlmCall.value = null;
   llmCallCache.clear();
   Object.assign(selectedTaskStats, {
-    totalGens: 0,
+    totalGens: null,
     topScore: null,
     bestMetrics: {},
-    totalInds: 0,
-    storage: 0,
+    totalInds: null,
+    storage: null,
+    error: "",
   });
   currentViewingInd.value = null;
   fetchedWaves.value = {};
@@ -1162,15 +1199,16 @@ const selectTask = async (task) => {
   try {
     const res = await axios.get(`${API_BASE}/tasks/${task.id}/individuals`, { signal });
     if (signal.aborted) return;
-    const inds = Array.isArray(res.data)
-      ? res.data
-      : res.data.individuals || [];
+    const inds = Array.isArray(res.data) ? res.data : res.data?.individuals;
+    if (!Array.isArray(inds)) throw new Error("样本列表格式异常");
     individualData.value = inds;
 
     if (res.data.stats) {
       selectedTaskStats.totalGens = res.data.stats.totalGens;
       selectedTaskStats.totalInds = res.data.stats.totalInds;
       selectedTaskStats.storage = res.data.stats.storage;
+    } else {
+      selectedTaskStats.totalInds = inds.length;
     }
 
     const baseCols = [
@@ -1269,14 +1307,14 @@ const selectTask = async (task) => {
       const bestInd = inds
         .filter((i) => i.score != null)
         .reduce((prev, current) => (!prev || current.score > prev.score ? current : prev), null);
-      selectedTaskStats.topScore = bestInd?.score ?? (metricKeys.has("_bo") ? null : 0);
+      selectedTaskStats.topScore = bestInd?.score ?? null;
       selectedTaskStats.bestMetrics = Object.fromEntries(
         Object.entries(bestInd?.metrics_json || {}).filter(
           ([key]) => key !== "_bo" && !key.includes("_fluc") && !key.includes("_side_ratio"),
         ),
       );
     } else {
-      selectedTaskStats.topScore = 0;
+      selectedTaskStats.topScore = null;
       selectedTaskStats.bestMetrics = {};
     }
 
@@ -1304,7 +1342,7 @@ const selectTask = async (task) => {
 
     columns.value = [...baseCols, ...dynamicCols, actionCol];
   } catch (e) {
-    if (!signal.aborted) message.error("无法读取任务明细数据");
+    if (!signal.aborted) selectedTaskStats.error = "读取任务样本失败，请重新选择任务后重试。";
   }
 };
 
@@ -1324,8 +1362,10 @@ onUnmounted(() => {
 
 const deleteTask = async (id) => {
   try {
-    await axios.delete(`${API_BASE}/tasks/${id}`);
-    message.success("任务已永久删除");
+    const { data } = await axios.delete(`${API_BASE}/tasks/${encodeURIComponent(id)}`);
+    if (data?.status !== "success") throw new Error(data?.message || "后台未确认删除");
+    if (data.compacted === false) message.warning(data.message || "归档记录已删除，数据库文件暂未压缩。");
+    else message.success(data.message || "任务已永久删除");
     if (selectedTaskId.value === id) selectTask(null);
     fetchTasks();
   } catch (e) {
@@ -1337,19 +1377,35 @@ const deleteTask = async (id) => {
   }
 };
 
-const exportToExcel = (id) => {
-  message.info("准备导出...");
-  const link = document.createElement("a");
-  link.href = `${API_BASE}/tasks/${id}/export`;
-  link.setAttribute("download", "");
-  link.style.display = "none";
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+const exportToExcel = async (id) => {
+  if (exportingTaskId.value) return;
+  exportingTaskId.value = id;
+  try {
+    const response = await fetch(`${API_BASE}/tasks/${encodeURIComponent(id)}/export`);
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.detail || `服务器返回 HTTP ${response.status}`);
+    }
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `SAEA_Task_${id}.xlsx`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    message.error(`导出失败：${error.message}`);
+  } finally {
+    exportingTaskId.value = null;
+  }
 };
 
 const getStatusType = (s) =>
   s === "completed" ? "success" : s === "error" ? "error" : "info";
+const taskStatusLabels = {
+  running: "运行中", stopping: "正在停止", completed: "已完成", stopped: "已停止", error: "异常中断", archived_logs: "仅存日志",
+};
 const formatDate = (d) => (d ? new Date(d).toLocaleString() : "—");
 
 watch(

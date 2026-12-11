@@ -591,7 +591,7 @@
             <div class="log-window" ref="logWindowRef">
               <div v-for="(log, i) in logs" :key="i" class="log-item">
                 <span class="log-prefix">root@sweep:~$</span
-                ><span v-html="log"></span>
+                ><span>{{ log }}</span>
               </div>
             </div>
           </div>
@@ -669,6 +669,7 @@ const fetchHistoryTasks = async () => {
 
 // 2. 点击历史任务后，恢复界面和数据
 const loadHistoricalTask = async (taskId) => {
+  if (!taskId) return;
   message.loading(`正在还原任务 [${taskId}] ...`);
   try {
     const resData = await axios.get(`${API_BASE}/get_task_data/${taskId}`, {
@@ -701,16 +702,7 @@ const loadHistoricalTask = async (taskId) => {
 
     // 2. 只建立完整个体索引；波形在审查台选中时按需加载。
     clearSweepResults();
-    (d.scatter_data || []).forEach((item) => {
-      allDataPool[item.ind] = {
-        db_id: item.id,
-        params: item.params || {},
-        metrics: item.metrics || {},
-        score: item.score,
-        has_waveform: item.has_waveform,
-        waveform_loaded: false,
-      };
-    });
+    indexArchivedIndividuals(d.scatter_data);
 
     // 3. 恢复指针和进度
     const keys = Object.keys(allDataPool);
@@ -740,22 +732,31 @@ const loadHistoricalTask = async (taskId) => {
     refreshScatterChart();
     await updateInspectorChart();
     
-    message.success("历史扫参数据已无损复原");
+    if (config.selectedHistoryTask === taskId && !isRunning.value && !isPageUnmounting) {
+      message.success("已载入历史扫描记录");
+    }
     
   } catch (err) {
-    message.error("网络异常，数据恢复失败");
+    if (config.selectedHistoryTask === taskId && !isPageUnmounting) message.error("网络异常，数据恢复失败");
     console.error(err);
   }
 };
 
 // 3. 根据路径自动加载本地配置
+let configRequest = 0;
 const tryLoadConfig = async (path) => {
+  const request = ++configRequest;
   if (!path) return;
   try {
     const res = await axios.post(`${API_BASE}/load_config`, {
       cstPath: path,
       configType: "sweep",
     });
+    if (request !== configRequest || config.cstPath !== path || isPageUnmounting) return;
+    if (res.data.status === "error") {
+      message.error(res.data.message || "读取工程配置失败");
+      return;
+    }
     if (res.data.status === "success") {
       const saved = res.data.config;
 
@@ -807,12 +808,12 @@ const saveConfig = async () => {
 
 // 5. 从 CST 导入变量
 const readFromCST = async () => {
-  if (!config.cstPath) return message.warning("请先填写 CST 项目路径！");
+  const path = config.cstPath;
+  if (!path) return message.warning("请先填写 CST 项目路径！");
   message.loading("正在扫描 CST 变量...");
   try {
-    const res = await axios.post(`${API_BASE}/parse_cst_params`, {
-      cstPath: config.cstPath,
-    });
+    const res = await axios.post(`${API_BASE}/parse_cst_params`, { cstPath: path });
+    if (config.cstPath !== path) return;
     if (res.data.status === "success") {
       config.paramsList = []; // 清空旧列表
       let count = 0;
@@ -836,7 +837,9 @@ const readFromCST = async () => {
       message.warning(res.data.message);
     }
   } catch (err) {
-    message.error("请求失败，请确保后台已启动");
+    if (config.cstPath === path) {
+      message.error(err.response?.data?.message || "变量读取失败，请检查后端连接");
+    }
   }
 };
 
@@ -926,6 +929,7 @@ const getGridColor = () =>
   isDarkMode.value ? "rgba(236, 238, 242, 0.08)" : "rgba(31, 36, 58, 0.08)";
 
 const initCharts = () => {
+  if (isPageUnmounting) return;
   if (inspectorChartRef.value) {
     inspectorChart = echarts.init(inspectorChartRef.value, CHART_THEME);
   
@@ -1233,24 +1237,53 @@ const triggerFileInput = async () => {
   }
 };
 
+let previewRequest = 0;
+const clearModelPreview = () => {
+  if (modelImageUrl.value) URL.revokeObjectURL(modelImageUrl.value);
+  modelImageUrl.value = "";
+};
 const fetchModelPreview = async () => {
-  if (!config.cstPath) return;
-  isFetchingImage.value = true;
+  const request = ++previewRequest;
+  const path = config.cstPath;
+  clearModelPreview();
+  isFetchingImage.value = Boolean(path);
+  if (!path) return;
   try {
-    const res = await axios.get(`${API_BASE}/get_model_image`, {
-      params: { cst_path: config.cstPath },
-      responseType: "blob",
+    const response = await axios.get(`${API_BASE}/get_model_image`, {
+      params: { cst_path: path }, responseType: "blob",
     });
-    if (modelImageUrl.value) URL.revokeObjectURL(modelImageUrl.value);
-    modelImageUrl.value = URL.createObjectURL(res.data);
-  } catch (e) {
-    modelImageUrl.value = "";
+    if (request === previewRequest && config.cstPath === path && !isPageUnmounting) {
+      modelImageUrl.value = URL.createObjectURL(response.data);
+    }
+  } catch (error) {
+    if (request === previewRequest && error.response?.status !== 404 && !isPageUnmounting) {
+      message.error("读取工程预览图失败");
+    }
   } finally {
-    isFetchingImage.value = false;
+    if (request === previewRequest) isFetchingImage.value = false;
   }
 };
 
-let ws = null; // 全局保存 WebSocket 实例
+let ws = null;
+let pendingSnapshot = null;
+const indexArchivedIndividuals = (rows, keepLive = false) => {
+  (rows || []).forEach((item) => {
+    if (keepLive && allDataPool[item.ind]) {
+      allDataPool[item.ind].db_id = item.id;
+      allDataPool[item.ind].has_waveform = item.has_waveform;
+      return;
+    }
+    allDataPool[item.ind] = {
+      db_id: item.id,
+      is_valid: item.is_valid,
+      params: item.params || {},
+      metrics: item.metrics || {},
+      score: item.score,
+      has_waveform: item.has_waveform,
+      waveform_loaded: false,
+    };
+  });
+};
 let reconnectTimer = null;
 let isPageUnmounting = false;
 
@@ -1274,7 +1307,7 @@ const resetSweepRuntime = () => {
   }
 };
 
-const scheduleWebSocketReconnect = (taskId) => {
+const scheduleWebSocketReconnect = (taskId, attaching) => {
   if (
     isPageUnmounting ||
     !isRunning.value ||
@@ -1283,21 +1316,66 @@ const scheduleWebSocketReconnect = (taskId) => {
     return;
   }
   if (reconnectTimer) window.clearTimeout(reconnectTimer);
-  reconnectTimer = window.setTimeout(() => connectWebSocket(taskId), 1500);
+  reconnectTimer = window.setTimeout(() => connectWebSocket(taskId, attaching), 1500);
 };
 
 if (islandState) {
   watch(
     () => islandState.CstSweep.isRunning,
-    (active) => {
+    async (active) => {
       if (!active && isRunning.value && currentTaskId.value) {
-        resetSweepRuntime();
+        const taskId = currentTaskId.value;
+        await restoreMonitorSnapshot(taskId, ws, false);
+        if (currentTaskId.value === taskId && !isPageUnmounting && !islandState.CstSweep.isRunning) resetSweepRuntime();
       }
     },
   );
 }
 
-const connectWebSocket = (taskId) => {
+const restoreMonitorSnapshot = async (taskId, socket, attaching) => {
+  if (attaching) message.loading("正在恢复扫描进度与图表...");
+  try {
+    const resData = await axios.get(
+      `${API_BASE}/get_task_data/${taskId}`, { params: { include_waveforms: false }, timeout: 10000 },
+    );
+    if (ws !== socket || isPageUnmounting || currentTaskId.value !== taskId) return;
+    if (resData.data.status === "success") {
+      const d = resData.data;
+
+      if (attaching && d.config_json) Object.assign(config, d.config_json);
+
+      if (attaching) clearSweepResults();
+      indexArchivedIndividuals(d.scatter_data, !attaching);
+
+      // 2. 更新最高扫参进度索引
+      const keys = Object.keys(allDataPool);
+      if (keys.length > 0) {
+        currentSweepIdx.value = Math.max(...keys.map(Number));
+        if (attaching || !inspectIdx.value) inspectIdx.value = currentSweepIdx.value;
+      }
+
+      if (islandState && totalCombinations.value > 0) {
+        islandState.CstSweep.progress = Math.round(100 * currentSweepIdx.value / totalCombinations.value);
+      }
+
+      // 3. 推迟重绘
+      await nextTick();
+      refreshScatterChart();
+      updateInspectorChart();
+      if (attaching) message.success("已恢复扫描记录");
+      return true;
+    } else {
+      if (attaching) message.error(resData.data.message || "扫描记录读取失败");
+    }
+  } catch (error) {
+    if (ws === socket && !isPageUnmounting && currentTaskId.value === taskId) {
+      message.error("历史记录读取失败，监控台继续接收实时消息");
+    }
+  }
+};
+
+const connectWebSocket = (taskId, attaching = false) => {
+  if (isPageUnmounting) return;
   if (ws) {
     const previousSocket = ws;
     ws = null;
@@ -1306,10 +1384,11 @@ const connectWebSocket = (taskId) => {
   const socket = new WebSocket(`${WS_BASE}/progress/${taskId}`);
   ws = socket;
   socket.onmessage = async (event) => {
+    if (pendingSnapshot) await pendingSnapshot;
     if (ws !== socket || currentTaskId.value !== taskId || isPageUnmounting) return;
     const data = JSON.parse(event.data);
     if (data.type === "sweep_progress") {
-      currentSweepIdx.value = data.current;
+      currentSweepIdx.value = Math.max(currentSweepIdx.value, data.current);
       // 确保响应式赋值
       allDataPool[data.current] = data.data;
 
@@ -1323,7 +1402,7 @@ const connectWebSocket = (taskId) => {
 
       if (islandState && islandState.CstSweep.isRunning) {
         islandState.CstSweep.progress = totalCombinations.value
-          ? Math.round((data.current / totalCombinations.value) * 100)
+          ? Math.round((currentSweepIdx.value / totalCombinations.value) * 100)
           : 0;
       }
 
@@ -1342,21 +1421,27 @@ const connectWebSocket = (taskId) => {
     } else if (data.type === "stopped") {
       resetSweepRuntime();
       logs.value.push(
-        `<span style='color:#f59e0b;'>[STOPPED]</span> ${data.message || "任务已安全停止"}`,
+        `[STOPPED] ${data.message || "任务已安全停止"}`,
       );
       scrollToBottom();
     } else if (data.type === "error") {
       resetSweepRuntime();
       logs.value.push(
-        `<span style='color:#ef4444;'>[ERROR]</span> 引擎中断: ${data.message}`,
+        `[ERROR] 引擎中断: ${data.message}`,
       );
       scrollToBottom();
     }
   };
 
   socket.onopen = () => {
+    if (ws !== socket || isPageUnmounting) return;
+    const snapshot = restoreMonitorSnapshot(taskId, socket, attaching);
+    pendingSnapshot = snapshot;
+    snapshot.then(restored => { if (restored) attaching = false; }).finally(() => {
+      if (pendingSnapshot === snapshot) pendingSnapshot = null;
+    });
     logs.value.push(
-      `<span style='color:#3b82f6;'>[SYSTEM]</span> 数据遥测通道已建立 (Room: ${taskId})`,
+      `[SYSTEM] 数据遥测通道已建立 (Room: ${taskId})`,
     );
     scrollToBottom();
   };
@@ -1367,7 +1452,7 @@ const connectWebSocket = (taskId) => {
     console.log(`通道 ${taskId} 已关闭`);
     if (isRunning.value) {
       message.warning("WebSocket 连接已断开，正在尝试恢复监控");
-      scheduleWebSocketReconnect(taskId);
+      scheduleWebSocketReconnect(taskId, attaching);
     }
   };
 
@@ -1377,6 +1462,7 @@ const connectWebSocket = (taskId) => {
 };
 
 const startSweep = async () => {
+  if (isRunning.value) return;
   if (!config.cstPath) return message.error("路径不能为空");
   if (!config.paramsList.some((param) => param.isSweep)) {
     return message.error("请至少选择一个扫描变量");
@@ -1387,27 +1473,28 @@ const startSweep = async () => {
   isRunning.value = true;
 
   logs.value.push(
-    "<span style='color:#22a87a;'>[INFO]</span> 扫参任务已提交至后台...",
+    "[INFO] 扫参任务已提交至后台...",
   );
   try {
     const res = await axios.post(`${API_BASE}/start_sweep`, config);
-    if (res.data.status === "success") {
-      clearSweepResults();
-      config.selectedHistoryTask = null;
-      logs.value = [`[SYSTEM] 扫参任务 ${res.data.task_id} 已启动`];
-      currentTaskId.value = res.data.task_id; 
-      if (islandState) Object.assign(islandState.CstSweep, {
-        isRunning: true, taskId: res.data.task_id, progress: 0,
-        taskName: config.taskName || res.data.task_id, filePath: config.cstPath,
-      });
-      connectWebSocket(res.data.task_id);
+    if (res.data.status !== "success" || !res.data.task_id) {
+      throw new Error(res.data.message || "后台未返回有效的任务编号");
     }
+    clearSweepResults();
+    config.selectedHistoryTask = null;
+    logs.value = [`[SYSTEM] 扫参任务 ${res.data.task_id} 已启动`];
+    currentTaskId.value = res.data.task_id;
+    if (islandState) Object.assign(islandState.CstSweep, {
+      isRunning: true, taskId: res.data.task_id, progress: 0,
+      taskName: config.taskName || res.data.task_id, filePath: config.cstPath,
+    });
+    connectWebSocket(res.data.task_id);
   } catch (e) {
     resetSweepRuntime();
     const detail =
       e.response?.data?.message ||
       e.response?.data?.detail ||
-      e.message;
+      (typeof e.response?.data === "string" && e.response.data) || e.message;
     message.error(`任务启动失败: ${detail}`);
   }
 };
@@ -1424,10 +1511,9 @@ const stopOptimization = async () => {
       `${API_BASE}/stop_optimization/${targetTaskId}`,
     );
     if (res.data.status === "success") {
-      message.success("急停指令已下发！等待底层 CST 释放...");
-      logs.value.push(
-        "<span style='color:#ef4444;'>[SYSTEM] 收到强制终止指令，正在中止当前这次求解并退出...</span>",
-      );
+      const statusMessage = res.data.message || "已提交终止请求";
+      message.success(statusMessage);
+      logs.value.push(`[SYSTEM] ${statusMessage}`);
       scrollToBottom();
     } else {
       message.error(res.data.message);
@@ -1573,20 +1659,24 @@ onMounted(async () => {
 
   try {
     const resTask = await axios.get(`${API_BASE}/get_running_task`);
+    if (isPageUnmounting) return;
     if (resTask.data.status === "success") {
       const activeTaskId = resTask.data.task_id;
 
       //只认 sweep_ 开头的任务；别的页面的任务这一页接管不了
       if (activeTaskId.startsWith("sweep_")) {
+        const stopping = resTask.data.task_status === "stopping";
         dialog.warning({
-          title: "发现运行中的扫描任务",
-          content: `系统检测到后台正在运行网格扫描 [${activeTaskId}]。您是要接管该任务的监控台，还是强制终止它？`,
+          title: stopping ? "扫描任务正在停止" : "发现运行中的扫描任务",
+          content: stopping ? `扫描任务 [${activeTaskId}] 正在收尾，可接管监控台查看进度。`
+            : `扫描任务 [${activeTaskId}] 正在运行。可以接管监控台，也可以向后台提交停止请求。`,
           positiveText: "接管监控台",
-          negativeText: "强制终止它",
+          negativeText: stopping ? "关闭" : "请求停止",
           onPositiveClick: async () => {
+            if (isPageUnmounting) return;
             currentTaskId.value = activeTaskId; // 需要在顶层 ref 声明一个 currentTaskId
             isRunning.value = true;
-            connectWebSocket(activeTaskId);
+            connectWebSocket(activeTaskId, true);
 
             // 接管任务时，同步通知外层 App.vue 唤醒灵动岛；任务名和工程路径用当前任务接口报的，拿不到才临时显示任务编号
             if (islandState) {
@@ -1597,59 +1687,33 @@ onMounted(async () => {
               islandState.CstSweep.progress = 0;
             }
 
-            message.loading("正在恢复扫描进度与图表...");
-            const resData = await axios.get(
-              `${API_BASE}/get_task_data/${activeTaskId}`,
-            );
-            if (resData.data.status === "success") {
-              const d = resData.data;
 
-              if (d.config_json) Object.assign(config, d.config_json);
-
-              // 1. 清空旧数据并解包
-              Object.keys(allDataPool).forEach(k => delete allDataPool[k]);
-              if (d.all_data_pool) {
-                if (d.all_data_pool["1"] && !d.all_data_pool["1"].params && !d.all_data_pool["1"].metrics) {
-                  Object.assign(allDataPool, d.all_data_pool["1"]);
-                } else {
-                  Object.assign(allDataPool, d.all_data_pool);
-                }
-              }
-
-              // 2. 更新最高扫参进度索引
-              const keys = Object.keys(allDataPool);
-              if (keys.length > 0) {
-                currentSweepIdx.value = Math.max(...keys.map(Number));
-                inspectIdx.value = currentSweepIdx.value;
-              }
-
-              // 3. 推迟重绘
-              await nextTick();
-              refreshScatterChart();
-              updateInspectorChart();
-              message.success("扫描进度与波形已从数据库无损恢复！");
-            }
           },
           onNegativeClick: async () => {
-            message.loading("正在强制终止...");
+            if (isPageUnmounting || stopping) return;
+            message.loading("正在提交停止请求...");
             try {
-              await axios.post(`${API_BASE}/stop_optimization/${activeTaskId}`);
-              message.success("终止指令已下发，任务会在几秒内退出");
+              const { data } = await axios.post(`${API_BASE}/stop_optimization/${activeTaskId}`);
+              if (data.status !== "success") throw new Error(data.message);
+              message.success(data.message || "终止指令已下发");
             } catch (e) {
               message.error("清理失败");
             }
-            isRunning.value = false;
           },
         });
       } else {
         noticeForeignTask(activeTaskId);
       }
     }
-  } catch (err) {}
+  } catch (err) {
+    if (!isPageUnmounting) message.warning("未能查询后台任务状态");
+  }
 });
 
 onUnmounted(() => {
   isPageUnmounting = true;
+  previewRequest++;
+  clearModelPreview();
   if (reconnectTimer) window.clearTimeout(reconnectTimer);
   if (varSettleTimer) window.clearTimeout(varSettleTimer);
   // 关闭 WebSocket 连接

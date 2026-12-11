@@ -29,6 +29,7 @@ class DownloadPageTests(unittest.TestCase):
         self.assertIn(f'href="{GITEE_URL}"', out)
         self.assertLess(out.index(GITHUB_URL), out.index(GITEE_URL))
         self.assertIn(f'<a class="btn btn-primary" href="{GITHUB_URL}"', out)
+        self.assertIn(f'id="nav-download" href="{GITHUB_URL}"', out)
         self.assertIn(f'<a class="btn btn-ghost" href="{GITEE_URL}"', out)
         self.assertIn('<span class="version">v0.6.1</span>', out)
         # 18:30 UTC is already the next day in Beijing
@@ -56,6 +57,8 @@ class DownloadPageTests(unittest.TestCase):
     def test_without_a_manifest_it_renders_a_placeholder(self):
         out = page.render_page(None, None, gitee_ok=True)
         self.assertIn("安装包整理中", out)
+        self.assertIn(f'id="nav-download" href="{page.GITHUB_RELEASES}"', out)
+        self.assertIn('id="detail-pill-text">运行环境与安装指南</span>', out)
         self.assertNotIn('class="btn btn-primary"', out)
         self.assertNotIn('id="copy-sha"', out)
         self.assertIn(f'href="{page.GITHUB_RELEASES}"', out)
@@ -83,6 +86,7 @@ class DownloadPageTests(unittest.TestCase):
         self.assertIn(f'href="{GITHUB_URL}"', out)
         self.assertIn('href="#notes"', out)
         self.assertIn('id="notes-title"', out)
+        self.assertIn('id="detail-pill-text">安装指南与更新日志</span>', out)
         self.assertNotIn('id="verify-title"', out)
         self.assertNotIn('id="copy-cmd"', out)
         self.assertNotIn('id="copy-sha"', out)

@@ -68,7 +68,7 @@ def _require_torch():
     if not _ensure_torch_loaded():
         raise HTTPException(
             status_code=503,
-            detail="神经网络可选组件（PyTorch）尚未安装，无法使用代理推理与在线演化功能。请在安装器中勾选 PyTorch 组件或在设置页查看状态。",
+            detail="当前后端无法加载 PyTorch。请在设置页查看扩展目录和组件状态。",
         )
     if not is_addon_enabled("pytorch"):
         raise HTTPException(
@@ -202,16 +202,10 @@ async def get_nn_addon_status():
     }
 
 
-@nn_router.get("/models_list")
-async def get_models_list():
-    """
-    动态扫描 models/ 目录下的所有 JSON 配置文件，
-    为前端提供可用的模型清单和界面渲染元数据。
-    """
+def _model_catalog():
+    """List complete local bundles in load precedence order, keyed by their public ID."""
     models_dir = _active_models_dir()
-    available_models = []
-    seen_ids = set()
-
+    catalog = {}
     search_dirs = [models_dir]
     if is_desktop_mode():
         bundled = APP_ROOT / "models"
@@ -221,22 +215,24 @@ async def get_models_list():
     for folder in search_dirs:
         if not folder.exists():
             continue
-        for filename in os.listdir(folder):
-            if not filename.endswith(".json"):
+        for filepath in sorted(folder.glob("*.json")):
+            weights = filepath.with_name(f"{filepath.stem}_traced.pt")
+            metadata = filepath.with_name(f"{filepath.stem}_meta.pth")
+            if not weights.is_file() or not metadata.is_file():
                 continue
-            filepath = folder / filename
             try:
-                with open(filepath, 'r', encoding='utf-8') as f:
-                    model_config = json.load(f)
+                model_config = json.loads(filepath.read_text(encoding="utf-8-sig"))
                 model_id = model_config.get("model_id") or filepath.stem
-                if model_id in seen_ids:
-                    continue
-                seen_ids.add(model_id)
-                available_models.append(model_config)
-            except json.JSONDecodeError:
-                print(f"⚠️ 警告: 无法解析 JSON 文件 {filename}，请检查语法格式。")
-            except Exception as e:
-                print(f"⚠️ 警告: 读取 {filename} 时发生未知错误 - {str(e)}")
+                model_config["model_id"] = model_id
+                catalog.setdefault(model_id, (model_config, weights, metadata))
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                print(f"读取模型清单 {filepath.name} 失败: {exc}")
+    return catalog
+
+
+@nn_router.get("/models_list")
+async def get_models_list():
+    available_models = [manifest for manifest, _, _ in _model_catalog().values()]
 
     return {
         "status": "success",
@@ -249,43 +245,119 @@ async def get_models_list():
 
 
 class NNConnectionManager:
+    # Chart-only replay for the most recent job; the original live payload stays intact.
+    REPLAY_BYTES = 8 * 1024 * 1024
+    REPLAY_GENERATIONS = 128
+
     def __init__(self):
         self.active_connections: Dict[str, WebSocket] = {}
         self.pending_messages: Dict[str, List[dict]] = {}
+        self._sending: Dict[str, WebSocket] = {}
+        self._replay_task = None
+        self._replay = []
+        self._replay_size = 0
+        self._latest_gen = 0
+        self._terminal = None
 
-    async def connect(self, websocket: WebSocket, task_id: str):
+    async def connect(self, websocket: WebSocket, task_id: str, after: int | None = None):
         await websocket.accept()
+        if after is not None:
+            queued = self.pending_messages.get(task_id, [])
+            queued = [item for item in queued if "gen" not in item or item["gen"] > after]
+            if self._replay_task == task_id:
+                available = {item["gen"] for item in queued if "gen" in item}
+                replay = []
+                for gen, frame in self._replay:
+                    if gen > after and gen not in available:
+                        replay.append(json.loads(frame))
+                        available.add(gen)
+                missing = self._latest_gen - after - len(available)
+                if missing > 0:
+                    replay.insert(0, {"type": "info", "missing_generations": missing,
+                                      "message": f"有 {missing} 代预测图表已超出回放范围。下图按实际代号显示可恢复的数据。"})
+                queued = replay + queued
+                if self._terminal and not any(self._is_terminal(item) for item in queued):
+                    queued.append(self._terminal)
+            if queued:
+                self.pending_messages[task_id] = queued
+            else:
+                self.pending_messages.pop(task_id, None)
         self.active_connections[task_id] = websocket
-        pending = self.pending_messages.pop(task_id, [])
-        for message in pending:
-            await websocket.send_json(message)
+        await self._flush(task_id)
 
     def disconnect(self, task_id: str, websocket: WebSocket):
         # 断开时必须核对 WebSocket 实例的内存地址！
         # 防止旧连接的延迟断开把用户刚刚接管的新连接给误杀了
-        if task_id in self.active_connections and self.active_connections[task_id] == websocket:
+        if self.active_connections.get(task_id) is websocket:
             del self.active_connections[task_id]
 
-    async def send_json(self, task_id: str, data: dict):
-        if task_id in self.active_connections:
-            try:
-                await self.active_connections[task_id].send_json(data)
-                return
-            except Exception as e:
-                print(f"WS发送失败 [{task_id}]: {e}")
-                self.disconnect(task_id, self.active_connections[task_id])
+    @staticmethod
+    def _is_terminal(data: dict):
+        return data.get("type") == "error" or data.get("status") in {"stopped", "complete"}
 
+    async def send_json(self, task_id: str, data: dict):
+        if self._replay_task != task_id:
+            self._replay_task = task_id
+            self._replay.clear()
+            self._replay_size = 0
+            self._latest_gen = 0
+            self._terminal = None
+        if self._is_terminal(data):
+            self._terminal = {key: str(data[key])[:4096] for key in ("type", "status", "message", "model_id") if key in data}
+        if "gen" in data and "boxplot_data" in data:
+            self._latest_gen = data["gen"]
+            # Waveforms are not consumed by the NN monitor. Store encoded chart frames
+            # so a large population is charged by its actual serialized size.
+            try:
+                frame = json.dumps({**data, "waves_dict": {}}, separators=(",", ":")).encode("utf-8")
+            except (TypeError, ValueError, OverflowError):
+                frame = None
+            if frame is not None:
+                self._replay.append((self._latest_gen, frame))
+                self._replay_size += len(frame)
+                while self._replay_size > self.REPLAY_BYTES or len(self._replay) > self.REPLAY_GENERATIONS:
+                    self._replay_size -= len(self._replay.pop(0)[1])
         queue = self.pending_messages.setdefault(task_id, [])
         queue.append(data)
-        if len(queue) > 500:
+        await self._flush(task_id)
+
+    async def _flush(self, task_id: str):
+        queue = self.pending_messages.get(task_id)
+        if not queue:
+            return
+        connection = self.active_connections.get(task_id)
+        if connection is None:
             del queue[:-500]
+            return
+        if self._sending.get(task_id) is connection:
+            return
+        # A replacement immediately takes over the queue, even if an old send is blocked.
+        self._sending[task_id] = connection
+        try:
+            while queue and self.active_connections.get(task_id) is connection:
+                await connection.send_json(queue[0])
+                if self.active_connections.get(task_id) is connection:
+                    queue.pop(0)
+        except asyncio.CancelledError:
+            self.disconnect(task_id, connection)
+            raise
+        except Exception as exc:
+            print(f"WS发送失败 [{task_id}]: {exc}")
+            self.disconnect(task_id, connection)
+        finally:
+            if self._sending.get(task_id) is connection:
+                del self._sending[task_id]
+                if not queue:
+                    self.pending_messages.pop(task_id, None)
+                elif task_id not in self.active_connections:
+                    del queue[:-500]
 
 
 nn_ws_manager = NNConnectionManager()
 
 @nn_router.websocket("/ws/monitor/{task_id}")
-async def nn_monitor_ws(websocket: WebSocket, task_id: str):
-    await nn_ws_manager.connect(websocket, task_id)
+async def nn_monitor_ws(websocket: WebSocket, task_id: str, after: int | None = None):
+    await nn_ws_manager.connect(websocket, task_id, after)
     try:
         while True:
             # 纯净监听挂起，维持心跳即可，不承担任何计算逻辑
@@ -322,7 +394,8 @@ async def start_nn_evolve(config: dict, background_tasks: BackgroundTasks):
         )
 
     task_id = f"nn_{uuid.uuid4().hex[:12]}"
-    _nn_task_metadata[task_id] = {"model_id": NN_STATE["model_id"], "nn_config": _monitor_config(config)}
+    _nn_task_metadata[task_id] = {"model_id": NN_STATE["model_id"], "nn_config": _monitor_config(config),
+                                  "currentGen": 0, "totalGen": int(config["n_gen"])}
     task_status_flags[task_id] = "running"
     background_tasks.add_task(run_nn_evolution_background, task_id, config)
 
@@ -338,32 +411,11 @@ async def load_model(req: LoadModelRequest):
             detail=f"神经网络任务 {running_task_id} 正在运行，暂不能切换代理模型",
         )
 
-    # 按照规范，寻找“三剑客”文件（优先用户数据目录，其次桌面内置目录，不依赖进程 cwd）
-    search_bases = [_active_models_dir()]
-    if is_desktop_mode():
-        bundled = APP_ROOT / "models"
-        if bundled not in search_bases:
-            search_bases.append(bundled)
-
-    model_path = meta_path = json_path = ""
-    for base in search_bases:
-        cand_model = str(base / f"{req.model_name}_traced.pt")
-        cand_meta = str(base / f"{req.model_name}_meta.pth")
-        cand_json = str(base / f"{req.model_name}.json")
-        if os.path.exists(cand_model) and os.path.exists(cand_meta) and os.path.exists(cand_json):
-            model_path, meta_path, json_path = cand_model, cand_meta, cand_json
-            break
-
-    # 严格校验三文件必须同时存在
-    if not model_path:
+    bundle = _model_catalog().get(req.model_name)
+    if bundle is None:
         raise HTTPException(status_code=404, detail=f"找不到配套的模型(.pt)、元数据(.pth)或配置文件(.json)！")
-
+    model_config, model_path, meta_path = bundle
     try:
-        # 0. 确立 JSON 主权：直接将 JSON 作为唯一配置源
-        with open(json_path, 'r', encoding='utf-8') as f:
-            model_config = json.load(f)
-        model_config.setdefault("model_id", req.model_name)
-
         # 1. 加载“环境工具箱”（仅用于读取安全的 scikit-learn Scaler 对象）
         # 注意: weights_only=False 是必须的，因为 meta.pth 包含 sklearn StandardScaler 对象
         # 若改为 True 会拒绝加载。安全风险可控（仅加载自托管模型文件）。
@@ -1161,6 +1213,8 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             if is_online and current_online_metrics:
                 ws_payload["online_metrics"] = current_online_metrics
 
+            if task_id in _nn_task_metadata:
+                _nn_task_metadata[task_id]["currentGen"] = gen + 1
             await nn_ws_manager.send_json(task_id, ws_payload)
             await asyncio.sleep(0.15)
 

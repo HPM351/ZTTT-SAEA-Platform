@@ -65,7 +65,7 @@
               v-if="messages.length > 0"
               type="button"
               class="ai-tool-btn"
-              :disabled="loading"
+              :disabled="loading || clearingConversation"
               title="清空当前任务对话"
               aria-label="清空当前任务对话"
               @click="clearConversation"
@@ -144,6 +144,9 @@
                 <div class="ai-turn-head">
                   <span class="ai-turn-dot" :class="{ 'is-streaming': msg.streaming }" aria-hidden="true" />
                   <span class="ai-turn-name">HPM-OPT 助手</span>
+                  <span v-if="msg.model" class="ai-turn-model">
+                    {{ msg.model }}<template v-if="msg.thinkingEffort && msg.thinkingEffort !== 'auto'"> · {{ effortLabel(msg.thinkingEffort) }}</template>
+                  </span>
                   <span v-if="msg.streaming" class="ai-turn-state">
                     {{ msg.content ? "正在生成…" : msg.reasoning ? "正在思考…" : "正在读取快照…" }}
                   </span>
@@ -203,13 +206,13 @@
                     <span>{{ copiedIndex === i ? "已复制" : "复制" }}</span>
                   </button>
                   <button
-                    v-if="i === messages.length - 1 && !loading"
+                    v-if="i === messages.length - 1 && !loading && !clearingConversation"
                     type="button"
                     class="ai-action-btn"
                     @click="regenerateLast"
                   >
                     <RotateCcw :size="13" :stroke-width="1.8" />
-                    <span>重新生成</span>
+                    <span>再次提问</span>
                   </button>
                 </div>
               </article>
@@ -220,7 +223,7 @@
         <!-- 底部自适应多行输入舱 -->
         <footer class="ai-composer-wrap">
           <div class="ai-composer-inner">
-            <div class="ai-composer-box" :class="{ 'is-disabled': !taskId }">
+            <div class="ai-composer-box" :class="{ 'is-no-task': !taskId }">
               <textarea
                 ref="inputRef"
                 v-model="inputText"
@@ -232,9 +235,41 @@
                 @keydown.enter.exact.prevent="sendMessage"
               />
               <div class="ai-composer-bar">
-                <span class="ai-composer-hint">
-                  {{ isFocusMode ? "专注模式 · Esc 退回侧栏" : "左边缘可拖拽调宽 · Ctrl+J 切换" }}
-                </span>
+                <div class="ai-composer-controls">
+                  <n-select
+                    v-model:value="selectedModelKey"
+                    class="ai-model-select"
+                    size="tiny"
+                    filterable
+                    :loading="refreshingOptions"
+                    :title="selectedModelTitle"
+                    :options="modelSelectOptions"
+                    :disabled="loading || (!refreshingOptions && modelSelectOptions.length === 0)"
+                    :placeholder="refreshingOptions ? '拉取模型中…' : chatOptionsError || (chatOptionsLoaded ? '暂无可选模型' : '加载模型…')"
+                    :consistent-menu-width="false"
+                    @update:show="(show) => show && loadChatOptions(false)"
+                    @update:value="onModelSelected"
+                  />
+                  <button
+                    type="button"
+                    class="ai-refresh-models-btn"
+                    :disabled="loading || refreshingOptions"
+                    title="重新从已配置厂商拉取最新模型列表"
+                    aria-label="刷新模型列表"
+                    @click="loadChatOptions(true)"
+                  >
+                    <RefreshCw :size="12" :stroke-width="2" :class="{ 'is-spinning': refreshingOptions }" />
+                  </button>
+                  <n-select
+                    v-model:value="selectedEffort"
+                    class="ai-effort-select"
+                    size="tiny"
+                    :options="effortSelectOptions"
+                    :disabled="loading"
+                    :consistent-menu-width="false"
+                    @update:value="onEffortSelected"
+                  />
+                </div>
                 <button
                   v-if="loading"
                   type="button"
@@ -249,7 +284,7 @@
                   v-else
                   type="button"
                   class="ai-send-btn"
-                  :disabled="!taskId || !inputText.trim()"
+                  :disabled="!taskId || clearingConversation || !inputText.trim()"
                   title="发送 (Enter)"
                   aria-label="发送"
                   @click="sendMessage"
@@ -267,6 +302,7 @@
 
 <script setup>
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from "vue";
+import { useMessage } from "naive-ui";
 import {
   ArrowUp,
   ArrowUpRight,
@@ -277,6 +313,7 @@ import {
   Database,
   Maximize2,
   Minimize2,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Square,
@@ -296,6 +333,7 @@ const props = defineProps({
 });
 
 const emit = defineEmits(["open", "close"]);
+const toast = useMessage();
 
 const QUICK_PROMPTS = [
   "总结当前任务的整体进展与最优解",
@@ -305,9 +343,147 @@ const QUICK_PROMPTS = [
 ];
 
 const WIDTH_STORAGE_KEY = "hpm_ai_drawer_width";
+const MODEL_STORAGE_KEY = "hpm_ai_chat_model";
+const EFFORT_STORAGE_KEY = "hpm_ai_chat_effort";
+const MODEL_KEY_SEP = "::";
 const MIN_WIDTH = 380;
 const MAX_WIDTH = 860;
 const DEFAULT_WIDTH = 480;
+
+const DEFAULT_EFFORTS = [
+  { value: "auto", label: "默认" },
+  { value: "off", label: "关闭" },
+  { value: "low", label: "低" },
+  { value: "high", label: "高" },
+  { value: "max", label: "极高" },
+];
+
+const readStoredStr = (key, fallback = "") => {
+  try {
+    return localStorage.getItem(key) || fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+const chatGroups = ref([]);
+const chatEfforts = ref([...DEFAULT_EFFORTS]);
+const chatOptionsLoaded = ref(false);
+const chatOptionsError = ref("");
+const refreshingOptions = ref(false);
+const selectedModelKey = ref(readStoredStr(MODEL_STORAGE_KEY, "") || null);
+const selectedEffort = ref(readStoredStr(EFFORT_STORAGE_KEY, "auto") || "auto");
+
+const effortLabel = (val) => {
+  const found = chatEfforts.value.find((item) => item.value === val);
+  return found ? `思考:${found.label}` : "";
+};
+
+const shortGroupLabel = (label) => {
+  const s = String(label || "").trim();
+  const m = s.match(/（(?:共用顾问|独立)\s*·\s*([^）]+)）/) || s.match(/（([^）]+)）/);
+  return m ? m[1].trim() : s;
+};
+
+const modelSelectOptions = computed(() => {
+  const counts = new Map();
+  for (const group of chatGroups.value) {
+    for (const m of group.models || []) {
+      counts.set(m, (counts.get(m) || 0) + 1);
+    }
+  }
+  return chatGroups.value.map((group) => {
+    const shortName = shortGroupLabel(group.label);
+    return {
+      type: "group",
+      label: group.label,
+      key: group.provider_id,
+      children: (group.models || []).map((m) => ({
+        label: (counts.get(m) || 0) > 1 ? `${m} (${shortName})` : m,
+        value: `${group.provider_id}${MODEL_KEY_SEP}${m}`,
+      })),
+    };
+  });
+});
+
+const selectedModelTitle = computed(() => {
+  const { provider_id, model } = parseSelectedModel();
+  if (!model) return "选择前端助手对话模型";
+  const grp = chatGroups.value.find((g) => g.provider_id === provider_id);
+  return grp ? `${grp.label} · ${model}` : model;
+});
+
+const effortSelectOptions = computed(() =>
+  chatEfforts.value.map((item) => ({
+    label: `思考 · ${item.label}`,
+    value: item.value,
+  }))
+);
+
+const parseSelectedModel = () => {
+  const raw = String(selectedModelKey.value || "");
+  const sep = raw.indexOf(MODEL_KEY_SEP);
+  if (sep <= 0) return { provider_id: undefined, model: undefined };
+  return {
+    provider_id: raw.slice(0, sep),
+    model: raw.slice(sep + MODEL_KEY_SEP.length),
+  };
+};
+
+const onModelSelected = (val) => {
+  try {
+    if (val) localStorage.setItem(MODEL_STORAGE_KEY, String(val));
+    else localStorage.removeItem(MODEL_STORAGE_KEY);
+  } catch {}
+};
+
+const onEffortSelected = (val) => {
+  try {
+    if (val) localStorage.setItem(EFFORT_STORAGE_KEY, String(val));
+  } catch {}
+};
+
+const loadChatOptions = async (forceRefresh = false) => {
+  if (refreshingOptions.value) return;
+  refreshingOptions.value = true;
+  chatOptionsError.value = "";
+  try {
+    const url = forceRefresh ? "/api/llm/chat_options?refresh=1" : "/api/llm/chat_options";
+    const res = await fetch(url);
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    if (!Array.isArray(data?.groups)) throw new Error();
+    chatGroups.value = data.groups;
+    if (Array.isArray(data.efforts) && data.efforts.length > 0) {
+      chatEfforts.value = data.efforts;
+    }
+    const validKeys = new Set();
+    for (const g of chatGroups.value) {
+      for (const m of g.models || []) {
+        validKeys.add(`${g.provider_id}${MODEL_KEY_SEP}${m}`);
+      }
+    }
+    const stored = selectedModelKey.value;
+    if (!stored || !validKeys.has(stored)) {
+      const defKey =
+        data.default_provider_id && data.default_model
+          ? `${data.default_provider_id}${MODEL_KEY_SEP}${data.default_model}`
+          : Array.from(validKeys)[0] || null;
+      selectedModelKey.value = defKey;
+    }
+    const storedEff = readStoredStr(EFFORT_STORAGE_KEY, "");
+    const validEfforts = new Set(chatEfforts.value.map((e) => e.value));
+    if (!storedEff || !validEfforts.has(storedEff)) {
+      selectedEffort.value = validEfforts.has(data.default_effort) ? data.default_effort : "auto";
+    }
+  } catch {
+    chatOptionsError.value = "模型列表读取失败，可重试";
+    if (forceRefresh) toast.error(chatOptionsError.value);
+  } finally {
+    refreshingOptions.value = false;
+    chatOptionsLoaded.value = true;
+  }
+};
 
 const readStoredWidth = () => {
   try {
@@ -324,6 +500,8 @@ const isResizing = ref(false);
 const messages = ref([]);
 const inputText = ref("");
 const loading = ref(false);
+const clearingTasks = ref(new Set());
+const clearingConversation = computed(() => clearingTasks.value.has(props.taskId));
 const copiedIndex = ref(-1);
 const stickToBottom = ref(true);
 
@@ -407,12 +585,19 @@ const onGlobalKeydown = (event) => {
   }
 };
 
+const onSettingsUpdated = () => {
+  loadChatOptions();
+};
+
 onMounted(() => {
   window.addEventListener("keydown", onGlobalKeydown);
+  window.addEventListener("hpm-llm-settings-updated", onSettingsUpdated);
+  loadChatOptions();
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onGlobalKeydown);
+  window.removeEventListener("hpm-llm-settings-updated", onSettingsUpdated);
   stopResize();
   stopStreaming();
   if (copyResetTimer) window.clearTimeout(copyResetTimer);
@@ -478,6 +663,7 @@ watch(
   () => props.visible,
   async (v) => {
     if (v) {
+      loadChatOptions();
       await nextTick();
       autoResizeTextarea();
       inputRef.value?.focus();
@@ -501,13 +687,22 @@ async function loadHistory() {
 }
 
 async function clearConversation() {
-  if (!props.taskId || loading.value) return;
-  stopStreaming();
-  revision++;
-  messages.value = [];
+  const taskId = props.taskId;
+  if (!taskId || loading.value || clearingConversation.value) return;
+  clearingTasks.value.add(taskId);
   try {
-    await fetch(`/api/llm/history/${encodeURIComponent(props.taskId)}`, { method: "DELETE" });
-  } catch {}
+    const res = await fetch(`/api/llm/history/${encodeURIComponent(taskId)}`, { method: "DELETE" });
+    const result = await res.json();
+    if (!res.ok || result.status !== "success") throw new Error(result.message || `HTTP ${res.status}`);
+    if (props.taskId === taskId) {
+      revision++;
+      messages.value = [];
+    }
+  } catch (err) {
+    if (props.taskId === taskId) toast.error(`清空对话失败：${err.message}`);
+  } finally {
+    clearingTasks.value.delete(taskId);
+  }
 }
 
 function stopStreaming() {
@@ -575,7 +770,7 @@ const regenerateLast = () => {
 
 async function sendMessage() {
   const text = inputText.value.trim();
-  if (!text || loading.value || !props.taskId) return;
+  if (!text || loading.value || clearingConversation.value || !props.taskId) return;
 
   const version = ++revision;
   messages.value.push({
@@ -584,12 +779,17 @@ async function sendMessage() {
     content: text,
   });
 
+  const { provider_id, model } = parseSelectedModel();
+  const thinking_effort = selectedEffort.value || "auto";
+
   const aiMsg = {
     id: nextMsgId(),
     role: "ai",
     content: "",
     reasoning: "",
     contextFacts: [],
+    model: model || "",
+    thinkingEffort: thinking_effort,
     streaming: true,
     error: false,
   };
@@ -606,10 +806,18 @@ async function sendMessage() {
   activeAbortController = controller;
 
   try {
+    const reqBody = {
+      task_id: props.taskId,
+      message: text,
+      thinking_effort,
+    };
+    if (provider_id) reqBody.provider_id = provider_id;
+    if (model) reqBody.model = model;
+
     const res = await fetch("/api/llm/discuss/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ task_id: props.taskId, message: text }),
+      body: JSON.stringify(reqBody),
       signal: controller.signal,
     });
 
@@ -626,6 +834,12 @@ async function sendMessage() {
       if (eventName === "status") {
         if (Array.isArray(payload.facts)) {
           reactiveAiMsg.contextFacts = payload.facts;
+        }
+        if (typeof payload.model === "string" && payload.model) {
+          reactiveAiMsg.model = payload.model;
+        }
+        if (typeof payload.thinking_effort === "string" && payload.thinking_effort) {
+          reactiveAiMsg.thinkingEffort = payload.thinking_effort;
         }
       } else if (eventName === "reasoning") {
         if (typeof payload.delta === "string") {
@@ -644,8 +858,14 @@ async function sendMessage() {
         if (typeof payload.reasoning === "string" && !reactiveAiMsg.reasoning) {
           reactiveAiMsg.reasoning = payload.reasoning;
         }
-        if (Array.isArray(payload.context_facts) && reactiveAiMsg.contextFacts.length === 0) {
+        if (Array.isArray(payload.context_facts)) {
           reactiveAiMsg.contextFacts = payload.context_facts;
+        }
+        if (typeof payload.model === "string" && payload.model) {
+          reactiveAiMsg.model = payload.model;
+        }
+        if (typeof payload.thinking_effort === "string" && payload.thinking_effort) {
+          reactiveAiMsg.thinkingEffort = payload.thinking_effort;
         }
         reactiveAiMsg.streaming = false;
       } else if (eventName === "error") {
@@ -669,6 +889,7 @@ async function sendMessage() {
       parseSseFrames(`${sseBuffer}\n\n`, handleFrame);
     }
     if (version === revision) {
+      if (reactiveAiMsg.streaming) throw new Error("连接已关闭，尚未收到完整回复。");
       reactiveAiMsg.streaming = false;
       if (!reactiveAiMsg.content) {
         reactiveAiMsg.content = "(空回复)";
@@ -704,25 +925,28 @@ async function copyText(text) {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
+    const ta = document.createElement("textarea");
     try {
-      const ta = document.createElement("textarea");
       ta.value = text;
       ta.style.position = "fixed";
       ta.style.opacity = "0";
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-      return true;
+      return document.execCommand("copy");
     } catch {
       return false;
+    } finally {
+      ta.remove();
     }
   }
 }
 
 async function copyReply(msg, idx) {
   const ok = await copyText(msg.content || "");
-  if (!ok) return;
+  if (!ok) {
+    toast.warning("请选中回复正文手动复制。");
+    return;
+  }
   copiedIndex.value = idx;
   if (copyResetTimer) window.clearTimeout(copyResetTimer);
   copyResetTimer = window.setTimeout(() => {
@@ -741,6 +965,8 @@ async function onThreadDelegatedClick(event) {
     window.setTimeout(() => {
       btn.textContent = prev || "复制";
     }, 1400);
+  } else {
+    toast.warning("请选中代码手动复制。");
   }
 }
 </script>
@@ -1445,8 +1671,9 @@ async function onThreadDelegatedClick(event) {
   box-shadow: var(--tray-shadow), 0 0 0 2px var(--accent-primary-soft);
 }
 
-.ai-composer-box.is-disabled {
-  opacity: 0.6;
+.ai-composer-box.is-no-task .ai-textarea {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .ai-textarea {
@@ -1473,12 +1700,72 @@ async function onThreadDelegatedClick(event) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
 }
 
-.ai-composer-hint {
-  font-size: 11.5px;
+.ai-composer-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.ai-model-select {
+  min-width: 155px;
+  max-width: 260px;
+  flex: 1 1 165px;
+}
+
+.ai-effort-select {
+  width: 112px;
+  flex: 0 0 auto;
+}
+
+.ai-refresh-models-btn {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
   color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.ai-refresh-models-btn:hover:not(:disabled) {
+  background: var(--surface-subtle-hover);
+  color: var(--text-primary);
+}
+
+.ai-refresh-models-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ai-refresh-models-btn .is-spinning {
+  animation: ai-spin 0.8s linear infinite;
+}
+
+@keyframes ai-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ai-turn-model {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--tray-bg);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .ai-send-btn {

@@ -239,5 +239,247 @@ class TaskChatPersistenceTests(ChatDbCase):
                 self.assertEqual(created[1]["model"], "m2")
 
 
+class ChatLlmSeparationAndMultiProviderTests(ChatDbCase):
+    """Tests for separate chat_llm config (shared vs custom), multi-provider accounts, chat_options, and effort routing."""
+
+    def setUp(self):
+        super().setUp()
+        self.client = TestClient(main.app)
+        token = self.client.get("/api/auth/session").json()["token"]
+        self.headers = {"X-HPM-Token": token}
+
+    def test_separate_chat_llm_and_multi_provider_accounts_security_and_routing(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        import project_config as pc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+            from engine import api_settings
+            with patch.dict(os.environ, {"HPM_SETTINGS_FILE": str(settings_file)}, clear=False), patch.object(
+                task_chat, "_chat_llm_cache", {}
+            ), patch.object(api_settings, "_REMOTE_MODELS_CACHE", {}), patch.object(
+                api_settings, "_fetch_remote_models", return_value=["glm-5.4", "glm-5.3-flash", "glm-5.4-air"]
+            ):
+                os.environ.pop("LLM_API_KEY", None)
+                os.environ.pop("HPM_LLM_CONFIG", None)
+
+                # 1. Configure Advisor + Shared Chat Assistant (with its own fast default model) + 1 Multi-Provider Account
+                resp = self.client.post(
+                    "/api/settings",
+                    headers=self.headers,
+                    json={
+                        "llm": {
+                            "base_url": "https://api.z.ai/api/paas/v4",
+                            "api_key": "sk-advisor-key-9999",
+                            "model": "glm-5.4",
+                        },
+                        "chat_llm": {
+                            "mode": "shared",
+                            "model": "glm-5.3-flash",
+                            "thinking_effort": "off",
+                        },
+                        "llm_accounts": [
+                            {
+                                "id": "acc_ds",
+                                "name": "DeepSeek",
+                                "base_url": "https://api.deepseek.com/v1",
+                                "api_key": "sk-deepseek-key-8888",
+                                "models": ["deepseek-flash", "deepseek-v4-pro"],
+                                "enabled": True,
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(resp.status_code, 200)
+
+                # GET /api/settings never leaks raw keys
+                got = self.client.get("/api/settings").json()["settings"]
+                self.assertEqual(got["llm"]["api_key"], "")
+                self.assertTrue(got["llm"]["has_api_key"])
+                self.assertEqual(got["chat_llm"]["mode"], "shared")
+                self.assertEqual(got["chat_llm"]["model"], "glm-5.3-flash")
+                self.assertEqual(got["chat_llm"]["thinking_effort"], "off")
+                self.assertEqual(got["llm_accounts"][0]["api_key"], "")
+                self.assertTrue(got["llm_accounts"][0]["has_api_key"])
+
+                # GET /api/llm/chat_options exposes both default group & multi-provider group
+                opts = self.client.get("/api/llm/chat_options").json()
+                self.assertTrue(opts["available"])
+                self.assertEqual(opts["default_provider_id"], "chat_default")
+                self.assertEqual(opts["default_model"], "glm-5.3-flash")
+                self.assertEqual(opts["default_effort"], "off")
+                group_ids = [g["provider_id"] for g in opts["groups"]]
+                self.assertEqual(group_ids, ["chat_default", "acc_ds"])
+
+                # 2. Security: changing account base_url without new key is blocked with 400
+                bad = self.client.post(
+                    "/api/settings",
+                    headers=self.headers,
+                    json={
+                        "llm_accounts": [
+                            {
+                                "id": "acc_ds",
+                                "name": "DeepSeek",
+                                "base_url": "http://127.0.0.1:9999/v1",
+                                "api_key": "",
+                                "models": ["deepseek-flash"],
+                            }
+                        ]
+                    },
+                )
+                self.assertEqual(bad.status_code, 400)
+
+                # 3. Per-turn routing builds ChatOpenAI with chosen provider key, model, and extra_body thinking effort
+                created_kwargs = []
+
+                class StubChatModel:
+                    def __init__(self, **kwargs):
+                        created_kwargs.append(kwargs)
+                        self._kw = kwargs
+
+                    def stream(self, prompt):
+                        yield SimpleNamespace(content=f"ok:{self._kw['model']}", additional_kwargs={})
+
+                with patch("langchain_openai.ChatOpenAI", StubChatModel):
+                    # Route to DeepSeek account with high thinking effort
+                    events = list(
+                        task_chat.discuss_stream(
+                            "sim_route_1",
+                            {"任务 ID": "sim_route_1"},
+                            "分析一下",
+                            provider_id="acc_ds",
+                            model="deepseek-v4-pro",
+                            thinking_effort="high",
+                        )
+                    )
+                    self.assertEqual(events[-1]["event"], "done")
+                    self.assertEqual(events[-1]["data"]["reply"], "ok:deepseek-v4-pro")
+                    self.assertEqual(created_kwargs[-1]["base_url"], "https://api.deepseek.com/v1")
+                    self.assertEqual(created_kwargs[-1]["api_key"], "sk-deepseek-key-8888")
+                    self.assertEqual(
+                        created_kwargs[-1]["extra_body"],
+                        {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+                    )
+
+                    # Route to shared default (uses Advisor key + chat_llm default model + effort=off)
+                    events2 = list(
+                        task_chat.discuss_stream(
+                            "sim_route_2",
+                            {"任务 ID": "sim_route_2"},
+                            "快速总结",
+                        )
+                    )
+                    self.assertEqual(events2[-1]["data"]["reply"], "ok:glm-5.3-flash")
+                    self.assertEqual(created_kwargs[-1]["api_key"], "sk-advisor-key-9999")
+                    self.assertEqual(
+                        created_kwargs[-1]["extra_body"],
+                        {"thinking": {"type": "disabled"}},
+                    )
+
+                # 4. Switch chat_llm to custom mode with independent key; Advisor remains untouched
+                r_custom = self.client.post(
+                    "/api/settings",
+                    headers=self.headers,
+                    json={
+                        "chat_llm": {
+                            "mode": "custom",
+                            "base_url": "https://api.moonshot.cn/v1",
+                            "api_key": "sk-kimi-only-7777",
+                            "model": "kimi-k3",
+                            "thinking_effort": "low",
+                        }
+                    },
+                )
+                self.assertEqual(r_custom.status_code, 200)
+                self.assertEqual(pc.read_llm_config()["api_key"], "sk-advisor-key-9999")
+                self.assertEqual(pc.read_llm_config()["model"], "glm-5.4")
+                chat_eff = pc.read_chat_llm_config()
+                self.assertEqual(chat_eff["api_key"], "sk-kimi-only-7777")
+                self.assertEqual(chat_eff["model"], "kimi-k3")
+                self.assertEqual(chat_eff["thinking_effort"], "low")
+
+    def test_chat_options_respects_trimmed_models_custom_providers_disabled_flag_and_remote_cache(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from engine import api_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+            def _fake_remote(url, key, timeout=12.0):
+                if "z.ai" in url:
+                    return ["glm-5.4", "glm-5.4-air"]
+                if "openrouter.example" in url:
+                    return ["openai/gpt-5", "anthropic/claude-4.5"]
+                return []
+
+            with patch.dict(os.environ, {"HPM_SETTINGS_FILE": str(settings_file)}, clear=False), patch.object(
+                api_settings, "_REMOTE_MODELS_CACHE", {}
+            ), patch.object(api_settings, "_fetch_remote_models", side_effect=_fake_remote):
+                os.environ.pop("LLM_API_KEY", None)
+                os.environ.pop("HPM_LLM_CONFIG", None)
+
+                r = self.client.post(
+                    "/api/settings",
+                    headers=self.headers,
+                    json={
+                        "llm": {
+                            "base_url": "https://api.z.ai/api/paas/v4",
+                            "api_key": "sk-zai-adv",
+                            "model": "glm-5.4",
+                        },
+                        "llm_accounts": [
+                            {
+                                "id": "acc_zp",
+                                "name": "智谱 BigModel",
+                                "base_url": "https://open.bigmodel.cn/api/paas/v4",
+                                "api_key": "sk-zp-key",
+                                "models": ["glm-5.4", "glm-5.3-flash"],
+                                "enabled": True,
+                            },
+                            {
+                                "id": "acc_ds",
+                                "name": "DeepSeek",
+                                "base_url": "https://api.deepseek.com/v1",
+                                "api_key": "sk-ds-key",
+                                "models": ["deepseek-flash", "deepseek-v4-pro"],
+                                "enabled": True,
+                            },
+                            {
+                                "id": "acc_custom",
+                                "name": "实验室自建网关",
+                                "base_url": "https://openrouter.example/v1",
+                                "api_key": "sk-gw-key",
+                                "models": [],
+                                "enabled": True,
+                            },
+                            {
+                                "id": "acc_off",
+                                "name": "已停用厂商",
+                                "base_url": "https://api.moonshot.cn/v1",
+                                "api_key": "sk-off-key",
+                                "models": ["kimi-k3"],
+                                "enabled": False,
+                            },
+                        ],
+                    },
+                )
+                self.assertEqual(r.status_code, 200)
+
+                opts = self.client.get("/api/llm/chat_options").json()
+                by_id = {g["provider_id"]: g for g in opts["groups"]}
+                self.assertEqual(list(by_id.keys()), ["chat_default", "acc_zp", "acc_ds", "acc_custom"])
+                # Shared mode with no chat_llm model configured automatically pulls remote /models
+                self.assertIn("glm-5.4-air", by_id["chat_default"]["models"])
+                # Trimmed preset list is respected strictly (no unrequested preset models re-injected)
+                self.assertEqual(by_id["acc_zp"]["models"], ["glm-5.4", "glm-5.3-flash"])
+                # Custom provider with empty models=[] automatically populates from remote /models
+                self.assertEqual(by_id["acc_custom"]["models"], ["openai/gpt-5", "anthropic/claude-4.5"])
+                # Disabled provider is excluded
+                self.assertNotIn("acc_off", by_id)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@
               round
               :bordered="false"
             >
-              {{ runtime.is_desktop_mode ? "桌面生产模式" : "PyCharm 开发模式" }}
+              {{ desktopWindow ? "桌面版" : "网页版" }}
             </n-tag>
             <n-tag
               :type="runtime.cst_alive ? 'success' : 'warning'"
@@ -33,7 +33,7 @@
             <template #icon><RefreshCw :size="15" /></template>
             刷新状态
           </n-button>
-          <n-button type="primary" :loading="saving" @click="saveAllSettings">
+          <n-button type="primary" :loading="saving" :disabled="!settingsLoaded || loading" @click="saveAllSettings">
             <template #icon><Save :size="15" /></template>
             保存设置
           </n-button>
@@ -44,7 +44,7 @@
       <div v-if="restartRequired" class="notice-banner is-warn" role="status">
         <AlertTriangle :size="16" class="notice-icon" />
         <span>
-          已保存新的数据目录或数据库路径配置，<strong>重启应用</strong>后将切换到新路径生效。
+          部分路径更改已保存，<strong>重启应用</strong>后生效。
         </span>
       </div>
 
@@ -71,7 +71,7 @@
             <div class="card-head">
               <div>
                 <h2 class="card-title">仿真软件路径</h2>
-                <p class="card-desc">配置本机 CST Studio Suite 与可选的 MAGIC 3D 路径，支持自动探测与实时连通校验。</p>
+                <p class="card-desc">扫描或验证本机 CST Studio Suite 安装路径，也可填写 MAGIC 3D 的程序和模板位置。</p>
               </div>
               <n-button size="small" quaternary @click="openCstWizard">
                 重新打开首次引导
@@ -241,7 +241,7 @@
                   浏览
                 </n-button>
               </div>
-              <span class="field-hint">每次运行扫参或优化会在此目录复制独立 `.cst` 工程副本，保存后立即生效。</span>
+              <span class="field-hint">此目录用于存放任务的独立 <code>.cst</code> 工程副本。有任务运行时，更改将在重启后生效。</span>
             </div>
 
             <div class="card-divider"></div>
@@ -282,7 +282,7 @@
                     </span>
                   </div>
                   <div v-if="importPreview.target_existing?.has_data && !importPreview.same_db" class="backup-warn-note">
-                    注意：目标目录已有数据库（{{ importPreview.target_existing.size_mb }} MB / {{ importPreview.target_existing.task_count }} 个任务），导入前将自动把旧库完整备份为 <code>saea_data.db.bak_时间戳</code>，不会丢失旧数据。
+                    目标目录已有数据库（{{ importPreview.target_existing.size_mb }} MB / {{ importPreview.target_existing.task_count }} 个任务）。导入前会为该数据库创建带时间戳的备份。
                   </div>
                 </div>
                 <div class="import-preview-actions">
@@ -312,12 +312,12 @@
             </div>
           </section>
 
-          <!-- ==================== 3. 大模型 (LLM) 助手 ==================== -->
+          <!-- ==================== 3. 后端 BO 顾问 (LLM) ==================== -->
           <section id="sec-llm" class="settings-card">
             <div class="card-head">
               <div>
-                <h2 class="card-title">大模型（LLM）助手</h2>
-                <p class="card-desc">用于混合 BO 开局设计、参数物理体检、动态名额建议与复盘对话（OpenAI 兼容协议）。</p>
+                <h2 class="card-title">后端 BO 顾问（LLM）</h2>
+                <p class="card-desc">在设置中固定确定，用于混合 BO 开局设计、参数物理体检、动态名额建议与结项复盘（OpenAI 兼容协议）。</p>
               </div>
               <div class="inline-actions">
                 <n-tag size="small" round :bordered="false" :type="llmSourceMeta.type">
@@ -343,7 +343,8 @@
               <div class="field-block">
                 <label class="field-label">API Base URL</label>
                 <n-input
-                  v-model:value="form.llm.base_url"
+                  :value="form.llm.base_url"
+                  @update:value="editProviderAddress(form.llm, $event)"
                   placeholder="例如：https://api.deepseek.com/v1"
                   clearable
                   @blur="onLlmUrlEdited"
@@ -357,7 +358,7 @@
                 <div class="field-label-row">
                   <label class="field-label">API Key</label>
                   <button
-                    v-if="llmKeyMeta.hasKey"
+                    v-if="advisorHasSavedKey"
                     type="button"
                     class="text-danger-btn"
                     @click="clearSavedApiKey"
@@ -369,7 +370,7 @@
                   v-model:value="form.llm.api_key"
                   type="password"
                   show-password-on="click"
-                  :placeholder="llmKeyMeta.hasKey ? `已保存（${llmKeyMeta.masked}），留空则保持不变` : '请输入 API Key'"
+                  :placeholder="advisorHasSavedKey ? `已保存（${llmKeyMeta.masked}），留空则保持不变` : '请输入 API Key'"
                   @blur="onLlmKeyEdited"
                 />
               </div>
@@ -401,7 +402,7 @@
 
             <div class="field-grid-2">
               <div class="field-block">
-                <label class="field-label">限流备用模型（可选）</label>
+                <label class="field-label">备用模型（可选）</label>
                 <n-select
                   v-model:value="fallbackModel"
                   :options="llmModelOptions"
@@ -410,10 +411,317 @@
                   clearable
                   placeholder="留空则用内置备用"
                 />
-                <span class="field-hint">主模型被限流时改用它，只留一个；不选时后端会自动用内置的 glm-5.3-flash 兜底。</span>
+                <span class="field-hint">主模型被限流或回复乱码时改用它，只留一个；不选时后端会自动用内置的 glm-5.3-flash 兜底。</span>
               </div>
             </div>
           </section>
+
+          <!-- ==================== 3.5 前端 AI 优化助手 ==================== -->
+          <section id="sec-chat-llm" class="settings-card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">前端 AI 优化助手</h2>
+                <p class="card-desc">用于工作台侧栏对话与快照分析。可与后端顾问共用 API Key，或完全独立配置一套凭据与默认模型。</p>
+              </div>
+              <div class="inline-actions">
+                <n-tag size="small" round :bordered="false" :type="chatSourceMeta.type">
+                  {{ chatSourceMeta.label }}
+                </n-tag>
+                <n-button size="small" secondary :loading="testingChatLlm" @click="testChatLlmConnection">
+                  测试连通性
+                </n-button>
+              </div>
+            </div>
+
+            <div class="field-block">
+              <div class="field-label-row">
+                <label class="field-label">凭据与接口模式</label>
+                <SegmentedToggle
+                  :model-value="form.chat_llm.mode"
+                  :options="CHAT_MODE_OPTIONS"
+                  @update:model-value="onChatModeChanged"
+                />
+              </div>
+              <span class="field-hint">
+                {{
+                  form.chat_llm.mode === "shared"
+                    ? "已复用后端 BO 顾问的接口地址与 API Key，模型列表会自动从厂商拉取并直接在前端助手输入框中按需切换，无需在此重复选择模型。"
+                    : "当前使用前端助手独立凭据，与后端顾问完全隔离。"
+                }}
+              </span>
+            </div>
+
+            <template v-if="form.chat_llm.mode === 'custom'">
+              <div class="field-grid-2">
+                <div class="field-block">
+                  <label class="field-label">厂商</label>
+                  <n-select
+                    v-model:value="chatLlmProvider"
+                    :options="llmProviderOptions"
+                    placeholder="选一家厂商，或填自定义地址"
+                  />
+                  <span class="field-hint">选好后填这家厂商的 API Key，模型列表会自动从厂商接口拉取。</span>
+                </div>
+
+                <div class="field-block">
+                  <label class="field-label">API Base URL</label>
+                  <n-input
+                    :value="form.chat_llm.base_url"
+                    @update:value="editProviderAddress(form.chat_llm, $event)"
+                    placeholder="例如：https://api.deepseek.com/v1"
+                    clearable
+                    @blur="onChatLlmUrlEdited"
+                  />
+                  <span class="field-hint">改了地址要重新填这个地址的 API Key，旧密钥不会发往新地址。</span>
+                </div>
+              </div>
+
+              <div class="field-grid-2">
+                <div class="field-block">
+                  <div class="field-label-row">
+                    <label class="field-label">API Key</label>
+                    <button
+                      v-if="chatHasSavedKey"
+                      type="button"
+                      class="text-danger-btn"
+                      @click="clearSavedChatApiKey"
+                    >
+                      清空已存密钥
+                    </button>
+                  </div>
+                  <n-input
+                    v-model:value="form.chat_llm.api_key"
+                    type="password"
+                    show-password-on="click"
+                    :placeholder="chatHasSavedKey ? `已保存（${chatKeyMeta.masked}），留空则保持不变` : '请输入 API Key'"
+                    @blur="onChatLlmKeyEdited"
+                  />
+                </div>
+
+                <div class="field-block">
+                  <div class="field-label-row">
+                    <label class="field-label">主模型（可选）</label>
+                    <n-button
+                      text
+                      size="tiny"
+                      :loading="chatModelState.loading"
+                      @click="fetchChatLlmModels(true)"
+                    >
+                      刷新列表
+                    </n-button>
+                  </div>
+                  <n-select
+                    v-model:value="form.chat_llm.model"
+                    :options="chatModelOptions"
+                    filterable
+                    tag
+                    clearable
+                    :loading="chatModelState.loading"
+                    placeholder="留空则前端自动拉取全部可用模型供选择"
+                  />
+                  <span class="field-hint">{{ chatModelHint }}</span>
+                </div>
+              </div>
+
+              <div class="field-grid-2">
+                <div class="field-block">
+                  <label class="field-label">备用模型（可选）</label>
+                  <n-select
+                    v-model:value="chatFallbackModel"
+                    :options="chatModelOptions"
+                    filterable
+                    tag
+                    clearable
+                    placeholder="留空则不额外指定备用模型"
+                  />
+                  <span class="field-hint">对话模型请求失败（被限流、超时等）时自动改用它，只留一个。</span>
+                </div>
+
+                <div class="field-block">
+                  <label class="field-label">默认思考强度</label>
+                  <n-select
+                    v-model:value="form.chat_llm.thinking_effort"
+                    :options="CHAT_EFFORT_OPTIONS"
+                  />
+                  <span class="field-hint">助手输入框可以切换思考强度，浏览器会记住上次选择。</span>
+                </div>
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="field-grid-2">
+                <div class="field-block">
+                  <label class="field-label">默认思考强度</label>
+                  <n-select
+                    v-model:value="form.chat_llm.thinking_effort"
+                    :options="CHAT_EFFORT_OPTIONS"
+                  />
+                  <span class="field-hint">模型直接在前端 AI 助手输入框中按需选择，此处仅设定初始思考强度。</span>
+                </div>
+              </div>
+            </template>
+          </section>
+
+          <!-- ==================== 3.8 多家模型厂商库 ==================== -->
+          <section id="sec-llm-accounts" class="settings-card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">多家模型厂商库（前端助手按需选择）</h2>
+                <p class="card-desc">导入并管理多家 OpenAI 兼容模型厂商的 API Key 与模型列表。保存后，前端 AI 优化助手可在对话输入框里按需切换任意厂商与模型。</p>
+              </div>
+              <div class="inline-actions">
+                <n-button size="small" secondary @click="openBatchImportModal">
+                  <template #icon><Upload :size="14" /></template>
+                  批量导入 JSON
+                </n-button>
+                <n-button size="small" type="primary" secondary @click="addProviderAccount(null)">
+                  <template #icon><Plus :size="14" /></template>
+                  添加自定义厂商
+                </n-button>
+              </div>
+            </div>
+
+            <div v-if="llmProviders.length > 0" class="provider-quick-bar">
+              <span class="quick-bar-label">快捷导入预设：</span>
+              <button
+                v-for="preset in llmProviders"
+                :key="preset.id"
+                type="button"
+                class="path-chip"
+                @click="addProviderAccount(preset)"
+              >
+                <span class="chip-ver">+</span>
+                <span>{{ preset.label }}</span>
+              </button>
+            </div>
+
+            <div v-if="form.llm_accounts.length === 0" class="account-empty">
+              尚未添加额外模型厂商。点击上方快捷预设或「批量导入 JSON」即可一次导入多家厂商（如智谱、DeepSeek、Kimi、MiniMax、Z.ai 或自建网关），随后在前端助手输入框中自由切换。
+            </div>
+
+            <div v-else class="account-list">
+              <div
+                v-for="(acc, idx) in form.llm_accounts"
+                :key="acc.id"
+                class="account-card"
+                :class="{ 'is-disabled': !acc.enabled }"
+              >
+                <div class="account-card-head">
+                  <div class="account-head-left">
+                    <span class="account-index">#{{ idx + 1 }}</span>
+                    <strong class="account-name">{{ acc.name || "未命名厂商" }}</strong>
+                    <n-tag
+                      size="tiny"
+                      round
+                      :bordered="false"
+                      :type="(accountHasSavedKey(acc) || acc.api_key.trim()) ? 'success' : 'warning'"
+                    >
+                      {{ acc.api_key.trim() ? "待保存新密钥" : accountHasSavedKey(acc) ? `已存密钥 (${acc.api_key_masked})` : "未填密钥" }}
+                    </n-tag>
+                  </div>
+                  <div class="account-head-actions">
+                    <n-switch v-model:value="acc.enabled" size="small" />
+                    <n-button
+                      size="tiny"
+                      secondary
+                      :loading="Boolean(accountStates[acc.id]?.fetching)"
+                      @click="fetchAccountModels(acc)"
+                    >
+                      拉取模型
+                    </n-button>
+                    <n-button
+                      size="tiny"
+                      secondary
+                      :loading="Boolean(accountStates[acc.id]?.testing)"
+                      @click="testAccountConnection(acc)"
+                    >
+                      测试连通
+                    </n-button>
+                    <n-button
+                      size="tiny"
+                      quaternary
+                      type="error"
+                      aria-label="删除厂商"
+                      @click="removeProviderAccount(idx)"
+                    >
+                      <template #icon><Trash2 :size="13" /></template>
+                    </n-button>
+                  </div>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field-block">
+                    <label class="field-label">厂商名称</label>
+                    <n-input v-model:value="acc.name" placeholder="例如：DeepSeek / 智谱 BigModel" clearable />
+                  </div>
+                  <div class="field-block">
+                    <label class="field-label">API Base URL</label>
+                    <n-input :value="acc.base_url" @update:value="editProviderAddress(acc, $event)" placeholder="例如：https://api.deepseek.com/v1" clearable />
+                  </div>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field-block">
+                    <div class="field-label-row">
+                      <label class="field-label">API Key</label>
+                      <button
+                        v-if="accountHasSavedKey(acc)"
+                        type="button"
+                        class="text-danger-btn"
+                        @click="clearAccountApiKey(acc)"
+                      >
+                        清空密钥
+                      </button>
+                    </div>
+                    <n-input
+                      v-model:value="acc.api_key"
+                      type="password"
+                      show-password-on="click"
+                      :placeholder="accountHasSavedKey(acc) ? `已保存（${acc.api_key_masked}），留空则保持不变` : '请输入 API Key'"
+                      @blur="onAccountKeyBlur(acc)"
+                    />
+                  </div>
+                  <div class="field-block">
+                    <label class="field-label">指定展示模型（可选，留空自动拉取全部）</label>
+                    <n-select
+                      v-model:value="acc.models"
+                      :options="accountModelOptions(acc)"
+                      multiple
+                      filterable
+                      tag
+                      clearable
+                      placeholder="留空时前端自动拉取该厂商全部模型；也可手动筛选常用型号"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 批量导入厂商 JSON 弹窗 -->
+          <n-modal
+            v-model:show="batchImportVisible"
+            preset="card"
+            title="批量导入模型厂商（JSON）"
+            style="width: min(640px, 92vw)"
+          >
+            <p class="modal-desc">
+              粘贴 JSON 数组（或包含 <code>providers</code> / <code>accounts</code> 的对象），每条包含 <code>name</code>、<code>base_url</code>、<code>api_key</code> 和可选的 <code>models</code>。导入后请点击页面右上角「保存设置」落盘。
+            </p>
+            <n-input
+              v-model:value="batchImportText"
+              type="textarea"
+              :autosize="{ minRows: 8, maxRows: 16 }"
+              placeholder='[{"name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "api_key": "sk-...", "models": ["deepseek-flash", "deepseek-v4-pro"]}]'
+            />
+            <div class="modal-footer-bar">
+              <n-button size="small" quaternary @click="fillBatchImportTemplate">填入示例模板</n-button>
+              <div class="inline-actions">
+                <n-button size="small" @click="batchImportVisible = false">取消</n-button>
+                <n-button size="small" type="primary" @click="applyBatchImport">解析并导入列表</n-button>
+              </div>
+            </div>
+          </n-modal>
 
           <!-- ==================== 4. 可选功能组件 ==================== -->
           <section id="sec-addons" class="settings-card">
@@ -449,7 +757,7 @@
                 </div>
                 <p class="addon-desc">
                   用于「神经网络」页面的代理模型加载、快速正演预测、3D 参数地形扫描与在线微调演化。
-                  未安装时可在安装包中勾选安装，或后续通过扩展包按需安装。
+                  请在运行服务的 Python 环境或扩展目录安装所需依赖，再刷新状态。
                 </p>
                 <div v-if="addons.pytorch.location" class="mono-meta">
                   组件路径：{{ addons.pytorch.location }}
@@ -484,8 +792,7 @@
                   </n-tag>
                 </div>
                 <p class="addon-desc">
-                  为大模型助手提供本地磁控管手册与论文集语义检索（Qwen3-Embedding-0.6B + ChromaDB）。
-                  未安装或禁用时自动静默降级，不阻塞优化主流程。
+                  为调用本地检索工具的功能提供向量搜索。使用前需准备 Embedding 模型、运行库和知识库索引。
                 </p>
                 <div class="addon-pills">
                   <span class="mini-pill" :class="{ 'is-ok': addons.embedding.packages_ready }">
@@ -542,14 +849,13 @@
           <section id="sec-desktop" class="settings-card">
             <div class="card-head">
               <div>
-                <h2 class="card-title">桌面行为与更新推送</h2>
+                <h2 class="card-title">{{ desktopWindow ? "外观与桌面更新" : "界面外观" }}</h2>
                 <p class="card-desc">
-                  配置界面外观、托盘挂机、任务通知与整包更新源。默认使用 GitHub 官方源，无代理环境下可切换为
-                  Gitee 国内源（下载前强制校验可信域名与 SHA256）。
+                  {{ desktopWindow ? "管理外观、系统托盘、任务通知与安装包更新。下载时检查来源，并在清单提供 SHA256 时核对文件。" : "切换当前浏览器中的浅色或深色主题。" }}
                 </p>
               </div>
-              <n-tag size="small" round :bordered="false">
-                当前版本 v{{ runtime.app_version || "0.5.1" }}
+              <n-tag v-if="runtime.app_version" size="small" round :bordered="false">
+                当前版本 v{{ runtime.app_version }}
               </n-tag>
             </div>
 
@@ -568,7 +874,7 @@
                 />
               </div>
 
-              <div class="toggle-item">
+              <div v-if="desktopWindow" class="toggle-item">
                 <div>
                   <div class="toggle-title">关闭窗口时最小化到系统托盘</div>
                   <div class="toggle-sub">适合夜间后台挂机运行 CST 优化任务，避免误关打断仿真。</div>
@@ -576,15 +882,15 @@
                 <n-switch v-model:value="form.desktop.minimize_to_tray" />
               </div>
 
-              <div class="toggle-item">
+              <div v-if="desktopWindow" class="toggle-item">
                 <div>
-                  <div class="toggle-title">任务完成或异常时推送系统通知</div>
-                  <div class="toggle-sub">CST 扫参 / 混合 BO / 在线微调结束或出错时在 Windows 右下角弹出提示。</div>
+                  <div class="toggle-title">任务结束时推送系统通知</div>
+                  <div class="toggle-sub">当前台检测到运行任务全部结束时，由 Windows 显示通知。</div>
                 </div>
                 <n-switch v-model:value="form.desktop.notify_on_finish" />
               </div>
 
-              <div class="toggle-item">
+              <div v-if="desktopWindow" class="toggle-item">
                 <div>
                   <div class="toggle-title">启动时自动检查更新</div>
                   <div class="toggle-sub">启动后静默比对远端版本清单，发现新版时提示下载完整安装包覆盖更新（保留个人数据与配置）。</div>
@@ -593,9 +899,9 @@
               </div>
             </div>
 
-            <div class="update-source-row">
+            <div v-if="desktopWindow" class="update-source-row">
               <div class="field-block" style="flex: 1">
-                <label class="field-label">更新源地址（默认 GitHub，无代理环境请选择 Gitee）</label>
+                <label class="field-label">安装包更新源</label>
                 <div class="update-source-controls">
                   <n-select
                     v-model:value="form.desktop.update_url"
@@ -617,7 +923,7 @@
               </div>
             </div>
 
-            <div v-if="updateResult" class="update-result-box" :class="{ 'is-has-update': updateResult.has_update, 'is-err': updateResult.status === 'error' }">
+            <div v-if="desktopWindow && updateResult" class="update-result-box" :class="{ 'is-has-update': updateResult.has_update, 'is-err': updateResult.status === 'error' }">
               <div class="update-result-head">
                 <span class="update-result-title">
                   {{ updateResult.message }}
@@ -629,7 +935,7 @@
               <pre v-if="updateResult.has_update && updateResult.notes" class="update-notes">{{ updateResult.notes }}</pre>
               <div v-if="updateResult.has_update" class="update-actions">
                 <n-button
-                  v-if="updateResult.download_url"
+                  v-if="updateResult.download_url && !updateResult.installerLaunched"
                   type="primary"
                   size="small"
                   :loading="installingUpdate"
@@ -658,7 +964,7 @@
 </template>
 
 <script setup>
-import { computed, inject, onMounted, reactive, ref } from "vue";
+import { computed, inject, onMounted, reactive, ref, watch } from "vue";
 import axios from "axios";
 import { useMessage } from "naive-ui";
 import {
@@ -669,11 +975,16 @@ import {
   Cpu,
   FolderOpen,
   HardDrive,
+  Layers,
+  MessageSquare,
   Monitor,
+  Plus,
   Puzzle,
   RefreshCw,
   Save,
   Search,
+  Trash2,
+  Upload,
 } from "lucide-vue-next";
 import { browseDirectory, browseFile, isTauriDesktop, quitDesktopApp } from "../utils/desktopBridge";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
@@ -681,6 +992,19 @@ import SegmentedToggle from "../components/SegmentedToggle.vue";
 const THEME_MODE_OPTIONS = [
   { label: "浅色模式", value: false },
   { label: "深色模式", value: true },
+];
+
+const CHAT_MODE_OPTIONS = [
+  { label: "与后端顾问共用 API Key", value: "shared" },
+  { label: "单独配置", value: "custom" },
+];
+
+const CHAT_EFFORT_OPTIONS = [
+  { label: "默认（按接口默认，最快）", value: "auto" },
+  { label: "关闭思考（极速直出）", value: "off" },
+  { label: "低思考强度（low）", value: "low" },
+  { label: "高思考强度（high）", value: "high" },
+  { label: "极高思考强度（max）", value: "max" },
 ];
 
 const DEFAULT_GITHUB_UPDATE_URL =
@@ -705,26 +1029,36 @@ const message = useMessage();
 const isDarkMode = inject("globalTheme", ref(false));
 const setGlobalTheme = inject("setGlobalTheme", null);
 const openCstSetupModal = inject("openCstSetupModal", null);
+const desktopWindow = isTauriDesktop();
 
 const sections = [
   { id: "sec-sim", label: "仿真软件路径", icon: Cpu },
   { id: "sec-storage", label: "数据与存储", icon: HardDrive },
-  { id: "sec-llm", label: "大模型助手", icon: Bot },
+  { id: "sec-llm", label: "后端 BO 顾问", icon: Bot },
+  { id: "sec-chat-llm", label: "前端 AI 助手", icon: MessageSquare },
+  { id: "sec-llm-accounts", label: "多厂商模型库", icon: Layers },
   { id: "sec-addons", label: "可选功能组件", icon: Puzzle },
-  { id: "sec-desktop", label: "桌面与更新", icon: Monitor },
+  { id: "sec-desktop", label: desktopWindow ? "外观与桌面更新" : "界面外观", icon: Monitor },
 ];
 const activeSection = ref("sec-sim");
 
 const loading = ref(false);
+const settingsLoaded = ref(false);
 const saving = ref(false);
 const scanningCst = ref(false);
 const verifyingCst = ref(false);
 const testingLlm = ref(false);
+const testingChatLlm = ref(false);
 const restartRequired = ref(false);
 const detectedCst = ref([]);
 const clearKeyPending = ref(false);
+const clearChatKeyPending = ref(false);
+const batchImportVisible = ref(false);
+const batchImportText = ref("");
+const accountStates = reactive({});
 const importSourcePath = ref("");
 const importPreview = ref(null);
+watch(importSourcePath, () => { importPreview.value = null; }, { flush: "sync" });
 const previewingImport = ref(false);
 const importingWorkspace = ref(false);
 const cstNeedsUnverifiedConfirm = ref(false);
@@ -747,6 +1081,15 @@ const form = reactive({
     model: "",
     fallback_models: [],
   },
+  chat_llm: {
+    mode: "shared",
+    base_url: "",
+    api_key: "",
+    model: "",
+    fallback_models: [],
+    thinking_effort: "auto",
+  },
+  llm_accounts: [],
   desktop: {
     minimize_to_tray: true,
     notify_on_finish: true,
@@ -765,8 +1108,15 @@ const llmKeyMeta = reactive({
   source: "none",
 });
 
+const chatKeyMeta = reactive({
+  hasKey: false,
+  hasOwnKey: false,
+  masked: "",
+  source: "none",
+});
+
 const runtime = reactive({
-  app_version: "0.5.1",
+  app_version: "",
   is_desktop_mode: false,
   is_production_mode: false,
   app_root: "",
@@ -824,6 +1174,7 @@ const updateSources = ref([...DEFAULT_UPDATE_SOURCES]);
 const checkingUpdate = ref(false);
 const installingUpdate = ref(false);
 const updateResult = ref(null);
+watch(() => form.desktop.update_url, () => { updateResult.value = null; }, { flush: "sync" });
 
 const updateSourceOptions = computed(() => {
   const base = (updateSources.value.length ? updateSources.value : DEFAULT_UPDATE_SOURCES).map((item) => ({
@@ -838,12 +1189,14 @@ const updateSourceOptions = computed(() => {
 });
 
 const checkForUpdates = async () => {
+  const source = form.desktop.update_url || DEFAULT_GITHUB_UPDATE_URL;
   checkingUpdate.value = true;
   try {
     const res = await axios.post("/api/desktop/check_update", {
-      update_url: form.desktop.update_url || DEFAULT_GITHUB_UPDATE_URL,
+      update_url: source,
       allow_fallback: true,
     });
+    if (source !== (form.desktop.update_url || DEFAULT_GITHUB_UPDATE_URL)) return;
     updateResult.value = res.data;
     if (res.data.status === "success") {
       if (res.data.has_update) {
@@ -855,6 +1208,7 @@ const checkForUpdates = async () => {
       message.warning(res.data.message || "检查更新失败");
     }
   } catch (err) {
+    if (source !== (form.desktop.update_url || DEFAULT_GITHUB_UPDATE_URL)) return;
     const msg = err.response?.data?.message || err.message || "检查更新失败";
     updateResult.value = { status: "error", has_update: false, message: msg };
     message.error(msg);
@@ -865,7 +1219,7 @@ const checkForUpdates = async () => {
 
 const installAvailableUpdate = async () => {
   const info = updateResult.value;
-  if (!info?.download_url) return;
+  if (!desktopWindow || !info?.download_url || info.installerLaunched || installingUpdate.value) return;
   installingUpdate.value = true;
   try {
     const res = await axios.post("/api/desktop/install_update", {
@@ -873,12 +1227,14 @@ const installAvailableUpdate = async () => {
       version: info.latest_version,
       sha256: info.sha256 || "",
     });
-    message.success(res.data.message || "安装程序已启动");
-    if (isTauriDesktop()) {
-      window.setTimeout(() => {
-        quitDesktopApp();
-      }, 900);
+    if (res.data.status !== "success" || !res.data.launched) {
+      message.warning(res.data.message || "安装程序未启动，请继续使用当前版本。");
+      return;
     }
+    info.installerLaunched = true;
+    info.message = res.data.message || "安装程序已启动";
+    message.success(info.message);
+    window.setTimeout(() => { quitDesktopApp(); }, 900);
   } catch (err) {
     message.error(err.response?.data?.message || err.message || "下载安装更新失败");
   } finally {
@@ -896,6 +1252,14 @@ let llmModelRequest = 0;
 
 const trimUrl = (url) => String(url || "").trim().replace(/\/+$/, "").toLowerCase();
 const providerOf = (url) => llmProviders.value.find((item) => trimUrl(item.base_url) === trimUrl(url));
+
+const editProviderAddress = (config, value) => {
+  if (config.base_url !== value) config.api_key = "";
+  config.base_url = value;
+};
+const advisorHasSavedKey = computed(() => llmKeyMeta.hasKey && llmKeyMeta.baseUrl === form.llm.base_url);
+const chatHasSavedKey = computed(() => chatKeyMeta.hasOwnKey && chatKeyMeta.baseUrl === form.chat_llm.base_url);
+const accountHasSavedKey = (account) => account.has_api_key && account.savedBaseUrl === account.base_url;
 
 const llmProviderOptions = computed(() => [
   ...llmProviders.value.map((item) => ({ label: item.label, value: item.base_url })),
@@ -987,6 +1351,336 @@ const onLlmKeyEdited = () => {
   if (form.llm.api_key.trim()) fetchLlmModels();
 };
 
+// ---- 前端 AI 助手独立模型列表与多厂商管理 ----
+const chatModelList = ref([]);
+const chatModelState = reactive({ loading: false, remote: false, total: 0, reason: "" });
+let chatModelsFetchedFor = "";
+let chatModelRequest = 0;
+
+const chatLlmProvider = computed({
+  get: () => {
+    const url = form.chat_llm.base_url.trim();
+    if (!url) return null;
+    return providerOf(url) ? providerOf(url).base_url : CUSTOM_PROVIDER;
+  },
+  set: (val) => {
+    if (!val || val === CUSTOM_PROVIDER || trimUrl(val) === trimUrl(form.chat_llm.base_url)) return;
+    form.chat_llm.base_url = val;
+    form.chat_llm.api_key = "";
+    form.chat_llm.model = "";
+    form.chat_llm.fallback_models = [];
+    fetchChatLlmModels();
+  },
+});
+
+const chatFallbackModel = computed({
+  get: () => (form.chat_llm.fallback_models || [])[0] || null,
+  set: (val) => {
+    form.chat_llm.fallback_models = val ? [val] : [];
+  },
+});
+
+const chatModelOptions = computed(() =>
+  uniqueModels([form.chat_llm.model, chatFallbackModel.value], chatModelList.value).map((value) => ({
+    label: value,
+    value,
+  }))
+);
+
+const sharedChatModelOptions = computed(() =>
+  uniqueModels([form.chat_llm.model, chatFallbackModel.value, form.llm.model, fallbackModel.value], llmModelList.value).map(
+    (value) => ({ label: value, value })
+  )
+);
+
+const chatModelHint = computed(() => {
+  if (!form.chat_llm.base_url.trim()) return "先选厂商或填地址";
+  if (chatModelState.loading) return "正在向厂商获取模型列表…";
+  if (chatModelState.remote) return `已从厂商接口获取 ${chatModelState.total} 个模型；列表里没有的可以直接输入模型名`;
+  return chatModelState.reason ? `${chatModelState.reason}。下面是内置的常用型号，也可以直接输入模型名` : "";
+});
+
+const chatSourceMeta = computed(() => {
+  if (form.chat_llm.mode === "shared") {
+    return advisorHasSavedKey.value || form.llm.api_key.trim()
+      ? { label: "共用后端顾问密钥", type: "info" }
+      : { label: "共用顾问（未配置）", type: "default" };
+  }
+  if (form.chat_llm.api_key.trim()) return { label: "独立配置（待保存）", type: "warning" };
+  return chatHasSavedKey.value
+    ? { label: "独立配置 · 设置页", type: "success" }
+    : { label: "独立配置（未填密钥）", type: "default" };
+});
+
+const fetchChatLlmModels = async (force = false) => {
+  if (form.chat_llm.mode !== "custom") return;
+  const base_url = form.chat_llm.base_url.trim();
+  if (!base_url) return;
+  const fetchedFor = `${trimUrl(base_url)}|${form.chat_llm.api_key.trim() ? "typed" : "saved"}`;
+  if (!force && fetchedFor === chatModelsFetchedFor) return;
+  chatModelsFetchedFor = fetchedFor;
+  chatModelList.value = [];
+  Object.assign(chatModelState, { loading: true, remote: false, total: 0, reason: "" });
+  const request = ++chatModelRequest;
+  try {
+    const res = await axios.post("/api/settings/list_models", {
+      base_url,
+      api_key: form.chat_llm.api_key.trim(),
+      scope: "chat",
+    });
+    if (request !== chatModelRequest) return;
+    chatModelList.value = Array.isArray(res.data.models) ? res.data.models : [];
+    Object.assign(chatModelState, {
+      remote: Boolean(res.data.remote),
+      total: res.data.remote_count || 0,
+      reason: res.data.reason || "",
+    });
+  } catch (err) {
+    if (request !== chatModelRequest) return;
+    chatModelState.reason = err.response?.data?.message || err.message || "获取失败";
+  } finally {
+    if (request === chatModelRequest) chatModelState.loading = false;
+  }
+};
+
+const onChatModeChanged = (mode) => {
+  form.chat_llm.mode = mode === "custom" ? "custom" : "shared";
+  if (form.chat_llm.mode === "custom" && form.chat_llm.base_url.trim()) {
+    fetchChatLlmModels();
+  }
+};
+
+const onChatLlmUrlEdited = () => {
+  fetchChatLlmModels();
+};
+
+const onChatLlmKeyEdited = () => {
+  if (form.chat_llm.api_key.trim()) fetchChatLlmModels();
+};
+
+const clearSavedChatApiKey = () => {
+  form.chat_llm.api_key = "";
+  clearChatKeyPending.value = true;
+  chatKeyMeta.hasOwnKey = false;
+  chatKeyMeta.masked = "";
+  message.info("已标记清空前端助手独立密钥，点击右上角「保存设置」后生效");
+};
+
+const testChatLlmConnection = async () => {
+  testingChatLlm.value = true;
+  try {
+    const isCustom = form.chat_llm.mode === "custom";
+    const res = await axios.post("/api/settings/test_llm", {
+      base_url: isCustom ? form.chat_llm.base_url.trim() : form.llm.base_url.trim(),
+      api_key: isCustom ? form.chat_llm.api_key.trim() : form.llm.api_key.trim(),
+      model: String(form.chat_llm.model || form.llm.model || "").trim(),
+      scope: isCustom ? "chat" : "advisor",
+    });
+    message.success(res.data.message || "前端助手接口连通正常");
+  } catch (err) {
+    message.error(err.response?.data?.message || err.message);
+  } finally {
+    testingChatLlm.value = false;
+  }
+};
+
+const nextAccountId = (prefix = "prov") => `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+const ensureAccountState = (id) => {
+  if (!accountStates[id]) {
+    accountStates[id] = { fetching: false, testing: false, fetchedModels: [] };
+  }
+  return accountStates[id];
+};
+
+const accountModelOptions = (acc) => {
+  const preset = providerOf(acc.base_url);
+  const st = accountStates[acc.id];
+  return uniqueModels(acc.models, st?.fetchedModels, preset?.models).map((value) => ({ label: value, value }));
+};
+
+const addProviderAccount = (preset) => {
+  const id = nextAccountId(preset?.id || "custom");
+  ensureAccountState(id);
+  form.llm_accounts.push({
+    id,
+    name: preset?.label || "",
+    base_url: preset?.base_url || "",
+    api_key: "",
+    has_api_key: false,
+    api_key_masked: "",
+    clear_api_key: false,
+    models: Array.isArray(preset?.models) ? [...preset.models] : [],
+    enabled: true,
+  });
+};
+
+const removeProviderAccount = (idx) => {
+  const removed = form.llm_accounts.splice(idx, 1)[0];
+  if (removed?.id) delete accountStates[removed.id];
+};
+
+const clearAccountApiKey = (acc) => {
+  acc.api_key = "";
+  acc.clear_api_key = true;
+  acc.has_api_key = false;
+  acc.api_key_masked = "";
+  message.info(`已标记清空「${acc.name || "该厂商"}」密钥，点击右上角「保存设置」后生效`);
+};
+
+const onAccountKeyBlur = (acc) => {
+  if (String(acc.api_key || "").trim() && String(acc.base_url || "").trim() && (!acc.models || acc.models.length === 0)) {
+    fetchAccountModels(acc);
+  }
+};
+
+const fetchAccountModels = async (acc) => {
+  const base_url = String(acc.base_url || "").trim();
+  if (!base_url) {
+    message.warning("请先填写该厂商的 API Base URL");
+    return;
+  }
+  const st = ensureAccountState(acc.id);
+  st.fetching = true;
+  try {
+    const res = await axios.post("/api/settings/list_models", {
+      base_url,
+      api_key: String(acc.api_key || "").trim(),
+      scope: "account",
+      account_id: acc.id,
+    });
+    const list = Array.isArray(res.data.models) ? res.data.models : [];
+    st.fetchedModels = list;
+    if ((!acc.models || acc.models.length === 0) && list.length > 0) {
+      acc.models = list.slice(0, 12);
+    }
+    if (res.data.remote) {
+      message.success(`已从「${acc.name || base_url}」获取 ${res.data.remote_count} 个模型`);
+    } else if (res.data.reason) {
+      message.warning(res.data.reason);
+    }
+  } catch (err) {
+    message.error(err.response?.data?.message || err.message || "获取模型列表失败");
+  } finally {
+    st.fetching = false;
+  }
+};
+
+const testAccountConnection = async (acc) => {
+  const st = ensureAccountState(acc.id);
+  st.testing = true;
+  try {
+    const res = await axios.post("/api/settings/test_llm", {
+      base_url: String(acc.base_url || "").trim(),
+      api_key: String(acc.api_key || "").trim(),
+      model: String((acc.models || [])[0] || "").trim(),
+      scope: "account",
+      account_id: acc.id,
+    });
+    message.success(res.data.message || "接口连通正常");
+  } catch (err) {
+    message.error(err.response?.data?.message || err.message || "测试连通失败");
+  } finally {
+    st.testing = false;
+  }
+};
+
+const openBatchImportModal = () => {
+  batchImportText.value = "";
+  batchImportVisible.value = true;
+};
+
+const fillBatchImportTemplate = () => {
+  batchImportText.value = JSON.stringify(
+    [
+      {
+        name: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        api_key: "sk-your-deepseek-key",
+        models: ["deepseek-flash", "deepseek-v4-pro"],
+      },
+      {
+        name: "智谱 BigModel",
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        api_key: "your-zhipu-key",
+        models: ["glm-5.4", "glm-5.3-flash"],
+      },
+    ],
+    null,
+    2
+  );
+};
+
+const applyBatchImport = () => {
+  const raw = batchImportText.value.trim();
+  if (!raw) {
+    message.warning("请先粘贴厂商配置 JSON");
+    return;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    const items = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.providers)
+        ? parsed.providers
+        : Array.isArray(parsed?.accounts)
+          ? parsed.accounts
+          : Array.isArray(parsed?.llm_accounts)
+            ? parsed.llm_accounts
+            : null;
+    if (!items || items.length === 0) {
+      message.error("JSON 中未找到厂商数组（请提供数组或含 providers/accounts 字段的对象）");
+      return;
+    }
+    let added = 0;
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const base_url = String(item.base_url || item.baseUrl || item.url || "").trim();
+      if (!base_url) continue;
+      const preset = providerOf(base_url);
+      const name = String(item.name || item.label || preset?.label || base_url).trim();
+      const api_key = String(item.api_key || item.apiKey || item.key || "").trim();
+      const rawModels = Array.isArray(item.models)
+        ? item.models
+        : item.model
+          ? [item.model]
+          : preset?.models || [];
+      const models = uniqueModels(rawModels);
+      const existing = form.llm_accounts.find((a) => trimUrl(a.base_url) === trimUrl(base_url) && a.name === name);
+      if (existing) {
+        if (api_key) {
+          existing.api_key = api_key;
+          existing.clear_api_key = false;
+        }
+        if (models.length) existing.models = uniqueModels(existing.models, models);
+      } else {
+        const id = nextAccountId(preset?.id || "imp");
+        ensureAccountState(id);
+        form.llm_accounts.push({
+          id,
+          name,
+          base_url,
+          api_key,
+          has_api_key: false,
+          api_key_masked: "",
+          clear_api_key: false,
+          models,
+          enabled: item.enabled !== false,
+        });
+      }
+      added++;
+    }
+    if (added === 0) {
+      message.warning("没有解析到有效的厂商条目（每条需包含 base_url）");
+      return;
+    }
+    batchImportVisible.value = false;
+    message.success(`已导入 ${added} 家模型厂商，点击右上角「保存设置」生效`);
+  } catch (err) {
+    message.error(`JSON 解析失败：${err.message}`);
+  }
+};
+
 const shortCstVersion = computed(() => {
   const m = String(runtime.cst_version || "").match(/(\d{4})/);
   return m ? m[1] : "已就绪";
@@ -1047,6 +1741,7 @@ const applyResponse = (data) => {
   form.llm.api_key = "";
   form.llm.fallback_models = Array.isArray(llm.fallback_models) ? [...llm.fallback_models] : [];
   llmKeyMeta.hasKey = Boolean(llm.has_api_key);
+  llmKeyMeta.baseUrl = form.llm.base_url;
   llmKeyMeta.masked = llm.api_key_masked || "";
   llmKeyMeta.source = llm.source || "none";
   clearKeyPending.value = false;
@@ -1055,6 +1750,41 @@ const applyResponse = (data) => {
   // 地址已经配好：一进页面就把厂商的模型列表拉下来，厂商新出的型号会自动出现在下拉里
   llmModelsFetchedFor = "";
   fetchLlmModels();
+
+  const chatLlm = s.chat_llm || {};
+  form.chat_llm.mode = chatLlm.mode === "custom" ? "custom" : "shared";
+  form.chat_llm.base_url = chatLlm.base_url || "";
+  form.chat_llm.model = chatLlm.model || "";
+  form.chat_llm.api_key = "";
+  form.chat_llm.fallback_models = Array.isArray(chatLlm.fallback_models) ? [...chatLlm.fallback_models] : [];
+  form.chat_llm.thinking_effort = chatLlm.thinking_effort || "auto";
+  chatKeyMeta.hasKey = Boolean(chatLlm.has_api_key);
+  chatKeyMeta.hasOwnKey = Boolean(chatLlm.has_own_api_key);
+  chatKeyMeta.baseUrl = form.chat_llm.base_url;
+  chatKeyMeta.masked = chatLlm.api_key_masked || "";
+  chatKeyMeta.source = chatLlm.source || "none";
+  clearChatKeyPending.value = false;
+  chatModelsFetchedFor = "";
+  if (form.chat_llm.mode === "custom" && form.chat_llm.base_url.trim()) {
+    fetchChatLlmModels();
+  }
+
+  const rawAccounts = Array.isArray(s.llm_accounts) ? s.llm_accounts : [];
+  form.llm_accounts = rawAccounts.map((acc) => {
+    ensureAccountState(acc.id);
+    return {
+      id: acc.id,
+      name: acc.name || "",
+      base_url: acc.base_url || "",
+      savedBaseUrl: acc.base_url || "",
+      api_key: "",
+      has_api_key: Boolean(acc.has_api_key),
+      api_key_masked: acc.api_key_masked || "",
+      clear_api_key: false,
+      models: Array.isArray(acc.models) ? [...acc.models] : [],
+      enabled: acc.enabled !== false,
+    };
+  });
 
   if (Array.isArray(data.update_sources) && data.update_sources.length) {
     updateSources.value = data.update_sources;
@@ -1080,6 +1810,7 @@ const fetchSettings = async () => {
     const res = await axios.get("/api/settings");
     if (res.data.status === "success") {
       applyResponse(res.data);
+      settingsLoaded.value = true;
     }
   } catch (err) {
     message.error(`加载设置失败：${err.response?.data?.message || err.message}`);
@@ -1145,6 +1876,7 @@ const verifyCurrentCst = async () => {
       allow_unverified: Boolean(cstTrustPath.value),
       trust_path: cstTrustPath.value,
     });
+    if (target !== (form.cst_install_dir.trim() || form.cst_python_path.trim())) return;
     cstCheckState.ok = Boolean(res.data.valid);
     cstCheckState.text = res.data.detail || "";
     cstNeedsUnverifiedConfirm.value = Boolean(res.data.requires_confirm && !res.data.valid);
@@ -1157,6 +1889,7 @@ const verifyCurrentCst = async () => {
       message.warning(res.data.detail || "CST 路径验证失败");
     }
   } catch (err) {
+    if (target !== (form.cst_install_dir.trim() || form.cst_python_path.trim())) return;
     cstCheckState.ok = false;
     cstNeedsUnverifiedConfirm.value = Boolean(err.response?.data?.requires_confirm);
     cstCheckState.text = err.response?.data?.message || err.message;
@@ -1237,7 +1970,9 @@ const previewWorkspaceImport = async () => {
       source_path: src,
       dry_run: true,
     });
-    importPreview.value = res.data;
+    if (src === importSourcePath.value.trim()) {
+      importPreview.value = { ...res.data, requestedPath: src };
+    }
   } catch (err) {
     message.error(err.response?.data?.message || err.response?.data?.detail || err.message);
   } finally {
@@ -1247,7 +1982,7 @@ const previewWorkspaceImport = async () => {
 
 const executeWorkspaceImport = async () => {
   const src = importSourcePath.value.trim();
-  if (!src) return;
+  if (!src || importPreview.value?.requestedPath !== src || importPreview.value.same_db || importingWorkspace.value) return;
   importingWorkspace.value = true;
   try {
     const res = await axios.post("/api/settings/import_workspace", {
@@ -1257,6 +1992,9 @@ const executeWorkspaceImport = async () => {
     message.success(res.data.message || "历史数据导入成功");
     importPreview.value = null;
     await fetchSettings();
+    if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+      window.dispatchEvent(new CustomEvent("hpm-llm-settings-updated"));
+    }
   } catch (err) {
     message.error(err.response?.data?.message || err.response?.data?.detail || err.message);
   } finally {
@@ -1313,11 +2051,35 @@ const saveAllSettings = async () => {
         // 备用模型只留一个；后端的格式是列表
         fallback_models: form.llm.fallback_models.slice(0, 1),
         api_key: form.llm.api_key.trim(),
-        clear_api_key: clearKeyPending.value,
+        clear_api_key: clearKeyPending.value && !form.llm.api_key.trim(),
       },
-      desktop,
       addons: { ...form.addons },
     };
+    if (desktopWindow) payload.desktop = desktop;
+    if (form.chat_llm) {
+      payload.chat_llm = {
+        mode: form.chat_llm.mode || "shared",
+        base_url: String(form.chat_llm.base_url || "").trim(),
+        model: String(form.chat_llm.model || "").trim(),
+        fallback_models: Array.isArray(form.chat_llm.fallback_models)
+          ? form.chat_llm.fallback_models.slice(0, 1)
+          : [],
+        thinking_effort: form.chat_llm.thinking_effort || "auto",
+        api_key: String(form.chat_llm.api_key || "").trim(),
+        clear_api_key: clearChatKeyPending.value && !String(form.chat_llm.api_key || "").trim(),
+      };
+    }
+    if (Array.isArray(form.llm_accounts)) {
+      payload.llm_accounts = form.llm_accounts.map((acc) => ({
+        id: acc.id,
+        name: String(acc.name || "").trim(),
+        base_url: String(acc.base_url || "").trim(),
+        api_key: String(acc.api_key || "").trim(),
+        clear_api_key: Boolean(acc.clear_api_key) && !String(acc.api_key || "").trim(),
+        models: Array.isArray(acc.models) ? acc.models.map((m) => String(m || "").trim()).filter(Boolean) : [],
+        enabled: acc.enabled !== false,
+      }));
+    }
 
     const res = await axios.post("/api/settings", payload);
     restartRequired.value = Boolean(res.data.restart_required);
@@ -1327,6 +2089,9 @@ const saveAllSettings = async () => {
       message.success(res.data.message || "设置已保存");
     }
     await fetchSettings();
+    if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+      window.dispatchEvent(new CustomEvent("hpm-llm-settings-updated"));
+    }
   } catch (err) {
     if (err.response?.data?.requires_confirm) {
       cstNeedsUnverifiedConfirm.value = true;
@@ -1943,6 +2708,101 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   margin-top: 10px;
+}
+
+.provider-quick-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.quick-bar-label {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.account-empty {
+  padding: 16px 18px;
+  border-radius: var(--radius-control);
+  background: var(--tray-bg);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.account-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-control);
+  background: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: opacity 0.16s ease;
+}
+
+.account-card.is-disabled {
+  opacity: 0.62;
+}
+
+.account-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.account-head-left,
+.account-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.account-index {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.account-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.modal-desc {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.modal-desc code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--tray-bg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.modal-footer-bar {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 @media (max-width: 900px) {

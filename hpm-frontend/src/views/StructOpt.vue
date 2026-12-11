@@ -175,7 +175,7 @@
               <n-input-number v-model:value="config.algo.nPop" :min="4" :max="80" />
             </n-form-item>
             <n-form-item label="迭代代数">
-              <n-input-number v-model:value="config.algo.nGen" :min="5" :max="100" />
+              <n-input-number v-model:value="config.algo.nGen" :disabled="isRunning" :min="5" :max="100" />
             </n-form-item>
           </div>
           <div class="slider-field compact">
@@ -204,7 +204,7 @@
           </div>
           <div class="kpi-card accent-green">
             <span class="kpi-label">Generation</span>
-            <b>{{ currentGen }} / {{ config.algo.nGen }}</b>
+            <b>{{ currentGen }} / {{ demoBudget }}</b>
             <span class="kpi-sub">前端模拟迭代进度</span>
           </div>
           <div class="kpi-card accent-violet">
@@ -295,7 +295,7 @@
             <div ref="logRef" class="log-window">
               <div v-for="(log, index) in logs" :key="index" class="log-line">
                 <span class="log-index">{{ String(index + 1).padStart(3, "0") }}</span>
-                <span v-html="log"></span>
+                <span>{{ log }}</span>
               </div>
               <div v-if="!logs.length" class="empty-log">暂无日志。点击“开始演示”查看模拟优化过程。</div>
             </div>
@@ -573,6 +573,7 @@ const targetEditor = reactive({
 const isRunning = ref(false);
 const currentGen = ref(0);
 const progressPct = ref(0);
+const demoBudget = ref(config.algo.nGen);
 const elapsedSec = ref(0);
 const bestScore = ref("--");
 const bestMetrics = reactive({
@@ -627,8 +628,8 @@ const formatElapsed = (seconds) => {
   return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
 };
 
-const pushLog = (html) => {
-  logs.value.push(html);
+const pushLog = (line) => {
+  logs.value.push(line);
   nextTick(() => {
     if (logRef.value) logRef.value.scrollTop = logRef.value.scrollHeight;
   });
@@ -724,7 +725,7 @@ const loadMockTask = (value) => {
   bestMetrics.效率 = item.eff;
   bestMetrics.功率 = item.power;
   bestMetrics.频率 = item.freq;
-  pushLog(`<span style="color:${palette.value.blue}">[DEMO]</span> 已载入演示任务视图：${item.name}`);
+  pushLog(`[DEMO] 已载入演示任务视图：${item.name}`);
 };
 
 const generateGeometry = () => {
@@ -882,7 +883,8 @@ const seedStaticBoard = () => {
   bestMetrics.功率 = "955 MW";
   bestMetrics.频率 = "5.76 GHz";
   currentGen.value = 12;
-  progressPct.value = Math.round((12 / config.algo.nGen) * 100);
+  demoBudget.value = Math.max(currentGen.value, config.algo.nGen || currentGen.value);
+  progressPct.value = Math.round(100 * currentGen.value / demoBudget.value);
 };
 
 const updateWaveForGen = (gen) => {
@@ -893,6 +895,11 @@ const updateWaveForGen = (gen) => {
 };
 
 const startDemo = () => {
+  if (!Number.isInteger(config.algo.nGen) || config.algo.nGen < 5 || config.algo.nGen > 100) {
+    message.warning("请填写 5 至 100 之间的整数代数");
+    return;
+  }
+  demoBudget.value = config.algo.nGen;
   if (demoTimer) clearInterval(demoTimer);
   if (clockTimer) clearInterval(clockTimer);
 
@@ -904,7 +911,7 @@ const startDemo = () => {
   trendAxis.value = [];
   Object.keys(trendSeries).forEach((key) => { trendSeries[key] = []; });
   logs.value = [];
-  pushLog(`<span style="color:${palette.value.green}">[START]</span> 前端演示任务已启动：${config.taskName}`);
+  pushLog(`[START] 前端演示任务已启动：${config.taskName}`);
 
   clockTimer = setInterval(() => {
     elapsedSec.value = Math.floor((Date.now() - startedAt) / 1000);
@@ -928,18 +935,18 @@ const startDemo = () => {
     bestMetrics.效率 = `${eff.toFixed(1)}%`;
     bestMetrics.功率 = `${Math.round(power)} MW`;
     bestMetrics.频率 = `${freq.toFixed(3)} GHz`;
-    progressPct.value = Math.min(100, Math.round((gen / config.algo.nGen) * 100));
+    progressPct.value = Math.min(100, Math.round((gen / demoBudget.value) * 100));
 
-    if (gen === 1 || gen % 5 === 0 || gen === config.algo.nGen) {
-      pushLog(`<span style="color:${palette.value.cyan}">[GEN ${String(gen).padStart(2, "0")}]</span> 当前最优：效率 ${eff.toFixed(1)}%，功率 ${Math.round(power)} MW，频率 ${freq.toFixed(3)} GHz`);
+    if (gen === 1 || gen % 5 === 0 || gen === demoBudget.value) {
+      pushLog(`[GEN ${String(gen).padStart(2, "0")}] 当前最优：效率 ${eff.toFixed(1)}%，功率 ${Math.round(power)} MW，频率 ${freq.toFixed(3)} GHz`);
     }
 
     renderTrendChart();
     renderWaveChart();
 
-    if (gen >= config.algo.nGen) {
+    if (gen >= demoBudget.value) {
       stopDemo(false);
-      pushLog(`<span style="color:${palette.value.green}">[FINISH]</span> 演示运行完成，已生成一组模拟收敛曲线`);
+      pushLog(`[FINISH] 演示运行完成，已生成一组模拟收敛曲线`);
       message.success("前端演示运行完成");
     }
   }, 520);
@@ -947,12 +954,15 @@ const startDemo = () => {
 
 const stopDemo = (manual = true) => {
   if (demoTimer) clearInterval(demoTimer);
-  if (clockTimer) clearInterval(clockTimer);
+  if (clockTimer) {
+    clearInterval(clockTimer);
+    elapsedSec.value = Math.floor((Date.now() - startedAt) / 1000);
+  }
   demoTimer = null;
   clockTimer = null;
   isRunning.value = false;
   if (manual) {
-    pushLog(`<span style="color:${palette.value.orange}">[STOP]</span> 用户停止了前端演示`);
+    pushLog(`[STOP] 用户停止了前端演示`);
     message.warning("演示已停止");
   }
 };
@@ -988,7 +998,7 @@ onMounted(async () => {
   await nextTick();
   renderAllCharts();
   window.addEventListener("resize", handleResize);
-  pushLog(`<span style="color:${palette.value.blue}">[BOARD]</span> 结构优化看板已进入前端演示模式`);
+  pushLog(`[BOARD] 结构优化看板已进入前端演示模式`);
 });
 
 onUnmounted(() => {

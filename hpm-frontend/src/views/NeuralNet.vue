@@ -19,7 +19,7 @@
       </div>
 
       <n-scrollbar style="flex: 1; min-height: 0; padding-right: 16px">
-        <div v-if="!torchAddonAvailable" class="addon-banner">
+        <div v-if="torchAddonAvailable === false" class="addon-banner">
           <div class="addon-banner-title">
             {{ torchAddonInstalled ? "PyTorch 可选组件已禁用" : "未安装 PyTorch 可选组件" }}
           </div>
@@ -85,12 +85,13 @@
                     v-model:value="selectedHistoryTaskId"
                     :disabled="isRunning"
                     :options="historyTaskOptions"
-                    placeholder="选择历史记录..."
+                    :placeholder="historyListError ? '读取历史任务失败' : '选择历史记录…'"
                     filterable
                     clearable
                     style="flex: 1"
                   />
-                  <n-button @click="restoreHistoryTask" :disabled="isRunning" secondary type="info">恢复</n-button>
+                  <n-button v-if="historyListError" @click="fetchHistoryTasks" secondary type="info">重试</n-button>
+                  <n-button v-else @click="restoreHistoryTask" :disabled="isRunning || !selectedHistoryTaskId" secondary type="info">重载图表</n-button>
                 </n-input-group>
               </n-form-item>
               
@@ -563,7 +564,7 @@
             placeholder="请选择预训练的神经网络模型"
             style="flex: 1"
           />
-          <n-button type="primary" secondary size="large" :disabled="isRunning" @click="loadModel">
+          <n-button type="primary" secondary size="large" :disabled="isRunning || !currentModelKey || !torchAddonAvailable" @click="loadModel">
             <template #icon><n-icon><FolderOpen /></n-icon></template>
             加载 / 切换模型
           </n-button>
@@ -572,7 +573,14 @@
 
       <div v-if="!isModelLoaded" class="empty-state">
         <n-icon size="60" color="var(--n-text-color-3)"><Box /></n-icon>
-        <p>请先从上方选择并加载一个预训练的神经网络代理模型</p>
+        <p v-if="modelsLoading">正在读取模型列表…</p>
+        <template v-else-if="modelListError">
+          <p role="status">{{ modelListError }}</p>
+          <n-button size="small" secondary @click="fetchModelsList">重新读取模型列表</n-button>
+        </template>
+        <p v-else-if="!modelOptions.length">当前模型目录没有可供选择的模型。</p>
+        <p v-else-if="!torchAddonAvailable">加载模型需要先在设置中安装并启用 PyTorch 组件。</p>
+        <p v-else>请先从上方选择并加载一个预训练的神经网络代理模型。</p>
       </div>
 
       <n-tabs
@@ -598,6 +606,7 @@
               padding-bottom: 24px;
             "
           >
+            <n-alert v-if="replayNotice" type="warning" role="status">{{ replayNotice }}</n-alert>
             <n-grid :x-gap="12" :cols="4">
               <n-gi :span="3">
                 <n-card
@@ -964,7 +973,7 @@
                 >
                   <div class="card-header">
                     <span class="card-title"
-                      ><n-icon><ScatterChart /></n-icon> 帕累托参数前沿图</span
+                      ><n-icon><ScatterChart /></n-icon> 代际样本散点图</span
                     >
                     <n-space align="center" :size="6">
                       <n-select
@@ -1211,7 +1220,7 @@
                   >
                     <span class="card-title card-title-inline">
                       <n-icon size="16"><BarChart2 /></n-icon>
-                      <span>局部参数贡献解构</span>
+                      <span>局部梯度占比</span>
                     </span>
                     <n-space align="center" :size="6">
                       <n-select
@@ -1583,6 +1592,8 @@ const freqStatusClass = ref("text-neon-white");
 const freqDeltaText = ref("");
 // ================= 状态数据 =================
 const modelRegistry = ref({});
+const modelsLoading = ref(true);
+const modelListError = ref("");
 const currentModelConfig = ref(null);
 
 const modelOptions = computed(() => {
@@ -1612,7 +1623,7 @@ const currentTaskId = ref(null);
 const showOnlineConfigModal = ref(false);
 const isModelLoaded = ref(false);
 const currentModelKey = ref(null);
-const torchAddonAvailable = ref(true);
+const torchAddonAvailable = ref(null);
 const torchAddonInstalled = ref(true);
 const API_BASE = "/api";
 const WS_PROTOCOL = window.location.protocol === "https:" ? "wss" : "ws";
@@ -1749,16 +1760,13 @@ const updateBoxplotChart = () => {
   const scale = opt?.scale_factor || 1;
 
   // 1. 从存满字典的 boxplotData 中，提取用户当前选中指标的历代数据，并执行缩放 (如 W 转 MW)
-  const seriesData = boxplotData.map((genDict) => {
-    const rawBox = genDict[targetKey];
+  const seriesData = boxplotData.map(({ values }) => {
+    const rawBox = values[targetKey];
     if (!rawBox) return [0, 0, 0, 0, 0]; // 防御性校验
     return rawBox.map((val) => val * scale);
   });
 
-  const xAxisData = Array.from(
-    { length: seriesData.length },
-    (_, i) => `G${i + 1}`,
-  );
+  const xAxisData = boxplotData.map(row => `G${row.gen}`);
 
   // 2. 特例判断：如果当前看的是频率(Frequency)，画一条耀眼的绿色目标基准线
   let markLineOpt = null;
@@ -1950,6 +1958,7 @@ const bestGlobalMetrics = ref({ power: null, eff: null, freq: null });
 const parallelData = []; // 平行坐标系数据
 const paretoData = []; // 帕累托散点数据
 const boxplotData = []; // 箱线图数据 (现在存储的是包含多个指标的字典数组)
+const replayNotice = ref("");
 const onlineLossData = { gen: [], loss: [], error: [] };
 const boxplotTarget = ref(null); // 箱线图当前选中的下拉目标
 const localShapTarget = ref(null);
@@ -2073,7 +2082,7 @@ const renderGlobalShap = (realData) => {
     },
     series: [
       {
-        name: "贡献度",
+        name: "平均绝对梯度占比",
         type: "bar",
         data: data,
         label: {
@@ -2130,7 +2139,7 @@ const renderLocalShap = (realShap) => {
     },
     series: [
       {
-        name: "局部贡献",
+        name: "带符号的梯度占比（%）",
         type: "bar",
         data: data.map((v) => ({
           value: v,
@@ -2209,10 +2218,12 @@ const renderCorrelationHeatmap = (realData, cols) => {
 };
 
 const fetchModelsList = async () => {
+  modelsLoading.value = true;
+  modelListError.value = "";
   try {
     const res = await fetch(`${API_BASE}/nn/models_list`);
     const data = await res.json();
-    if (res.ok) {
+    if (res.ok && Array.isArray(data.models)) {
       if (typeof data.torch_available === "boolean") {
         torchAddonAvailable.value = data.torch_available;
       }
@@ -2225,10 +2236,13 @@ const fetchModelsList = async () => {
       });
       modelRegistry.value = registry;
     } else {
-      message.error("无法获取模型列表");
+      throw new Error(data.detail || "无法读取模型列表。");
     }
   } catch (error) {
-    message.error("模型服务连接失败，请检查后端运行状态");
+    modelListError.value = "无法读取模型列表，请检查后台连接后重试。";
+    if (isModelLoaded.value) message.error(modelListError.value);
+  } finally {
+    modelsLoading.value = false;
   }
 };
 
@@ -2245,7 +2259,7 @@ onMounted(async () => {
     if (resTask.ok && taskData.status === "success") {
       const activeTaskId = taskData.task_id;
 
-      if (activeTaskId.startsWith("nn_") && !isPageUnmounting) {
+      if (activeTaskId?.startsWith("nn_") && !isPageUnmounting) {
         dialog.info({
           title: "发现运行中的后台演化任务",
           content: `检测到任务 [${activeTaskId}] 正在后台运行，是否接管监控台？`,
@@ -2255,8 +2269,9 @@ onMounted(async () => {
           onNegativeClick: async () => {
             try {
               const res = await fetch(`${API_BASE}/stop_optimization/${activeTaskId}`, { method: "POST" });
-              if (!res.ok) throw new Error("终止请求失败");
-              message.success("终止指令已发送");
+              const result = await res.json();
+              if (!res.ok || result.status !== "success") throw new Error(result.message || result.detail || "终止请求失败");
+              message.info(result.message || "终止指令已发送");
             } catch (err) {
               message.error(err.message);
             }
@@ -2390,12 +2405,9 @@ const attachRunningTask = async (taskId) => {
     await nextTick();
     if (isPageUnmounting || currentTaskId.value !== taskId) return;
     initAllCharts();
-    if (config.online.enable) {
-      selectedHistoryTaskId.value = taskId;
-      await restoreHistoryTask();
-    } else {
-      clearAllData();
-    }
+    // Archived online samples cover the measured subset, not the live population.
+    // Restore the live charts from published generation frames.
+    clearAllData();
     if (isPageUnmounting || currentTaskId.value !== taskId) return;
     connectWebSocket(taskId);
     message.success("已接管任务监控");
@@ -2481,6 +2493,7 @@ const clearParallelBrush = () => {
 // 2. 全局清空所有图表数据
 const clearAllData = () => {
   currentGen.value = 0;
+  replayNotice.value = "";
   bestGlobalMetrics.value = { power: null, eff: null, freq: null };
   parallelData.length = 0;
   paretoData.length = 0;
@@ -2544,31 +2557,81 @@ if (islandState) {
     () => islandState.NeuralNet.isRunning,
     (active) => {
       if (!active && isRunning.value && currentTaskId.value) {
-        resetNeuralRuntime();
+        // The service can finish while the old socket is down. Read its final
+        // buffered generations and terminal frame before dismissing the monitor.
+        connectWebSocket(currentTaskId.value, true);
       }
     },
   );
 }
 
-const connectWebSocket = (taskId) => {
+const mergeMonitorLoss = (rows) => {
+  const byGen = new Map(rows.map(row => [row.gen_index, row]));
+  onlineLossData.gen.forEach((label, i) => {
+    const gen = Number(label.slice(1));
+    byGen.set(gen, { gen_index: gen, loss: onlineLossData.loss[i], error: onlineLossData.error[i] });
+  });
+  const ordered = [...byGen.values()].sort((a, b) => a.gen_index - b.gen_index);
+  onlineLossData.gen = ordered.map(row => `G${row.gen_index}`);
+  onlineLossData.loss = ordered.map(row => row.loss);
+  onlineLossData.error = ordered.map(row => row.error);
+  if (!onlineLossChart && onlineLossChartRef.value) initOnlineLossChart();
+  onlineLossChart?.setOption({
+    xAxis: { data: onlineLossData.gen },
+    series: [{ data: onlineLossData.loss }, { data: onlineLossData.error }],
+  });
+};
+
+const restoreMonitorLoss = async (taskId, socket) => {
+  try {
+    const res = await fetch(`${API_BASE}/tasks/${taskId}/nn_logs`, { signal: AbortSignal.timeout(8000) });
+    if (res.status === 404) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const rows = await res.json();
+    if (wsClient === socket && currentTaskId.value === taskId && !isPageUnmounting) mergeMonitorLoss(rows);
+  } catch (err) {
+    if (wsClient === socket && !isPageUnmounting) message.warning(`历史微调日志读取失败：${err.message}`);
+  }
+};
+
+const connectWebSocket = (taskId, finishing = false) => {
+  if (reconnectTimer) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   if (wsClient) {
     const previousSocket = wsClient;
     wsClient = null;
     previousSocket.close();
   }
   
-  const socket = new WebSocket(`${WS_BASE}/monitor/${taskId}`);
+  const socket = new WebSocket(`${WS_BASE}/monitor/${taskId}?after=${currentGen.value}`);
   wsClient = socket;
+  let lossSnapshot;
+  if (finishing) {
+    reconnectTimer = window.setTimeout(() => {
+      if (wsClient === socket && currentTaskId.value === taskId) {
+        message.warning("任务已结束，监控连接未返回收尾记录。");
+        resetNeuralRuntime();
+      }
+    }, 12000);
+  }
 
   socket.onopen = () => {
      console.log(`已成功连接数据隧道: ${taskId}`);
      onlineLogs.value.push(`> [SYSTEM] 成功接管数据管道: ${taskId}`);
+     if (config.online.enable) lossSnapshot = restoreMonitorLoss(taskId, socket);
   };
 
   socket.onmessage = async (event) => {
     if (wsClient !== socket || currentTaskId.value !== taskId || isPageUnmounting) return;
     const data = JSON.parse(event.data);
+    if (lossSnapshot && (data.type === "error" || data.error || data.status === "stopped" || data.status === "complete")) {
+      await lossSnapshot;
+      if (wsClient !== socket || currentTaskId.value !== taskId || isPageUnmounting) return;
+    }
     if (data.type === "info") {
+      if (data.missing_generations) replayNotice.value = data.message;
       onlineLogs.value.push(data.message);
       if (onlineLogs.value.length > 5) onlineLogs.value.shift();
       return;
@@ -2599,6 +2662,7 @@ const connectWebSocket = (taskId) => {
       return;
     }
 
+    if (!Number.isInteger(data.gen) || data.gen <= currentGen.value) return;
     currentGen.value = data.gen;
     if (islandState && islandState.NeuralNet.isRunning) {
       islandState.NeuralNet.progress = Math.round((currentGen.value / config.algo.nGen) * 100);
@@ -2610,29 +2674,24 @@ const connectWebSocket = (taskId) => {
     paretoData.push(...data.pareto_data);
     if (paretoChart) updateScatterChart();
 
-    boxplotData.push(data.boxplot_data);
+    boxplotData.push({ gen: data.gen, values: data.boxplot_data });
     if (boxplotChart) updateBoxplotChart();
 
     if (data.heatmap_data) renderCorrelationHeatmap(data.heatmap_data, data.heatmap_cols);
 
     if (config.online.enable && data.online_metrics) {
-      onlineLossData.gen.push(`G${data.gen}`);
-      onlineLossData.loss.push(data.online_metrics.loss);
-      onlineLossData.error.push(data.online_metrics.error);
-      
-      if (!onlineLossChart && onlineLossChartRef.value) initOnlineLossChart();
-      if (onlineLossChart) {
-        onlineLossChart.setOption({
-          xAxis: { data: onlineLossData.gen },
-          series: [{ data: onlineLossData.loss }, { data: onlineLossData.error }]
-        });
-      }
+      mergeMonitorLoss([{ gen_index: data.gen, ...data.online_metrics }]);
     }
   };
 
   socket.onclose = () => {
     if (wsClient !== socket || isPageUnmounting) return;
     wsClient = null;
+    if (finishing) {
+      message.warning("任务已结束，监控连接已关闭。");
+      resetNeuralRuntime();
+      return;
+    }
     if (isRunning.value) {
       message.warning("WebSocket 连接已断开，正在尝试恢复监控");
       scheduleWebSocketReconnect(taskId);
@@ -2660,6 +2719,10 @@ const startOptimization = async () => {
   historyRequest?.abort();
   isRunning.value = true;
   currentGen.value = 0;
+  replayNotice.value = "";
+  onlineLossData.gen = [];
+  onlineLossData.loss = [];
+  onlineLossData.error = [];
   bestGlobalMetrics.value = { power: null, eff: null, freq: null };
   parallelData.length = 0;
   paretoData.length = 0;
@@ -2740,11 +2803,12 @@ const stopOptimization = async () => {
   message.loading("正在向后台发送急停指令...");
   try {
     const res = await fetch(`${API_BASE}/stop_optimization/${currentTaskId.value}`, { method: 'POST' });
-    if (res.ok) {
-      message.success("急停指令已下发！等待底层释放...");
-      onlineLogs.value.push("> [SYSTEM] 收到强制终止指令，引擎即将退出...");
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.status === "success") {
+      const statusMessage = data.message || "已提交终止请求";
+      message.success(statusMessage);
+      onlineLogs.value.push(`> [SYSTEM] ${statusMessage}`);
     } else {
-      const data = await res.json().catch(() => ({}));
       message.error(data.message || data.detail || "急停指令未被后台接受");
     }
   } catch (e) {
@@ -3126,6 +3190,7 @@ const predictSingle = async () => {
 };
 
 const historyTasks = ref([]);
+const historyListError = ref(false);
 const selectedHistoryTaskId = ref(null);
 let historyRequest;
 
@@ -3142,9 +3207,11 @@ const fetchHistoryTasks = async () => {
   try {
     const res = await fetch(`${API_BASE}/tasks`);
     const data = await res.json();
+    if (!res.ok || !Array.isArray(data)) throw new Error("无法读取历史任务列表");
     historyTasks.value = data;
+    historyListError.value = false;
   } catch (e) {
-    console.error("获取历史任务失败");
+    historyListError.value = true;
   }
 };
 
@@ -3163,11 +3230,14 @@ const restoreHistoryTask = async () => {
   try {
     // 1. 恢复微调日志图表 (Loss/Error)
     const logRes = await fetch(`${API_BASE}/tasks/${taskId}/nn_logs`, { signal });
+    if (!logRes.ok && logRes.status !== 404) throw new Error("无法读取微调日志");
+    let hasLogs = false;
     if (logRes.ok) {
       const logData = await logRes.json();
       if (!stillViewing()) return;
       
       if (logData && logData.length > 0) {
+        hasLogs = true;
         // 发现存在历史微调数据，强制开启面板
         config.online.enable = true; 
         
@@ -3269,7 +3339,7 @@ const restoreHistoryTask = async () => {
           ];
         });
         
-        boxplotData.push(statsDict);
+        boxplotData.push({ gen: Number(gIdx), values: statsDict });
       });
 
       currentGen.value = inds.length > 0 ? Math.max(...inds.map(i => i.gen_index)) : 0;
@@ -3281,6 +3351,8 @@ const restoreHistoryTask = async () => {
         parallelChart.setOption({ series: [{ data: parallelData }] });
       }
       message.success("历史数据重载完成");
+    } else {
+      message.info(hasLogs ? "已重载微调日志，这个任务没有保存样本。" : "这个任务没有保存微调日志或样本。");
     }
   } catch (e) {
     if (stillViewing()) message.error("恢复任务失败：" + e.message);

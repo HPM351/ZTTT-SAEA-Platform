@@ -1283,5 +1283,168 @@ def read_llm_config(config_path=None):
     return None
 
 
+CHAT_THINKING_EFFORTS: Tuple[str, ...] = ("auto", "off", "low", "high", "max")
+
+
+def normalize_thinking_effort(raw: Any, default: str = "auto") -> str:
+    val = str(raw or "").strip().lower()
+    if val in CHAT_THINKING_EFFORTS:
+        return val
+    if val in {"disabled", "none", "false"}:
+        return "off"
+    if val == "medium":
+        return "high"
+    return default if default in CHAT_THINKING_EFFORTS else "auto"
+
+
+def _bound_entry_config(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return usable {base_url, api_key, model, fallback_models} if key is strictly bound to base_url."""
+    if not isinstance(entry, dict):
+        return None
+    raw_url = str(entry.get("base_url") or "").strip()
+    raw_key = str(entry.get("api_key") or "").strip()
+    if not raw_url or not raw_key:
+        return None
+    try:
+        norm_url = normalize_http_url(raw_url)
+    except ValueError:
+        return None
+    if not norm_url:
+        return None
+    bound_url = str(entry.get("api_key_base_url") or "").strip()
+    if bound_url:
+        try:
+            norm_bound = normalize_http_url(bound_url)
+        except ValueError:
+            return None
+        if norm_bound != norm_url:
+            return None
+    out: Dict[str, Any] = {
+        "base_url": raw_url,
+        "api_key": raw_key,
+        "model": str(entry.get("model") or "").strip(),
+    }
+    fallbacks = entry.get("fallback_models")
+    if isinstance(fallbacks, list) and fallbacks:
+        out["fallback_models"] = [str(m).strip() for m in fallbacks if str(m).strip()]
+    models = entry.get("models")
+    if isinstance(models, list) and models:
+        out["models"] = [str(m).strip() for m in models if str(m).strip()]
+    return out
+
+
+def read_chat_llm_config() -> Optional[Dict[str, Any]]:
+    """Read the default effective configuration for the frontend AI chat assistant.
+
+    - mode == "custom": uses settings["chat_llm"] exclusively (never falls back to Advisor key).
+    - mode == "shared" (default): shares Advisor's base_url & api_key from read_llm_config(),
+      while honoring chat_llm's own model / fallback_models / thinking_effort overrides if set.
+    """
+    settings = read_settings()
+    chat_cfg = settings.get("chat_llm") if isinstance(settings.get("chat_llm"), dict) else {}
+    mode = str(chat_cfg.get("mode") or "shared").strip().lower()
+    if mode not in {"shared", "custom"}:
+        mode = "shared"
+    default_effort = normalize_thinking_effort(chat_cfg.get("thinking_effort"), default="auto")
+
+    if mode == "custom":
+        bound = _bound_entry_config(chat_cfg)
+        if not bound:
+            return None
+        bound["model"] = bound.get("model") or "gpt-4o-mini"
+        bound["mode"] = "custom"
+        bound["thinking_effort"] = default_effort
+        return bound
+
+    advisor = read_llm_config()
+    if not advisor:
+        return None
+    result = dict(advisor)
+    custom_model = str(chat_cfg.get("model") or "").strip()
+    if custom_model:
+        result["model"] = custom_model
+    custom_fb = chat_cfg.get("fallback_models")
+    if isinstance(custom_fb, list) and any(str(m).strip() for m in custom_fb):
+        result["fallback_models"] = [str(m).strip() for m in custom_fb if str(m).strip()]
+    result["mode"] = "shared"
+    result["thinking_effort"] = default_effort
+    return result
+
+
+def read_llm_accounts() -> List[Dict[str, Any]]:
+    """Return raw saved multi-provider accounts from settings.json."""
+    raw = read_settings().get("llm_accounts")
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict) and str(item.get("id") or "").strip()]
+
+
+def resolve_chat_llm_config(
+    provider_id: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve effective {base_url, api_key, model, provider_id, thinking_effort} for a chat turn."""
+    pid = str(provider_id or "").strip()
+    requested_model = str(model or "").strip()
+
+    if not pid or pid == "chat_default":
+        cfg = read_chat_llm_config()
+        if not cfg:
+            # If default chat config isn't set, allow falling back to the first usable multi-provider account
+            for acc in read_llm_accounts():
+                if acc.get("enabled", True) is False:
+                    continue
+                bound = _bound_entry_config(acc)
+                if bound:
+                    models = bound.get("models") or []
+                    chosen = requested_model or bound.get("model") or (models[0] if models else "gpt-4o-mini")
+                    return {
+                        "base_url": bound["base_url"],
+                        "api_key": bound["api_key"],
+                        "model": chosen,
+                        "provider_id": str(acc["id"]),
+                        "provider_name": str(acc.get("name") or acc["id"]),
+                        "thinking_effort": "auto",
+                    }
+            return None
+        resolved = dict(cfg)
+        if requested_model:
+            resolved["model"] = requested_model
+        resolved["provider_id"] = "chat_default"
+        return resolved
+
+    if pid == "advisor":
+        adv = read_llm_config()
+        if not adv:
+            return None
+        resolved = dict(adv)
+        if requested_model:
+            resolved["model"] = requested_model
+        resolved["provider_id"] = "advisor"
+        resolved["thinking_effort"] = "auto"
+        return resolved
+
+    for acc in read_llm_accounts():
+        if str(acc.get("id") or "").strip() != pid:
+            continue
+        if acc.get("enabled", True) is False:
+            return None
+        bound = _bound_entry_config(acc)
+        if not bound:
+            return None
+        models = bound.get("models") or []
+        chosen = requested_model or bound.get("model") or (models[0] if models else "gpt-4o-mini")
+        return {
+            "base_url": bound["base_url"],
+            "api_key": bound["api_key"],
+            "model": chosen,
+            "provider_id": pid,
+            "provider_name": str(acc.get("name") or pid),
+            "thinking_effort": "auto",
+        }
+
+    return None
+
+
 # Attach installed optional addons automatically at import time.
 mount_addon_paths()

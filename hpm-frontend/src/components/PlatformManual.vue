@@ -15,7 +15,7 @@
           </span>
           <div class="manual-heading-copy">
             <strong>平台使用手册</strong>
-            <span>依据当前前后端工作流与混合 BO 引擎整理，2026-12-10 按代码核对过</span>
+            <span>依据当前前后端工作流与混合 BO 引擎整理</span>
           </div>
         </div>
       </template>
@@ -33,7 +33,7 @@
           </template>
         </n-input>
         <n-button
-          v-if="!query"
+          v-if="!query && activeTab === 'guide'"
           quaternary
           size="small"
           class="manual-toggle"
@@ -57,7 +57,7 @@
                 </p>
                 <div class="manual-tags">
                   <span>单任务串行 CST</span>
-                  <span>单点实时落库</span>
+                  <span>仿真样本归档</span>
                   <span>混合 BO 支持软暂停与续跑</span>
                   <span>历史波形按需加载</span>
                 </div>
@@ -208,7 +208,7 @@ watch([visible, manualTarget], ([open, target]) => {
   activeTab.value = target.tab === "charts" ? "charts" : GUIDE_TAB;
   query.value = "";
   const id = target.item || target.section;
-  if (id && !expandedNames.value.includes(id)) expandedNames.value = [...expandedNames.value, id];
+  if (everyId.includes(id) && !expandedNames.value.includes(id)) expandedNames.value = [...expandedNames.value, id];
   pendingId.value = id || null;
 }, { immediate: true });
 

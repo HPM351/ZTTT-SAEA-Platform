@@ -107,7 +107,8 @@ class MainContractTests(unittest.IsolatedAsyncioTestCase):
 
         for kind, unit in (("BO-COLD", "点"), ("SAEA-GA", "代")):
             task.status = "stopped"
-            with patch.object(main, "get_running_task_id", lambda **kwargs: None), \
+            with patch.dict(task_status_flags, {}, clear=True), \
+                    patch.object(main, "get_running_task_id", lambda **kwargs: None), \
                     patch.object(main, "load_checkpoint", lambda task_id: {"algo_type": kind, "gen": 12}), \
                     patch.object(main, "SessionLocal", Session):
                 response = await main.resume_optimization("sim_half", SimpleNamespace(add_task=lambda *a, **k: None))

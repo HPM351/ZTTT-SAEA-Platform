@@ -18,10 +18,12 @@ _bootstrap_cli_mode()
 
 import io
 import asyncio
+from weakref import WeakValueDictionary
 import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+from sqlalchemy.exc import SQLAlchemyError
 import socket
 import threading
 import re
@@ -66,7 +68,7 @@ from engine.precheck import advisor as precheck_advisor, run as run_precheck, wi
 from engine import home_summary, llm_store
 from typing import Dict, Any, List, Optional
 from engine.task_sweep import run_sweep_task
-from engine.task_runtime import get_running_task_id, task_status_flags
+from engine.task_runtime import get_running_task_id, task_status_flags, worker_is_paused
 from fastapi import Query
 
 
@@ -439,6 +441,7 @@ async def get_task_data(task_id: str, include_waveforms: bool = True):
             "metrics": ind.metrics_json or {},
             "params": ind.params_json or {},
             "has_waveform": ind.id in waves,
+            "is_valid": ind.is_valid,
         } for ind in inds]
 
         #  2. 按需提取波形池数据；轻量历史恢复时保持为空。
@@ -473,8 +476,7 @@ async def get_task_data(task_id: str, include_waveforms: bool = True):
         for g in gens:
             metrics = g.best_metrics_json or {}
             for t_name in targets:
-                # 容错处理：如果旧数据没这个指标，就给 0
-                trend_data[t_name].append(metrics.get(t_name, None if cold_bo else 0.0))
+                trend_data[t_name].append(metrics.get(t_name))
 
         # 提取总代数兜底
         total_gen = 50
@@ -518,20 +520,43 @@ async def api_load_config(req: LoadConfigRequest):
 # ==========================================
 # 2. WebSocket 连接管理器 (实时通信枢纽)
 # ==========================================
+class _RunPublisher:
+    """The worker keeps this publisher for its own run, including queued sends."""
+    def __init__(self, manager):
+        self.manager = manager
+
+    async def send_to_task(self, message: str, task_id: str):
+        await self.manager.send_to_task(message, task_id, publisher=self)
+
+
 class ConnectionManager:
     def __init__(self):
         # 字典结构: {"sim_12345": [ws1, ws2], "sim_67890": [ws3]}
         self.active_connections: dict[str, list[WebSocket]] = {}
         self.pending_terminal_messages: dict[str, str] = {}
+        self._publishers = WeakValueDictionary()
+
+    def begin_run(self, task_id: str):
+        self.pending_terminal_messages.pop(task_id, None)
+        publisher = _RunPublisher(self)
+        self._publishers[task_id] = publisher
+        return publisher
 
     async def connect(self, websocket: WebSocket, task_id: str):
         await websocket.accept()
         if task_id not in self.active_connections:
             self.active_connections[task_id] = []
         self.active_connections[task_id].append(websocket)
-        pending_message = self.pending_terminal_messages.pop(task_id, None)
+        pending_message = self.pending_terminal_messages.get(task_id)
         if pending_message:
-            await websocket.send_text(pending_message)
+            try:
+                await websocket.send_text(pending_message)
+            except (Exception, asyncio.CancelledError):
+                self.disconnect(websocket, task_id)
+                raise
+            if (websocket in self.active_connections.get(task_id, ())
+                    and self.pending_terminal_messages.get(task_id) is pending_message):
+                self.pending_terminal_messages.pop(task_id)
 
     def disconnect(self, websocket: WebSocket, task_id: str):
         if task_id in self.active_connections:
@@ -541,28 +566,42 @@ class ConnectionManager:
             if not self.active_connections[task_id]:
                 del self.active_connections[task_id]
 
-    async def send_to_task(self, message: str, task_id: str):
+    async def send_to_task(self, message: str, task_id: str, publisher=None):
         """精准推送：只发给订阅了当前 task_id 的浏览器网页"""
+        if publisher is not None and self._publishers.get(task_id) is not publisher:
+            return
+        try:
+            message_type = json.loads(message).get("type")
+        except (TypeError, ValueError, AttributeError):
+            message_type = None
+        terminal = message_type in {"error", "finish", "stopped"}
+        if terminal:
+            # A reconnect can replay immediately while a slow old subscriber is still sending.
+            self.pending_terminal_messages[task_id] = message
         delivered = False
-        if task_id in self.active_connections:
-            disconnected = []
-            for connection in list(self.active_connections[task_id]):
+        attempted = set()
+        while True:
+            connections = [ws for ws in self.active_connections.get(task_id, ()) if ws not in attempted]
+            if not connections:
+                break
+            for connection in connections:
+                if publisher is not None and self._publishers.get(task_id) is not publisher:
+                    return
+                attempted.add(connection)
                 try:
                     await connection.send_text(message)
-                    delivered = True
+                    if connection in self.active_connections.get(task_id, ()):
+                        delivered = True
                 except Exception as e:
-                    disconnected.append(connection)
+                    self.disconnect(connection, task_id)
                     print(f"WS 发送异常 [任务 {task_id}]: {e}")
-            for connection in disconnected:
-                self.disconnect(connection, task_id)
 
-        if not delivered:
-            try:
-                message_type = json.loads(message).get("type")
-            except (TypeError, ValueError, AttributeError):
-                message_type = None
-            if message_type in {"error", "finish", "stopped"}:
-                self.pending_terminal_messages[task_id] = message
+            # New subscribers obtain a terminal frame in connect(); ordinary live
+            # messages can be handed directly to peers that joined during this send.
+            if terminal:
+                break
+        if terminal and delivered and self.pending_terminal_messages.get(task_id) is message:
+            self.pending_terminal_messages.pop(task_id)
 
 
 # 实例化全局管理器
@@ -579,14 +618,26 @@ def get_running_task():
         return {
             "status": "success",
             "task_id": task_id,
-            "task_status": task_status_flags.get(task_id),
-            # 任务正停在软暂停上（引擎在点间隙等“继续”）
-            "paused": (ARCHIVE_ROOT / task_id / "pause_requested").exists(),
-            **get_nn_task_metadata(task_id),
             # 顶栏胶囊显示用的任务名、工程路径和进度：任务自己的页面不在前台时靠它更新
             **_running_task_summary(task_id),
+            **get_nn_task_metadata(task_id),
+            **_control_status(task_id),
         }
     return {"status": "none"}
+
+
+def _control_status(task_id: str) -> dict:
+    """Report the request and worker acknowledgement separately for reconnecting clients."""
+    requested = (ARCHIVE_ROOT / task_id / "pause_requested").is_file() and not _pause_rejection(task_id)
+    waiting = worker_is_paused(task_id)
+    status = task_status_flags.get(task_id)
+    if status != "running":
+        requested = waiting = False
+    if waiting:
+        phase = "paused" if requested else "resuming"
+    else:
+        phase = "pending" if requested else "none"
+    return {"task_status": status, "pause_requested": requested, "paused": waiting, "pause_state": phase}
 
 
 def _running_task_summary(task_id: str) -> dict:
@@ -607,9 +658,9 @@ async def stop_optimization(task_id: str):
     if task_status_flags.get(task_id) == "running":
         # stopping 仍属于占用态，直到后台线程中止当前这次求解、收尾并确认退出。
         task_status_flags[task_id] = "stopping"
-        return {"status": "success", "message": "已发送终止指令，正在中止当前这次仿真，引擎随后安全退出"}
+        return {"status": "success", "task_status": "stopping", "message": "已提交终止请求，正在等待后台任务停止并完成收尾"}
     if task_status_flags.get(task_id) == "stopping":
-        return {"status": "success", "message": "终止指令已发送，正在等待底层安全退出"}
+        return {"status": "success", "task_status": "stopping", "message": "终止指令已发送，正在等待底层安全退出"}
     # 任务不在运行队列（可能已完成/已停止/后端重启清理）：不返回 404，
     # 与旧版行为对齐，避免前端把"任务已结束"误报成"后端连接异常"
     return {"status": "success", "message": "任务不在运行队列，可能已结束或已被清理"}
@@ -620,25 +671,57 @@ async def stop_optimization(task_id: str):
 # ==========================================
 # 暂停标记的路径和引擎里是同一个（engine/task_bo.py 的 ARCHIVE_ROOT）
 
+def _pause_rejection(task_id: str) -> str:
+    status = task_status_flags.get(task_id)
+    if status == "stopping":
+        return "任务正在停止，无法更改暂停请求"
+    if status != "running":
+        return "任务不在运行中"
+    if not task_id.startswith("sim_"):
+        return "此任务不支持软暂停"
+    try:
+        with SessionLocal() as db:
+            task = db.get(Task, task_id)
+            if task is None or task.status != "running":
+                return "任务不在运行中"
+            config = task.config_json
+            algo = config.get("algo") if isinstance(config, dict) else None
+            if not isinstance(algo, dict) or algo.get("type") not in COLD_BO_TYPES:
+                return "此任务不支持软暂停"
+    except SQLAlchemyError:
+        logging.getLogger(__name__).exception("读取任务暂停状态失败：%s", task_id)
+        return "无法读取任务状态，请稍后重试"
+    return ""
+
+
 @app.post("/api/pause_optimization/{task_id}")
 async def pause_optimization(task_id: str):
     """请求软暂停：当前 CST 点算完后暂停，等用户在页面上点“继续运行”后恢复。"""
-    if task_status_flags.get(task_id) not in ("running", "stopping"):
-        return {"status": "error", "message": "任务不在运行中"}
+    reason = _pause_rejection(task_id)
+    if reason:
+        return {"status": "error", "message": reason}
     pause_file = ARCHIVE_ROOT / task_id / "pause_requested"
     pause_file.parent.mkdir(parents=True, exist_ok=True)
     pause_file.write_text("paused", encoding="utf-8")
-    return {"status": "success", "message": "暂停指令已发送，当前点算完后进入等待状态"}
+    # A worker can finish and clean its archive while this request is reading the task.
+    if task_status_flags.get(task_id) != "running":
+        pause_file.unlink(missing_ok=True)
+        return {"status": "error", "message": "任务已进入收尾，暂停请求已撤销"}
+    return {"status": "success", "message": "暂停指令已发送，当前点算完后进入等待状态", **_control_status(task_id)}
 
 
 @app.post("/api/resume_pause/{task_id}")
 async def resume_pause(task_id: str):
-    """解除软暂停，优化继续。"""
+    """移除暂停请求，实际离开等待状态由工作线程报告。"""
+    reason = _pause_rejection(task_id)
+    if reason:
+        return {"status": "error", "message": reason}
     pause_file = ARCHIVE_ROOT / task_id / "pause_requested"
-    if pause_file.exists():
+    try:
         pause_file.unlink()
-        return {"status": "success", "message": "已恢复优化"}
-    return {"status": "success", "message": "当前没有暂停请求"}
+    except FileNotFoundError:
+        return {"status": "success", "message": "当前没有暂停请求", **_control_status(task_id)}
+    return {"status": "success", "message": "已撤销暂停请求", **_control_status(task_id)}
 
 @app.post("/api/parse_cst_params")
 async def api_parse_cst_params(req: CstPathRequest):
@@ -919,7 +1002,7 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
         print(f"收到优化任务: {config.taskName} | 分配 ID: {task_id}")
 
         # 将核心计算任务扔给后台执行
-        background_tasks.add_task(runner, task_id, config_dict, manager, loop, task_status_flags)
+        background_tasks.add_task(runner, task_id, config_dict, manager.begin_run(task_id), loop, task_status_flags)
 
         return {"status": "success", "task_id": task_id, "message": "引擎指令已下发...",
                 "total_gen": config_dict.get("bo_total_calls", config.algo.nGen)}
@@ -959,9 +1042,9 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
             return Response(status_code=404, content="任务不存在")
 
         # 3. 重置状态
-        if task.status == "running":
+        if task.status in {"running", "stopping", "completed"} or task_status_flags.get(task_id) in {"running", "stopping"}:
             db.close()
-            return Response(status_code=409, content="该任务正在运行中，无需恢复")
+            return JSONResponse(status_code=409, content={"status": "error", "message": "运行中、正在停止或已完成的任务不能从断点续跑"})
 
         config_dict = task.config_json
         task_name = task.name
@@ -974,7 +1057,7 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
         print(f"恢复优化任务: {task_name} | ID: {task_id} | 从 gen={ckpt['gen']+1} 继续")
 
         runner = run_cold_bo_task if ckpt["algo_type"] in COLD_BO_TYPES else run_optimization_task
-        background_tasks.add_task(runner, task_id, config_dict, manager, loop, task_status_flags)
+        background_tasks.add_task(runner, task_id, config_dict, manager.begin_run(task_id), loop, task_status_flags)
 
         # 逐点选点的 BO 按点号说，按批的 GA / PSO 按代说（断点里记的是已经做完几个，接着跑的是下一个）
         unit = "点" if ckpt["algo_type"] in COLD_BO_TYPES else "代"
@@ -996,6 +1079,9 @@ class LlmDiscussRequest(BaseModel):
     task_id: str
     message: str
     permission: str = "report_only"  # report_only / confirm_each / auto_adjust
+    provider_id: Optional[str] = None
+    model: Optional[str] = None
+    thinking_effort: Optional[str] = None
 
 class LlmDiscussResponse(BaseModel):
     reply: str
@@ -1113,7 +1199,14 @@ def llm_discuss(req: LlmDiscussRequest):
             if task is None:
                 return LlmDiscussResponse(reply="任务不存在。", error=True)
             snapshot = _build_task_chat_snapshot(db, task)
-        return LlmDiscussResponse(**discuss(req.task_id, snapshot, req.message))
+        return LlmDiscussResponse(**discuss(
+            req.task_id,
+            snapshot,
+            req.message,
+            provider_id=req.provider_id,
+            model=req.model,
+            thinking_effort=req.thinking_effort,
+        ))
     except Exception as e:
         return LlmDiscussResponse(reply=f"内部错误: {str(e)}", error=True)
 
@@ -1152,7 +1245,14 @@ async def llm_discuss_stream(req: LlmDiscussRequest):
 
     def _producer():
         try:
-            for item in discuss_stream(req.task_id, snapshot, req.message):
+            for item in discuss_stream(
+                req.task_id,
+                snapshot,
+                req.message,
+                provider_id=req.provider_id,
+                model=req.model,
+                thinking_effort=req.thinking_effort,
+            ):
                 if stop_flag.is_set():
                     break
                 loop.call_soon_threadsafe(queue.put_nowait, item)
@@ -1207,7 +1307,7 @@ async def llm_clear_history(task_id: str):
     """清空某个任务的 AI 对话历史。"""
     try:
         from engine.task_chat import clear_history
-        cleared = clear_history(task_id)
+        cleared = await asyncio.to_thread(clear_history, task_id)
         return {"status": "success", "cleared": cleared}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -1242,6 +1342,13 @@ def llm_options():
     advisor = LLMAdvisor()
     return {"available": advisor.available, "model": advisor.model, "fallback": advisor.fallback_models,
             "efforts": ["low", "high", "max"]}
+
+
+@app.get("/api/llm/chat_options")
+async def llm_chat_options(refresh: bool = False):
+    """前端 AI 优化助手的可用模型分组（默认配置 + 多厂商模型池）与思考强度选项（不含任何密钥）。"""
+    from engine.api_settings import build_chat_llm_options
+    return await asyncio.to_thread(build_chat_llm_options, fetch_remote=True, force_refresh=refresh)
 
 
 @app.get("/api/llm/records/{task_id}")
@@ -1391,6 +1498,8 @@ def mount_production_frontend():
 
         @app.get("/{catchall:path}", include_in_schema=False)
         async def serve_vue_app(catchall: str):
+            if catchall.split("/", 1)[0] in {"api", "ws"}:
+                return JSONResponse(status_code=404, content={"detail": "接口不存在"})
             dist_real_path = os.path.realpath(dist_path)
             full_path = os.path.realpath(os.path.join(dist_real_path, catchall))
             try:

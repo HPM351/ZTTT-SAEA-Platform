@@ -6,8 +6,9 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import desc, func
 
-from database import Generation, Individual, Task
+from database import Generation, Individual, NnOnlineLog, Task
 from .bo_cold import COLD_BO_TYPES
+from .task_runtime import displayed_task_status
 
 FALLBACK = 5        # 时间窗口里一个任务都没有时，退回给最新的几个
 # 目标的名字里出现哪个词就算哪个物理量（英文不分大小写）
@@ -37,8 +38,13 @@ def _task_row(db, task):
         # 扫参任务没有 Generation，进度等于跑完的个体数
         current = db.query(func.max(Individual.ind_index)).filter(Individual.task_id == task.id).scalar() or 0
         max_score = None
+    elif is_nn:
+        # Online runs store verified samples and per-generation training logs, not Generation rows.
+        current, max_score = db.query(func.max(Individual.gen_index), func.max(Individual.score)).filter_by(task_id=task.id).one()
+        log_gen = db.query(func.max(NnOnlineLog.gen_index)).filter_by(task_id=task.id).scalar()
+        current = max(current or 0, log_gen or 0)
     else:
-        # 优化与在线学习，进度看已完成的代数
+        # 优化任务按已保存的代数汇总。
         current = db.query(func.max(Generation.gen_index)).filter(Generation.task_id == task.id).scalar() or 0
         max_score = db.query(func.max(Generation.best_score)).filter(Generation.task_id == task.id).scalar()
     total = 50
@@ -49,13 +55,17 @@ def _task_row(db, task):
             for variable in config.get("paramsList", []):
                 if variable.get("isSweep"):
                     total *= int(variable.get("points", 1))
+        elif is_nn and "n_gen" in config:
+            total = config["n_gen"]
+            if task.status == "completed":
+                current = total
         elif "algo" in config:
             total = config["algo"].get("nGen", 50)
             if config["algo"].get("type") in COLD_BO_TYPES:
                 total = current if task.status == "completed" else config.get("bo_total_calls", total)
     # 混合 BO 的最高分不是综合分，是最优可行点的主目标（最小化目标在库里记的是相反数）：行里带上是哪个目标
     objective, objective_minimize = bo_objective(config)
-    return {"id": task.id, "name": task.name, "status": task.status,
+    return {"id": task.id, "name": task.name, "status": displayed_task_status(task.id, task.status),
             "type": "sweep" if is_sweep else ("nn" if is_nn else "opt"),
             "currentGen": current, "totalGen": total,
             "bestEff": f"Score: {max_score:.2e}" if max_score is not None else "--",
