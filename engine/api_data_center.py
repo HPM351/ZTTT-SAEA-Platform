@@ -10,7 +10,10 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import func
 from sqlalchemy import and_, case, or_, select, text
 
-from database import SessionLocal, Task, Individual, Generation, Waveform, NnOnlineLog, Checkpoint
+from database import SessionLocal, Task, Individual, Generation, Waveform, NnOnlineLog, Checkpoint, LlmCall, TaskChatMessage
+
+from . import task_chat
+from .home_summary import bo_objective
 
 router = APIRouter(prefix="/api", tags=["DataCenter"])
 
@@ -132,8 +135,12 @@ def delete_task(task_id: str, db: Session = Depends(get_db)):
     db.query(Generation).filter(Generation.task_id == task_id).delete(synchronize_session=False)
     db.query(NnOnlineLog).filter(NnOnlineLog.task_id == task_id).delete(synchronize_session=False)
     db.query(Checkpoint).filter(Checkpoint.task_id == task_id).delete(synchronize_session=False)
+    # 大模型调用记录和 AI 面板的对话记录也跟着任务走，不然留下没有任务的行
+    db.query(LlmCall).filter(LlmCall.task_id == task_id).delete(synchronize_session=False)
+    db.query(TaskChatMessage).filter(TaskChatMessage.task_id == task_id).delete(synchronize_session=False)
     db.delete(task)
     db.commit()
+    task_chat.forget(task_id)               # 内存里这个任务的 AI 对话也丢掉
     db.execute(text("VACUUM"))
     db.commit()
     return {"status": "success"}
@@ -146,11 +153,17 @@ def export_to_excel(task_id: str, db: Session = Depends(get_db)):
     if not inds:
         raise HTTPException(status_code=404, detail="无数据可导出")
 
+    # 混合 BO 没有综合分：只有可行点记主目标的值，最小化目标记的是相反数。表头写“可行点的 + 主目标名”，值换回真实值（同数据库页）
+    task = db.get(Task, task_id)
+    objective, minimize = bo_objective(task.config_json if task is not None and isinstance(task.config_json, dict) else {})
+    score_title = f"可行点的{objective}" if objective else "综合得分"
+
     data_list = []
     for ind in inds:
+        score = ind.score
         row = {
             "代数(Gen)": ind.gen_index, "个体编号(No.)": ind.ind_index,
-            "综合得分": ind.score, "是否有效(起振)": ind.is_valid
+            score_title: None if score is None else (-score if minimize else score), "是否有效(起振)": ind.is_valid
         }
         if ind.params_json:
             for k, v in ind.params_json.items():

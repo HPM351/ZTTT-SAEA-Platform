@@ -263,7 +263,7 @@
                 </n-button>
               </div>
               <span class="field-hint">
-                安全使用 SQLite 在线备份 API 复制数据库，并同步迁入 <code>backups/bo_runs</code>、<code>configs</code> 和规律库，避免只拷单库导致历史记录缺失。
+                安全使用 SQLite 在线备份 API 复制数据库，并把旧项目的任务归档（<code>bo_runs</code>）、页面配置（<code>configs</code>）和规律库一并迁入数据目录，避免只拷单库导致历史记录缺失。
               </span>
               <span v-if="runtime.import_backups?.count > 0" class="field-hint">
                 数据目录里已有 {{ runtime.import_backups.count }} 个导入备份，共 {{ formatMb(runtime.import_backups.size_mb) }}。备份不会自动清理，确认不再需要后可手动删除：<code>{{ runtime.data_dir }}</code>
@@ -408,9 +408,9 @@
                   filterable
                   tag
                   clearable
-                  placeholder="不使用"
+                  placeholder="留空则用内置备用"
                 />
-                <span class="field-hint">主模型被限流时改用它，只留一个；不选就不留备用。</span>
+                <span class="field-hint">主模型被限流时改用它，只留一个；不选时后端会自动用内置的 glm-5.3-flash 兜底。</span>
               </div>
             </div>
           </section>
@@ -579,7 +579,7 @@
               <div class="toggle-item">
                 <div>
                   <div class="toggle-title">任务完成或异常时推送系统通知</div>
-                  <div class="toggle-sub">CST 扫参 / 混合 BO 结束或出错时在 Windows 右下角弹出提示。</div>
+                  <div class="toggle-sub">CST 扫参 / 混合 BO / 在线微调结束或出错时在 Windows 右下角弹出提示。</div>
                 </div>
                 <n-switch v-model:value="form.desktop.notify_on_finish" />
               </div>

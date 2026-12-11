@@ -149,6 +149,23 @@ class LlmCall(Base):
     meta = Column(JSON)                     # 结构化的细节：设计清单、候选、取舍规则、导入标记
 
 
+# ==========================================
+# 6. AI 面板的对话记录 — TaskChatMessage 表（12-10）
+# ==========================================
+class TaskChatMessage(Base):
+    """AI 面板里对一个任务的一问一答（只读分析，engine/task_chat.py）。原先只放在后端内存里，重启就没了；
+    12-10 起入库，面板打开时从库里恢复。没用 chat_messages 这个名字：老版本（V4 / V6 的智能体对话）的库里
+    已经有 chat_messages、chat_sessions 两张表和数据，不是一回事，不动它们。"""
+    __tablename__ = "task_chat_messages"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(String, index=True)
+    role = Column(String)                    # user：问；ai：答
+    content = Column(Text)
+    reasoning = Column(Text)                 # 思考模式的推理过程（只有 ai 有）
+    facts_json = Column(JSON)                # 这一问附给模型的上下文摘要（面板上“已查阅…”那几项）
+    ts = Column(Float)                       # 写入时刻（epoch 秒）
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
     # Some older releases deleted the task row but kept its learning logs.

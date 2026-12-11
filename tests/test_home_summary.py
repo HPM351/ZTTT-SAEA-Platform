@@ -107,6 +107,24 @@ class RecentTasksTests(Sandbox):
         row = home_summary.recent_tasks(self.session())["tasks"][0]
         self.assertEqual((row["totalGen"], row["currentGen"], row["bestEff"]), (13, 4, "Score: 1.00e+00"))
 
+    def test_a_cold_bo_row_says_which_objective_the_number_is(self):
+        # 混合 BO 的最高分不是综合分，是最优可行点的主目标：行里带上是哪个目标、是不是最小化（最小化目标库里记的是相反数）。
+        # 取法同引擎：指定了就用它，没指定先找效率、再取第一个最大/最小化目标
+        with self.session.begin() as db:
+            chosen = bo_config()
+            chosen["algo"]["bo"] = {"objective": "功率 (GW)"}
+            add_task(db, "sim_bo", "指定了功率", 0, config=chosen)
+            add_task(db, "sim_bo2", "没指定", 0, config=bo_config())
+            add_task(db, "sim_bo3", "最小化目标", 0, config={"algo": {"type": "BO-COLD", "nGen": 10, "bo": {"objective": "频率偏差 (GHz)"}},
+                                                             "targetsList": [{"name": "频率偏差 (GHz)", "mode": "minimize"}]})
+            db.add(Generation(task_id="sim_bo", gen_index=4, best_score=2.25))
+        rows = {t["id"]: t for t in home_summary.recent_tasks(self.session())["tasks"]}
+        self.assertEqual((rows["sim_bo"]["objective"], rows["sim_bo"]["objectiveMinimize"], rows["sim_bo"]["bestEff"]),
+                         ("功率 (GW)", False, "Score: 2.25e+00"))           # the string itself is left as it was
+        self.assertEqual((rows["sim_bo2"]["objective"], rows["sim_bo2"]["objectiveMinimize"]), ("效率 (%)", False))
+        self.assertEqual((rows["sim_bo3"]["objective"], rows["sim_bo3"]["objectiveMinimize"]), ("频率偏差 (GHz)", True))
+        self.assertEqual((rows["sim_new"]["objective"], rows["sim_new"]["objectiveMinimize"]), (None, False))   # another algorithm: a score
+
 
 class TubeRecordTests(unittest.TestCase):
     def setUp(self):

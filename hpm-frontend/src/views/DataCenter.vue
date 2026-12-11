@@ -122,7 +122,7 @@
                   彻底删除
                 </n-button>
               </template>
-              确定要删除该任务及其所有波形数据吗？此操作不可逆，将释放大量磁盘空间。
+              确定彻底删除该任务吗？数据库里它的仿真点、波形、断点、在线学习日志、大模型调用记录和 AI 对话记录会一起删掉，并压缩数据库释放磁盘空间（磁盘上的任务归档文件夹不动）。此操作不可逆。
             </n-popconfirm>
           </n-space>
         </div>
@@ -137,7 +137,7 @@
           <n-gi v-if="!isSweepTask">
             <n-card
               size="small"
-              title="历史冠军 (Top Score)"
+              :title="championTitle"
               class="stat-card champion-card"
             >
               <div class="champion-content">
@@ -145,7 +145,7 @@
                   class="stat-value text-neon-white"
                   style="font-size: 22px"
                 >
-                  {{ formatScore(selectedTaskStats.topScore) }}
+                  {{ formatScore(trueScore(selectedTaskStats.topScore, selectedTask?.config_json)) }}
                 </span>
                 <div v-if="Object.keys(selectedTaskStats.bestMetrics).length" class="best-metrics">
                   <span
@@ -181,6 +181,7 @@
 <!-- ================= 模块 3: 多维度数据视图切换 (数据表/JSON/微调监控) ================= -->
         <div class="data-tabs-card">
           <n-tabs
+            ref="mainTabsRef"
             v-model:value="activeMainTab"
             type="segment"
             animated
@@ -209,6 +210,142 @@
             </n-tab-pane>
             <n-tab-pane v-if="isNnTask" name="monitor" tab="神经网络微调监控" display-directive="show">
               <div ref="nnLogChartRef" class="nn-log-chart"></div>
+            </n-tab-pane>
+            <!-- 大模型调用：这个任务里大模型每次调用的输入和输出。正文按排版显示（回复、提示词是 markdown，
+                 剖面图、点表、公式画出来，JSON 回复排成卡片）；先转义再排版，大模型写的网页代码一律当文字；
+                 右上角能切回原文 -->
+            <n-tab-pane v-if="!isLogArchive && llmCalls.length" name="llm" tab="大模型调用" display-directive="show">
+              <div class="table-hint-bar">
+                这个任务里大模型每次调用的输入和输出（开局设计、体检、名额建议、复盘），新的在前。点左边一条，右边看回复、推理过程和给它的提示词。
+              </div>
+              <div class="llm-layout">
+                <div class="llm-list">
+                  <button
+                    v-for="call in llmCalls"
+                    :key="call.id"
+                    type="button"
+                    class="llm-item"
+                    :class="{ 'is-active': call.id === activeLlmCallId }"
+                    @click="activeLlmCallId = call.id"
+                  >
+                    <b>{{ llmStageLabel(call) }}</b>
+                    <span>{{ llmMetaText(call) }}</span>
+                    <span class="llm-explain">{{ call.explanation || call.error || "" }}</span>
+                  </button>
+                </div>
+                <div class="llm-body">
+                  <template v-if="activeLlmCall">
+                    <div class="llm-toolbar">
+                      <div v-if="activeLlmCall.imported || activeLlmCall.fell_back" class="llm-tags">
+                        <n-tag v-if="activeLlmCall.imported" size="small" :bordered="false">从任务归档导入的旧记录</n-tag>
+                        <n-tag v-if="activeLlmCall.fell_back" size="small" type="warning" :bordered="false">限流后换了备用模型</n-tag>
+                      </div>
+                      <SegmentedToggle
+                        v-model="llmView"
+                        :options="llmViewOptions"
+                        size="small"
+                        aria-label="正文显示方式"
+                      />
+                    </div>
+                    <div
+                      v-if="activeLlmCall.explanation"
+                      class="llm-note"
+                      :class="{ 'is-clamped': !llmNoteOpen }"
+                    >
+                      <span>怎么被采用：{{ activeLlmCall.explanation }}</span>
+                      <button
+                        v-if="activeLlmCall.explanation.length > 90"
+                        type="button"
+                        class="llm-note-toggle"
+                        @click="llmNoteOpen = !llmNoteOpen"
+                      >
+                        {{ llmNoteOpen ? "收起" : "展开全文" }}
+                      </button>
+                    </div>
+                    <div v-if="activeLlmCall.error" class="llm-note is-error">这一条没有成功：{{ activeLlmCall.error }}</div>
+                    <div v-for="part in llmParts" :key="part.title" class="llm-part">
+                      <div class="llm-part-head">
+                        <button
+                          type="button"
+                          class="llm-part-toggle"
+                          :aria-expanded="isLlmPartOpen(part) ? 'true' : 'false'"
+                          @click="toggleLlmPart(part.title)"
+                        >
+                          <NIcon :size="15" class="llm-caret" :class="{ 'is-open': isLlmPartOpen(part) }">
+                            <ChevronRight />
+                          </NIcon>
+                          <span class="llm-part-title">{{ part.title }}</span>
+                          <span class="llm-part-size">{{ llmSizeText(part.text) }}</span>
+                        </button>
+                        <button
+                          v-if="isLlmPartOpen(part)"
+                          type="button"
+                          class="llm-copy"
+                          @click="copyLlmText(part.text)"
+                        >
+                          复制
+                        </button>
+                      </div>
+                      <template v-if="isLlmPartOpen(part)">
+                        <LlmJsonCards
+                          v-if="llmView === 'rich' && part.json"
+                          :model="part.json"
+                          :picked="activeLlmCall.meta?.picked_role"
+                          :picked-params="activeLlmCall.meta?.item?.params"
+                          :point-index="activeLlmCall.point_index"
+                        />
+                        <LlmDocument v-else-if="llmView === 'rich'" :text="part.text" :dark="isDarkMode" />
+                        <div v-else class="json-code-wrap">
+                          <div class="json-code">
+                            <pre>{{ part.text }}</pre>
+                          </div>
+                        </div>
+                      </template>
+                    </div>
+                    <div v-if="llmToolSteps.length" class="llm-part">
+                      <div class="llm-part-head">
+                        <span class="llm-part-toggle is-static">
+                          <span class="llm-part-title">复盘时查过的资料</span>
+                          <span class="llm-part-size">{{ llmToolSteps.filter((step) => step.kind === 'tool').length }} 次</span>
+                        </span>
+                      </div>
+                      <ol class="llm-tools">
+                        <li v-for="(step, idx) in llmToolSteps" :key="idx">
+                          <template v-if="step.kind === 'tool'">
+                            <button
+                              type="button"
+                              class="llm-tool-row"
+                              :aria-expanded="openLlmTool === idx ? 'true' : 'false'"
+                              @click="openLlmTool = openLlmTool === idx ? null : idx"
+                            >
+                              <NIcon :size="15" class="llm-caret" :class="{ 'is-open': openLlmTool === idx }">
+                                <ChevronRight />
+                              </NIcon>
+                              <b>{{ step.label }}</b>
+                              <span class="llm-tool-query">{{ step.query || JSON.stringify(step.args) }}</span>
+                              <span class="llm-tool-size">{{ llmSizeText(step.result) }}</span>
+                            </button>
+                            <LlmDocument
+                              v-if="openLlmTool === idx && llmView === 'rich'"
+                              class="llm-tool-result"
+                              :text="step.result"
+                              :dark="isDarkMode"
+                            />
+                            <div v-else-if="openLlmTool === idx" class="json-code-wrap">
+                              <div class="json-code">
+                                <pre>{{ step.result }}</pre>
+                              </div>
+                            </div>
+                          </template>
+                          <p v-else class="llm-tool-said">{{ step.text }}</p>
+                        </li>
+                      </ol>
+                    </div>
+                    <span v-if="!llmParts.length && !llmToolSteps.length" class="llm-empty">这一条没有留下文字内容。</span>
+                  </template>
+                  <span v-else class="llm-empty">左边选一条记录</span>
+                </div>
+              </div>
             </n-tab-pane>
           </n-tabs>
         </div>
@@ -278,8 +415,8 @@
                   <strong class="point-metric-val">{{ item.value }}</strong>
                 </div>
                 <div v-if="currentViewingInd?.score != null" class="point-metric-pill">
-                  <span class="point-metric-name">综合得分</span>
-                  <strong class="point-metric-val is-score">{{ formatScore(currentViewingInd.score) }}</strong>
+                  <span class="point-metric-name">{{ scoreTitle }}</span>
+                  <strong class="point-metric-val is-score">{{ formatScore(trueScore(currentViewingInd.score, selectedTask?.config_json)) }}</strong>
                 </div>
               </div>
             </n-card>
@@ -458,13 +595,19 @@ import {
   Activity,
   RotateCcw,
   Sparkles,
+  ChevronRight,
 } from "lucide-vue-next";
 import AIPanel from "../components/AIPanel.vue";
+import SegmentedToggle from "../components/SegmentedToggle.vue";
+import LlmDocument from "../components/LlmDocument.vue";
+import LlmJsonCards from "../components/LlmJsonCards.vue";
 import axios from "axios";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
 import { analyzePoint, BO_STATUS_META } from "../utils/boPointAnalysis";
+import { coldBoObjective, isColdBoConfig, scoreColumnTitle, trueScore } from "../utils/boScore";
+import { buildDocument, toolTrace } from "../utils/llmDocument";
 
 const TASK_FILTER_OPTIONS = [
   { value: "all", label: "全部" },
@@ -542,6 +685,16 @@ const getImpactTagType = (level) => {
 const fetchedWaves = ref({});
 const activeWaveTab = ref("");
 const activeMainTab = ref("data");
+const mainTabsRef = ref(null);
+// 页签个数变了，选中滑块要重新量一次：组件库只在切换页签、页签栏自身尺寸变化时量。“大模型调用”那个页签是
+// 记录取回来之后才出现的（两个页签变三个、每个变窄，页签栏宽度没变），换任务时“神经网络微调监控”也会出现或消失。
+// 对外的 syncBarPosition 管的是下划线式的指示条，分段页签的滑块要调它窗口变化时用的那个方法
+const syncMainTabsCapsule = async () => {
+  await nextTick();
+  const tabs = mainTabsRef.value;
+  if (typeof tabs?.handleSegmentResize === "function") tabs.handleSegmentResize();
+  else window.dispatchEvent(new Event("resize"));
+};
 const handleMainTabChange = (val) => {
   activeMainTab.value = val;
   if (val === "monitor") {
@@ -555,6 +708,16 @@ const handleMainTabChange = (val) => {
 const isSweepTask = computed(() => selectedTask.value?.id?.startsWith("sweep_") || false);
 const isNnTask = computed(() => selectedTask.value?.id?.startsWith("nn_") || false);
 const isLogArchive = computed(() => selectedTask.value?.status === "archived_logs");
+// “得分”是什么按算法叫（utils/boScore.js）：混合 BO 没有综合分，可行点记的是主目标的值（最小化目标是相反数），
+// 单点详情和冠军卡里写主目标的名字、显示真实值；别的算法是综合得分
+const scoreTitle = computed(() => scoreColumnTitle(selectedTask.value?.config_json));
+const championTitle = computed(() => {
+  const config = selectedTask.value?.config_json;
+  const objective = isColdBoConfig(config) ? coldBoObjective(config) : null;
+  return objective
+    ? `历史冠军（${objective.name} ${objective.mode === "minimize" ? "最低" : "最高"}）`
+    : "历史冠军 (Top Score)";
+});
 const columns = ref([]);
 
 const tableRowProps = (row) => ({
@@ -838,6 +1001,131 @@ const fetchTasks = async () => {
   }
 };
 
+// ====== 大模型调用：这个任务里大模型每次调用的输入和输出 ======
+// 后端 12-09 起每次调用入库（/api/llm_calls），更早的从任务归档导入。目录不带正文，选中哪条取哪条。
+// 环节的名字同联合优化页“任务记录”的叫法；review_agent 是带工具的收尾复盘
+const LLM_STAGE_LABELS = {
+  warm_start: "开局设计",
+  precheck: "开跑前体检",
+  quota: "搜索中的名额建议",
+  review: "收尾复盘",
+  review_agent: "收尾复盘",
+  law_binding: "规律绑定",
+  candidates: "搜索建议（旧版）",
+  candidates_kb: "搜索建议（带知识库，旧版）",
+};
+const llmCalls = ref([]);
+const activeLlmCallId = ref(null);
+const activeLlmCall = ref(null);
+const llmCallCache = new Map();
+const llmStageLabel = (call) => LLM_STAGE_LABELS[call.tag] || call.tag || "调用";
+const llmTime = (ts) => {
+  const ms = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts);
+  return Number.isFinite(ms) ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "";
+};
+const llmMetaText = (call) => [
+  llmTime(call.ts),
+  call.point_index != null ? `落在第 ${call.point_index} 点` : "",
+  call.model,
+  Number.isFinite(call.latency_s) ? `${call.latency_s.toFixed(0)} 秒` : "",
+  call.tokens ? `${call.tokens} token` : "",
+].filter(Boolean).join(" · ");
+// 回复是 JSON 的（开局设计、名额建议）排一下版再给人看，别的照原样
+const readableText = (text) => {
+  if (text == null || text === "") return "";
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch (e) {
+    return String(text);
+  }
+};
+const llmParts = computed(() => {
+  const call = activeLlmCall.value;
+  if (!call) return [];
+  // 回复是 JSON 的排成卡片；其余正文切块（markdown、剖面图、点表）
+  return [
+    { title: "回复", text: readableText(call.response), structured: true },
+    { title: "推理过程", text: call.reasoning || "" },
+    { title: "给它的提示词", text: call.prompt || "" },
+    { title: "给它的系统提示词", text: call.system || "" },
+  ]
+    .filter((part) => part.text)
+    .map((part) => ({ ...part, ...buildDocument(part.structured ? call.response : part.text, { structured: part.structured }) }));
+});
+// 排版（markdown、图、表、卡片）/ 原文（照存下来的文字）
+const llmView = ref("rich");
+const llmViewOptions = [
+  { label: "排版", value: "rich" },
+  { label: "原文", value: "plain" },
+];
+// 推理过程动辄几万字，默认收起；收起状态在换记录之后保留
+const collapsedLlmParts = ref(new Set(["推理过程"]));
+const isLlmPartOpen = (part) => !collapsedLlmParts.value.has(part.title);
+const toggleLlmPart = (title) => {
+  const next = new Set(collapsedLlmParts.value);
+  if (next.has(title)) next.delete(title);
+  else next.add(title);
+  collapsedLlmParts.value = next;
+};
+const llmSizeText = (text) => `${String(text ?? "").length.toLocaleString("en-US")} 字`;
+// 带工具的复盘查过什么、查到了什么（报告里的数字和公式能对着看）
+const llmToolSteps = computed(() => toolTrace(activeLlmCall.value?.meta));
+const openLlmTool = ref(null);
+// “怎么被采用”有的有五六百字，默认只露三行，不把正文顶到下面去
+const llmNoteOpen = ref(false);
+watch(activeLlmCallId, () => {
+  openLlmTool.value = null;
+  llmNoteOpen.value = false;
+});
+const copyLlmText = async (text) => {
+  try {
+    await navigator.clipboard.writeText(text);
+    message.success("已复制");
+  } catch (e) {
+    message.error("复制没有成功");
+  }
+};
+const fetchLlmCalls = async (taskId, signal) => {
+  try {
+    const res = await axios.get(`${API_BASE}/llm_calls/${encodeURIComponent(taskId)}`, { signal });
+    if (signal.aborted) return;
+    llmCalls.value = res.data?.calls || [];
+    syncMainTabsCapsule();
+    // 默认停在最新的一条（目录新的在前）
+    activeLlmCallId.value = llmCalls.value[0]?.id ?? null;
+  } catch (e) {
+    if (signal.aborted || e?.code === "ERR_CANCELED") return;
+    message.error("大模型调用记录读取失败");
+  }
+};
+// 选中的那条：正文单独取一次，取过的不再取。换了任务就换一份缓存
+watch(activeLlmCallId, async (id) => {
+  activeLlmCall.value = llmCallCache.get(id) || null;
+  if (!id) return;
+  const taskId = selectedTaskId.value;
+  try {
+    const res = await axios.get(`${API_BASE}/llm_calls/${encodeURIComponent(taskId)}/${id}`);
+    if (selectedTaskId.value !== taskId || activeLlmCallId.value !== id) return;
+    llmCallCache.set(id, res.data);
+    activeLlmCall.value = res.data;
+  } catch (e) {
+    message.error("这一条记录的正文没有读到");
+  }
+});
+
+// 样本表里“得分”那一列：混合 BO 写主目标的名字和真实值（最小化目标在库里是相反数），排序也按显示出来的数；
+// 别的算法是综合得分
+const scoreColumn = (config) => {
+  const shown = (row) => trueScore(row.score, config);
+  return {
+    title: scoreColumnTitle(config),
+    key: "score",
+    width: 100,
+    render: (row) => (row.score == null ? "--" : formatScore(shown(row))),
+    sorter: (row1, row2) => (shown(row1) ?? -1e12) - (shown(row2) ?? -1e12),
+  };
+};
+
 const selectTask = async (task) => {
   taskRequest?.abort();
   waveformRequest?.abort();
@@ -846,6 +1134,10 @@ const selectTask = async (task) => {
   activeMainTab.value = isLogArchive.value ? "monitor" : "data";
   individualData.value = [];
   columns.value = [];
+  llmCalls.value = [];
+  activeLlmCallId.value = null;
+  activeLlmCall.value = null;
+  llmCallCache.clear();
   Object.assign(selectedTaskStats, {
     totalGens: 0,
     topScore: null,
@@ -860,11 +1152,13 @@ const selectTask = async (task) => {
   waveformChart = null;
   nnLogChart?.dispose();
   nnLogChart = null;
+  syncMainTabsCapsule();
   if (!task) return;
   taskRequest = new AbortController();
   const { signal } = taskRequest;
   if (isNnTask.value) fetchAndRenderNnLogs(task.id, signal);
   if (isLogArchive.value) return;
+  fetchLlmCalls(task.id, signal);
   try {
     const res = await axios.get(`${API_BASE}/tasks/${task.id}/individuals`, { signal });
     if (signal.aborted) return;
@@ -924,13 +1218,7 @@ const selectTask = async (task) => {
           );
         },
       },
-      {
-        title: "综合得分",
-        key: "score",
-        width: 100,
-        render: (row) => (row.score == null ? "--" : formatScore(row.score)),
-        sorter: (row1, row2) => (row1.score ?? -1e12) - (row2.score ?? -1e12),
-      },
+      scoreColumn(task?.config_json),
     ];
 
     let dynamicCols = [];
@@ -1601,6 +1889,256 @@ onMounted(() => {
   width: 100%;
   padding: 16px;
   box-sizing: border-box;
+}
+
+/* 大模型调用：左边目录、右边正文，各滚各的（同联合优化页的任务记录）；正文按排版显示，右上角能切回原文
+   （原文照“原始配置快照”的代码块显示） */
+.llm-layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 320px) minmax(0, 1fr);
+  gap: 4px 12px;
+  height: clamp(440px, 72vh, 820px);
+  padding: 0 12px 12px 4px;
+}
+
+.llm-list {
+  overflow: auto;
+  padding-right: 8px;
+  border-right: 1px solid var(--table-divider);
+}
+
+.llm-item {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-chip);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.llm-item:hover,
+.llm-item.is-active {
+  background-color: var(--surface-subtle);
+}
+
+.llm-item b {
+  display: block;
+  font-size: var(--fs-label);
+  font-weight: 600;
+}
+
+.llm-item span {
+  display: block;
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.llm-body {
+  overflow: auto;
+  min-width: 0;
+  padding-right: 4px;
+}
+
+.llm-tags {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.llm-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 28px;
+  margin-bottom: 8px;
+}
+
+.llm-toolbar .llm-tags {
+  margin-bottom: 0;
+}
+
+.llm-note {
+  margin-bottom: 8px;
+  font-size: var(--fs-label);
+  color: var(--text-secondary);
+}
+
+.llm-note.is-error {
+  color: var(--accent-danger);
+}
+
+.llm-note.is-clamped > span {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.llm-note-toggle {
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--accent-primary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.llm-part {
+  margin-bottom: 4px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--table-divider);
+}
+
+.llm-part:last-child {
+  border-bottom: 0;
+}
+
+.llm-part-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 6px;
+}
+
+.llm-part-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 3px 8px 3px 2px;
+  border: 0;
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.llm-part-toggle:hover {
+  background: var(--surface-subtle);
+}
+
+.llm-part-toggle.is-static,
+.llm-part-toggle.is-static:hover {
+  cursor: default;
+  background: transparent;
+}
+
+.llm-caret {
+  flex: none;
+  color: var(--text-muted);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.llm-caret.is-open {
+  transform: rotate(90deg);
+}
+
+.llm-part-title {
+  font-weight: 600;
+}
+
+.llm-part-size {
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.llm-copy {
+  margin-left: auto;
+  padding: 1px 8px;
+  border: 0;
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.llm-copy:hover {
+  color: var(--text-primary);
+  background: var(--surface-subtle-hover);
+}
+
+/* 复盘时查过的资料：一条一次查询，点开看查到的内容 */
+.llm-tools {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.llm-tool-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px 5px 2px;
+  border: 0;
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.llm-tool-row:hover {
+  background: var(--surface-subtle);
+}
+
+.llm-tool-row b {
+  flex: none;
+  font-weight: 600;
+}
+
+.llm-tool-query {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.llm-tool-size {
+  flex: none;
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+}
+
+.llm-tool-said {
+  margin: 6px 0 6px 23px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.llm-tool-result {
+  margin: 2px 0 10px 8px;
+  padding: 10px 14px;
+  border-left: 2px solid var(--table-divider);
+}
+
+.llm-body .json-code-wrap {
+  padding: 0 0 8px;
+}
+
+.llm-empty {
+  display: block;
+  padding: 16px 20px;
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
 }
 
 .empty-placeholder {

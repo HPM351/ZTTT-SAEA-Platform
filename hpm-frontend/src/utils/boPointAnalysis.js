@@ -125,9 +125,16 @@ function describePointRole(bo, algoType) {
   }
   if (phase === "confirmation") {
     const targetRef = bo.candidate_index != null ? `第 ${bo.candidate_index} 点` : "当前最优候选";
+    // 电压是优化变量时 3 次复算里有两次是交叉验证（同 engine/bo_cold.py 的 propose）：结构和电压各留一样、各换一样
+    const crossNote = {
+      "基准结构 / 候选电压": "用基准结构的几何、只换成它的电压",
+      "候选结构 / 基准电压": "用它的结构、电压换回基准值",
+    }[label];
     return {
       roleBadge: "末尾复核验证点",
-      roleNote: `对 ${targetRef} 进行独立复算，核验最优结果的可重复性与稳定性。`,
+      roleNote: crossNote
+        ? `对 ${targetRef} 的交叉验证：${crossNote}再算一次，看提升来自结构还是电压。`
+        : `对 ${targetRef} 进行独立复算，核验最优结果的可重复性与稳定性。`,
     };
   }
   if (phase === "sensitivity") {
@@ -216,7 +223,7 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
     if (isQuotaPoint(quota)) {
       const parts = [isJumpPoint(quota)
         ? `本点是卡住后大模型换片区的落点（第 ${quota.attempt ?? "?"} 次，之前连续 ${quota.stuck ?? "?"} 个常规步没刷新最佳${quota.ordinal ? `，同时是第 ${quota.ordinal} 个搜索名额` : ""}），直接决定本步仿真坐标。`
-        : `本点占用第 ${quota.ordinal} 个搜索名额（提议者：${quota.proposer || "LLM"}，定位：${QUOTA_ROLE_LABELS[quota.role] || quota.role || "建议"}），直接决定本步仿真坐标。`];
+        : `本点占用第 ${quota.ordinal} 个搜索名额（提议者：${quota.proposer === "llm" ? "大模型" : quota.proposer || "大模型"}，定位：${QUOTA_ROLE_LABELS[quota.role] || quota.role || "建议"}），直接决定本步仿真坐标。`];
       if (quota.item?.reason) {
         parts.push(`理由：${quota.item.reason}`);
       }
@@ -245,6 +252,7 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
         detail: "该点属于大模型结合管型几何特征提出的开局先验设计方案。",
       });
     } else if (audit.llm_candidates > 0) {
+      // 只有 12-08 清洗之前跑的旧任务，点记录里才有这一项（那时是大模型候选并进候选池统一打分）；现在的引擎不写
       impacts.push({
         key: "llm",
         name: "LLM 助手 · 候选注入",
@@ -667,7 +675,7 @@ function buildNonBoImpacts(row, cfg, algoType, isNewBest) {
       name: "收敛贡献",
       level: "modified",
       tag: "刷新最优",
-      detail: "该点在产出时刻刷新了本轮任务的历史最高综合得分。",
+      detail: "该点在产出时刻刷新了本轮任务的历史最优。",
     });
   }
 

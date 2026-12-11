@@ -2,14 +2,16 @@
 
 2026-11-22 重灌后配置：
 - 数据源: chromadb magnetron_handbook（62 来源 / ~3500 chunks：设计手册带章节标签
-  + 相对论磁控管论文集 F:\\本地文献知识库 + HPM2 教材第7章 + Andreev 综述）
+  + 相对论磁控管论文集 + HPM2 教材第7章 + Andreev 综述）
 - 向量模型: Qwen3-Embedding-0.6B（1024 维，中英跨语言），文档侧 passage / 查询侧 query 提示
 - 旧 6333 服务（bge-large-zh）与库向量空间不兼容，已停用
-- 2026-12-04 起向量库放在项目内 knowledge/kb_data（原件留在 C:\\Users\\11363\\.zcode\\openclaw-workspace\\kb_data 当第二份；
-  手册文本只有这个库是载体，勿清库），路径随项目走
+- 2026-12-04 起向量库放在项目内 knowledge/kb_data（项目外另有一份原件；手册文本只有这个库是载体，勿清库），路径随项目走
 """
 
+import gc
 import json
+import sys
+import threading
 from pathlib import Path
 
 from project_config import get_rag_kb_dir, get_rag_model_dir, is_addon_enabled, mount_addon_paths
@@ -20,6 +22,7 @@ MODEL = str(get_rag_model_dir())
 
 _MODEL = None
 _MODEL_PATH = None
+_MODEL_LOCK = threading.Lock()
 
 
 def collection_pointer(directory):
@@ -37,12 +40,40 @@ def _get_model():
     global _MODEL, _MODEL_PATH
     model_path = str(get_rag_model_dir())
     if _MODEL is None or _MODEL_PATH != model_path:
-        mount_addon_paths()
-        import torch
-        from sentence_transformers import SentenceTransformer  # 懒加载，失败由 search 降级兜底
-        _MODEL = SentenceTransformer(model_path, model_kwargs={"dtype": torch.float32})
-        _MODEL_PATH = model_path
+        with _MODEL_LOCK:
+            # 判两次：收尾复盘的 agent 会在几个线程里同时查知识库，都看到模型是空的就各加载一份（12-11 实测 4 份约 10 GB）
+            if _MODEL is None or _MODEL_PATH != model_path:
+                mount_addon_paths()
+                import torch
+                from sentence_transformers import SentenceTransformer  # 懒加载，失败由 search 降级兜底
+                _MODEL = SentenceTransformer(model_path, model_kwargs={"dtype": torch.float32})
+                _MODEL_PATH = model_path
     return _MODEL
+
+
+def _trim_working_set():
+    """清一次进程的工作集（Windows）：让进程里不再用的页退出物理内存。"""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    ctypes.WinDLL("psapi").EmptyWorkingSet(ctypes.c_void_p(-1))
+
+
+def unload_model():
+    """用完把向量模型卸掉（一份约 2.7 GB，只有收尾复盘查知识库时用）。没加载过就什么都不做。
+    卸完要清工作集（12-11 实测）：这个解释器的进程堆是段堆，释放后的中等块留在进程里不还给系统，
+    只卸不清的话这些页还占着物理内存，下一个任务的 CST 求解器会报内存紧张。"""
+    global _MODEL, _MODEL_PATH
+    with _MODEL_LOCK:
+        if _MODEL is None:
+            return
+        _MODEL = None
+        _MODEL_PATH = None
+    gc.collect()
+    try:
+        _trim_working_set()
+    except Exception:  # noqa: BLE001 清不出来只是内存回得慢，不影响别的
+        pass
 
 
 def search(query, top_k=4):

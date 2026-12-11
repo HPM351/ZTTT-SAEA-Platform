@@ -63,4 +63,3 @@ release_out/
 # 桌面窗口的位置记录、本机快捷方式（里面是本机的绝对路径）和个人的审阅笔记
 window_state.json
 desktop/*.lnk
-/前端修改.md

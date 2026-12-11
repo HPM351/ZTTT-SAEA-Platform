@@ -1,11 +1,20 @@
-"""Read-only web conversations about the selected task's saved progress (sync + SSE streaming)."""
+"""Read-only web conversations about the selected task's saved progress (sync + SSE streaming).
+
+对话记录从 12-10 起入库（表 task_chat_messages）：每问完一轮就写库；后端重启后内存里没有了，先从库里读回来再接着问。
+读库、写库任何失败都只记日志，对话照常进行（这时退回成只在内存里）。"""
 from __future__ import annotations
 
 import json
+import logging
+import time
 from threading import Lock
 from typing import Any, Dict, Generator, Iterable, List, Tuple
 
+from database import SessionLocal, Task, TaskChatMessage
+
 from .optimization_agent import _get_llm
+
+logger = logging.getLogger(__name__)
 
 
 class TaskConversation:
@@ -18,28 +27,85 @@ _sessions: Dict[str, TaskConversation] = {}
 _sessions_lock = Lock()
 
 
+def _row_message(row: TaskChatMessage) -> Dict[str, Any]:
+    """库里的一行还原成面板收到的消息（键同内存里的：role、content，答带 contextFacts，思考模式带 reasoning）。"""
+    message: Dict[str, Any] = {"role": row.role, "content": row.content or ""}
+    if row.facts_json:
+        message["contextFacts"] = row.facts_json
+    if row.reasoning:
+        message["reasoning"] = row.reasoning
+    return message
+
+
+def _load_messages(task_id: str) -> List[Dict[str, Any]]:
+    """库里这个任务以前的对话。只认任务库里有的任务；读不了就当没有，对话从空的开始。"""
+    try:
+        with SessionLocal() as db:
+            if db.get(Task, task_id) is None:
+                return []
+            rows = db.query(TaskChatMessage).filter(TaskChatMessage.task_id == task_id).order_by(TaskChatMessage.id).all()
+            return [_row_message(row) for row in rows]
+    except Exception as exc:  # noqa: BLE001 红线：库读不了不影响对话
+        logger.warning("读 AI 对话记录失败，这次从空对话开始：%s", exc)
+        return []
+
+
+def _append_messages(task_id: str, messages: List[Dict[str, Any]]) -> None:
+    """一轮问答落库。只给任务库里真实存在的任务记（测试里的假任务号不进库，同 llm_store.record）。"""
+    try:
+        with SessionLocal.begin() as db:
+            if db.get(Task, task_id) is None:
+                return
+            now = time.time()
+            for message in messages:
+                db.add(TaskChatMessage(task_id=task_id, role=message.get("role"), content=str(message.get("content") or ""),
+                                       reasoning=message.get("reasoning") or None, facts_json=message.get("contextFacts"), ts=now))
+    except Exception:  # noqa: BLE001 红线：写库失败不阻塞对话
+        logger.exception("AI 对话记录写库失败，对话照常进行")
+
+
+def _delete_messages(task_id: str) -> bool:
+    """删掉库里这个任务的对话，返回有没有删到。失败只记日志（内存里的照清）。"""
+    try:
+        with SessionLocal.begin() as db:
+            return bool(db.query(TaskChatMessage).filter(TaskChatMessage.task_id == task_id)
+                        .delete(synchronize_session=False))
+    except Exception:  # noqa: BLE001
+        logger.exception("清空 AI 对话记录失败")
+        return False
+
+
 def _get_or_create_session(task_id: str) -> TaskConversation:
     with _sessions_lock:
-        if task_id not in _sessions:
-            _sessions[task_id] = TaskConversation()
-        return _sessions[task_id]
+        session = _sessions.get(task_id)
+        if session is None:
+            session = TaskConversation()
+            session.messages = _load_messages(task_id)        # 后端重启过：先把库里以前的对话读回来，这一问才接得上
+            _sessions[task_id] = session
+        return session
 
 
 def history(task_id: str) -> List[Dict[str, Any]]:
     with _sessions_lock:
         session = _sessions.get(task_id)
     # A completed turn is published as one list; readers need not wait for the model.
-    return list(session.messages) if session else []
+    # 内存里没有（后端刚重启、还没人提问）：直接读库，不为看一眼历史建会话
+    return list(session.messages) if session else _load_messages(task_id)
 
 
 def clear_history(task_id: str) -> bool:
     with _sessions_lock:
         session = _sessions.get(task_id)
-    if session is None:
-        return False
-    with session.lock:
-        session.messages = []
-    return True
+    if session is not None:
+        with session.lock:
+            session.messages = []
+    return _delete_messages(task_id) or session is not None
+
+
+def forget(task_id: str) -> None:
+    """任务从库里删掉了：内存里它的会话也丢掉，不然后端重启之前面板还读得到已删任务的对话。"""
+    with _sessions_lock:
+        _sessions.pop(task_id, None)
 
 
 def _extract_chunk_parts(chunk: Any) -> Tuple[str, str]:
@@ -143,16 +209,14 @@ def discuss(task_id: str, snapshot: Dict[str, Any], question: str) -> Dict[str, 
         }
         if reasoning:
             ai_entry["reasoning"] = reasoning
-        session.messages = [
-            *messages,
-            {"role": "user", "content": question},
-            ai_entry,
-        ]
-        return {
-            "reply": reply,
-            "history_count": len(session.messages),
-            "actions": [{"tool": f} for f in facts],
-        }
+        turn = [{"role": "user", "content": question}, ai_entry]
+        session.messages = [*messages, *turn]
+    _append_messages(task_id, turn)
+    return {
+        "reply": reply,
+        "history_count": len(session.messages),
+        "actions": [{"tool": f} for f in facts],
+    }
 
 
 def discuss_stream(
@@ -218,11 +282,9 @@ def discuss_stream(
                 }
                 if reasoning_parts:
                     ai_entry["reasoning"] = "".join(reasoning_parts)
-                session.messages = [
-                    *messages,
-                    {"role": "user", "content": question},
-                    ai_entry,
-                ]
+                turn = [{"role": "user", "content": question}, ai_entry]
+                session.messages = [*messages, *turn]
+                _append_messages(task_id, turn)          # 已经收到一半的回答也给用户留住
             yield {"event": "error", "data": {"message": f"模型响应中断：{exc}"}}
             return
 
@@ -236,17 +298,15 @@ def discuss_stream(
         if reasoning_text:
             ai_entry["reasoning"] = reasoning_text
 
-        session.messages = [
-            *messages,
-            {"role": "user", "content": question},
-            ai_entry,
-        ]
-        yield {
-            "event": "done",
-            "data": {
-                "reply": reply_text,
-                "reasoning": reasoning_text,
-                "context_facts": facts,
-                "history_count": len(session.messages),
-            },
-        }
+        turn = [{"role": "user", "content": question}, ai_entry]
+        session.messages = [*messages, *turn]
+    _append_messages(task_id, turn)                      # 出了锁再写库：库慢也不占着这个任务的会话
+    yield {
+        "event": "done",
+        "data": {
+            "reply": reply_text,
+            "reasoning": reasoning_text,
+            "context_facts": facts,
+            "history_count": len(session.messages),
+        },
+    }

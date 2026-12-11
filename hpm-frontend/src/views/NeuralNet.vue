@@ -1323,7 +1323,7 @@
       <div class="validation-intro-panel">
         <span style="font-size: 14px; color: var(--n-text-color); line-height: 1.6;">
           <n-icon color="var(--accent-success)" style="transform: translateY(2px); margin-right: 4px;"><Info /></n-icon>
-          <b>双轨验证机制</b>：在此配置 CST 真机校验时的提取路径与容忍底线。当代理模型的高分个体送入CST后，若触发以下红线（如时域起伏过大、频域模式不纯），将被视为无效解并执行强力惩罚，随后进入网络微调。
+          <b>双轨验证机制</b>：在此配置 CST 真机校验时的提取路径与容忍底线。当代理模型的高分个体（Top-K 里 K-1 个分数最高的，另加 1 个从其余个体里随机抽的探索个体）送入CST后，若触发以下红线（如时域起伏过大、频域模式不纯），将被视为无效解并执行强力惩罚，随后进入网络微调。
         </span>
       </div>
 

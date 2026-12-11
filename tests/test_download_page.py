@@ -25,9 +25,11 @@ def _manifest(url: str, **overrides) -> dict:
 class DownloadPageTests(unittest.TestCase):
     def test_released_page_points_at_the_newest_installer(self):
         out = page.render_page(_manifest(GITHUB_URL), _manifest(GITEE_URL), gitee_ok=True)
-        self.assertIn(f'href="{GITEE_URL}"', out)
         self.assertIn(f'href="{GITHUB_URL}"', out)
-        self.assertLess(out.index(GITEE_URL), out.index(GITHUB_URL))
+        self.assertIn(f'href="{GITEE_URL}"', out)
+        self.assertLess(out.index(GITHUB_URL), out.index(GITEE_URL))
+        self.assertIn(f'<a class="btn btn-primary" href="{GITHUB_URL}"', out)
+        self.assertIn(f'<a class="btn btn-ghost" href="{GITEE_URL}"', out)
         self.assertIn('<span class="version">v0.6.1</span>', out)
         # 18:30 UTC is already the next day in Beijing
         self.assertIn("发布于 2026-12-13", out)
@@ -63,3 +65,24 @@ class DownloadPageTests(unittest.TestCase):
         out = page.render_page(_manifest("https://example.com/HPM-OPT-Lab_0.6.1_x64-setup.exe"), None)
         self.assertNotIn("example.com", out)
         self.assertIn("安装包整理中", out)
+
+    def test_copyable_command_quotes_the_installer_filename_for_powershell(self):
+        url = GITHUB_URL.rsplit("/", 1)[0] + "/Lab%27s%20Setup.exe"
+        out = page.render_page(_manifest(url), None)
+        self.assertIn(
+            """<code id="verify-cmd">Get-FileHash -LiteralPath '.\\Lab''s Setup.exe' -Algorithm SHA256</code>""",
+            out,
+        )
+        self.assertIn('id="copy-cmd"', out)
+        self.assertIn('id="copy-sha"', out)
+
+    def test_missing_checksum_keeps_release_notes_and_omits_verification_controls(self):
+        manifest = _manifest(GITHUB_URL)
+        del manifest["platforms"]["windows-x86_64"]["sha256"]
+        out = page.render_page(manifest, None)
+        self.assertIn(f'href="{GITHUB_URL}"', out)
+        self.assertIn('href="#notes"', out)
+        self.assertIn('id="notes-title"', out)
+        self.assertNotIn('id="verify-title"', out)
+        self.assertNotIn('id="copy-cmd"', out)
+        self.assertNotIn('id="copy-sha"', out)

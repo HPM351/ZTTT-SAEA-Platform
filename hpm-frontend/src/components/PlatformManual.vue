@@ -15,7 +15,7 @@
           </span>
           <div class="manual-heading-copy">
             <strong>平台使用手册</strong>
-            <span>依据当前前后端工作流与混合 BO 引擎整理，2026-12-08 按代码核对过</span>
+            <span>依据当前前后端工作流与混合 BO 引擎整理，2026-12-10 按代码核对过</span>
           </div>
         </div>
       </template>

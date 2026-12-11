@@ -3,7 +3,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const { pathToFileURL } = require("node:url");
 const { parse, compileScript } = require("vue/compiler-sfc");
+
+// The shared helpers that say what a task's "score" is (the pages import them; the loader below needs them as bindings).
+const boScore = () => import(pathToFileURL(path.join(__dirname, "../src/utils/boScore.js")).href);
 
 // Run the page's event handlers with a mock transport and controlled reply order.
 // Reading the SFC AST keeps the test on the same handlers as the production template.
@@ -65,11 +69,16 @@ test("starting a new sweep replaces the previous sweep's samples", async () => {
 
 test("late archive responses cannot replace the newly selected task", async () => {
   const pending = new Map();
-  const page = loadHandlers("DataCenter", ["selectTask"], {
+  // the score column comes from the shared helper; it is not what this test is about
+  const page = loadHandlers("DataCenter", ["scoreColumn", "selectTask"], {
+    ...await boScore(), formatScore: String,
     selectedTaskId: ref(null), selectedTask: ref(null), activeMainTab: ref("data"),
     individualData: ref([]), columns: ref([]), selectedTaskStats: {}, currentViewingInd: ref(null),
     showWaveformModal: ref(false), fetchedWaves: ref({}), waveformChart: null, nnLogChart: null,
     isLogArchive: ref(false), isNnTask: ref(false), taskRequest: null, waveformRequest: null,
+    // the model-call listing is fetched alongside on the same signal; it is not what this test is about
+    llmCalls: ref([]), activeLlmCallId: ref(null), activeLlmCall: ref(null), llmCallCache: new Map(),
+    fetchLlmCalls: () => {}, syncMainTabsCapsule: () => {},
     message, axios: { get: url => new Promise(resolve => pending.set(url, resolve)) },
   });
   const first = page.selectTask({ id: "A" });
@@ -647,6 +656,34 @@ test("a task from another page still running is pointed out instead of being ign
   assert.equal(shown[0].negativeText, undefined);              // nothing to terminate from this page
 });
 
+test("the sweep page also points out a task that belongs to another page", () => {
+  const shown = [];
+  const page = loadHandlers("CstSweep", ["foreignTaskKind", "noticeForeignTask"], { dialog: { info: options => shown.push(options) } });
+  assert.deepEqual(["sim_1", "nn_2", "weird"].map(id => page.foreignTaskKind(id)), ["联合优化", "神经网络", "其他页面"]);
+  page.noticeForeignTask("sim_abc");
+  assert.equal(shown.length, 1);
+  assert.match(shown[0].content, /联合优化任务 \[sim_abc\]/);
+  assert.equal(shown[0].negativeText, undefined);
+  // and it says so when the page opens and the running task is not a sweep
+  const source = fs.readFileSync(path.join(__dirname, "../src/views/CstSweep.vue"), "utf8");
+  assert.match(source, /\} else \{\s*noticeForeignTask\(activeTaskId\);\s*\}/);
+});
+
+test("the data center lists a task's model calls under names people can read", () => {
+  const page = loadHandlers("DataCenter", ["LLM_STAGE_LABELS", "llmStageLabel", "llmTime", "llmMetaText", "readableText"], {});
+  assert.equal(page.llmStageLabel({ tag: "review_agent" }), "收尾复盘");
+  assert.equal(page.llmStageLabel({ tag: "law_binding" }), "规律绑定");
+  assert.equal(page.llmStageLabel({}), "调用");
+  assert.match(page.llmMetaText({ ts: 1700000000, point_index: 12, model: "glm-5.4", latency_s: 86.2, tokens: 4096 }),
+    /落在第 12 点 · glm-5\.4 · 86 秒 · 4096 token/);
+  assert.deepEqual(page.readableText('{"a":1}').split("\n"), ["{", '  "a": 1', "}"]);   // a JSON reply is laid out, anything else is left alone
+  assert.equal(page.readableText("不是 JSON"), "不是 JSON");
+  assert.equal(page.readableText(null), "");
+  const source = fs.readFileSync(path.join(__dirname, "../src/views/DataCenter.vue"), "utf8");
+  assert.match(source, /v-if="!isLogArchive && llmCalls\.length" name="llm" tab="大模型调用"/);   // only for a task that has calls
+  assert.match(source, /fetchLlmCalls\(task\.id, signal\)/);
+});
+
 test("what the page shows matches what the engine does", () => {
   const source = fs.readFileSync(path.join(__dirname, "../src/views/CstOpt.vue"), "utf8");
   // a blank side-ratio limit: the old engines assume 10 %, the hybrid BO assumes no limit
@@ -692,7 +729,7 @@ test("a point's detail is laid out as titled sections holding only what was stor
     const end = rows.findIndex((row, i) => i > start && row.heading && row.depth === 0);   // the next section, not a sub-heading
     return pairs(rows.slice(start + 1, end === -1 ? undefined : end));
   };
-  assert.deepEqual(snapshot(pairsOf("来历与状态")), ["阶段=逐点选点", "来历=名额·LLM·改进", "状态=达标", "耗时 (s)=187.4", "名额=第 1 个 · llm · improve"]);
+  assert.deepEqual(snapshot(pairsOf("来历与状态")), ["阶段=逐点选点", "来历=名额·LLM·改进", "状态=达标", "耗时 (s)=187.4", "名额=第 1 个 · 大模型 · 改进"]);
   assert.deepEqual(snapshot(pairsOf("选点时引擎算的")), ["选点策略=名额", "选点模型=GP", "估计可行概率=62.5%", "预测的主目标=51.2",
     "主目标的不确定度=3.5", "信赖域半径=0.35"]);
   assert.deepEqual(snapshot(pairsOf("GP 对这个名额点的看法")), ["可行概率=41%", "名次 / 候选池=123 / 517", "预测频率=5.9", "频率的不确定度=0.08",
@@ -905,6 +942,60 @@ test("CST is online only when the backend says the import worked; an unfinished 
   sysEnv.cst = "CST Studio Suite 2024 (AMD64)";
   await page.refreshSystemStatus();
   assert.equal(cstStatus.value, "error");                                  // the environment string no longer counts as online
+});
+
+test("the score is named after what it is: the hybrid BO has no composite score", async () => {
+  const { coldBoObjectiveName, rawScoreLabel, scoreColumnTitle, trueScore } = await boScore();
+  const targets = [{ name: "效率 (%)", mode: "maximize" }, { name: "频率 (GHz)", mode: "target" }, { name: "功率 (GW)", mode: "maximize" }];
+  assert.equal(coldBoObjectiveName({ targetsList: targets, algo: { bo: { objective: "功率 (GW)" } } }), "功率 (GW)");
+  assert.equal(coldBoObjectiveName({ targetsList: targets }), "效率 (%)");   // not chosen in the form: efficiency comes first, as in the engine
+  assert.equal(coldBoObjectiveName({ targetsList: [{ name: "频率偏差 (GHz)", mode: "minimize" }] }),
+    "频率偏差 (GHz)（取相反数，越大越好）");                                      // the engine stores a minimised objective negated
+  assert.equal(coldBoObjectiveName({}), "主目标");
+  const bo = { targetsList: targets, algo: { type: "BO-COLD", bo: { objective: "功率 (GW)" } } };
+  assert.equal(rawScoreLabel(bo), "可行点的功率 (GW)");                         // the scatter draws the stored number
+  assert.equal(rawScoreLabel({ targetsList: targets, algo: { type: "SAEA-GA" } }), "综合得分 (Score)");
+  assert.equal(rawScoreLabel({ ...bo, algo: { type: "BO-ONLINE" } }), "可行点的效率 (%)");   // the name before the clean-up: the same engine
+  assert.equal(scoreColumnTitle(bo), "可行点的功率 (GW)");                     // the table shows the value as measured
+  assert.equal(scoreColumnTitle({ targetsList: targets }), "综合得分");
+  const deviation = { targetsList: [{ name: "频率偏差 (GHz)", mode: "minimize" }], algo: { type: "BO-COLD" } };
+  assert.equal(scoreColumnTitle(deviation), "可行点的频率偏差 (GHz)");
+  assert.deepEqual([trueScore(-0.30, deviation), trueScore(null, deviation), trueScore(1.98, bo), trueScore(-3, { targetsList: targets })],
+    [0.30, null, 1.98, -3]);
+});
+
+test("the data center names the score column after what it is and shows a minimised objective as measured", async () => {
+  const page = loadHandlers("DataCenter", ["scoreColumn", "scoreTitle", "championTitle"], {
+    ...await boScore(), formatScore: (value) => Number(value).toFixed(2), computed: computedLike,
+    selectedTask: ref({ config_json: null }),
+  });
+  const targets = [{ name: "频率偏差 (GHz)", mode: "minimize" }, { name: "功率 (GW)", mode: "maximize" }];
+  const deviation = { targetsList: targets, algo: { type: "BO-COLD", bo: { objective: "频率偏差 (GHz)" } } };
+  const column = page.scoreColumn(deviation);
+  const rows = [{ score: -0.30 }, { score: -0.12 }, { score: -0.25 }, { score: null }];
+  assert.equal(column.title, "可行点的频率偏差 (GHz)");                         // not the same name as the plain metric column
+  assert.deepEqual(rows.map(column.render), ["0.30", "0.12", "0.25", "--"]);          // the engine stores a minimised objective negated
+  assert.deepEqual([...rows].sort(column.sorter).map((row) => row.score), [null, -0.12, -0.25, -0.30]);   // by the number shown
+  page.selectedTask.value = { config_json: deviation };
+  assert.deepEqual([page.scoreTitle.value, page.championTitle.value], ["可行点的频率偏差 (GHz)", "历史冠军（频率偏差 (GHz) 最低）"]);
+  const power = { targetsList: targets, algo: { type: "BO-COLD", bo: { objective: "功率 (GW)" } } };
+  page.selectedTask.value = { config_json: power };
+  assert.deepEqual([page.scoreColumn(power).title, page.scoreColumn(power).render({ score: 1.98 }), page.championTitle.value],
+    ["可行点的功率 (GW)", "1.98", "历史冠军（功率 (GW) 最高）"]);                        // a maximised objective is stored as measured
+  const ga = { targetsList: targets, algo: { type: "SAEA-GA" } };
+  page.selectedTask.value = { config_json: ga };
+  assert.deepEqual([page.scoreTitle.value, page.championTitle.value, page.scoreColumn(ga).render({ score: -3 })],
+    ["综合得分", "历史冠军 (Top Score)", "-3.00"]);                                     // another algorithm: as before
+});
+
+test("the recent-experiments table says which quantity it shows for the hybrid BO", () => {
+  const page = loadHandlers("Home", ["formatBestScore"], { formatScore: twoDecimals });
+  assert.equal(page.formatBestScore({ bestEff: "Score: 1.98e+00" }), "1.98");            // another algorithm: the composite score, as before
+  assert.equal(page.formatBestScore({ bestEff: "Score: -3.00e-01", objectiveMinimize: true }), "0.30");   // the engine stores a minimised objective negated
+  assert.equal(page.formatBestScore({ bestEff: "--" }), "—");
+  // which objective it is sits on the line above the number, so the number stays clear of the arrow button
+  const source = fs.readFileSync(path.join(__dirname, "../src/views/Home.vue"), "utf8");
+  assert.ok(source.includes('<span v-if="row.objective" class="score-name">{{ row.objective }}</span>'));
 });
 
 test("what the home page says matches what it does", () => {
@@ -1267,29 +1358,44 @@ test("the heatmap names its rows and columns from the backend's list, falling ba
 const scatterBindings = (extra) => ({ computed: computedLike, reactive: (object) => object, ref, ...extra });
 const AXES = ["BO_ATTEMPT_AXIS", "GEN_AXIS", "axisOptions", "colorOptions", "setDefaultScatterAxes", "scatterConfig"];
 
-test("the score is only offered as a colour, and the default horizontal axis is the step count", () => {
+test("the score is only offered as a colour, named after what it is for this algorithm; the default horizontal axis is the step count", async () => {
+  const { rawScoreLabel } = await boScore();
   const config = { paramsList: [{ name: "cathode_r", opt: true }, { name: "Bz", opt: false }],
     targetsList: [{ name: "效率", mode: "maximize" }, { name: "功率", mode: "maximize" }, { name: "频率", mode: "target" }],
     algo: { type: "BO-COLD", bo: { objective: "功率" } } };
-  let page = loadHandlers("CstOpt", AXES, scatterBindings({ config, isColdBo: ref(true) }));
+  let page = loadHandlers("CstOpt", AXES, scatterBindings({ config, isColdBo: ref(true), rawScoreLabel }));
   page.setDefaultScatterAxes();
   assert.deepEqual([page.scatterConfig.xAxis, page.scatterConfig.yAxis, page.scatterConfig.color], [page.BO_ATTEMPT_AXIS, "功率", "score"]);
   assert.deepEqual(snapshot(page.axisOptions.value), [
     { label: "仿真点序号", value: page.BO_ATTEMPT_AXIS }, { label: "[参数] cathode_r", value: "cathode_r" },
     { label: "[指标] 效率", value: "效率" }, { label: "[指标] 功率", value: "功率" }, { label: "[指标] 频率", value: "频率" }]);
   assert.deepEqual(snapshot(page.colorOptions.value).slice(0, 2),
-    [{ label: "综合得分 (Score)", value: "score" }, { label: "仿真点序号", value: page.BO_ATTEMPT_AXIS }]);
+    [{ label: "可行点的功率", value: "score" }, { label: "仿真点序号", value: page.BO_ATTEMPT_AXIS }]);
   // the horizontal axis was changed by hand: the defaults leave it alone
   page.scatterConfig.xAxis = "cathode_r";
   config.algo.bo.objective = "效率";
   page.setDefaultScatterAxes();
   assert.equal(page.scatterConfig.xAxis, "cathode_r");
-  // a genetic-algorithm run: the horizontal axis is the generation number, not the score
-  page = loadHandlers("CstOpt", AXES, scatterBindings({ config: { ...config, algo: { type: "SAEA-GA" } }, isColdBo: ref(false) }));
+  assert.equal(page.colorOptions.value[0].label, "可行点的效率");                // follows the chosen objective
+  // a genetic-algorithm run: the horizontal axis is the generation number, not the score; the score is the composite one
+  page = loadHandlers("CstOpt", AXES, scatterBindings({ config: { ...config, algo: { type: "SAEA-GA" } }, isColdBo: ref(false), rawScoreLabel }));
   page.setDefaultScatterAxes();
   assert.deepEqual([page.scatterConfig.xAxis, page.scatterConfig.yAxis], [page.GEN_AXIS, "效率"]);
   assert.equal(page.axisOptions.value[0].label, "代数");
   assert.equal(JSON.stringify(snapshot(page.axisOptions.value)).includes("score"), false);
+  assert.equal(page.colorOptions.value[0].label, "综合得分 (Score)");
+});
+
+test("the scatter's hover box and filter call the score what it is for this algorithm", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../src/views/CstOpt.vue"), "utf8");
+  assert.match(source, /\$\{rawScoreLabel\(config\)\}: <span/);            // the hover box line is named like the colour option
+  assert.equal(source.includes("Score: <span"), false);
+  assert.match(source, /粗调：\$\{scoreWord\}范围很大时/);
+  assert.match(source, /aria-label': `\$\{scoreWord\}过滤底线`/);
+  const page = loadHandlers("CstOpt", ["scoreWord"], { computed: computedLike, isColdBo: ref(true) });
+  assert.equal(page.scoreWord.value, "主目标");
+  page.isColdBo.value = false;
+  assert.equal(page.scoreWord.value, "得分");
 });
 
 test("numbers on the scatter plot are shortened the same way everywhere", () => {
@@ -1311,13 +1417,14 @@ test("the hover box flips and stays inside the browser window whatever the chart
   assert.deepEqual(place(at(300, 20), [400, 480], [300, 600]), [414, -12]);  // taller than the room below: lifted to the window's top edge
 });
 
-test("a blank filter shows every point and the slider bounds leave a blank filter alone", () => {
+test("a blank filter shows every point and the slider bounds leave a blank filter alone", async () => {
+  const { rawScoreLabel } = await boScore();                                  // the axis names are looked up among the colour options
   const scatterDataArrayRaw = [{ gen: 1, score: 300 }, { gen: 2, score: 20 }, { gen: 3, score: -253434 }, { gen: 4, score: null }]
     .map((d) => ({ ...d, metrics: { "效率": 50 } }));
   const setOption = [];
   const page = loadHandlers("CstOpt", [...AXES, "updateScatterBounds", "refreshScatterFilter", "axisNumber", "niceAxis",
     "scatterFilterScore", "scatterSliderMin", "scatterSliderMax", "getThemeColor"], scatterBindings({
-    scatterDataArrayRaw, isColdBo: ref(true), isDarkMode: ref(false),
+    scatterDataArrayRaw, isColdBo: ref(true), isDarkMode: ref(false), rawScoreLabel,
     config: { paramsList: [], targetsList: [{ name: "效率", mode: "maximize" }], algo: {} },
     scatterChart: { setOption: (option) => setOption.push(option) } }));
   page.refreshScatterFilter();

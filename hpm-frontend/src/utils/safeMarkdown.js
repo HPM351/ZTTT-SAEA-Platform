@@ -69,6 +69,58 @@ function parseTableAlignments(sepLine) {
   });
 }
 
+const LIST_ITEM_RE = /^(\s*)([-*•]|\d+[.)])\s+(.*)$/;
+
+function readList(lines, start) {
+  // One run of consecutive list lines. An item at a depth already seen with the other kind of
+  // marker ("1." under "-") starts a new list instead of joining this one.
+  const items = [];
+  const orderedAtDepth = {};
+  let i = start;
+  while (i < lines.length) {
+    const match = lines[i].match(LIST_ITEM_RE);
+    if (!match) break;
+    const indent = match[1].replace(/\t/g, "    ").length;
+    const ordered = /\d/.test(match[2]);
+    if (orderedAtDepth[indent] === !ordered) break;
+    Object.keys(orderedAtDepth).forEach((depth) => {
+      if (Number(depth) > indent) delete orderedAtDepth[depth];
+    });
+    orderedAtDepth[indent] = ordered;
+    items.push({ indent, ordered, text: match[3] });
+    i++;
+  }
+  return { items, end: i };
+}
+
+function renderList(items) {
+  // Depth follows how the indents rank within the run (two spaces under a heading, three under
+  // a list item in the prompts), not a fixed step per level
+  const indents = [...new Set(items.map((item) => item.indent))].sort((a, b) => a - b);
+  const root = { children: [] };
+  const stack = [{ depth: -1, node: root }];
+  for (const item of items) {
+    const depth = indents.indexOf(item.indent);
+    while (stack[stack.length - 1].depth >= depth) stack.pop();
+    const node = { text: item.text, ordered: item.ordered, children: [] };
+    stack[stack.length - 1].node.children.push(node);
+    stack.push({ depth, node });
+  }
+  return renderListNode(root.children);
+}
+
+function renderListNode(nodes) {
+  const ordered = nodes[0].ordered;
+  const tag = ordered ? "ol" : "ul";
+  const items = nodes
+    .map(
+      (node) =>
+        `<li>${formatInline(node.text)}${node.children.length ? renderListNode(node.children) : ""}</li>`,
+    )
+    .join("");
+  return `<${tag} class="md-list ${ordered ? "md-ol" : "md-ul"}">${items}</${tag}>`;
+}
+
 export function renderSafeMarkdown(markdown) {
   const source = String(markdown ?? "").replace(/\r\n?/g, "\n");
   if (!source.trim()) return "";
@@ -165,25 +217,11 @@ export function renderSafeMarkdown(markdown) {
       continue;
     }
 
-    // Unordered list
-    if (/^[-*•]\s+/.test(trimmed)) {
-      const items = [];
-      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
-        items.push(`<li>${formatInline(lines[i].replace(/^\s*[-*•]\s+/, ""))}</li>`);
-        i++;
-      }
-      out.push(`<ul class="md-list md-ul">${items.join("")}</ul>`);
-      continue;
-    }
-
-    // Ordered list
-    if (/^\d+[.)]\s+/.test(trimmed)) {
-      const items = [];
-      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
-        items.push(`<li>${formatInline(lines[i].replace(/^\s*\d+[.)]\s+/, ""))}</li>`);
-        i++;
-      }
-      out.push(`<ol class="md-list md-ol">${items.join("")}</ol>`);
+    // List (ordered or unordered), nested items included
+    if (LIST_ITEM_RE.test(line)) {
+      const { items, end } = readList(lines, i);
+      i = end;
+      out.push(renderList(items));
       continue;
     }
 
@@ -196,8 +234,7 @@ export function renderSafeMarkdown(markdown) {
       !/^#{1,4}\s+/.test(lines[i].trim()) &&
       !/^(?:---+|\*\*\*+|___+)$/.test(lines[i].trim()) &&
       !lines[i].trim().startsWith(">") &&
-      !/^\s*[-*•]\s+/.test(lines[i]) &&
-      !/^\s*\d+[.)]\s+/.test(lines[i]) &&
+      !LIST_ITEM_RE.test(lines[i]) &&
       !(lines[i].includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
     ) {
       paraLines.push(formatInline(lines[i]));

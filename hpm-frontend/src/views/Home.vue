@@ -72,8 +72,8 @@
               v-if="recordView.taskId"
               type="button"
               class="circle-arrow is-on-grad kpi-go"
-              title="到联合优化里查看这个任务"
-              aria-label="到联合优化里查看这个任务"
+              title="到联合优化页面查看，再从历史任务里选它"
+              aria-label="到联合优化页面查看，再从历史任务里选它"
               @click="openRecordTask"
             >
               <ArrowUpRight :size="15" :stroke-width="2" aria-hidden="true" />
@@ -230,7 +230,7 @@
                   <th scope="col">任务名称</th>
                   <th scope="col">状态</th>
                   <th scope="col">进度</th>
-                  <th scope="col">最优得分</th>
+                  <th scope="col" title="混合 BO 是最优可行点的主目标（名字里带单位）；别的算法是综合得分">最优值</th>
                   <th scope="col" class="col-right">操作</th>
                 </tr>
               </thead>
@@ -270,7 +270,10 @@
                       <span class="progress-text tabular-nums">{{ taskProgressPct(row) }}%</span>
                     </div>
                   </td>
-                  <td class="score-cell tabular-nums">{{ formatBestScore(row.bestEff) }}</td>
+                  <td class="score-cell tabular-nums">
+                    <span v-if="row.objective" class="score-name">{{ row.objective }}</span>
+                    {{ formatBestScore(row) }}
+                  </td>
                   <td class="col-right">
                     <button
                       type="button"
@@ -298,7 +301,7 @@
           </div>
         </article>
 
-        <!-- 仅当真实拉取到最近一次优化任务的代际数据时才渲染；曲线是“截至每一步的最优得分” -->
+        <!-- 仅当真实拉取到最近一次优化任务的数据时才渲染；曲线是“截至每一步的最优值”：混合 BO 是最优可行点的主目标，别的算法是综合得分 -->
         <article v-if="hasRealConvergence" class="section-card chart-panel" data-focus-id="home-convergence">
           <header class="card-head">
             <div class="card-head-left">
@@ -412,6 +415,7 @@ import { useMessage } from "naive-ui";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
+import { coldBoObjectiveName } from "../utils/boScore";
 import axios from "axios";
 import {
   ArrowRight,
@@ -663,12 +667,15 @@ const showTypePill = computed(
   () => new Set(recentTasks.value.map((task) => task.type)).size > 1,
 );
 
-// 后端给的是 "Score: 1.98e+00" 这样的字符串，去掉前缀后按统一格式显示
-const formatBestScore = (bestEff) => {
+// 后端给的是 "Score: 1.98e+00" 这样的字符串，去掉前缀后按统一格式显示。
+// 混合 BO 的这个数不是综合分，是最优可行点的主目标（是哪个目标写在格子的上一行）；最小化目标在库里记的是相反数，这里换回原来的值
+const formatBestScore = (row) => {
+  const bestEff = row?.bestEff;
   if (!bestEff || bestEff === "--") return "—";
   const raw = String(bestEff).replace(/^Score:\s*/i, "").trim();
   const num = Number(raw);
-  return Number.isFinite(num) ? formatScore(num) : raw;
+  if (!Number.isFinite(num)) return raw;
+  return formatScore(row.objectiveMinimize ? -num : num);
 };
 
 // “最近实验”卡下面那一句：这段时间里有几个任务，运行中、已完成、中断各多少；窗口里一个都没有时说显示的是更早的
@@ -832,6 +839,7 @@ const convergenceMeta = reactive({
   taskId: "",
   taskName: "",
   seriesName: "",
+  xName: "",
   axis: [],
   values: [],
 });
@@ -857,15 +865,27 @@ const renderConvergenceChart = () => {
 
   convergenceChart.setOption({
     animation: false,
-    grid: { top: 18, right: 16, bottom: 26, left: 48 },
+    // 上边留给纵轴名，下边留给刻度和横轴名
+    grid: { top: 40, right: 16, bottom: 46, left: 48 },
     tooltip: {
       trigger: "axis",
       backgroundColor: surface,
       borderWidth: 0,
       textStyle: { color: textPrimary, fontSize: 13 },
+      // 数照全站的习惯留两位小数；第一行说清是第几个点（别的算法是第几代）
+      formatter: (params) => {
+        const point = Array.isArray(params) ? params[0] : params;
+        if (!point) return "";
+        const where = convergenceMeta.xName === "仿真点序号" ? `第 ${point.axisValue} 点` : `第 ${point.axisValue} 代`;
+        return `${where}<br/>${point.marker}${point.seriesName}　${formatScore(point.value)}`;
+      },
     },
     xAxis: {
       type: "category",
+      name: convergenceMeta.xName,
+      nameLocation: "middle",
+      nameGap: 28,
+      nameTextStyle: { color: textMuted, fontSize: 13 },
       data: convergenceMeta.axis,
       axisLine: { lineStyle: { color: divider } },
       axisTick: { show: false },
@@ -875,6 +895,10 @@ const renderConvergenceChart = () => {
     },
     yAxis: {
       type: "value",
+      // 纵轴名和图例是同一句话：画的是哪个量，名字里带着单位
+      name: convergenceMeta.seriesName,
+      // 轴名从纵轴的位置往右写，长了也不会伸出卡片左边
+      nameTextStyle: { color: textMuted, fontSize: 13, align: "left" },
       splitLine: { lineStyle: { color: divider } },
       axisLabel: { color: textMuted, fontSize: 13 },
     },
@@ -928,7 +952,7 @@ const fetchLatestConvergence = async () => {
       Object.entries(trend).filter(([key, value]) => key !== "axis" && Array.isArray(value)),
     );
 
-    // 收敛曲线画“截至每一步的最优得分”：先取每步最高分，再逐步取历史最大值，曲线单调不降。
+    // 收敛曲线画“截至每一步的最优值”：先取每步最高分，再逐步取历史最大值，曲线单调不降。
     // 没有逐点得分时才退回趋势数据，并把画的指标写进标题。
     const scatter = Array.isArray(res.data.scatter_data) ? res.data.scatter_data : [];
     const bestPerStep = new Map();
@@ -941,7 +965,11 @@ const fetchLatestConvergence = async () => {
     const steps = [...bestPerStep.keys()].sort((a, b) => a - b);
 
     let axis = [];
-    let seriesName = "最优得分";
+    // 逐点有得分的算法里只有混合 BO 的“得分”不是综合分：可行点记的是主目标的值（同 engine/task_bo.py 的 _record_attempt），
+    // 图例和纵轴名里写明是哪个目标；别的算法才是综合得分。BO-ONLINE 是清洗前的名字，和 BO-COLD 是同一套引擎
+    const taskConfig = res.data.config_json || {};
+    const isColdBo = ["BO-COLD", "BO-ONLINE"].includes(taskConfig.algo?.type);
+    let seriesName = isColdBo ? `最优可行点的${coldBoObjectiveName(taskConfig)}` : "最优得分";
     let values = [];
     if (steps.length > 1) {
       let best = -Infinity;
@@ -973,6 +1001,8 @@ const fetchLatestConvergence = async () => {
       convergenceMeta.taskId = targetTask.id;
       convergenceMeta.taskName = targetTask.name;
       convergenceMeta.seriesName = seriesName;
+      // 混合 BO 的横轴是点号（一代只仿真一个点），别的算法是代数
+      convergenceMeta.xName = isColdBo ? "仿真点序号" : "代数";
       convergenceMeta.axis = axis;
       convergenceMeta.values = values;
       loadedConvergenceTaskId = targetTask.id;
@@ -1800,12 +1830,24 @@ onUnmounted(() => {
   color: var(--accent-amber);
 }
 
+/* 这一格放两行（混合 BO 上面一行是主目标名，名字里带单位）：两行加起来不超过旁边进度那一格的高度，行高不变 */
 .score-cell {
   font-size: var(--fs-body);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
   white-space: nowrap;
+  line-height: 19px;
+}
+
+.score-name {
+  display: block;
+  font-size: var(--fs-caption);
+  font-weight: 400;
+  line-height: 15px;
+  color: var(--text-muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .row-enter-btn {

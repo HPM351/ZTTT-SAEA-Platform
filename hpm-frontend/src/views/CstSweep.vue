@@ -36,7 +36,7 @@
                 v-model:value="config.selectedHistoryTask"
                 :disabled="isRunning"
                 :options="historyTaskOptions"
-                placeholder="选择一个已完成的任务..."
+                placeholder="选择一个历史扫描任务..."
                 @update:value="loadHistoricalTask"
               />
             </div>
@@ -781,7 +781,7 @@ const tryLoadConfig = async (path) => {
           config.targetsList[2]?.name || config.targetsList[0]?.name || "";
       }
 
-      message.success(`已同步 CST 项目参数与结果路径`);
+      message.success(`已载入这个工程上次保存的扫参配置`);
     }
   } catch (err) {
     console.error("加载配置失败", err);
@@ -1333,7 +1333,7 @@ const connectWebSocket = (taskId) => {
 
       //这里必须加 .value，否则脚本会在此处崩溃导致后续不执行
       logs.value.push(
-        `[PROGRESS] 扫描组合 ${data.current}/${totalCombinations.value} 完成`,
+        `[PROGRESS] 扫描组合 ${data.current}/${totalCombinations.value} ${data.data?.is_valid === false ? "仿真失败，已跳过" : "完成"}`,
       );
       scrollToBottom();
     } else if (data.type === "finish") {
@@ -1426,7 +1426,7 @@ const stopOptimization = async () => {
     if (res.data.status === "success") {
       message.success("急停指令已下发！等待底层 CST 释放...");
       logs.value.push(
-        "<span style='color:#ef4444;'>[SYSTEM] 收到强制终止指令，引擎将在当前点算完后安全退出...</span>",
+        "<span style='color:#ef4444;'>[SYSTEM] 收到强制终止指令，正在中止当前这次求解并退出...</span>",
       );
       scrollToBottom();
     } else {
@@ -1546,6 +1546,17 @@ const handleFullscreenChange = () => {
   setTimeout(handleResize, 600);
 };
 
+// 进页面时后台跑着别的页面的任务（联合优化、神经网络）：这一页接管不了，点启动也会被后端拒绝，先说清楚（同联合优化页）
+const foreignTaskKind = (taskId) => (taskId.startsWith("sim_") ? "联合优化"
+  : taskId.startsWith("nn_") ? "神经网络" : "其他页面");
+const noticeForeignTask = (taskId) => {
+  dialog.info({
+    title: "其他页面有任务在运行",
+    content: `后台正在运行${foreignTaskKind(taskId)}任务 [${taskId}]。这一页现在不能启动新任务，要先到对应页面停止它。`,
+    positiveText: "知道了",
+  });
+};
+
 let unsubscribeCstDrop = null;
 
 onMounted(async () => {
@@ -1565,7 +1576,7 @@ onMounted(async () => {
     if (resTask.data.status === "success") {
       const activeTaskId = resTask.data.task_id;
 
-      //只认 sweep_ 开头的任务
+      //只认 sweep_ 开头的任务；别的页面的任务这一页接管不了
       if (activeTaskId.startsWith("sweep_")) {
         dialog.warning({
           title: "发现运行中的扫描任务",
@@ -1623,13 +1634,15 @@ onMounted(async () => {
             message.loading("正在强制终止...");
             try {
               await axios.post(`${API_BASE}/stop_optimization/${activeTaskId}`);
-              message.success("任务已清理");
+              message.success("终止指令已下发，任务会在几秒内退出");
             } catch (e) {
               message.error("清理失败");
             }
             isRunning.value = false;
           },
         });
+      } else {
+        noticeForeignTask(activeTaskId);
       }
     }
   } catch (err) {}

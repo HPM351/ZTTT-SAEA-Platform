@@ -36,3 +36,16 @@
   - 原生 Windows 标题栏随深浅色主题自动同步，保留 Win11 分屏贴靠。
 - **系统托盘与任务守护**：关闭窗口遵循“设置 → 桌面与托盘”中的最小化到托盘选项；彻底退出前若检测到仿真任务仍在运行会弹窗确认；内置 Windows Job Object 防止遗留孤儿 Python 进程。
 - **桌面增强交互**：支持 `Ctrl+` / `Ctrl-` / `Ctrl0` 缩放、任务完成系统原生通知、直接把 `.cst` 文件拖进“联合优化 / 联合扫参”窗口自动载入路径。
+
+## 安装包里带什么（`build_release.ps1`）
+
+打包按白名单暂存，不是把整个项目目录拷进去。安装目录下的 `app\` 只有：
+
+- **后端源码**：`main.py`、`database.py`、`project_config.py`、`schemas.py`、`VERSION` 和 `engine\`（不带 `__pycache__`）。
+- **前端构建产物** `dist\`（`dist\download` 是下载页，不带）。
+- **规律库** `knowledge\lawlib.db`，只保留整理好的规律（`laws` 表）；本机的绑定缓存和用法账本在打包时清空。全新安装时后端会把它复制一份到数据目录。
+- **两个内置代理模型**（`S_Band Six_Cavities`、`trihead_magnetron_model` 各三份文件）。桌面模式下数据目录里找不到模型时，后端到 `app\models` 里找。
+
+`runtime\` 是独立的嵌入式 Python 3.11 加上 `requirements-desktop.txt` 里的依赖。
+
+本机的数据库、任务归档（`backups\`）、向量库（`knowledge\kb_data`）、embedding 模型、自己训练的模型、报告和笔记都不在名单里。`engine\` 里的东西会原样进包，别往里放数据。

@@ -97,6 +97,8 @@ if (-not (Test-Path (Join-Path $DistDir "index.html"))) {
 }
 
 # 3. Stage clean application payload -> staging/app/
+#    进包的只有运行要用的：后端源码、前端构建产物、规律库 lawlib.db、两个内置代理模型。
+#    本机的数据库、任务归档、向量库、自己训练的模型、报告和笔记都不在名单里，不会进安装包。
 Write-Host "[2/5] Staging clean Python backend & dist/..." -ForegroundColor Yellow
 if (Test-Path $StagingDir) {
     Remove-Item -Recurse -Force $StagingDir
@@ -108,10 +110,7 @@ $rootFiles = @(
     "database.py",
     "project_config.py",
     "schemas.py",
-    "VERSION",
-    "requirements-desktop.txt",
-    "requirements-addons-nn.txt",
-    "requirements-addons-rag.txt"
+    "VERSION"
 )
 foreach ($f in $rootFiles) {
     $src = Join-Path $RepoRoot $f
@@ -135,8 +134,34 @@ function Copy-CleanTree([string]$Source, [string]$Dest, [string[]]$ExcludeDirs =
 }
 
 Copy-CleanTree (Join-Path $RepoRoot "engine") (Join-Path $StagingAppDir "engine")
-Copy-CleanTree $DistDir (Join-Path $StagingAppDir "dist")
-Copy-CleanTree (Join-Path $RepoRoot "knowledge") (Join-Path $StagingAppDir "knowledge")
+# dist\download 是下载页（tools\build_download_page.py 的产物），不属于应用；跳过前端构建打包时也不带上
+Copy-CleanTree $DistDir (Join-Path $StagingAppDir "dist") @("__pycache__", ".pytest_cache", "kb_data", "download")
+
+# 规律库：全新安装时后端会从 app\knowledge\lawlib.db 复制一份到数据目录（project_config.get_lawlib_db_path）。
+# knowledge 里的其余内容（本地向量库 kb_data、审阅笔记）不进包
+$lawlibSource = Join-Path $RepoRoot "knowledge\lawlib.db"
+if (Test-Path $lawlibSource) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $StagingAppDir "knowledge") | Out-Null
+    Copy-Item -Path $lawlibSource -Destination (Join-Path $StagingAppDir "knowledge\lawlib.db") -Force
+}
+
+# 内置的两个代理模型：桌面模式下数据目录里找不到时，后端到 app\models 里找（engine\nn_service.py）。
+# 只带这几份；自己训练或微调出来的模型、embedding 模型留在本机
+$builtinModels = @(
+    "S_Band Six_Cavities.json",
+    "S_Band Six_Cavities_meta.pth",
+    "S_Band Six_Cavities_traced.pt",
+    "trihead_magnetron_model.json",
+    "trihead_magnetron_model_meta.pth",
+    "trihead_magnetron_model_traced.pt"
+)
+New-Item -ItemType Directory -Force -Path (Join-Path $StagingAppDir "models") | Out-Null
+foreach ($f in $builtinModels) {
+    $src = Join-Path $RepoRoot "models\$f"
+    if (Test-Path $src) {
+        Copy-Item -Path $src -Destination (Join-Path $StagingAppDir "models\$f") -Force
+    }
+}
 
 # 4. Prepare embedded Python runtime -> staging/runtime/
 Write-Host "[3/5] Preparing embedded Python $PythonVersion runtime..." -ForegroundColor Yellow
@@ -169,6 +194,27 @@ import site
 Write-Utf8NoBom $pthFile.FullName $pthContent
 
 $embeddedPy = Join-Path $StagingRuntimeDir "python.exe"
+
+# 规律库里只有 laws 是整理好的知识。law_bindings / pair_proposals（按本机管子的变量名缓存的大模型绑定）和
+# law_usage（用法账本）是本机一次次运行记下来的，装到别的机器上之前清空；表留着，后端按需再写
+$stagedLawlib = Join-Path $StagingAppDir "knowledge\lawlib.db"
+if (Test-Path $stagedLawlib) {
+    $pruneLawlib = @'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+names = {row[0] for row in db.execute('SELECT name FROM sqlite_master WHERE type=?', ('table',))}
+for table in ('law_bindings', 'pair_proposals', 'law_usage', 'sqlite_sequence'):
+    if table in names:
+        db.execute('DELETE FROM ' + table)
+db.commit()
+db.execute('VACUUM')
+db.close()
+'@
+    & $embeddedPy -c $pruneLawlib $stagedLawlib
+    if ($LASTEXITCODE -ne 0) { throw "Clearing the run records from the staged lawlib.db failed with code $LASTEXITCODE" }
+    Write-Host "  Staged lawlib.db keeps the laws only (run records removed)."
+}
+
 $getPipPath = Join-Path $cacheDir "get-pip.py"
 if (-not (Test-Path $getPipPath)) {
     Write-Host "  Downloading get-pip.py ..."

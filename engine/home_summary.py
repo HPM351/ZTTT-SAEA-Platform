@@ -14,6 +14,21 @@ FALLBACK = 5        # 时间窗口里一个任务都没有时，退回给最新�
 METRIC_KEYWORDS = {"efficiency": ("效率", "eff"), "power": ("功率", "power"), "frequency": ("频率", "freq")}
 
 
+def bo_objective(config):
+    """混合 BO 这次的 BO 主目标 (名字, 是不是最小化)；不是混合 BO 或认不出时返回 (None, False)。
+    取法同 ColdBO（bo_cold.py）：配置里指定了就用它，没指定先找效率、再取第一个最大/最小化目标。"""
+    algo = config.get("algo") or {}
+    if algo.get("type") not in COLD_BO_TYPES:
+        return None, False
+    targets = [t for t in config.get("targetsList") or []
+               if isinstance(t, dict) and t.get("mode") in ("maximize", "minimize")]
+    named = (algo.get("bo") or {}).get("objective")
+    chosen = (next((t for t in targets if t.get("name") == named), None)
+              or next((t for t in targets if "效率" in str(t.get("name", "")) or "efficien" in str(t.get("name", "")).lower()), None)
+              or (targets[0] if targets else None))
+    return (chosen["name"], chosen["mode"] == "minimize") if chosen else (None, False)
+
+
 def _task_row(db, task):
     """一个任务的类型、进度和最高分。"""
     is_sweep = task.id.startswith("sweep_")
@@ -38,10 +53,13 @@ def _task_row(db, task):
             total = config["algo"].get("nGen", 50)
             if config["algo"].get("type") in COLD_BO_TYPES:
                 total = current if task.status == "completed" else config.get("bo_total_calls", total)
+    # 混合 BO 的最高分不是综合分，是最优可行点的主目标（最小化目标在库里记的是相反数）：行里带上是哪个目标
+    objective, objective_minimize = bo_objective(config)
     return {"id": task.id, "name": task.name, "status": task.status,
             "type": "sweep" if is_sweep else ("nn" if is_nn else "opt"),
             "currentGen": current, "totalGen": total,
-            "bestEff": f"Score: {max_score:.2e}" if max_score is not None else "--"}
+            "bestEff": f"Score: {max_score:.2e}" if max_score is not None else "--",
+            "objective": objective, "objectiveMinimize": objective_minimize}
 
 
 def running_task(db, task_id):

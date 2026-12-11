@@ -605,9 +605,9 @@ def _running_task_summary(task_id: str) -> dict:
 async def stop_optimization(task_id: str):
     """前端调用此接口强制停止指定任务"""
     if task_status_flags.get(task_id) == "running":
-        # stopping 仍属于占用态，直到后台线程完成当前 CST 点并确认退出。
+        # stopping 仍属于占用态，直到后台线程中止当前这次求解、收尾并确认退出。
         task_status_flags[task_id] = "stopping"
-        return {"status": "success", "message": "已发送终止指令，引擎将在当前个体算完后安全退出"}
+        return {"status": "success", "message": "已发送终止指令，正在中止当前这次仿真，引擎随后安全退出"}
     if task_status_flags.get(task_id) == "stopping":
         return {"status": "success", "message": "终止指令已发送，正在等待底层安全退出"}
     # 任务不在运行队列（可能已完成/已停止/后端重启清理）：不返回 404，

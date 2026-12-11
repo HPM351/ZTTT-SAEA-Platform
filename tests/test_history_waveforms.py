@@ -1,15 +1,17 @@
 import asyncio
+import io
 import json
 import unittest
 from unittest.mock import patch
 
+import pandas as pd
 from fastapi import HTTPException
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 import main
 from database import Base, Individual, Task, Waveform
-from engine.api_data_center import get_individual_waveform, get_task_individuals
+from engine.api_data_center import export_to_excel, get_individual_waveform, get_task_individuals
 
 
 class HistoryWaveformTests(unittest.TestCase):
@@ -76,3 +78,42 @@ class HistoryWaveformTests(unittest.TestCase):
                 with self.subTest(individual=individual), self.assertRaises(HTTPException) as caught:
                     get_individual_waveform(individual, db)
                 self.assertEqual(caught.exception.status_code, 404)
+
+    def export(self, task_id):
+        """直接调导出函数，把流式响应的正文收下来读成表（不起应用，不碰真库）。"""
+        with self.sessions() as db:
+            response = export_to_excel(task_id, db)
+        events = []
+
+        async def run():
+            async def receive():                 # 客户端没有断开：一直等到正文发完、响应把这一路取消
+                await asyncio.Event().wait()
+
+            async def send(event):
+                events.append(event)
+
+            await response({"type": "http", "method": "GET", "headers": []}, receive, send)
+
+        asyncio.run(run())
+        body = b"".join(event.get("body", b"") for event in events if event["type"] == "http.response.body")
+        return pd.read_excel(io.BytesIO(body))
+
+    def test_export_names_the_score_column_after_what_it_is_for_this_algorithm(self):
+        targets = [{"name": "频率偏差 (GHz)", "mode": "minimize"}, {"name": "功率 (GW)", "mode": "maximize"}]
+        configs = {
+            "bo": {"algo": {"type": "BO-COLD", "bo": {"objective": "频率偏差 (GHz)"}}, "targetsList": targets},
+            "ga": {"algo": {"type": "SAEA-GA"}, "targetsList": targets},
+        }
+        with self.sessions.begin() as db:
+            for task_id, config in configs.items():
+                db.add(Task(id=task_id, config_json=config))
+                for index, score in enumerate([-0.30, None], 1):
+                    db.add(Individual(task_id=task_id, gen_index=index, ind_index=index, score=score))
+        bo = self.export("bo")
+        self.assertEqual(list(bo.columns)[:4], ["代数(Gen)", "个体编号(No.)", "可行点的频率偏差 (GHz)", "是否有效(起振)"])
+        # 混合 BO 的最小化目标在库里是相反数：导出的是真实值
+        self.assertEqual(bo["可行点的频率偏差 (GHz)"].notna().tolist(), [True, False])
+        self.assertAlmostEqual(bo["可行点的频率偏差 (GHz)"].dropna().tolist()[0], 0.30)
+        ga = self.export("ga")
+        self.assertEqual(list(ga.columns)[:4], ["代数(Gen)", "个体编号(No.)", "综合得分", "是否有效(起振)"])
+        self.assertEqual(ga["综合得分"].dropna().tolist(), [-0.30])

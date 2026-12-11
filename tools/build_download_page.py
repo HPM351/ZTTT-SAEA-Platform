@@ -12,11 +12,11 @@ static hosting serves. Stdlib-only so it runs cleanly on GitHub Actions `windows
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import json
 import re
 import string
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -32,198 +32,13 @@ PLATFORM = "windows-x86_64"
 # Releases are stamped in UTC; the page shows the date in Beijing time.
 BEIJING = timezone(timedelta(hours=8))
 
-PAGE = string.Template(
-    """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HPM-OPT Lab 下载</title>
-<meta name="description" content="HPM-OPT Lab Windows 桌面版安装包下载：最新版本、安装步骤和 SHA256 校验码。">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232563eb'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
-<style>
-* { box-sizing: border-box; }
-:root {
-  --font-sans: "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "Cascadia Mono", "SF Mono", "Consolas", ui-monospace, monospace;
-  --glow:
-    radial-gradient(860px 540px at 8% 0%, rgba(164, 204, 246, 0.26) 0%, rgba(164, 204, 246, 0) 68%),
-    radial-gradient(820px 520px at 94% 6%, rgba(198, 208, 244, 0.22) 0%, rgba(198, 208, 244, 0) 68%),
-    linear-gradient(180deg, #f5f7fc 0%, #ecf0f7 100%);
-  --card: #ffffff;
-  --well: rgba(26, 28, 34, 0.045);
-  --text: #1a1c22;
-  --muted: #4b5568;
-  --accent: #2563eb;
-  --accent-deep: #1d4ed8;
-  --accent-soft: rgba(37, 99, 235, 0.1);
-  --on-accent: #ffffff;
-  --edge: rgba(26, 28, 34, 0.1);
-  --shadow: 0 1px 2px rgba(20, 30, 60, 0.06), 0 12px 32px rgba(20, 30, 60, 0.08);
-  color-scheme: light;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --glow: radial-gradient(900px 600px at 12% 0%, rgba(96, 165, 250, 0.12) 0%, rgba(96, 165, 250, 0) 70%), #090a0c;
-    --card: #15171b;
-    --well: #20232a;
-    --text: #eceef2;
-    --muted: #a7adba;
-    --accent: #60a5fa;
-    --accent-deep: #93c5fd;
-    --accent-soft: rgba(96, 165, 250, 0.14);
-    --on-accent: #0b1220;
-    --edge: rgba(255, 255, 255, 0.12);
-    --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
-    color-scheme: dark;
-  }
-}
-body {
-  margin: 0;
-  min-height: 100vh;
-  color: var(--text);
-  font: 15px/1.75 var(--font-sans);
-  background: var(--glow);
-}
-.wrap { max-width: 720px; margin: 0 auto; padding: 64px 24px 48px; }
-.brand { display: flex; align-items: center; gap: 14px; }
-.mark {
-  position: relative; flex: none; width: 44px; height: 44px; border-radius: 13px;
-  background: linear-gradient(145deg, var(--accent), var(--accent-deep));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 6px 14px rgba(37, 99, 235, 0.28);
-}
-.mark::after {
-  content: ""; position: absolute; inset: 12px; border-radius: 50%;
-  border: 3px solid #ffffff; opacity: 0.92;
-}
-h1 { margin: 0; font-size: 22px; line-height: 1.3; font-weight: 600; }
-.tagline { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
-.card {
-  margin-top: 16px; padding: 28px; border-radius: 20px;
-  background: var(--card); box-shadow: var(--shadow);
-}
-main > .card:first-child { margin-top: 28px; }
-h2 { margin: 0 0 12px; font-size: 16px; font-weight: 600; }
-.version-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
-.version { font-size: 30px; line-height: 1.2; font-weight: 600; }
-.meta { color: var(--muted); font-size: 14px; }
-.lead { margin: 10px 0 0; color: var(--muted); }
-.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
-.btn {
-  display: inline-flex; flex-direction: column; align-items: center; justify-content: center;
-  min-height: 50px; padding: 0 22px; border-radius: 12px;
-  color: var(--text); font-size: 15px; font-weight: 500; line-height: 1.4; text-align: center; text-decoration: none;
-  transition: transform 150ms, box-shadow 150ms, background-color 150ms;
-}
-.btn small { font-size: 12px; font-weight: 400; opacity: 0.8; }
-.btn-primary {
-  color: var(--on-accent); background: var(--accent);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 8px 18px rgba(37, 99, 235, 0.28);
-}
-.btn-primary:hover { background: var(--accent-deep); transform: translateY(-1px); }
-.btn-ghost { background: var(--card); box-shadow: inset 0 0 0 1px var(--edge), 0 2px 6px rgba(20, 30, 60, 0.06); }
-.btn-ghost:hover { transform: translateY(-1px); }
-.btn:active { transform: translateY(0); }
-.file { margin: 14px 0 0; color: var(--muted); font: 13px/1.6 var(--font-mono); word-break: break-all; }
-.steps { margin: 0; padding: 0; list-style: none; counter-reset: step; }
-.steps li { position: relative; padding-left: 36px; counter-increment: step; }
-.steps li + li { margin-top: 12px; }
-.steps li::before {
-  content: counter(step); position: absolute; left: 0; top: 4px; width: 24px; height: 24px;
-  border-radius: 8px; background: var(--accent-soft); color: var(--accent-deep);
-  font-size: 13px; font-weight: 600; line-height: 24px; text-align: center;
-}
-.hint { margin: 12px 0 0; color: var(--muted); font-size: 14px; }
-.hint code { padding: 1px 6px; border-radius: 6px; background: var(--well); color: var(--text); font: 13px var(--font-mono); }
-.hash { display: flex; gap: 10px; align-items: stretch; margin-top: 12px; }
-.hash code {
-  flex: 1; min-width: 0; margin: 0; padding: 12px 14px; border-radius: 12px; background: var(--well);
-  color: var(--text); font: 13px/1.6 var(--font-mono); word-break: break-all; user-select: all;
-}
-.copy {
-  flex: none; min-width: 76px; padding: 0 16px; border: 0; border-radius: 12px;
-  background: var(--accent); color: var(--on-accent); font: 500 14px var(--font-sans); cursor: pointer;
-}
-.copy:hover { background: var(--accent-deep); }
-.notes ul { margin: 0; padding-left: 20px; }
-.notes li + li { margin-top: 6px; }
-.notes h3 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
-.notes h3 + ul { margin-top: 4px; }
-.notes p { margin: 0 0 8px; }
-.foot { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 28px; color: var(--muted); font-size: 13px; }
-.foot a { color: inherit; text-decoration: none; border-bottom: 1px solid var(--edge); }
-.foot a:hover { color: var(--accent-deep); border-bottom-color: var(--accent-deep); }
-a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.foot { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 28px; color: var(--muted); font-size: 13px; }
-@media (max-width: 560px) {
-  .wrap { padding: 40px 16px 32px; }
-  .card { padding: 22px 18px; border-radius: 16px; }
-  .actions { flex-direction: column; align-items: stretch; }
-  .hash { flex-direction: column; }
-  .copy { min-height: 44px; }
-}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header class="brand">
-    <div class="mark" aria-hidden="true"></div>
-    <div>
-      <h1>HPM-OPT Lab</h1>
-      <p class="tagline">$tagline</p>
-    </div>
-  </header>
-  <main>
-    <section class="card">
-$download
-    </section>
-$install$notes_card
-  </main>
-  <footer class="foot">
-    <span>安装包每次发布后，本页自动更新。</span>$foot_links
-  </footer>
-</div>
-<script>
-(function () {
-  var button = document.getElementById("copy-sha");
-  var code = document.getElementById("sha");
-  if (!button || !code) return;
-  function done(ok) {
-    var previous = button.textContent;
-    button.textContent = ok ? "已复制" : "复制失败";
-    setTimeout(function () { button.textContent = previous; }, 1600);
-  }
-  button.addEventListener("click", function () {
-    var text = code.textContent.trim();
-    var finished = false;
-    function finish(ok) { if (!finished) { finished = true; done(ok); } }
-    function bySelection() {
-      var range = document.createRange();
-      range.selectNodeContents(code);
-      var selection = window.getSelection();
-      selection.removeAllRanges();
-      selection.addRange(range);
-      var ok = false;
-      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
-      selection.removeAllRanges();
-      finish(ok);
-    }
-    function byClipboardApi() {
-      if (!(navigator.clipboard && navigator.clipboard.writeText)) return false;
-      function fallback() { if (!finished) bySelection(); }
-      navigator.clipboard.writeText(text).then(function () { finish(true); }, fallback);
-      // Embedded browsers may never settle this promise; do not leave the button silent.
-      setTimeout(fallback, 400);
-      return true;
-    }
-    if (!byClipboardApi()) bySelection();
-  });
-})();
-</script>
-</body>
-</html>
-"""
-)
+ASSET_DIR = Path(__file__).resolve().parent / "download_page"
+APP_ICON = ASSET_DIR.parents[1] / "desktop" / "src-tauri" / "icons" / "128x128.png"
+
+
+def _data_uri(path: Path, media_type: str) -> str:
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{media_type};base64,{encoded}"
 
 
 def _load_manifest(path: Path) -> Optional[Dict[str, Any]]:
@@ -291,9 +106,8 @@ def _notes_html(notes: Any) -> str:
 
 def _download_block(sources: List[Tuple[str, str, Dict[str, str]]], manifest: Dict[str, Any]) -> str:
     head = sources[0][2]
-    version = str(manifest.get("version") or "").lstrip("vV")
-    if not version:
-        version = head["url"].split("/releases/download/", 1)[1].split("/", 1)[0]
+    tag = head["url"].split("/releases/download/", 1)[1].split("/", 1)[0]
+    version = str(manifest.get("version") or tag).lstrip("vV")
     meta = [text for text in (
         f"发布于 {_release_date(manifest.get('pub_date'))}" if manifest.get("pub_date") else "",
         f"安装包 {head['size']}" if head["size"] else "",
@@ -302,52 +116,49 @@ def _download_block(sources: List[Tuple[str, str, Dict[str, str]]], manifest: Di
     for index, (label, hint, asset) in enumerate(sources):
         kind = "btn-primary" if index == 0 else "btn-ghost"
         buttons.append(
-            f'      <a class="btn {kind}" href="{html.escape(asset["url"], quote=True)}">'
-            f"{label}<small>{hint}</small></a>"
+            f'<a class="btn {kind}" href="{html.escape(asset["url"], quote=True)}" title="{hint}">'
+            f'<svg aria-hidden="true"><use href="#download-icon"></use></svg>{label}</a>'
         )
-    meta_html = "\n".join(f'      <span class="meta">{text}</span>' for text in meta)
+    meta_html = "".join(f"<span>{text}</span>" for text in meta)
     return (
-        '      <div class="version-line">\n'
-        f'        <span class="version">v{html.escape(version)}</span>\n'
-        f"{meta_html}\n"
-        "      </div>\n"
-        '      <div class="actions">\n'
-        + "\n".join(buttons)
-        + "\n      </div>\n"
-        f'      <p class="file">{html.escape(head["file"])}</p>'
+        f'<div class="actions">{"".join(buttons)}</div>\n'
+        f'<p class="release-meta"><span class="version">v{html.escape(version)}</span>{meta_html}</p>'
+        f'<p class="filename">{html.escape(head["file"])}</p>'
     )
 
 
 def _placeholder_block() -> str:
     return (
-        '      <div class="version-line">\n'
-        '        <span class="version">安装包整理中</span>\n'
-        "      </div>\n"
-        '      <p class="lead">第一个版本发布后，这里会出现下载按钮。</p>\n'
-        '      <div class="actions">\n'
-        f'        <a class="btn btn-ghost" href="{GITHUB_RELEASES}" target="_blank" rel="noopener noreferrer">GitHub 发布记录</a>\n'
-        f'        <a class="btn btn-ghost" href="{GITEE_RELEASES}" target="_blank" rel="noopener noreferrer">Gitee 发布记录</a>\n'
-        "      </div>"
+        '<div class="actions">'
+        f'<a class="btn btn-record" href="{GITHUB_RELEASES}" target="_blank" rel="noopener noreferrer">'
+        'GitHub 发布记录<svg aria-hidden="true"><use href="#external-icon"></use></svg></a>'
+        f'<a class="btn btn-ghost" href="{GITEE_RELEASES}" target="_blank" rel="noopener noreferrer">'
+        'Gitee 发布记录<svg aria-hidden="true"><use href="#external-icon"></use></svg></a></div>'
+        '<p class="release-meta"><span class="pending">安装包整理中</span><span>首次发布后开放下载</span></p>'
     )
 
 
-def _install_cards(sha256: str, file_name: str) -> str:
+def _verification_card(sha256: str, file_name: str) -> str:
+    if not sha256.strip():
+        return ""
+    literal_name = html.escape(file_name.replace("'", "''"), quote=False)
     return f"""
-    <section class="card">
-      <h2>安装</h2>
-      <ol class="steps">
-        <li>下载安装包，双击运行。</li>
-        <li>安装包没有数字签名，Windows 会弹出“Windows 已保护你的电脑”。点“更多信息”，再点“仍要运行”。</li>
-        <li>按提示完成安装。安装包自带 Python 运行时和界面，不需要另外安装 Python；覆盖安装会保留已有的数据库和设置。</li>
-      </ol>
-      <p class="hint">跑仿真需要这台电脑装有 CST Studio Suite 2024 或更高版本。</p>
-    </section>
-    <section class="card">
-      <h2>校验安装包</h2>
-      <p class="hint">在 PowerShell 里运行 <code>Get-FileHash .\\{html.escape(file_name)} -SHA256</code>，结果应与下面的一致。</p>
-      <div class="hash">
-        <code id="sha">{html.escape(sha256)}</code>
-        <button class="copy" id="copy-sha" type="button">复制</button>
+    <section class="reference" aria-labelledby="verify-title">
+      <div class="section-head">
+        <span class="section-label" lang="en">INTEGRITY CHECK</span>
+        <h2 id="verify-title">校验安装包</h2>
+      </div>
+      <p>在下载目录打开 PowerShell，运行以下命令，将结果与发布的 SHA256 校验码比对。</p>
+      <div class="terminal">
+        <div class="terminal-title">
+          <span lang="en"><i aria-hidden="true"></i><i aria-hidden="true"></i><i aria-hidden="true"></i>PowerShell · SHA256</span>
+          <button class="copy" id="copy-cmd" type="button" aria-live="polite">复制命令</button>
+        </div>
+        <div class="terminal-cmd"><code id="verify-cmd">Get-FileHash -LiteralPath '.\\{literal_name}' -Algorithm SHA256</code></div>
+        <div class="digest">
+          <div><span class="digest-label">SHA256</span><code id="sha">{html.escape(sha256)}</code></div>
+          <button class="copy" id="copy-sha" type="button" aria-live="polite">复制校验码</button>
+        </div>
       </div>
     </section>"""
 
@@ -357,43 +168,50 @@ def render_page(
     gitee_latest: Optional[Dict[str, Any]],
     gitee_ok: bool = False,
 ) -> str:
-    """Gitee 的镜像确实带着安装包时排在前面（国内访问快），否则只给 GitHub。"""
+    """GitHub 排在前面作为主下载入口，Gitee 镜像确实带着安装包时作为备选。"""
     github = _asset(latest, GITHUB_DOWNLOADS)
     gitee = _asset(gitee_latest, GITEE_DOWNLOADS) if gitee_ok else None
     sources = [(label, hint, asset) for label, hint, asset in (
-        ("从 Gitee 下载", "国内访问快", gitee),
-        ("从 GitHub 下载", "国内访问可能较慢", github),
+        ("从 GitHub 下载", "官方发布源", github),
+        ("从 Gitee 下载", "国内镜像备选", gitee),
     ) if asset]
 
-    tagline = "高功率微波优化实验平台的 Windows 桌面版"
+    verify_card = notes_card = notes_nav = ""
     if sources:
-        manifest = gitee_latest if sources[0][2] is gitee else latest
+        manifest = latest if sources[0][2] is github else gitee_latest
         download = _download_block(sources, manifest or {})
-        install = _install_cards(sources[0][2]["sha256"], sources[0][2]["file"])
-        notes = _notes_html((manifest or {}).get("notes")) or "<p>这一版的说明见发布记录。</p>"
+        asset = sources[0][2]
+        verify_card = _verification_card(asset["sha256"], asset["file"])
+        notes = _notes_html((manifest or {}).get("notes")) or "<p>此版本的更新详情可查阅发布记录。</p>"
+        notes_nav = '<a href="#notes">更新日志</a>'
         notes_card = f"""
-    <section class="card">
-      <h2>这一版的更新内容</h2>
-      <div class="notes">
-{notes}
+    <section class="reference" id="notes" aria-labelledby="notes-title">
+      <div class="section-head">
+        <span class="section-label" lang="en">RELEASE NOTES</span>
+        <h2 id="notes-title">更新日志</h2>
+      </div>
+      <div class="notes-panel">
+        <div class="notes">{notes}</div>
+        <div class="history">
+          <a href="{GITHUB_RELEASES}" target="_blank" rel="noopener noreferrer">GitHub 发布记录 <svg aria-hidden="true"><use href="#external-icon"></use></svg></a>
+          <a href="{GITEE_RELEASES}" target="_blank" rel="noopener noreferrer">Gitee 发布记录 <svg aria-hidden="true"><use href="#external-icon"></use></svg></a>
+        </div>
       </div>
     </section>"""
-        foot_links = f"""
-    <a href="{GITHUB_RELEASES}" target="_blank" rel="noopener noreferrer">以前的版本：GitHub 发布记录</a>
-    <a href="{GITEE_RELEASES}" target="_blank" rel="noopener noreferrer">Gitee 发布记录</a>"""
     else:
-        # The placeholder card already links to both release lists; do not repeat them in the footer.
         download = _placeholder_block()
-        install = ""
-        notes_card = ""
-        foot_links = ""
 
-    return PAGE.substitute(
-        tagline=tagline,
+    source = (ASSET_DIR / "index.template.html").read_text(encoding="utf-8")
+    # Compact only the authored template. Manifest text and filenames are inserted verbatim below.
+    source = "\n".join(line.lstrip(" \t") for line in source.splitlines()) + "\n"
+    template = string.Template(source)
+    return template.substitute(
+        icon=_data_uri(APP_ICON, "image/png"),
+        project_url=f"https://github.com/{GITHUB_REPO}",
         download=download,
-        install=install,
+        verify_card=verify_card,
         notes_card=notes_card,
-        foot_links=foot_links,
+        notes_nav=notes_nav,
     )
 
 

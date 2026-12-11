@@ -391,7 +391,7 @@
 
                 <template v-if="isColdBo">
                   <n-alert type="info" :bordered="false">
-                    先仿真基准点和开局设计，之后每一步按信赖域和约束 EI 选一个点仿真，最后复算最佳候选。
+                    先仿真基准点和开局设计，之后每一步在信赖域里选一个点仿真：还没有可行点时先找可行点，有可行点后按约束 EI 选；名额、进带、换片区的点不经采集函数。最后复算最佳候选。
                     <div v-if="boParameterDecimals != null">优化参数按 {{ boParameterDecimals }} 位小数取值。</div>
                   </n-alert>
 
@@ -417,7 +417,7 @@
                       <b>LLM 助手<a class="switch-guide" :href="guideLink('llm')" target="_blank" rel="noopener">图解</a></b>
                       <span>请大模型给开局设计、在搜索中留名额提建议，开跑前体检、收尾写复盘</span>
                       <span v-if="llmOptions.loaded && !llmOptions.available" class="switch-note">
-                        后端没有配置大模型：开着也不会调用，体检、名额、复盘都会跳过
+                        后端没有配置大模型：开着也不会调用，名额和复盘会跳过，体检只剩脚本核查那部分
                       </span>
                     </span>
                     <n-switch v-model:value="config.algo.bo.llmAssist.enabled" />
@@ -426,7 +426,7 @@
                     <div class="switch-row is-sub">
                       <span class="switch-copy">
                         <b>开跑前体检<a class="switch-guide" :href="guideLink('llm.precheck')" target="_blank" rel="noopener">图解</a></b>
-                        <span>点“启动”之后先体检再建任务，不多花仿真：大模型读管型描述，认出每个参数的物理角色；脚本算上下界次序、电压范围够不够得着工作比窗口、基准值贴不贴边。有发现就弹窗，由你选跳过还是回去修改。只报告，不改配置</span>
+                        <span>点“启动”之后先体检再建任务，不多花仿真：大模型读管型描述，认出按名字认不出的那几个物理角色；脚本算上下界次序、电压范围够不够得着工作比窗口、基准值贴不贴边。有发现就弹窗，由你选跳过还是回去修改。只报告，不改配置</span>
                       </span>
                         <n-switch v-model:value="config.algo.bo.llmAssist.precheck" />
                       </div>
@@ -632,7 +632,7 @@
                         </n-form-item>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.band.enabled">
-                        <n-form-item label="救活：σ 下限 σ = a − b / 腔数">
+                        <n-form-item label="救活用的 σ：σ = a − b / 腔数">
                           <div class="inline-fields">
                             <n-input-number v-model:value="config.algo.bo.band.sigma[0]" :min="0" :step="0.01" :show-button="false" />
                             <span>−</span>
@@ -1543,7 +1543,7 @@
                     :max="scatterSliderMax"
                     :step="1"
                     style="width: 76px"
-                    title="粗调：得分范围很大时滑块不好对准，可以直接在右边填数"
+                    :title="`粗调：${scoreWord}范围很大时滑块不好对准，可以直接在右边填数`"
                     @update:value="refreshScatterFilter"
                   />
                   <n-input-number
@@ -1554,7 +1554,7 @@
                     update-value-on-input
                     clearable
                     placeholder="不过滤"
-                    :input-props="{ 'aria-label': '得分过滤底线' }"
+                    :input-props="{ 'aria-label': `${scoreWord}过滤底线` }"
                     @update:value="refreshScatterFilter"
                   />
                 </div>
@@ -1945,6 +1945,7 @@ import { useRoute, useRouter } from "vue-router";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
+import { rawScoreLabel } from "../utils/boScore";
 import axios from "axios";
 import AIPanel from "@/components/AIPanel.vue";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
@@ -2065,7 +2066,7 @@ const stopOptimization = async () => {
     );
 
     if (res.data.status === "success") {
-      message.success("终止指令已下发，将在当前个体算完后安全退出...");
+      message.success("终止指令已下发，正在中止当前这次仿真，算完的点都会保留...");
     } else {
       message.error(res.data.message);
     }
@@ -3137,7 +3138,7 @@ const createScatterChart = () => {
           return `<div style="font-family: var(--font-mono);">
                   <b>${isColdBo.value ? `第 ${d[3]} 点${boSourceShort(d[5]?._bo?.label) ? " · " + boSourceShort(d[5]._bo.label) : ""}` : `Gen ${d[3]} - No.${d[4]}`}</b><br/>
                   ${d[5]._bo ? `CST · ${boStatusLabels[boDisplayStatus(d[5]._bo)] || "—"}<br/>` : ""}
-                  Score: <span style="color:#ef4444">${d[7] == null ? "—" : formatScore(d[7])}</span><br/>
+                  ${rawScoreLabel(config)}: <span style="color:#ef4444">${d[7] == null ? "—" : formatScore(d[7])}</span><br/>
                   <hr style="margin:4px 0; border:0; border-top:1px dashed rgba(255,255,255,0.2)" />
                   ${metricsHtml}
                   <hr style="margin:4px 0; border:0; border-top:1px dashed rgba(255,255,255,0.2)" />
@@ -3798,14 +3799,14 @@ onMounted(async () => {
               message.error(`数据恢复失败: ${resData.data.message}`);
             }
           },
-          // 用户点击终止：直接发送 kill 请求清空后台
+          // 用户点击终止：发送终止指令，后台中止当前这次求解后退出；退出之前任务仍占着 CST，这时启动新任务会被挡回
           onNegativeClick: async () => {
             message.loading("正在强制终止后台任务...");
             try {
               await axios.post(`${API_BASE}/stop_optimization/${activeTaskId}`);
-              message.success("任务已清理，您可以配置并开启全新任务了。");
+              message.success("终止指令已发送，等任务退出后就可以启动新任务。");
             } catch (e) {
-              message.error("清理任务失败，请检查后端状态。");
+              message.error("发送终止指令失败，请检查后端状态。");
             }
             isRunning.value = false;
             pauseState.value = "none";
@@ -3852,6 +3853,8 @@ const trendSeriesData = reactive({}); // 字典池，格式如: { "效率": [], 
 const selectedTrendLines = ref([]);
 // 得分过滤的底线：滑块粗调，数字框可以自己填；清空就是不过滤
 const scatterFilterScore = ref(null);
+// 过滤的是“得分”。混合 BO 没有综合分，可行点记的是主目标，界面上就叫主目标（utils/boScore.js）
+const scoreWord = computed(() => (isColdBo.value ? "主目标" : "得分"));
 const scatterSliderMin = ref(-50000);
 const scatterSliderMax = ref(500);
 
@@ -3879,8 +3882,8 @@ const setDefaultScatterAxes = () => {
     : (config.paramsList.find((p) => p.opt)?.name || "");
 };
 
-// 横轴、纵轴能选的：步数、优化变量、目标指标。综合得分只做颜色，不当轴：遗传算法的得分里有负一千万的
-// 死点惩罚，放在轴上会把其余的点压成一条线
+// 横轴、纵轴能选的：步数、优化变量、目标指标。得分只做颜色，不当轴：遗传算法的得分里有负一千万的
+// 死点惩罚，放在轴上会把其余的点压成一条线。得分按算法叫（utils/boScore.js）：混合 BO 是可行点的主目标，别的算法是综合得分
 const axisOptions = computed(() => {
   const options = [];
   if (isColdBo.value) options.push({ label: "仿真点序号", value: BO_ATTEMPT_AXIS });
@@ -3896,7 +3899,7 @@ const axisOptions = computed(() => {
   return options;
 });
 
-const colorOptions = computed(() => [{ label: "综合得分 (Score)", value: "score" }, ...axisOptions.value]);
+const colorOptions = computed(() => [{ label: rawScoreLabel(config), value: "score" }, ...axisOptions.value]);
 
 // 图上的数字写法。刻度和色条两端按数值大小取整：上千的加千分位，上百万的写成 1.0e+7；
 // 悬浮框里的指标保留 4 位有效数字
@@ -4332,6 +4335,8 @@ const pointDetailModel = (bo, index, paramNames) => {
   const byCoverage = audit.coverage_choice || {};
   const judge = audit.gp_judge;
   const quota = bo.quota || {};
+  // 名额点的角色：引擎记的是英文原码（同 engine/bo_cold.py 的 ROLE_CN），这里写中文
+  const quotaRoleLabels = { improve: "改进", repair: "修正", explore: "探索", jump: "换片区", settle: "扎根" };
   const band = bo.band;
   const model = {};
   model["来历与状态"] = section([
@@ -4349,7 +4354,7 @@ const pointDetailModel = (bo, index, paramNames) => {
     bo.band_skipped?.length && ["进带模块试过、没走动的出发点", bo.band_skipped.map((i) => `第 ${i} 点`).join("、")],
     quota.ordinal || quota.role === "jump" ? [quota.role === "jump" ? "换片区" : "名额", quota.role === "jump"
       ? `第 ${quota.attempt} 次 · 连续 ${quota.stuck} 步没刷新最佳${quota.ordinal ? ` · 同时是第 ${quota.ordinal} 个名额` : ""}`
-      : `第 ${quota.ordinal} 个 · ${quota.proposer}${quota.role ? ` · ${quota.role}` : ""}`] : null,
+      : `第 ${quota.ordinal} 个 · ${quota.proposer === "llm" ? "大模型" : quota.proposer || "大模型"}${quota.role ? ` · ${quotaRoleLabels[quota.role] || quota.role}` : ""}`] : null,
     bo.pair && ["联合扰动的两个变量", bo.pair.map((i) => paramNames?.[i] ?? i).join(" / ")],
     bo.candidate_index != null && ["复算的是", `第 ${bo.candidate_index} 点`],
     bo.error && ["错误", bo.error],

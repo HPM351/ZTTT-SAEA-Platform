@@ -2368,7 +2368,7 @@ class IdleModuleNoticeTests(unittest.TestCase):
         policy = ColdBO(config(parameters=[params("x", 0, 0.5, 1)], search=6, physics={"workingRatio": False}))
         self.assertIsNone(task_bo.startup_reminder(policy, None))
         self.assertEqual(task_bo.startup_reminder(policy, SimpleNamespace(available=False)),
-                         "提醒：以下功能开着、这次不生效，照常按没有它们来跑：大模型（后端没有配置：开局设计、体检、名额、复盘都会跳过）")
+                         "提醒：以下功能开着、这次不生效，照常按没有它们来跑：大模型（后端没有配置：开局设计、名额、复盘都会跳过）")
 
     def test_a_sensitivity_source_that_cannot_be_read_is_announced(self):
         policy = ColdBO(config(parameters=[params("x", 0, 0.5, 1)], search=6, physics={"workingRatio": False}))

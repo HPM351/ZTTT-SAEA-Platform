@@ -236,3 +236,37 @@ test("boPointAnalysis accurately explains point roles and enabled strategy impac
   assert.ok(aroundBlocked.roleNote.includes("半径 0.175") && aroundBlocked.roleNote.includes("差一点可行"));
   assert.equal(aroundBlocked.strategyImpacts.find((s) => s.key === "challenger")?.tag, "主导本点");
 });
+
+test("points of the old runs keep their note about the injected candidates; points of current runs never get it", async () => {
+  // 候选注入在 12-08 的清洗里从引擎删掉了。清洗之前跑的旧任务，点记录里还留着 selection_audit.llm_candidates，
+  // 那些点的详情要照实说当时发生了什么；现在的任务没有这一项，不会出现这条
+  const { analyzePoint } = await import(
+    pathToFileURL(path.join(__dirname, "../src/utils/boPointAnalysis.js")).href
+  );
+  const task = { id: "sim_old", config_json: { algo: { type: "BO-ONLINE", bo: { llmAssist: { enabled: true } } } } };
+  const point = (selectionAudit) => analyzePoint({
+    id: 7, gen_index: 7, ind_index: 1, score: 0.4, params_json: { Va: 480000 },
+    metrics_json: { "功率 (GW)": 0.4, _bo: { phase: "search", label: "覆盖", status: "feasible", selection_audit: selectionAudit } },
+  }, task, []).strategyImpacts.find((item) => item.key === "llm");
+  const injected = point({ selected_source: "覆盖", llm_candidates: 5 });
+  assert.equal(injected.name, "LLM 助手 · 候选注入");
+  assert.equal(injected.detail, "本步向候选池补充了 5 个大模型候选参与统一打分。");
+  assert.equal(point({ selected_source: "覆盖" }), undefined);          // a search point of a run without that step
+});
+
+test("each of the closing runs says what it swaps", async () => {
+  const { analyzePoint } = await import(
+    pathToFileURL(path.join(__dirname, "../src/utils/boPointAnalysis.js")).href
+  );
+  const noteOf = (label) => analyzePoint({
+    id: 150,
+    gen_index: 46,
+    ind_index: 1,
+    params_json: { Va: 246000 },
+    metrics_json: { _bo: { phase: "confirmation", label, status: "feasible", candidate_index: 40 } },
+  }, { id: "sim_test_bo", config_json: { algo: { type: "BO-COLD", bo: {} } } }, []).roleNote;
+  // the same design again is a plain repeat; with voltage as a variable the engine adds two cross-checks, one knob swapped each
+  assert.match(noteOf("最佳候选复算"), /对 第 40 点 进行独立复算/);
+  assert.match(noteOf("基准结构 / 候选电压"), /对 第 40 点 的交叉验证：用基准结构的几何、只换成它的电压再算一次/);
+  assert.match(noteOf("候选结构 / 基准电压"), /对 第 40 点 的交叉验证：用它的结构、电压换回基准值再算一次/);
+});

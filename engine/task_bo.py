@@ -249,7 +249,8 @@ def startup_reminder(policy, advisor, warm_cfg=None):
     warm_cfg 给了敏感度来源却没读进来时也说一声（选错了任务、归档记录不在），否则提示词里悄悄少了方向表。"""
     reminders = policy.idle_modules()
     if advisor is not None and not advisor.available:
-        reminders.append("大模型（后端没有配置：开局设计、体检、名额、复盘都会跳过）")
+        # 体检不在这里说：它在建任务之前跑（见 main.py 的 precheck_config），没有大模型时脚本核查那部分照跑
+        reminders.append("大模型（后端没有配置：开局设计、名额、复盘都会跳过）")
     source = (warm_cfg or {}).get("sensitivitiesFrom")
     if source and not policy.archived_slopes:
         reminders.append(f"敏感度来源 {source}（读不进它的轴向实验记录，方向表不带）")
@@ -632,6 +633,24 @@ REVIEW_REQUEST = (
 
 
 def closing_review(task_id, policy, state, advisor, llm_cfg, folder, emit):
+    """收尾复盘（_closing_review），做完把查知识库用的向量模型卸掉：它只在这里用，常驻在后端进程里约 2.7 GB，
+    下一个任务的 CST 会报内存紧张（12-11）。"""
+    try:
+        _closing_review(task_id, policy, state, advisor, llm_cfg, folder, emit)
+    finally:
+        release_rag_model()
+
+
+def release_rag_model():
+    """卸掉收尾复盘加载的向量模型；卸不掉不影响别的。"""
+    try:
+        from . import rag_local
+        rag_local.unload_model()
+    except Exception:  # noqa: BLE001 红线：复盘只是报告，卸载失败也不能从收尾里抛出去
+        logger.exception("rag model unload failed")
+
+
+def _closing_review(task_id, policy, state, advisor, llm_cfg, folder, emit):
     """收尾复盘：任务终态后运行，产物落归档目录，不阻塞任务状态。
     优先走带工具的 agent（查得到这次运行的状态、灵敏度和知识库）；它不可用、出错、或者没写出回复时，
     走不带工具的复盘（llm_hooks.run_review：手册检索片段进提示词、深思考出 JSON）。两条都不出报告时什么都不写。"""
