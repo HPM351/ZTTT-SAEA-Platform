@@ -137,13 +137,15 @@ Copy-CleanTree (Join-Path $RepoRoot "engine") (Join-Path $StagingAppDir "engine"
 # dist\download 是下载页（tools\build_download_page.py 的产物），不属于应用；跳过前端构建打包时也不带上
 Copy-CleanTree $DistDir (Join-Path $StagingAppDir "dist") @("__pycache__", ".pytest_cache", "kb_data", "download")
 
-# 规律库：全新安装时后端会从 app\knowledge\lawlib.db 复制一份到数据目录（project_config.get_lawlib_db_path）。
-# knowledge 里的其余内容（本地向量库 kb_data、审阅笔记）不进包
-$lawlibSource = Join-Path $RepoRoot "knowledge\lawlib.db"
-if (Test-Path $lawlibSource) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $StagingAppDir "knowledge") | Out-Null
-    Copy-Item -Path $lawlibSource -Destination (Join-Path $StagingAppDir "knowledge\lawlib.db") -Force
+# 规律库：仓库里带一份发布快照 knowledge\lawlib.seed.db（只含整理好的规律，由 tools\lawlib_export_seed.py 从本机在用的库导出）。
+# CI 打包时只有它——本机在用的 lawlib.db 被入库规则挡着。全新安装时后端会从 app\knowledge\lawlib.db 复制一份到数据目录
+# （project_config.get_lawlib_db_path）。审阅笔记和向量库都不进包
+$lawlibSource = Join-Path $RepoRoot "knowledge\lawlib.seed.db"
+if (-not (Test-Path $lawlibSource)) {
+    throw "Missing the law library snapshot knowledge\lawlib.seed.db (run: python tools\lawlib_export_seed.py)"
 }
+New-Item -ItemType Directory -Force -Path (Join-Path $StagingAppDir "knowledge") | Out-Null
+Copy-Item -Path $lawlibSource -Destination (Join-Path $StagingAppDir "knowledge\lawlib.db") -Force
 
 # 内置的两个代理模型：桌面模式下数据目录里找不到时，后端到 app\models 里找（engine\nn_service.py）。
 # 只带这几份；自己训练或微调出来的模型、embedding 模型留在本机
@@ -194,27 +196,6 @@ import site
 Write-Utf8NoBom $pthFile.FullName $pthContent
 
 $embeddedPy = Join-Path $StagingRuntimeDir "python.exe"
-
-# 规律库里只有 laws 是整理好的知识。law_bindings / pair_proposals（按本机管子的变量名缓存的大模型绑定）和
-# law_usage（用法账本）是本机一次次运行记下来的，装到别的机器上之前清空；表留着，后端按需再写
-$stagedLawlib = Join-Path $StagingAppDir "knowledge\lawlib.db"
-if (Test-Path $stagedLawlib) {
-    $pruneLawlib = @'
-import sqlite3, sys
-db = sqlite3.connect(sys.argv[1])
-names = {row[0] for row in db.execute('SELECT name FROM sqlite_master WHERE type=?', ('table',))}
-for table in ('law_bindings', 'pair_proposals', 'law_usage', 'sqlite_sequence'):
-    if table in names:
-        db.execute('DELETE FROM ' + table)
-db.commit()
-db.execute('VACUUM')
-db.close()
-'@
-    & $embeddedPy -c $pruneLawlib $stagedLawlib
-    if ($LASTEXITCODE -ne 0) { throw "Clearing the run records from the staged lawlib.db failed with code $LASTEXITCODE" }
-    Write-Host "  Staged lawlib.db keeps the laws only (run records removed)."
-}
-
 $getPipPath = Join-Path $cacheDir "get-pip.py"
 if (-not (Test-Path $getPipPath)) {
     Write-Host "  Downloading get-pip.py ..."

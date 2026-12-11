@@ -43,7 +43,7 @@
 
 - **后端源码**：`main.py`、`database.py`、`project_config.py`、`schemas.py`、`VERSION` 和 `engine\`（不带 `__pycache__`）。
 - **前端构建产物** `dist\`（`dist\download` 是下载页，不带）。
-- **规律库** `knowledge\lawlib.db`，只保留整理好的规律（`laws` 表）；本机的绑定缓存和用法账本在打包时清空。全新安装时后端会把它复制一份到数据目录。
+- **规律库** `knowledge\lawlib.db`，取自仓库里的发布快照 `knowledge\lawlib.seed.db`：只含整理好的规律（`laws` 表），本机的绑定缓存和用法账本不带。本机在用的 `lawlib.db` 不入库，CI 打包时只有这份快照；规律改过后跑 `python tools\lawlib_export_seed.py` 重新导出。全新安装时后端会把它复制一份到数据目录。
 - **两个内置代理模型**（`S_Band Six_Cavities`、`trihead_magnetron_model` 各三份文件）。桌面模式下数据目录里找不到模型时，后端到 `app\models` 里找。
 
 `runtime\` 是独立的嵌入式 Python 3.11 加上 `requirements-desktop.txt` 里的依赖。
