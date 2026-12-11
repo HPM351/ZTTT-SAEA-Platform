@@ -1,0 +1,17 @@
+{
+  "rewrites": [
+    { "source": "/home", "destination": "/index.html" },
+    { "source": "/cst-sweep", "destination": "/index.html" },
+    { "source": "/cst-opt", "destination": "/index.html" },
+    { "source": "/nn", "destination": "/index.html" },
+    { "source": "/struct-opt", "destination": "/index.html" },
+    { "source": "/data-center", "destination": "/index.html" },
+    { "source": "/settings", "destination": "/index.html" }
+  ],
+  "headers": [
+    {
+      "source": "/assets/*",
+      "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }]
+    }
+  ]
+}
