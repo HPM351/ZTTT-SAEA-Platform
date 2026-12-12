@@ -2,7 +2,7 @@
 // server, with only local hardware, file pickers, solver and LLM replaced.
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
@@ -197,5 +197,47 @@ flow('07 数据库波形按元数据切换时间与频率坐标轴', async page 
     await drawn('Frequency (GHz)');
     await text(page, 'value_curve').first().click();
     await drawn('Time (ns)');
+  }
+});
+
+flow('08 选装组件：第一次启动的下载页、暂不安装、设置页里下载安装', async page => {
+  // What the installer's optional-components page would have left behind is a file next to the data directory.
+  const selection = join(root, 'sandbox', 'addon_selection.json');
+  writeFileSync(selection, JSON.stringify({ pytorch: true }));
+  try {
+    await page.goto(origin + '/home');
+    const firstLaunch = () => page.getByRole('dialog').filter({ hasText: '现在下载安装时勾选的组件吗' });
+    await visible(firstLaunch());
+    await visible(firstLaunch().getByText('PyTorch 运行库', { exact: true }));
+    assert.equal(await firstLaunch().getByText('本地知识库运行库和向量模型', { exact: true }).count(), 0,
+      '只有安装时勾过的组件出现');
+    await action(page, 'setup/addons/dismiss', () => button(page, '暂不安装，以后在设置里装').click());
+    await firstLaunch().waitFor({ state: 'hidden' });
+    await action(page, 'setup/addons', () => page.goto(origin + '/home'), 'GET');
+    await visible(page.getByRole('row').filter({ hasText: '浏览器样例' }));
+    assert.equal(await firstLaunch().count(), 0, '说过暂不安装，下次启动不再弹');
+
+    await page.goto(origin + '/settings');
+    const knowledgeBase = page.locator('.addon-row').filter({ hasText: '本地 Embedding 知识库' });
+    const status = await action(page, 'setup/addons', () => button(knowledgeBase, '下载安装').click(), 'GET');
+    assert.deepEqual(status.pending, []);
+    const wizard = () => page.getByRole('dialog').filter({ hasText: '下载可选功能组件' });
+    await visible(wizard());
+    assert.equal(await wizard().locator('.addon-option').count(), 2, '知识库把 PyTorch 一起带上');
+    const ticked = () => wizard().locator('.addon-option.is-selected').count();
+    // Clearing PyTorch clears the knowledge base; ticking the knowledge base ticks PyTorch again.
+    await wizard().locator('.addon-option .n-checkbox').nth(0).evaluate(element => element.click());
+    assert.equal(await ticked(), 0);
+    await wizard().locator('.addon-option .n-checkbox').nth(1).evaluate(element => element.click());
+    assert.equal(await ticked(), 2);
+    const started = await action(page, 'setup/addons/install', () => button(page, '开始下载').click());
+    assert.deepEqual(started.job.requested, ['pytorch', 'embedding']);
+    await visible(wizard().getByText(/装好了，已经生效/));
+    await visible(wizard().getByText(/知识库内容（kb_data）还没放进去/));
+    await button(page, '完成').click();
+    await wizard().waitFor({ state: 'hidden' });
+    await knowledgeBase.getByRole('button', { name: '下载安装', exact: true }).waitFor({ state: 'hidden' });
+  } finally {
+    writeFileSync(selection, JSON.stringify({}));
   }
 });

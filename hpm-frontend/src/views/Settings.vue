@@ -759,7 +759,8 @@
               <div>
                 <h2 class="card-title">可选功能组件（选装）</h2>
                 <p class="card-desc">
-                  重型深度学习依赖默认拆分选装，未安装时不影响 CST 扫参、混合 BO、数据库与 LLM 助手核心功能。
+                  PyTorch 和本地知识库的运行库不在安装包里：安装时勾选的，第一次启动时下载；当时跳过了，在这里点「下载安装」。
+                  未安装时不影响 CST 扫参、混合 BO、数据库与 LLM 助手核心功能。
                 </p>
               </div>
               <span class="mono-meta">扩展目录：{{ addons.addons_dir || "—" }}</span>
@@ -786,14 +787,21 @@
                   </n-tag>
                 </div>
                 <p class="addon-desc">
-                  用于「神经网络」页面的代理模型加载、快速正演预测、3D 参数地形扫描与在线微调演化。
-                  请在运行服务的 Python 环境或扩展目录安装所需依赖，再刷新状态。
+                  用于「神经网络」页面的代理模型加载、快速正演预测、3D 参数地形扫描与在线微调演化。装到扩展目录后立即生效，不用重启。
                 </p>
                 <div v-if="addons.pytorch.location" class="mono-meta">
                   组件路径：{{ addons.pytorch.location }}
                 </div>
               </div>
               <div class="addon-control">
+                <n-button
+                  v-if="!addons.pytorch.installed"
+                  size="small"
+                  secondary
+                  @click="openAddonWizard(['pytorch'])"
+                >
+                  下载安装
+                </n-button>
                 <span class="switch-label">启用</span>
                 <n-switch v-model:value="form.addons.pytorch_enabled" />
               </div>
@@ -831,8 +839,19 @@
                     索引目录 {{ addons.embedding.kb_ready ? "✓" : "✗" }}
                   </span>
                 </div>
+                <p v-if="addons.embedding.kb_dir && !addons.embedding.kb_ready" class="addon-desc">
+                  索引目录（kb_data）不在下载范围里：把它整个文件夹放到 {{ addons.embedding.kb_dir }}。
+                </p>
               </div>
               <div class="addon-control">
+                <n-button
+                  v-if="!addons.embedding.installed"
+                  size="small"
+                  secondary
+                  @click="openAddonWizard(['embedding'])"
+                >
+                  下载安装
+                </n-button>
                 <span class="switch-label">启用</span>
                 <n-switch v-model:value="form.addons.embedding_enabled" />
               </div>
@@ -990,7 +1009,7 @@
 </template>
 
 <script setup>
-import { computed, inject, onMounted, reactive, ref, watch } from "vue";
+import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import axios from "axios";
 import { useMessage } from "naive-ui";
 import {
@@ -1067,6 +1086,7 @@ const message = useMessage();
 const isDarkMode = inject("globalTheme", ref(false));
 const setGlobalTheme = inject("setGlobalTheme", null);
 const openCstSetupModal = inject("openCstSetupModal", null);
+const openAddonSetupModal = inject("openAddonSetupModal", null);
 const desktopWindow = isTauriDesktop();
 
 const sections = [
@@ -1769,6 +1789,13 @@ const openCstWizard = () => {
   }
 };
 
+// 下载窗口关掉后重读一次，状态标签跟着变
+const openAddonWizard = (names) => {
+  if (typeof openAddonSetupModal === "function") {
+    openAddonSetupModal(names);
+  }
+};
+
 const applyResponse = (data) => {
   const s = data.settings || {};
   const r = data.runtime || {};
@@ -1868,6 +1895,20 @@ const fetchSettings = async () => {
     message.error(`加载设置失败：${err.response?.data?.message || err.message}`);
   } finally {
     loading.value = false;
+  }
+};
+
+// 选装组件的下载窗口装完后只重读组件状态，不动表单里还没保存的改动
+const refreshAddons = async () => {
+  try {
+    const res = await axios.get("/api/settings");
+    if (res.data.status !== "success") return;
+    const a = res.data.addons || {};
+    addons.addons_dir = a.addons_dir || "";
+    Object.assign(addons.pytorch, a.pytorch || {});
+    Object.assign(addons.embedding, { last_search: { state: "untested" } }, a.embedding || {});
+  } catch {
+    // 读不到就保持原来的显示
   }
 };
 
@@ -2168,6 +2209,11 @@ const saveAllSettings = async () => {
 
 onMounted(() => {
   fetchSettings();
+  window.addEventListener("hpm-addons-changed", refreshAddons);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("hpm-addons-changed", refreshAddons);
 });
 </script>
 

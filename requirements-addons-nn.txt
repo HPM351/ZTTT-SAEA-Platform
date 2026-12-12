@@ -1,3 +1,4 @@
 # 可选组件 1：神经网络代理模型依赖（安装器勾选 PyTorch 时装入 addons/pytorch/site-packages）
 # 默认 CPU 版体量较小；如需 GPU 加速可在安装时指定对应 CUDA wheel 索引源
+# torch 2.11.0 自己要求 setuptools<82：运行时里现有的包盖不过去，所以打包脚本会把运行时的 setuptools 降到这个范围，改 torch 版本时两处一起改
 torch==2.11.0

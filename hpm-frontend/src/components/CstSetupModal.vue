@@ -202,7 +202,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from "vue";
+import { ref, onMounted, watch } from "vue";
 import axios from "axios";
 import { useMessage } from "naive-ui";
 import {
@@ -216,10 +216,12 @@ import {
 } from "lucide-vue-next";
 import { browseDirectory, browseFile } from "../utils/desktopBridge";
 
-const emit = defineEmits(["completed"]);
+// completed：引导做完或跳过；visibility：窗口开着还是关着（App 用它错开别的引导窗口）
+const emit = defineEmits(["completed", "visibility"]);
 const message = useMessage();
 
 const visible = ref(false);
+watch(visible, (value) => emit("visibility", value));
 const selectedPath = ref("");
 const detectedList = ref([]);
 const scanning = ref(false);

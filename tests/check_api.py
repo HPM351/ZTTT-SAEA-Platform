@@ -148,6 +148,39 @@ def browser_fixtures(main, root):
          "meta": {"topology": "single_head"}},
         {"scaler_X": scaler(2), "scaler_y": scaler(1)})
 
+    # The first-launch page for the optional components behaves as in an installed copy: nothing is
+    # usable in the environment, and resolving, downloading and installing are replaced. The real
+    # download is exercised on the installed program itself.
+    from engine import addon_installer
+    sandbox = Path(os.environ["HPM_DATA_DIR"])
+    sandbox.mkdir(parents=True, exist_ok=True)
+    os.environ.update(HPM_ADDONS_DIR=str(sandbox / "addons"), HPM_ADDON_SELECTION_FILE=str(sandbox / "addon_selection.json"))
+    addon_installer.usable_in_environment = lambda name: False
+    addon_plans = {"requirements-addons-nn.txt": ["torch"], "requirements-addons-rag.txt": ["chromadb", "sentence-transformers"]}
+
+    def fake_resolve(requirements, work, cancel, log, index_url="", extra_path=()):
+        return [{"metadata": {"name": name, "version": "1.0", "requires_dist": []},
+                 "download_info": {"url": f"https://fixture.invalid/{name}-1.0.whl",
+                                   "archive_info": {"hashes": {"sha256": "0" * 64}}}}
+                for name in addon_plans[Path(requirements).name]]
+
+    def fake_download(url, dest, **kwargs):
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "wb") as handle:
+            handle.truncate(kwargs.get("expected_size") or 1024)
+        return 0
+
+    def fake_install(wheel_dir, site, items, cancel, log):
+        for item in items:
+            package = Path(site) / item["metadata"]["name"].replace("-", "_")
+            package.mkdir(parents=True, exist_ok=True)
+            (package / "__init__.py").write_text("", encoding="utf-8")
+
+    addon_installer.resolve_plan, addon_installer.download_file, addon_installer.install_wheels = (
+        fake_resolve, fake_download, fake_install)
+    # The test backend runs in the development environment, where torch is installed; an installed copy starts empty.
+    addon_installer._visible_distributions = lambda extra_paths=(): {}
+
 
 def run_browser(main, root):
     import uvicorn

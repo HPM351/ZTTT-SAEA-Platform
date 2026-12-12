@@ -3,15 +3,16 @@
     "active": true,
     "targets": ["nsis"],
     "resources": {
-      "staging/app/**/*": "app/",
-      "staging/runtime/**/*": "runtime/"
+      "staging/app": "app/",
+      "staging/runtime": "runtime/"
     },
     "windows": {
       "nsis": {
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
         "installMode": "currentUser",
-        "compression": "lzma"
+        "compression": "lzma",
+        "template": "installer.nsi"
       }
     }
   }

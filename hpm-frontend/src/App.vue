@@ -225,7 +225,8 @@
           </div>
         </div>
         <PlatformManual />
-        <CstSetupModal ref="cstSetupModalRef" />
+        <CstSetupModal ref="cstSetupModalRef" @visibility="onCstSetupVisibility" />
+        <AddonSetupModal ref="addonSetupModalRef" :blocked="cstSetupVisible" />
         <n-modal
           v-model:show="updatePromptVisible"
           preset="card"
@@ -288,6 +289,7 @@ import { darkTheme } from "naive-ui";
 import { controlFromSnapshot, setIslandControl } from "./utils/taskControl";
 import PlatformManual from "./components/PlatformManual.vue";
 import CstSetupModal from "./components/CstSetupModal.vue";
+import AddonSetupModal from "./components/AddonSetupModal.vue";
 import { STRUCT_OPT_ENABLED } from "./featureFlags";
 import {
   isTauriDesktop,
@@ -346,8 +348,19 @@ const setTheme = (nextDark) => {
 provide("setGlobalTheme", setTheme);
 
 const cstSetupModalRef = ref(null);
+// CST 引导窗口开着时，选装组件的下载页先等一等，两个窗口不同时弹
+const cstSetupVisible = ref(false);
+const onCstSetupVisibility = (value) => {
+  cstSetupVisible.value = Boolean(value);
+};
 provide("openCstSetupModal", () => {
   cstSetupModalRef.value?.open?.();
+});
+
+// 设置页「可选功能组件」里的下载安装
+const addonSetupModalRef = ref(null);
+provide("openAddonSetupModal", (names) => {
+  addonSetupModalRef.value?.open?.(names);
 });
 
 watch(

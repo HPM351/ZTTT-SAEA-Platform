@@ -5,7 +5,13 @@
   and generate `latest.json` (GitHub), `latest-gitee.json` (Gitee), and `SHA256SUMS.txt`.
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File desktop\build_release.ps1 -Version 0.6.0
+  powershell -ExecutionPolicy Bypass -File desktop\build_release.ps1 -Version 0.7.0
+
+.NOTES
+  安装器带一页“可选组件”勾选（PyTorch 运行库 / 本地知识库）。安装脚本模板是 desktop\src-tauri\installer.nsi，
+  在 tauri-cli 2.13.0 的默认模板上加了标着 HPM 的几段；下面的命令行版本号是钉死的，升级时两处一起动。
+  tauri.release.conf.json 里随包带的两个目录要把目录名当键写（"staging/app": "app/"）：这个版本的工具会把
+  通配符写法（"staging/app/**/*"）平铺，所有文件落在 app\ 根下，装出来的程序起不来。
 #>
 [CmdletBinding()]
 param(
@@ -110,7 +116,10 @@ $rootFiles = @(
     "database.py",
     "project_config.py",
     "schemas.py",
-    "VERSION"
+    "VERSION",
+    # 两个选装组件的依赖清单：第一次启动时下载选装组件要用（engine\addon_installer.py）
+    "requirements-addons-nn.txt",
+    "requirements-addons-rag.txt"
 )
 foreach ($f in $rootFiles) {
     $src = Join-Path $RepoRoot $f
@@ -202,12 +211,28 @@ if (-not (Test-Path $getPipPath)) {
     Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile $getPipPath -UseBasicParsing
 }
 
-& $embeddedPy $getPipPath --no-warn-script-location
+# 不用 pip 的下载缓存：12-13 第一次打包时 get-pip 往缓存目录建临时文件被卡住（tempfile 在被拒绝时会一直换名字重试），
+# 这一步只在打包时跑一次，缓存本来也用不上
+& $embeddedPy $getPipPath --no-warn-script-location --no-cache-dir
 if ($LASTEXITCODE -ne 0) { throw "get-pip.py failed with code $LASTEXITCODE" }
 
-Write-Host "  Installing requirements-desktop.txt into embedded runtime..."
-& $embeddedPy -m pip install --no-cache-dir --no-warn-script-location -r (Join-Path $RepoRoot "requirements-desktop.txt")
-if ($LASTEXITCODE -ne 0) { throw "pip install requirements-desktop.txt failed with code $LASTEXITCODE" }
+function Install-PipPackages([string]$What, [string[]]$PipArgs) {
+    # 先走默认的 PyPI，装不上换国内镜像再试一次；镜像只是备用，平时仍走默认的源
+    Write-Host "  Installing $What into embedded runtime..."
+    & $embeddedPy -m pip @PipArgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  pip install of $What from PyPI failed (code $LASTEXITCODE), retrying with the Tsinghua mirror ..." -ForegroundColor Yellow
+        & $embeddedPy -m pip @PipArgs --index-url "https://pypi.tuna.tsinghua.edu.cn/simple"
+        if ($LASTEXITCODE -ne 0) { throw "pip install $What failed with code $LASTEXITCODE" }
+    }
+}
+
+$pipCommon = @("install", "--no-cache-dir", "--no-warn-script-location")
+Install-PipPackages "requirements-desktop.txt" ($pipCommon + @("-r", (Join-Path $RepoRoot "requirements-desktop.txt")))
+
+# 选装的 PyTorch（requirements-addons-nn.txt 钉的 torch 2.11.0）要求 setuptools<82，get-pip 装进来的是最新版。
+# 组件目录排在运行时后面、盖不过它，不降的话第一次启动时 PyTorch 装不上；改了 torch 的版本就同步改这里（12-13）
+Install-PipPackages "setuptools<82 for the PyTorch add-on" ($pipCommon + @("setuptools<82"))
 
 # Verify core backend imports inside the embedded runtime
 Write-Host "  Verifying embedded runtime imports..."
@@ -236,7 +261,8 @@ pdf = BytesIO()
 writer.write(pdf)
 if "HPM PDF check" not in extract_text("check.pdf", pdf.getvalue()):
     raise RuntimeError("Unable to read text from a PDF document")
-'@ | & $embeddedPy -
+# -B：这次试跑不写字节码，否则 staging\app\__pycache__ 里会留一个 project_config 的 .pyc 被打进安装包
+'@ | & $embeddedPy -B -
 if ($LASTEXITCODE -ne 0) { throw "Embedded assistant PDF text extraction failed" }
 
 # Trim unnecessary caches/test trees to keep installer compact (target < 100 MB for Gitee compatibility)
@@ -262,7 +288,9 @@ if (-not $env:CARGO_TARGET_DIR -and $RepoRoot -match '^[Ff]:\\') {
 
 Push-Location $DesktopDir
 try {
-    npx --yes @tauri-apps/cli@2 build --config src-tauri/tauri.release.conf.json --bundles nsis
+    # 版本钉死：安装脚本模板 desktop\src-tauri\installer.nsi 是在 tauri-cli 2.13.0 的默认模板上改的，
+    # 换版本要拿新的默认模板把标着 HPM 的几段重新加一遍
+    npx --yes @tauri-apps/cli@2.13.0 build --config src-tauri/tauri.release.conf.json --bundles nsis
     if ($LASTEXITCODE -ne 0) { throw "tauri build failed with code $LASTEXITCODE" }
 } finally {
     Pop-Location

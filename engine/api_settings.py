@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 import database
-from engine import chat_docs, desktop_updater, job_files, lawlib, llm_store, task_bo, task_chat
+from engine import addon_installer, chat_docs, desktop_updater, job_files, lawlib, llm_store, task_bo, task_chat
 from engine.task_runtime import get_running_task_id, guard_task_start, mark_installer_launched
 from project_config import (
     APP_ROOT,
@@ -629,6 +629,11 @@ class BrowseDirRequest(BaseModel):
     initial_dir: str = ""
 
 
+class AddonInstallRequest(BaseModel):
+    # 要装的选装组件：pytorch / embedding；知识库那组会连带把 PyTorch 带上
+    names: List[str] = []
+
+
 class BrowseFileRequest(BaseModel):
     title: str = "请选择文件"
     initial_dir: str = ""
@@ -862,6 +867,42 @@ async def api_complete_cst_setup(req: CompleteCstSetupRequest):
         "message": "；".join(summary_parts) or "引导配置完成",
         **(cst_result or {}),
     }
+
+
+# ==========================================
+# 选装组件（PyTorch / 本地知识库）：第一次启动时下载、装到扩展目录
+# ==========================================
+
+@settings_router.get("/setup/addons")
+def api_get_addon_setup():
+    return {"status": "success", **addon_installer.addon_status(), "job": addon_installer.get_installer().snapshot()}
+
+
+@settings_router.post("/setup/addons/install", dependencies=[Depends(require_settings_auth)])
+def api_install_addons(req: AddonInstallRequest):
+    try:
+        job = addon_installer.get_installer().start(req.names)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(exc)})
+    except RuntimeError:
+        return JSONResponse(
+            status_code=409,
+            content={"status": "error", "message": "已经有一组组件正在安装，等它结束或先取消。"},
+        )
+    return {"status": "success", "job": job}
+
+
+@settings_router.post("/setup/addons/cancel", dependencies=[Depends(require_settings_auth)])
+def api_cancel_addons():
+    addon_installer.get_installer().cancel()
+    return {"status": "success", "job": addon_installer.get_installer().snapshot()}
+
+
+@settings_router.post("/setup/addons/dismiss", dependencies=[Depends(require_settings_auth)])
+def api_dismiss_addons(req: AddonInstallRequest):
+    """“暂不安装”：对这一份勾选结果不再在启动时问，设置页里还能装。"""
+    addon_installer.dismiss(req.names, addon_installer.read_selection())
+    return {"status": "success", **addon_installer.addon_status()}
 
 
 @settings_router.post("/settings/import_workspace", dependencies=[Depends(require_settings_auth)])
