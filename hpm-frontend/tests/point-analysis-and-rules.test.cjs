@@ -4,6 +4,38 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
+test("invalid batch scores, confirmations and sweep placeholders cannot become champions", async () => {
+  const { analyzePoint, bestRankedPoint } = await import(
+    pathToFileURL(path.join(__dirname, "../src/utils/boPointAnalysis.js")).href
+  );
+  const bad = { id: 1, is_valid: false, score: -50000 };
+  const check = { id: 2, is_valid: true, score: 100, metrics_json: { _bo: { phase: "confirmation" } } };
+  const old = { id: 3, score: -60000 };
+  const rows = [bad, check, old];
+  const task = { id: "sim_test", config_json: { algo: { type: "BO" } } };
+  assert.equal(bestRankedPoint([bad]), null);
+  assert.equal(bestRankedPoint(rows), old);
+  assert.equal(analyzePoint(bad, task, rows).isTopChampion, false);
+  const ranked = analyzePoint(old, task, rows);
+  assert.equal(ranked.rankText, "第 1 / 1 名");
+  assert.equal(ranked.isNewBest, true);
+  const sweep = { id: 4, score: 0, is_valid: true };
+  assert.equal(analyzePoint(sweep, { id: "sweep_test" }, [sweep]).isTopChampion, false);
+});
+
+test("objective and displayed score skip blank result paths, preserving pathless legacy tasks", async () => {
+  const { coldBoObjective, trueScore } = await import(
+    pathToFileURL(path.join(__dirname, "../src/utils/boScore.js")).href
+  );
+  const config = { algo: { type: "BO-COLD" }, targetsList: [
+    { name: "效率", mode: "maximize", path: " " }, { name: "cost", mode: "minimize", path: "value" },
+  ] };
+  assert.equal(coldBoObjective(config).name, "cost");
+  assert.equal(trueScore(-3, config), 3);
+  config.targetsList.forEach(t => delete t.path);
+  assert.equal(coldBoObjective(config).name, "效率");
+});
+
 test("CstOpt puts algorithm before targets in both sidebar and workspace tabs", () => {
   const src = fs.readFileSync(
     path.join(__dirname, "../src/views/CstOpt.vue"),

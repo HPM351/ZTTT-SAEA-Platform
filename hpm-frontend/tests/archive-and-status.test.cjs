@@ -115,6 +115,7 @@ test("a switched, failed, or empty home chart never displays an earlier task and
 test("an unsuccessful export reports the server detail without saving an error document", async () => {
   const exportingTaskId = ref(null), errors = [];
   const exportFile = handler("DataCenter", "exportToExcel", {
+    workspaceRequests: new AbortController(),
     exportingTaskId, message: { error: msg => errors.push(msg) },
     fetch: async () => ({ ok: false, status: 404, json: async () => ({ detail: "无数据可导出" }) }),
     document: { createElement: () => assert.fail("downloaded an error response") },
@@ -128,6 +129,7 @@ test("the archive clears selection after confirmed deletion even if compaction f
   let data = { status: "error", message: "操作失败" };
   const selectedTaskId = ref("selected"), notices = [];
   const remove = handler("DataCenter", "deleteTask", {
+    workspaceRequests: new AbortController(),
     selectedTaskId, selectTask: task => { selectedTaskId.value = task; }, fetchTasks() {},
     message: { warning: msg => notices.push(msg), error: msg => notices.push(msg) },
     axios: { delete: async () => ({ data }) },

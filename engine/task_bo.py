@@ -7,13 +7,13 @@ import os
 import subprocess
 import threading
 from pathlib import Path
-import shutil
 from time import monotonic, sleep
 
 from database import Checkpoint, Generation, Individual, SessionLocal, Task, Waveform
 from . import llm_hooks, llm_store, lawlib, precheck, tube_describe
 from .bo_cold import ColdBO, number
 from .cst_wrapper import run_single_simulation
+from .job_files import remove_working_project, working_project
 from .llm_advisor import LLMAdvisor
 from .task_runtime import waiting_at_pause
 
@@ -35,6 +35,10 @@ STATUSES = {"feasible": "达标", "infeasible": "未达标", "unavailable": "指
 
 def _write_checkpoint(db, task_id, policy, state):
     step = len(state["records"])
+    # 开局表是惰性生成的。首次提案前不提前生成，取得建议并重建表后和游标、待完成点一起提交。
+    if policy._initial is not None:
+        state["opening_plan"] = {"points": policy.initial, "warm_last": policy.warm_last,
+                                 "warm_reserve": policy.warm_reserve}
     kind = policy.config["algo"]["type"]
     row = db.get(Checkpoint, task_id)
     if row is None:
@@ -340,8 +344,8 @@ def prepare_warm_start(policy, work, warm_cfg, task_id):
                     logger.exception("[%s] 工作比窗口生成失败，管型节不带它", task_id)
                     window = None
                 warm_cfg["tube"] = tube + (f"\n\n{window}" if window else "")
-        except Exception:  # noqa: BLE001 读不了工程结构：提示词不带管型，救活和工作比约束拿不到管子参数，不能让任务死在第一次仿真之前
-            logger.exception("[%s] 管型描述生成失败：提示词不带管型，救活和工作比约束拿不到管子参数", task_id)
+        except Exception:  # noqa: BLE001 读不了工程结构：提示词不带管型，起振修复和工作比约束拿不到管子参数，不能让任务死在第一次仿真之前
+            logger.exception("[%s] 管型描述生成失败：提示词不带管型，起振修复和工作比约束拿不到管子参数", task_id)
             warm_cfg.pop("tube", None)
     if archived is not None:
         # 三件套之“耦合敏感度”进提示词：只给方向和实测范围
@@ -616,7 +620,14 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             warm_cfg = dict(llm_cfg.get("warmStart") or {})
             # 开局建议点排在铺开点和联合扰动点之后（warmStart.afterSpread，12-09）：先给最后几个铺开槽位留位，轮到时再请 LLM，
             # 那时它能看到这些点的实测。仿真次数和调用次数都不变。要在第一次读开局点表之前定下来
-            if advisor is not None and advisor.available and warm_cfg.get("afterSpread"):
+            plan = state.get("opening_plan")
+            if plan:
+                # 续跑以存档的有序点表为准。已提交点由 pending 处理，其余从 len(records) 接着取。
+                policy._initial = plan["points"]
+                policy.warm_last = plan["warm_last"]
+                policy.warm_reserve = plan["warm_reserve"]
+            elif warm_cfg.get("afterSpread") and (state.get("warm_done") or (advisor is not None and advisor.available)):
+                # 旧断点没有完整点表，已取过建议时仍按原配置恢复顺序。
                 policy.warm_last = True
                 try:
                     policy.warm_reserve = max(1, int(warm_cfg.get("count", 4)))
@@ -635,11 +646,9 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
 
             source = Path(config_dict["cstPath"])
             folder.mkdir(parents=True, exist_ok=True)
-            work = folder / source.name
-            if not work.exists():
-                partial = work.with_suffix(".copying")
-                shutil.copy2(source, partial)
-                partial.replace(work)
+            # 这个任务打开的 .cst：设置页“工程副本”选了复制，就是副本目录里的那一份（默认在本任务的归档目录，
+            # 填了副本目录就在那里），续跑时沿用；选了不复制就是源工程本身。见 engine/job_files.py
+            work = Path(working_project(task_id, source, ARCHIVE_ROOT))
 
             env = DesignEnvironment.new()
             env.set_quiet_mode(True)
@@ -701,7 +710,10 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             # 不带 LLM 的任务也要读一次管型：救活和工作比约束等着管型描述里的管子参数
             # LLM 可用时，搜索阶段有两种步由它直接设计：周期名额（配了的话）和卡住后的换片区，共用开局的提示词上下文
             llm_designs = advisor is not None and advisor.available
-            needs_warm = wants_warm and (not state["records"] or not state.get("warm_done"))
+            # 无可用模型时按表中现有点执行。此后即使模型重新可用，也不能回头替换已用过的槽位。
+            if not wants_warm:
+                state["warm_done"] = True
+            needs_warm = wants_warm and not state.get("warm_done")
             needs_inrun = llm_designs and warm_cfg.get("structure") == "geometry" and not warm_cfg.get("tube")
             if needs_warm or needs_inrun or policy.needs_tube_parameters():
                 prepare_warm_start(policy, work, warm_cfg, task_id)
@@ -769,6 +781,10 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                 closing_review(task_id, policy, state, advisor, llm_cfg, folder, emit)
             except Exception:  # noqa: BLE001 红线：复盘只是报告，写不出来也不能从收尾里抛出去
                 logger.exception("[%s] closing review failed", task_id)
+        # 工程副本：设置页选了“复制，成功后删除”时，跑完的任务不留副本（停下的留着给续跑）。放在最后一步，
+        # 前面的收尾都不再需要工程文件夹
+        if status == "completed":
+            remove_working_project(task_id, config_dict["cstPath"], ARCHIVE_ROOT)
 
 
 REVIEW_REQUEST = (

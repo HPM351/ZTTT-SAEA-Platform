@@ -49,19 +49,19 @@ class BoConfig(BaseModel):
     kappa: float = 2.5
     xi: float = 0.01
     objective: Optional[str] = None
-    modeMetric: Optional[str] = None
     perturbation: float = Field(default=0.10, gt=0, le=0.50)
     confirmationCount: int = Field(default=3, ge=0, le=3)
     hybridRandom: int = Field(default=10, ge=1)        # 混合开局里铺开点（含开局建议点）的个数
     jointPerturbation: Optional[bool] = None           # 开局带不带基准点附近的联合扰动点；不传 = 带，false 是纯铺开
     physics: Optional[Dict[str, Any]] = None             # workingRatio（工作比约束，默认开）、quota（搜索阶段的 LLM 名额）
     # 下面几个原样交给 ColdBO，键的合法性由引擎校验；不传就是引擎的默认值
-    band: Optional[Dict[str, Any]] = None               # 模块 1 = 拉进带 + 救活（默认开）：enabled / pullIn / rescue / reach / cavities / ratio / sigma
+    band: Optional[Dict[str, Any]] = None               # 模块 1 = 拉进带 + 起振修复（默认开）：enabled / pullIn / rescue / reach / cavities / ratio / sigma
     lock: Optional[Dict[str, Any]] = None               # 模块 2 = 锁频投影（默认开）：enabled / margin / soft（软限制，默认关）/ restartFree（默认关）
     anchor: Optional[Dict[str, Any]] = None             # 锚定预测（默认关）：radius
     trust: Optional[Dict[str, Any]] = None              # 卡住后换中心（默认开）：challengers / margin（读数门槛，默认 0.2）/ steps（步数，默认 3）/ shrink（老的半径收缩规则，默认关）
     roles: Optional[Dict[str, Any]] = None              # 物理角色 → 参数名（cathode_radius、voltage、anode_inner_radius、magnetic_field…）
     precheckDecision: Optional[Literal["passed", "skipped"]] = None   # 这次启动之前做过开跑前体检、用户确认过角色对应表；值是对发现的选择
+    precheckId: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     centeredSlot: bool = False
     parameterDecimals: Optional[Literal[2]] = None
     discernible: Optional[float] = None                 # “对频率有可辨影响”的门槛（GHz）；不传 = 带宽的 1/3

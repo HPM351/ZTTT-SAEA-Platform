@@ -45,7 +45,7 @@ class TaskStorageTests(unittest.TestCase):
                                                          return_value=np.array([[1.], [2.]])))
         stack.enter_context(patch.object(task_saea.ea, "crtfld", return_value=None))
         stack.enter_context(patch.object(task_saea.ea, "ranking", return_value=np.array([[1.], [2.]])))
-        stack.enter_context(patch.object(task_saea, "calc_score", side_effect=lambda m, *_: m["value"]))
+        stack.enter_context(patch.object(task_saea, "score_and_validity", side_effect=lambda m, *_: (m["value"], True)))
         stack.enter_context(patch.object(asyncio, "run_coroutine_threadsafe",
                                          side_effect=lambda coro, loop: asyncio.run(coro)))
         self.messages = []

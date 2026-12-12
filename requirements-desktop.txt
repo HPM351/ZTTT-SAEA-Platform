@@ -9,6 +9,7 @@ python-dotenv==1.2.4
 python-multipart==0.0.20
 psutil==7.2.2
 pillow==12.2.0
+pypdf==5.4.0
 
 # 数值优化、信号处理与数据导出核心
 numpy==1.26.4

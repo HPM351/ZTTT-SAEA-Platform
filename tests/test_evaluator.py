@@ -30,6 +30,7 @@ if importlib.util.find_spec("scipy") is None:
 from engine.evaluator import (
     analyze_spectrum,
     calc_score,
+    score_and_validity,
     extract_bandwidth,
     extract_freq_extremum,
     extract_freq_point,
@@ -66,6 +67,14 @@ class _FakeResults:
 
 
 class CalcScoreTests(unittest.TestCase):
+    def test_measured_low_score_is_distinct_from_solver_failure(self):
+        targets = [{"name": "value", "mode": "maximize", "reference_scale": 1}]
+        self.assertEqual(score_and_validity({"error": "offline"}, targets, "BO"), (-50000, False))
+        self.assertEqual(score_and_validity({"value": None}, targets, "BO"), (-50000, False))
+        score, valid = score_and_validity({"value": -20000}, targets, "BO")
+        self.assertLess(score, -1e6)
+        self.assertTrue(valid)
+
     def test_fatal_simulation_error_uses_algorithm_specific_sentinel(self):
         targets = [{"name": "power", "mode": "maximize"}]
         self.assertEqual(calc_score({"error": "solver failed"}, targets, "SAEA-GA"), -1e7)

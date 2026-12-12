@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
   Build a standalone Windows NSIS full-package installer for HPM-OPT Lab
-  (Tauri 2 shell + built Vue dist + clean Python app + embedded Python 3.11 runtime)
+  (Tauri 2 shell + built Vue dist + clean Python app + embedded Python 3.10 runtime)
   and generate `latest.json` (GitHub), `latest-gitee.json` (Gitee), and `SHA256SUMS.txt`.
 
 .EXAMPLE
@@ -12,7 +12,7 @@ param(
     [string]$Version = "",
     [string]$Notes = "",
     [string]$NotesFile = "",
-    [string]$PythonVersion = "3.11.9",
+    [string]$PythonVersion = "3.10.11",
     [string]$OutputDir = "",
     [switch]$SkipFrontendBuild
 )
@@ -43,7 +43,7 @@ if (-not $Version) {
     if (Test-Path $versionFile) {
         $Version = (Get-Content -Raw -Path $versionFile).Trim()
     } else {
-        $Version = "0.5.1"
+        throw "Missing VERSION file. Supply -Version explicitly."
     }
 }
 $Version = $Version.Trim().TrimStart("v", "V")
@@ -211,8 +211,33 @@ if ($LASTEXITCODE -ne 0) { throw "pip install requirements-desktop.txt failed wi
 
 # Verify core backend imports inside the embedded runtime
 Write-Host "  Verifying embedded runtime imports..."
-& $embeddedPy -c "import fastapi, uvicorn, pydantic, sqlalchemy, psutil, PIL, numpy, scipy, pandas, openpyxl, sklearn, skopt, geatpy, langchain_core, langchain_openai, langgraph; print('EMBEDDED_PY_OK')"
+& $embeddedPy -c "import fastapi, uvicorn, pydantic, sqlalchemy, psutil, PIL, pypdf, numpy, scipy, pandas, openpyxl, sklearn, skopt, geatpy, langchain_core, langchain_openai, langgraph; print('EMBEDDED_PY_OK')"
 if ($LASTEXITCODE -ne 0) { throw "Embedded Python import verification failed" }
+
+# Exercise the assistant's actual PDF reader with a one-page document held only in memory.
+@'
+from io import BytesIO
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from engine.chat_docs import extract_text
+
+writer = PdfWriter()
+page = writer.add_blank_page(width=200, height=100)
+font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                         NameObject("/Subtype"): NameObject("/Type1"),
+                         NameObject("/BaseFont"): NameObject("/Helvetica")})
+page[NameObject("/Resources")] = DictionaryObject({
+    NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})
+})
+content = DecodedStreamObject()
+content.set_data(b"BT /F1 12 Tf 10 50 Td (HPM PDF check) Tj ET")
+page[NameObject("/Contents")] = content
+pdf = BytesIO()
+writer.write(pdf)
+if "HPM PDF check" not in extract_text("check.pdf", pdf.getvalue()):
+    raise RuntimeError("Unable to read text from a PDF document")
+'@ | & $embeddedPy -
+if ($LASTEXITCODE -ne 0) { throw "Embedded assistant PDF text extraction failed" }
 
 # Trim unnecessary caches/test trees to keep installer compact (target < 100 MB for Gitee compatibility)
 Write-Host "  Trimming __pycache__ and test suites from site-packages..."

@@ -7,13 +7,39 @@ import numpy as np
 from database import SessionLocal, Task, Individual, Waveform
 from .cst_wrapper import run_single_simulation
 from .error_packager import ErrorPackager
-from .job_files import working_project
+from .job_files import remove_working_project, working_project
+
+
+def split_results(result, targets):
+    """Keep the requested position and any usable values even if extraction is incomplete."""
+    metrics, waves = {}, {}
+    if not isinstance(result, dict):
+        return metrics, waves, False
+    for key, raw in result.items():
+        if key == "error":
+            continue
+        if key.endswith("_curve"):
+            if isinstance(raw, dict) and raw.get("x") and raw.get("y"):
+                waves[key[:-6]] = raw
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            value = None
+        metrics[key] = value if value is not None and math.isfinite(value) else None
+    valid = "error" not in result and bool(metrics)
+    for target in targets:
+        value = metrics.get(target.get("name"))
+        if value is None or (target.get("extractMethod") in {"freq_peak", "time_fft"} and value == -1):
+            valid = False
+    return metrics, waves, valid
 
 
 def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.AbstractEventLoop, task_status_flags: dict):
     print(f"[{task_id}] 🚀 网格扫参引擎已启动...")
 
     cst_env = None
+    cst_path = None
     try:
         import cst.interface
         cst_env = cst.interface.DesignEnvironment()
@@ -80,21 +106,14 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
                         pass
 
                 # 3. 全自动数据分流：标量入 metrics，波形入 waves
-                metrics_json = {}
-                waves_json = {}
-                for k, v in m.items():
-                    if k == 'error': continue
-                    if k.endswith('_curve'):
-                        waves_json[k.replace('_curve', '')] = v
-                    else:
-                        metrics_json[k] = float(v)
+                metrics_json, waves_json, valid = split_results(m, targets_list)
 
                 # 组装返回给前端的数据结构
                 result_data = {
                     "params": current_params,
                     "metrics": metrics_json,
                     "waves": waves_json,
-                    "is_valid": 'error' not in m
+                    "is_valid": valid
                 }
 
                 # 4. 极简落库：直接把字典存入 SQLite
@@ -104,7 +123,7 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
                         task_id=task_id, gen_index=1, ind_index=current_step,
                         params_json=current_params, score=0.0,
                         metrics_json=metrics_json,
-                        is_valid='error' not in m
+                        is_valid=valid
                     )
                     db.add(new_individual)
                     db.flush()
@@ -170,3 +189,6 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
         asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(json.dumps({"type": "error", "message": err_msg}), task_id), loop)
     finally:
         if cst_env: cst_env.close()
+        # 跑完的任务不留工程副本（设置页选了“复制，成功后删除”时）；停下的留着给续跑
+        if cst_path and task_status_flags.get(task_id) == "completed":
+            remove_working_project(task_id, config_dict['cstPath'])

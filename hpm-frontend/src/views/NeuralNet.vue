@@ -91,7 +91,8 @@
                     style="flex: 1"
                   />
                   <n-button v-if="historyListError" @click="fetchHistoryTasks" secondary type="info">重试</n-button>
-                  <n-button v-else @click="restoreHistoryTask" :disabled="isRunning || !selectedHistoryTaskId" secondary type="info">重载图表</n-button>
+                  <n-button v-else @click="restoreHistoryTask" :disabled="isRunning || !selectedHistoryTaskId || !isModelLoaded"
+                    :title="isModelLoaded ? '核对任务模型后重载图表' : '请先加载历史任务对应的模型'" secondary type="info">重载图表</n-button>
                 </n-input-group>
               </n-form-item>
               
@@ -1332,7 +1333,7 @@
       <div class="validation-intro-panel">
         <span style="font-size: 14px; color: var(--n-text-color); line-height: 1.6;">
           <n-icon color="var(--accent-success)" style="transform: translateY(2px); margin-right: 4px;"><Info /></n-icon>
-          <b>双轨验证机制</b>：在此配置 CST 真机校验时的提取路径与容忍底线。当代理模型的高分个体（Top-K 里 K-1 个分数最高的，另加 1 个从其余个体里随机抽的探索个体）送入CST后，若触发以下红线（如时域起伏过大、频域模式不纯），将被视为无效解并执行强力惩罚，随后进入网络微调。
+          为每项测量填写结果路径和约束条件。分类输出无需填写路径。只有读数完整、满足约束且已保存的样本才用于微调。没有有效样本时，任务会报告失败并保留原模型。
         </span>
       </div>
 
@@ -1698,7 +1699,8 @@ const selectedParallelOutputs = ref(["primary", "secondary"]);
 watch(
   () => currentParams.value,
   (newVal) => {
-    if (newVal.length > 0 && selectedParallelInputs.value.length === 0) {
+    if (newVal.length > 0 && (!selectedParallelInputs.value.length ||
+        selectedParallelInputs.value.some(name => !newVal.some(p => p.cstName === name)))) {
       selectedParallelInputs.value = newVal.slice(0, 4).map((p) => p.cstName);
     }
   },
@@ -1728,10 +1730,11 @@ const updateScatterChart = () => {
   const yScale = yConf?.scale_factor || 1;
 
   // 将后端传来的对象数组，映射成 ECharts 需要的二维数组
-  const plotData = paretoData.map((d) => {
-    // 防御性校验：如果后端漏传某个指标，用 0 兜底，防止 undefined 导致图表白屏崩溃
-    let xVal = d[scatterX.value] !== undefined ? d[scatterX.value] : 0;
-    let yVal = d[scatterY.value] !== undefined ? d[scatterY.value] : 0;
+  const plotData = paretoData.filter(d =>
+    Number.isFinite(d[scatterX.value]) && Number.isFinite(d[scatterY.value])
+  ).map((d) => {
+    let xVal = d[scatterX.value];
+    let yVal = d[scatterY.value];
 
     // 根据配置自动缩放 (避开 Gen 轴)
     if (scatterX.value !== "Gen") xVal = xVal * xScale;
@@ -1762,7 +1765,7 @@ const updateBoxplotChart = () => {
   // 1. 从存满字典的 boxplotData 中，提取用户当前选中指标的历代数据，并执行缩放 (如 W 转 MW)
   const seriesData = boxplotData.map(({ values }) => {
     const rawBox = values[targetKey];
-    if (!rawBox) return [0, 0, 0, 0, 0]; // 防御性校验
+    if (!rawBox) return "-";
     return rawBox.map((val) => val * scale);
   });
 
@@ -1808,7 +1811,7 @@ const optimizableTargets = computed(() => {
   if (!currentModelConfig.value?.outputs) return [];
   return currentModelConfig.value.outputs.filter((out) => {
     const name = out.name.toLowerCase();
-    return !name.includes("logit") && !name.includes("class");
+    return out.type !== "classification" && !name.includes("logit") && !name.includes("class");
   });
 });
 
@@ -1820,6 +1823,7 @@ const outputOptions = computed(() => {
     .map((out, originalIndex) => ({ out, originalIndex }))
     .filter(
       ({ out }) =>
+        out.type !== "classification" &&
         !out.name.toLowerCase().includes("logit") &&
         !out.name.toLowerCase().includes("class"),
     )
@@ -2291,12 +2295,14 @@ const applyModelConfig = (configObj) => {
 
   config.algo.targetFreq = configObj.meta?.target_freq || 6.0;
 
-  const optTargetsCount = configObj.outputs.filter(o => !o.name.toLowerCase().includes('logit')).length;
-  const defaultWeight = Math.floor(100 / (optTargetsCount || 1));
+  // 分类标签由校验状态决定，不能作为需要填写测量路径的回归输出。
+  const optTargets = configObj.outputs.filter(out =>
+    out.type !== "classification" && !/logit|class/i.test(out.name)
+  );
+  const defaultWeight = Math.floor(100 / (optTargets.length || 1));
 
-  config.online.targetsList = configObj.outputs.map((out) => {
+  config.online.targetsList = optTargets.map((out) => {
     const isFreq = out.name.toLowerCase().includes("freq");
-    const isLogit = out.name.toLowerCase().includes("logit");
 
     return {
       name: out.name,
@@ -2308,7 +2314,7 @@ const applyModelConfig = (configObj) => {
       reference_scale: isFreq ? (configObj.meta?.target_freq || 2.45) : 100.0,
       target_val: isFreq ? (configObj.meta?.target_freq || 2.45) : 0.0,
       tolerance: isFreq ? 0.05 : 0.0,
-      weight: isLogit ? 0 : defaultWeight,
+      weight: defaultWeight,
       constraints: {
         enable: true,
         fluc_type: 'relative',
@@ -2321,10 +2327,6 @@ const applyModelConfig = (configObj) => {
     };
   });
 
-  const optTargets =
-    configObj.outputs?.filter(
-      (out) => !out.name.toLowerCase().includes("logit"),
-    ) || [];
   if (optTargets.length > 0) {
     const avg = Math.floor(100 / optTargets.length);
     optTargets.forEach((out, i) => {
@@ -2350,12 +2352,8 @@ const applyModelConfig = (configObj) => {
     scanY.value = currentParams.value[1].cstName;
   }
 
-  if (configObj.outputs && configObj.outputs.length > 0) {
-    const firstScanOutput = configObj.outputs.find((output) => {
-      const outputName = output.name.toLowerCase();
-      return !outputName.includes("logit") && !outputName.includes("class");
-    });
-    scanZ.value = firstScanOutput?.name || null;
+  if (configObj.outputs?.length) {
+    scanZ.value = optTargets[0]?.name || null;
   }
 
   isModelLoaded.value = true;
@@ -2435,6 +2433,9 @@ const loadModel = async () => {
     const data = await res.json();
 
     if (res.ok) {
+      historyRequest?.abort();
+      clearAllData();
+      predictionResults.value = {};
       applyModelConfig(modelRegistry.value[requestedModel]);
       message.success(`模型载入完毕: 识别到 ${data.input_dim} 维输入特征`);
       fetch(`${API_BASE}/nn/global_importance`)
@@ -2639,6 +2640,7 @@ const connectWebSocket = (taskId, finishing = false) => {
     if (data.type === "error" || data.error) {
       message.error("演化出错: " + (data.message || data.error));
       resetNeuralRuntime();
+      fetchHistoryTasks();
       return;
     }
     if (data.status === "stopped") {
@@ -2649,6 +2651,7 @@ const connectWebSocket = (taskId, finishing = false) => {
     if (data.status === "complete") {
       message.success("演化完成！");
       resetNeuralRuntime();
+      fetchHistoryTasks();
       const previousModel = currentModelConfig.value;
       if (data.model_id) {
         await fetchModelsList();
@@ -2714,6 +2717,12 @@ const startOptimization = async () => {
   if (config.online.enable && !config.online.cstPath?.trim()) {
     return message.warning("在线学习模式下必须配置 CST 项目路径！");
   }
+  if (config.online.enable) {
+    const missing = config.online.targetsList.filter(t => !t.path?.trim());
+    if (missing.length) {
+      return message.warning("请配置在线测量路径：" + missing.map(t => t.display || t.name).join("、"));
+    }
+  }
 
   // 1. 初始化界面状态
   historyRequest?.abort();
@@ -2758,12 +2767,13 @@ const startOptimization = async () => {
   }
 
   const wsConfig = {
+    model_id: currentModelConfig.value?.model_id,
     bounds: bounds,
     param_names: currentParams.value.map((p) => p.cstName), 
     pop_size: config.algo.popSize || 20,
     n_gen: config.algo.nGen || 20,
-    pc: config.algo.pc || 0.7,
-    pm: config.algo.pm || 0.2,
+    pc: config.algo.pc ?? 0.7,
+    pm: config.algo.pm ?? 0.2,
     target_freq: config.algo.targetFreq,
     weights: config.algo.weights,
     use_adaptive_mut: config.algo.useAdaptiveMut,
@@ -3219,10 +3229,14 @@ const fetchHistoryTasks = async () => {
 const restoreHistoryTask = async () => {
   if (!selectedHistoryTaskId.value) return message.warning("请先选择一个历史任务");
   const taskId = selectedHistoryTaskId.value;
+  const sourceConfig = historyTasks.value.find(t => t.id === taskId)?.config_json;
+  const model = currentModelConfig.value;
+  if (!model) return message.warning("请先加载历史任务对应的模型");
   historyRequest?.abort();
   historyRequest = new AbortController();
   const { signal } = historyRequest;
-  const stillViewing = () => !signal.aborted && selectedHistoryTaskId.value === taskId;
+  const stillViewing = () => !signal.aborted && selectedHistoryTaskId.value === taskId &&
+    currentModelConfig.value === model;
   
   clearAllData(); // 先清空当前看板
   const loading = message.loading("正在回溯历史演化数据...", { duration: 0 });
@@ -3266,18 +3280,44 @@ const restoreHistoryTask = async () => {
       }
     }
 
+    // 训练日志按代保存，可独立查看。样本图的轴来自当前模型，须先核对模型版本与列定义。
+    const outputs = optimizableTargets.value;
+    const pNames = currentParams.value.map(p => p.cstName);
+    const snapshot = sourceConfig?.model_snapshot;
+    const differentModel = sourceConfig?.model_id &&
+      ![sourceConfig.model_id, sourceConfig.saved_model_id].includes(model.model_id);
+    const inputsChanged = sourceConfig?.param_names?.length &&
+      JSON.stringify(sourceConfig.param_names) !== JSON.stringify(pNames);
+    const outputKeys = rows => rows.map(o => [o.name, o.model_index, o.scale_factor, o.display]);
+    const outputsChanged = snapshot?.outputs?.length &&
+      JSON.stringify(outputKeys(snapshot.outputs)) !== JSON.stringify(outputKeys(model.outputs));
+    if (differentModel || inputsChanged || outputsChanged) {
+      const original = sourceConfig?.model_id ? `（${sourceConfig.model_id}）` : "";
+      replayNotice.value = `当前模型与历史任务${original}不匹配，未绘制样本。请加载原模型或前往数据库查看原始记录。`;
+      return message.warning(replayNotice.value);
+    }
+
     // 2. 恢复个体演化数据 (Pareto/Boxplot/Parallel)
     const indRes = await fetch(`${API_BASE}/tasks/${taskId}/individuals`, { signal });
     if (!indRes.ok) throw new Error("无法读取样本");
     const indData = await indRes.json();
     if (!stillViewing()) return;
-    const inds = indData.individuals || [];
+    // 早期任务可能没有源模型 ID。逐行检查输入和测量值，保留真实的 0，跳过缺失值。
+    const rows = indData.individuals || [];
+    const inds = rows.filter(ind =>
+      pNames.every(name => Number.isFinite(ind.params_json?.[name])) &&
+      outputs.every(out => Number.isFinite(ind.metrics_json?.[out.name]))
+    );
+    if (inds.length < rows.length) {
+      replayNotice.value = `有 ${rows.length - inds.length} 条历史样本缺少当前模型需要的字段或读数，已跳过。请核对模型或在数据库查看原始记录。`;
+      message.warning(replayNotice.value);
+      if (!inds.length) return;
+    }
 
     if (inds.length > 0) {
       // 按代分组处理数据
       const gensMap = {};
       // 提取当前模型配置的输出头，用于对齐前端平行坐标系
-      const outputs = optimizableTargets.value || [];
       const primaryTarget = outputs[0]?.name;
       const secondaryTarget = outputs.length > 1 ? outputs[1]?.name : primaryTarget;
 
@@ -3287,20 +3327,19 @@ const restoreHistoryTask = async () => {
         paretoData.push(pNode);
 
         //严格按模型要求的顺序组装平行坐标系数据
-        const pNames = currentParams.value.map(p => p.cstName);
-        const parallelRow = pNames.map(name => ind.params_json[name] || 0);
+        const parallelRow = pNames.map(name => ind.params_json[name]);
         
         // 补上输出指标 (顺序必须是：..., secondary, primary) 适配前端 ECharts 规则
         if (primaryTarget) {
-            const p1 = ind.metrics_json[primaryTarget] || 0;
-            const p2 = ind.metrics_json[secondaryTarget] || 0;
+            const p1 = ind.metrics_json[primaryTarget];
+            const p2 = ind.metrics_json[secondaryTarget];
             parallelRow.push(p2, p1);
         }
         parallelData.push(parallelRow);
 
         // 为箱线图分组
         if (!gensMap[ind.gen_index]) gensMap[ind.gen_index] = {};
-        Object.keys(ind.metrics_json).forEach(mKey => {
+        outputs.forEach(({ name: mKey }) => {
           if (!gensMap[ind.gen_index][mKey]) gensMap[ind.gen_index][mKey] = [];
           gensMap[ind.gen_index][mKey].push(ind.metrics_json[mKey]);
         });
@@ -3312,10 +3351,6 @@ const restoreHistoryTask = async () => {
         
         Object.keys(gensMap[gIdx]).forEach(mKey => {
           const rawArr = gensMap[gIdx][mKey];
-          if (!rawArr || rawArr.length === 0) {
-            statsDict[mKey] = [0, 0, 0, 0, 0];
-            return;
-          }
           
           // 1. 从小到大排序
           const sorted = [...rawArr].sort((a, b) => a - b);

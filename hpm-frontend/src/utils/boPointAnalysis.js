@@ -21,6 +21,10 @@ export const BO_STATUS_META = {
   interrupted: { label: "中断", type: "default" },
 };
 
+// 模块 1 的“死点救活”12-12 起在界面上叫“起振修复”。记录里存的标签没改（以前的点都是“救活”），
+// 页面上显示点的来历时过一遍这里
+export const boLabelDisplay = (label) => (String(label ?? "").trim() === "救活" ? "起振修复" : label || "");
+
 const QUOTA_ROLE_LABELS = {
   explore: "探索",
   improve: "改进",
@@ -172,10 +176,10 @@ function describePointRole(bo, algoType) {
   if (bo.band) {
     const isPullIn = bo.band.kind === "pullIn";
     return {
-      roleBadge: isPullIn ? "进带 · 拉入点" : "进带 · 救活点",
+      roleBadge: isPullIn ? "进带 · 拉入点" : "进带 · 起振修复点",
       roleNote: isPullIn
         ? "由「尽快进带」模块直接生成，将接近目标频带的活点沿敏感变量往频带内拉入。"
-        : "由「尽快进带」模块直接生成，通过调整阴极与电压尝试把频带附近的死点救活起振。",
+        : "由「尽快进带」模块直接生成，通过调整阴极与电压让频带附近的死点重新起振。",
     };
   }
   if (bo.challenger) {
@@ -280,7 +284,7 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
       const desc =
         bo.band.kind === "pullIn"
           ? `直接生成本点（拉进带）：从第 ${bo.band.from} 点出发，将变量 ${bo.band.variable} 调整至 ${fmtNum(bo.band.position)} 以拉回目标频带。`
-          : `直接生成本点（救活）：从第 ${bo.band.from} 点出发，将阴极调整至 ${fmtNum(bo.band.cathode_radius)} mm、电压调整至 ${fmtNum(Number(bo.band.voltage) / 1e3)} kV 尝试起振。`;
+          : `直接生成本点（起振修复）：从第 ${bo.band.from} 点出发，将阴极调整至 ${fmtNum(bo.band.cathode_radius)} mm、电压调整至 ${fmtNum(Number(bo.band.voltage) / 1e3)} kV 尝试起振。`;
       impacts.push({
         key: "band",
         name: "模块 1 · 尽快进带",
@@ -474,6 +478,15 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
   return impacts;
 }
 
+export const isRankedPoint = (row) =>
+  row?.is_valid !== false && row?.score != null && Number.isFinite(Number(row.score)) &&
+  row.metrics_json?._bo?.phase !== "confirmation";
+
+export function bestRankedPoint(rows) {
+  return rows.reduce((best, row) =>
+    isRankedPoint(row) && (!best || Number(row.score) > Number(best.score)) ? row : best, null);
+}
+
 export function analyzePoint(row, task, allIndividuals = []) {
   if (!row) return null;
   const cfg = task?.config_json || {};
@@ -489,16 +502,18 @@ export function analyzePoint(row, task, allIndividuals = []) {
   const roleInfo = describePointRole(bo, algoType);
   const statusMeta = bo
     ? BO_STATUS_META[bo.status] || { label: bo.status || "未知", type: "default" }
-    : row.score != null
+    : row.is_valid === false
+      ? { label: "无效样本", type: "warning" }
+      : row.score != null
       ? { label: "已评估", type: "info" }
       : { label: "无评分", type: "default" };
 
   // Compute rank & best-so-far status within the task
-  const scored = allIndividuals.filter((item) => item?.score != null && Number.isFinite(Number(item.score)));
+  const scored = algoType === "SWEEP" ? [] : allIndividuals.filter(isRankedPoint);
   let rankText = "--";
   let isTopChampion = false;
   let isNewBest = false;
-  if (row.score != null && scored.length > 0) {
+  if (isRankedPoint(row) && scored.length > 0) {
     const myScore = Number(row.score);
     const higher = scored.filter((item) => Number(item.score) > myScore).length;
     rankText = `第 ${higher + 1} / ${scored.length} 名`;
@@ -506,12 +521,8 @@ export function analyzePoint(row, task, allIndividuals = []) {
 
     const myPos = allIndividuals.findIndex((item) => item.id === row.id);
     if (myPos >= 0) {
-      const priorScores = allIndividuals
-        .slice(0, myPos)
-        .map((item) => item?.score)
-        .filter((s) => s != null && Number.isFinite(Number(s)))
-        .map(Number);
-      if (priorScores.length === 0 || myScore > Math.max(...priorScores)) {
+      const prior = bestRankedPoint(allIndividuals.slice(0, myPos));
+      if (!prior || myScore > Number(prior.score)) {
         isNewBest = true;
       }
     }

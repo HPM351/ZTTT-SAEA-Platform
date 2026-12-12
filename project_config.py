@@ -20,6 +20,7 @@ import secrets
 import shutil
 import string
 import sys
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -173,7 +174,7 @@ def get_app_version() -> str:
             return ver
     except (OSError, ValueError, TypeError):
         pass
-    return "0.5.1"
+    return "0.0.0"  # 未带版本元数据，不能伪报为某个已发布版本
 
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -189,6 +190,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "db_mode": "new",
     "db_path": "",
     "work_dir": "",
+    # 工程副本：keep 复制并保留 / clean 复制、任务成功结束后删除 / none 不复制，直接在源工程上跑（12-13）
+    "project_copy_mode": "keep",
     "bo_runs_dir": "",
     "configs_dir": "",
     "embedding_model_dir": "",
@@ -305,10 +308,33 @@ def get_task_projects_dir() -> Path:
     return PROJECT_ROOT / "backups" / "task_projects"
 
 
+# 工程副本怎么处理（设置页“工程副本”）
+PROJECT_COPY_MODES = ("keep", "clean", "none")
+
+
+def get_project_copy_mode() -> str:
+    """工程副本怎么处理：keep 复制并保留（默认）；clean 复制、任务成功结束后删除；none 不复制，直接在源工程上跑。
+    设置里写了认不出的值按 keep。任务启动时现读，改了不用重启。"""
+    mode = str(read_settings().get("project_copy_mode") or "keep")
+    return mode if mode in PROJECT_COPY_MODES else "keep"
+
+
+def get_project_copy_dir() -> Optional[Path]:
+    """设置页填的工程副本目录（环境变量 HPM_WORK_DIR 优先）。填了，所有任务的副本都放在它的 <任务号> 子目录；
+    没填返回 None，各任务用自己的默认位置。"""
+    env_dir = _clean_path(os.getenv("HPM_WORK_DIR"))
+    if env_dir is not None:
+        return env_dir
+    return _clean_path(read_settings().get("work_dir"))
+
+
 def get_bo_runs_dir() -> Path:
     custom = _clean_path(read_settings().get("bo_runs_dir"))
-    if custom is not None:
-        return custom
+    return custom if custom is not None else get_default_bo_runs_dir()
+
+
+def get_default_bo_runs_dir() -> Path:
+    """Destination used when importing a workspace and resetting the linked path."""
     if _uses_custom_data_dir():
         return get_data_dir() / "bo_runs"
     return PROJECT_ROOT / "backups" / "bo_runs"
@@ -319,6 +345,14 @@ def get_error_packages_dir() -> Path:
     if env_out is not None:
         return env_out
     return get_data_dir() / "error_packages"
+
+
+def get_assistant_docs_dir() -> Path:
+    """AI 助手“存为文档”写到哪：设置页“数据与存储路径”里定的，每次保存时现读；留空就是数据目录下的 assistant_docs。"""
+    custom = _clean_path(read_settings().get("assistant_docs_dir"))
+    if custom is not None:
+        return custom
+    return get_data_dir() / "assistant_docs"
 
 
 def get_logs_dir() -> Path:
@@ -351,17 +385,27 @@ def get_addons_dir() -> Path:
 
 
 def get_lawlib_db_path() -> Path:
-    if not _uses_custom_data_dir():
-        return PROJECT_ROOT / "knowledge" / "lawlib.db"
     target = get_data_dir() / "knowledge" / "lawlib.db"
-    if not target.exists():
+    if target.exists():
+        return target
+    seed = APP_ROOT / "knowledge" / "lawlib.seed.db"
+    if not seed.is_file() and is_desktop_mode():
+        # The desktop build ships the immutable snapshot under its runtime name.
         seed = APP_ROOT / "knowledge" / "lawlib.db"
-        if seed.is_file():
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(seed, target)
-            except OSError:
-                return seed
+    if seed.is_file() and seed != target:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Publish only a complete copy, and never replace an existing user file.
+            with tempfile.TemporaryDirectory(dir=target.parent, prefix=".seed-") as staging:
+                staged = Path(staging) / target.name
+                shutil.copyfile(seed, staged)
+                if os.name == "nt":
+                    os.rename(staged, target)  # On Windows this fails if target exists.
+                else:
+                    os.link(staged, target)
+        except OSError:
+            # Optional data: never let callers open the packaged snapshot for writes.
+            pass
     return target
 
 
@@ -1337,8 +1381,8 @@ def read_chat_llm_config() -> Optional[Dict[str, Any]]:
     """Read the default effective configuration for the frontend AI chat assistant.
 
     - mode == "custom": uses settings["chat_llm"] exclusively (never falls back to Advisor key).
-    - mode == "shared" (default): shares Advisor's base_url & api_key from read_llm_config(),
-      while honoring chat_llm's own model / fallback_models / thinking_effort overrides if set.
+    - mode == "shared" (default): use the Advisor's settings. A saved custom provider's
+      model names remain private to it. Legacy explicit shared overrides have no custom URL.
     """
     settings = read_settings()
     chat_cfg = settings.get("chat_llm") if isinstance(settings.get("chat_llm"), dict) else {}
@@ -1360,10 +1404,11 @@ def read_chat_llm_config() -> Optional[Dict[str, Any]]:
     if not advisor:
         return None
     result = dict(advisor)
-    custom_model = str(chat_cfg.get("model") or "").strip()
+    shared = {} if chat_cfg.get("base_url") else chat_cfg
+    custom_model = str(shared.get("model") or "").strip()
     if custom_model:
         result["model"] = custom_model
-    custom_fb = chat_cfg.get("fallback_models")
+    custom_fb = shared.get("fallback_models")
     if isinstance(custom_fb, list) and any(str(m).strip() for m in custom_fb):
         result["fallback_models"] = [str(m).strip() for m in custom_fb if str(m).strip()]
     result["mode"] = "shared"

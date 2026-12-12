@@ -1,0 +1,201 @@
+// Run via tools/check_project.py. The API below is an actual temporary FastAPI
+// server, with only local hardware, file pickers, solver and LLM replaced.
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { chromium } from 'playwright-core';
+
+const { HPM_TEST_ORIGIN: origin, HPM_TEST_ROOT: root, HPM_TEST_REPORT: report } = process.env;
+assert.match(origin || '', /^http:\/\/127\.0\.0\.1:\d+$/);
+assert.ok(root && report && existsSync(join(root, 'sample.cst')), 'Use tools/check_project.py');
+let browser;
+before(async () => {
+  const executablePath = [
+    process.env.CHROME_PATH,
+    ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
+      .filter(Boolean).flatMap(folder => ['Google/Chrome/Application/chrome.exe',
+        'Microsoft/Edge/Application/msedge.exe'].map(file => join(folder, file))),
+    '/usr/bin/google-chrome', '/usr/bin/chromium', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].find(file => file && existsSync(file));
+  assert.ok(executablePath, 'Set CHROME_PATH to an installed Chrome, Edge or Chromium executable');
+  browser = await chromium.launch({ executablePath, headless: true });
+});
+after(async () => { await browser?.close(); });
+
+function flow(name, check) {
+  test(name, { timeout: 40000 }, async t => {
+    const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, locale: 'zh-CN' });
+    t.after(() => context.close());
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror', error => errors.push(String(error)));
+    page.on('response', res => {
+      if (res.status() >= 400 && res.url().startsWith(origin + '/api/'))
+        errors.push(res.status() + ' ' + res.url());
+    });
+    // Allow local test traffic only. Never send a prompt or file to an external service.
+    await context.route('**/*', route => {
+      const url = new URL(route.request().url());
+      return url.origin === origin || ['data:', 'blob:'].includes(url.protocol)
+        ? route.continue() : route.abort();
+    });
+    try {
+      await check(page);
+      assert.deepEqual(errors, [], 'Unhandled page errors or failed API requests');
+    } catch (e) {
+      console.error(name, errors, (await page.locator('body').innerText().catch(() => '')).slice(-1400));
+      await page.screenshot({ path: join(report, name.split(' ')[0] + '.png'), timeout: 3000 }).catch(() => {});
+      throw e;
+    }
+  });
+}
+
+const button = (page, name) => page.getByRole('button', { name, exact: typeof name === 'string' });
+const text = (page, value) => page.getByText(value, { exact: true });
+const visible = locator => locator.waitFor({ state: 'visible' });
+async function action(page, path, run, method = 'POST') {
+  const [response] = await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === '/api/' + path &&
+      res.request().method() === method), run(),
+  ]);
+  assert.equal(response.status(), 200, path);
+  const value = await response.json();
+  assert.notEqual(value.status, 'error', JSON.stringify(value).slice(0, 220));
+  return value;
+}
+async function taskPage(page) {
+  await page.goto(origin + '/data-center?taskId=sim_browser');
+  await visible(page.getByRole('heading', { name: '浏览器样例' }));
+  await visible(page.getByRole('row').filter({ hasText: '42.00' }));
+}
+
+flow('01 工作台历史跳转、实际波形和 Excel 文件', async page => {
+  await page.goto(origin + '/home');
+  const row = page.getByRole('row').filter({ hasText: '浏览器样例' });
+  await visible(row);
+  assert.match(await row.innerText(), /42/);
+  await button(row, '在数据库中查看该实验数据').click();
+  await page.waitForURL('**/data-center?taskId=sim_browser');
+  await visible(page.getByRole('heading', { name: '浏览器样例' }));
+  const [download] = await Promise.all([page.waitForEvent('download'), button(page, '导出 Excel').click()]);
+  assert.match(download.suggestedFilename(), /\.xlsx$/i);
+  assert.equal(readFileSync(await download.path()).subarray(0, 2).toString(), 'PK');
+  const [wave] = await Promise.all([
+    page.waitForResponse(r => /\/individuals\/\d+\/waveform$/.test(r.url())),
+    button(page, /详情.*波形/).click(),
+  ]);
+  assert.deepEqual((await wave.json()).waveforms.value_curve.y, [0, 42]);
+});
+
+flow('02 设置写入临时目录、刷新后读取、切换主题', async page => {
+  await action(page, 'settings', () => page.goto(origin + '/settings'), 'GET');
+  const folder = page.locator('.field-block').filter({ hasText: 'AI 助手文档保存位置' }).locator('input');
+  const destination = join(root, 'exports');
+  await folder.fill(destination);
+  const result = await action(page, 'settings', () => button(page, '保存设置').click());
+  assert.equal(result.status, 'success');
+  await page.reload();
+  await visible(folder);
+  await page.waitForFunction(path => Array.from(document.querySelectorAll('input')).some(e => e.value === path), destination);
+  assert.equal(await folder.inputValue(), destination);
+  await button(page, '深色主题').click();
+  await visible(page.locator('[aria-label="深色主题"][aria-pressed="true"]'));
+});
+
+for (const [kind, path, label, start, api, count] of [
+  ['sweep', 'cst-sweep', '03 扫参配置、启动、推送、落库', '启动网格扫参', 'start_sweep', 3],
+  ['optimization', 'cst-opt', '04 优化配置、启动、推送、落库', '启动联合优化', 'start_optimization', 8],
+]) {
+  flow(label, async page => {
+    await page.goto(origin + '/' + path);
+    const loaded = await action(page, 'load_config', () => button(page, '本地浏览').click());
+    assert.equal(loaded.config.configType, kind);
+    const input = page.getByPlaceholder(kind === 'sweep' ? '例如: Sweep_Plan_A' : '例如: Run_001');
+    await visible(input);
+    assert.equal(await input.inputValue(), 'fixture-' + kind);
+    const taskName = 'browser-' + kind;
+    await input.fill(taskName);
+    await button(page, /变量管理/).click();
+    await action(page, 'save_config', () => button(page, '保存配置').click());
+    await page.keyboard.press('Escape');
+    await button(page, '保存配置').waitFor({ state: 'hidden' });
+    await page.reload();
+    const saved = await action(page, 'load_config', () => button(page, '本地浏览').click());
+    assert.equal(saved.config.taskName, taskName);
+    assert.equal(saved.config.configType, kind);
+    const frames = [];
+    page.on('websocket', ws => ws.on('framereceived', ({ payload }) => frames.push(JSON.parse(String(payload)))));
+    const task = await action(page, api, () => button(page, start).click());
+    assert.ok(task.task_id);
+    const deadline = Date.now() + 12000;
+    while (!frames.some(f => ['finish', 'error', 'stopped'].includes(f.type)) && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(frames.at(-1)?.type, 'finish', JSON.stringify(frames.at(-1)));
+    const rows = await action(page, 'tasks/' + task.task_id + '/individuals',
+      () => page.goto(origin + '/data-center?taskId=' + task.task_id), 'GET');
+    await visible(page.getByRole('heading', { name: taskName }));
+    assert.equal(rows.individuals.length, count);
+    for (const item of rows.individuals) {
+      assert.equal(item.metrics_json.value, item.params_json.x + item.params_json.y);
+      assert.ok(item.has_waveform && item.is_valid);
+    }
+  });
+}
+
+flow('05 导入文档、助手流式回复、保存和移除', async page => {
+  await taskPage(page);
+  await button(page, 'AI 分析').click();
+  await text(page, '文档模式').click();
+  const files = page.locator('.ai-docs-bar input[type=file]');
+  const added = await action(page, 'desktop/chat_docs/upload', () =>
+    files.setInputFiles({ name: 'browser.txt', mimeType: 'text/plain', buffer: Buffer.from('browser-marker-314') }));
+  assert.equal(added.docs.length, 1);
+  await visible(text(page, 'browser.txt'));
+  await page.locator('.ai-textarea').fill('请核对本地测试文档');
+  await button(page, '发送').click();
+  await visible(text(page, '文档核对成功314'));
+  const saved = await action(page, 'desktop/chat_docs/save', () => button(page, /存为Markdown/).click());
+  assert.ok(resolve(saved.path).startsWith(resolve(root) + (process.platform === 'win32' ? '\\' : '/')));
+  assert.match(readFileSync(saved.path, 'utf8'), /文档核对成功314/);
+  const removed = await action(page, 'desktop/chat_docs/remove', () => button(page, '移除这份文档').click());
+  assert.deepEqual(removed.docs, []);
+});
+
+flow('06 加载合成神经网络并核对正向预测', async page => {
+  await page.goto(origin + '/nn');
+  await page.locator('.n-base-selection').filter({ hasText: '请选择预训练的神经网络模型' }).click();
+  await page.getByText(/Browser Model · Finetuned_/).first().click();
+  const model = await action(page, 'nn/load', () => button(page, /加载.*切换模型/).click());
+  assert.equal(model.input_dim, 2);
+  await page.getByText(/正向预测 \(Prediction\)/).click();
+  const output = await action(page, 'nn/predict', () => button(page, '执行预测').click());
+  assert.ok(Math.abs(output.raw_predictions[0] - 0.3) < 1e-6);
+  assert.deepEqual(output.local_shap, [33.33, 66.67]);
+  // The Efficiency output is displayed as a percentage in the Vue dashboard.
+  await visible(page.locator('.prediction-tile').filter({ hasText: /Output\s*30\.00/ }));
+});
+
+flow('07 数据库波形按元数据切换时间与频率坐标轴', async page => {
+  // Observe the labels ECharts draws on this chart, including labels on newly created canvases.
+  await page.addInitScript(() => {
+    window.lastWaveAxis = null;
+    const draw = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function(label, ...args) {
+      if (this.canvas.closest('.waveform-chart-box') && ['Time (ns)', 'Frequency (GHz)'].includes(label))
+        window.lastWaveAxis = label;
+      return draw.call(this, label, ...args);
+    };
+  });
+  await taskPage(page);
+  await button(page, /详情.*波形/).click();
+  const drawn = label => page.waitForFunction(expected => window.lastWaveAxis === expected, label);
+  await drawn('Time (ns)');
+  for (const key of ['频率 (GHz)_curve', 'mainmode']) {
+    await text(page, key).first().click();
+    await drawn('Frequency (GHz)');
+    await text(page, 'value_curve').first().click();
+    await drawn('Time (ns)');
+  }
+});

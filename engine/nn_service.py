@@ -19,8 +19,8 @@ from pydantic import BaseModel
 from typing import Dict, List
 
 from database import SessionLocal, Task, NnOnlineLog, Individual, Waveform
-from engine.job_files import working_project
-from engine.task_runtime import get_running_task_id, task_status_flags
+from engine.job_files import remove_working_project, working_project
+from engine.task_runtime import get_running_task_id, guard_task_start, task_status_flags
 from project_config import (
     APP_ROOT,
     get_models_dir,
@@ -122,7 +122,48 @@ def _monitor_config(config):
     return deepcopy(result)
 
 
-def _save_finetuned_model(model, config, metadata, models_dir=None):
+def _classification_output(output):
+    name = str(output.get("name", "")).lower()
+    return output.get("type") == "classification" or "logit" in name or "class" in name
+
+
+def _bind_model_config(config):
+    """以实际加载的模型为准，保留历史回放需要的列定义。分类标签来自校验状态。"""
+    model_id = NN_STATE["model_id"]
+    if config.get("model_id") and config["model_id"] != model_id:
+        raise HTTPException(status_code=409, detail="当前加载的模型已改变，请重新加载后启动任务")
+    manifest = NN_STATE.get("config") or {}
+    inputs = manifest.get("input_features") or []
+    outputs = NN_STATE.get("outputs_config") or []
+    names = [item.get("cst_name") for item in inputs]
+    if names and all(names) and names != config["param_names"]:
+        raise HTTPException(status_code=422, detail="输入参数与当前模型的名称或顺序不一致，请重新加载模型")
+    config = {**config, "model_id": model_id, "model_snapshot": {
+        "input_features": deepcopy(inputs), "outputs": deepcopy(outputs),
+        "version": manifest.get("version", (manifest.get("meta") or {}).get("version")),
+        "display_name": manifest.get("display_name"),
+    }}
+    config.pop("saved_model_id", None)
+    online = config.get("online") or {}
+    if not online.get("enable"):
+        return config
+    targets = online.get("targetsList") or []
+    if not isinstance(targets, list) or any(not isinstance(t, dict) for t in targets):
+        raise HTTPException(status_code=422, detail="在线测量项格式无效")
+    labels = {out["name"] for out in outputs if _classification_output(out)}
+    targets = [t for t in targets if t.get("name") not in labels]
+    required = [out["name"] for out in outputs if not _classification_output(out)]
+    if not required:
+        raise HTTPException(status_code=422, detail="当前模型没有可用于在线微调的回归输出")
+    paths = {t.get("name"): str(t.get("path") or "").strip() for t in targets}
+    missing = [name for name in required if not paths.get(name)]
+    if missing:
+        raise HTTPException(status_code=422, detail="请配置在线测量路径：" + "、".join(missing))
+    config["online"] = {**online, "targetsList": targets}
+    return config
+
+
+def _save_finetuned_model(model, config, metadata, models_dir=None, *, record_version=None):
     _require_torch()
     if models_dir is None:
         models_dir = _active_models_dir()
@@ -147,7 +188,9 @@ def _save_finetuned_model(model, config, metadata, models_dir=None):
                 destination = models_dir / source.name
                 source.replace(destination)
                 published.append(destination)
-        except OSError:
+            if record_version is not None:
+                record_version(model_id)
+        except Exception:
             for path in published:
                 path.unlink(missing_ok=True)
             raise
@@ -370,6 +413,7 @@ async def nn_monitor_ws(websocket: WebSocket, task_id: str, after: int | None = 
 # 新增：独立的 POST 启动接口 (外壳)
 # ==========================================
 @nn_router.post("/start_evolve")
+@guard_task_start
 async def start_nn_evolve(config: dict, background_tasks: BackgroundTasks):
     _require_torch()
     if NN_STATE["model"] is None or NN_STATE["scaler_X"] is None:
@@ -393,6 +437,7 @@ async def start_nn_evolve(config: dict, background_tasks: BackgroundTasks):
             detail=f"任务 {running_task_id} 仍在运行，请先停止并等待其安全退出",
         )
 
+    config = _bind_model_config(config)
     task_id = f"nn_{uuid.uuid4().hex[:12]}"
     _nn_task_metadata[task_id] = {"model_id": NN_STATE["model_id"], "nn_config": _monitor_config(config),
                                   "currentGen": 0, "totalGen": int(config["n_gen"])}
@@ -508,8 +553,7 @@ async def predict_single(data: PredictRequest):
                     else:
                         # 兜底：如果没有指定，自动寻找第一个非分类头
                         for c_idx, cfg in enumerate(NN_STATE.get("outputs_config", [])):
-                            name = cfg.get('name', '').lower()
-                            if 'logit' not in name and 'class' not in name:
+                            if not _classification_output(cfg):
                                 target_idx = cfg.get('model_index', c_idx)
                                 break
                     target_obj = grad_out[target_idx].sum()
@@ -665,7 +709,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
         FitnV, best_global_eff = None, 0.0
 
         # 新增：用于严谨追踪全局最高综合得分个体的各项指标
-        global_best_score = -1e15
+        global_best_score = -np.inf
         global_best_metrics = {"power": None, "eff": None, "freq": None, "params": None}
 
         optimizer = None
@@ -707,8 +751,8 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             except Exception as e:
                 await nn_ws_manager.send_json(task_id, {"type": "info", "message": f"⚠️ 历史数据解析失败: {e}"})
 
-        # 记录整个在线学习过程中收集到的所有真实真机数据
-        total_online_collected_X = []
+        # 仅统计已完成微调且训练日志写入成功的样本。
+        trained_samples = 0
 
         for gen in range(n_gen):
             if task_status_flags.get(task_id) in {"stopping", "stopped"}:
@@ -766,7 +810,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                             if cfg.get('needs_inverse', False) and NN_STATE["scaler_y"] is not None:
                                 val_batch = NN_STATE["scaler_y"].inverse_transform(val_batch)
 
-                            if 'logit' in name.lower() or 'class' in name.lower():
+                            if _classification_output(cfg):
                                 logit_val = val_batch[:, 0]
                             else:
                                 t_cfg = next((t for t in targets_list if t.get('name') == name), {})
@@ -904,7 +948,13 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                             is_freq_failed = any(
                                 t.get('extractMethod') == 'freq_peak' and m.get(t['name'], 0) == -1 for t in
                                 targets_list)
-                            is_dead_zone = real_score <= -10000.0 or is_freq_failed
+                            # 包括仅展示的回归输出。缺项、空值不能被补成微调标签 0。
+                            incomplete = any(
+                                not isinstance(m.get(out["name"]), (int, float, np.number))
+                                or not np.isfinite(m[out["name"]])
+                                for out in outputs_cfg if not _classification_output(out)
+                            )
+                            is_dead_zone = real_score <= -10000.0 or is_freq_failed or incomplete
 
                             fitness_score[idx] = -1e7 if is_dead_zone else real_score
 
@@ -940,19 +990,27 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                                 db_ind.commit()
                             except Exception as db_e:
                                 db_ind.rollback()
-                                print(f"⚠️ 真机数据入库失败: {db_e}")
+                                raise RuntimeError(f"第 {gen + 1} 代样本或波形写入失败，已停止微调。") from db_e
                             finally:
                                 db_ind.close()
+
+                            if is_dead_zone:
+                                for values in head_cache.values():
+                                    values[idx] = 0.0
+                                await nn_ws_manager.send_json(task_id, {
+                                    "type": "info", "message": "测量值缺失或无效，已跳过此样本的训练。"
+                                })
+                                continue
 
                             # 构建微调数据集
                             real_y_vec = []
                             if outputs_cfg:
-                                for c_idx, cfg in enumerate(outputs_cfg):
+                                for cfg in outputs_cfg:
                                     name = cfg.get('name')
-                                    if 'logit' in name.lower() or 'class' in name.lower():
-                                        real_y_vec.append(-1.0 if is_dead_zone else 1.0)
+                                    if _classification_output(cfg):
+                                        real_y_vec.append(1.0)
                                     else:
-                                        fallback_val = m.get(name, 0.0)
+                                        fallback_val = m[name]
                                         t_cfg = next((t for t in targets_list if t.get('name') == name), {})
                                         multiplier = float(t_cfg.get('multiplier', 1.0))
 
@@ -965,16 +1023,14 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                             else:
                                 real_y_vec.append(m.get("Efficiency", 0.0))
 
-                            if not is_dead_zone:
-                                real_X.append(pop[idx].tolist())
-                                real_Y_all.append(real_y_vec)
+                            real_X.append(pop[idx].tolist())
+                            real_Y_all.append(real_y_vec)
 
                             for k, v in m.items():
                                 if k in head_cache:
-                                    head_cache[k][idx] = 0.0 if is_dead_zone else v
+                                    head_cache[k][idx] = v
 
                             msg_str = f"   -> 校验完毕: 得分修正为 {fitness_score[idx]:.2f}"
-                            if is_dead_zone: msg_str += "(触发物理红线，归入死区)"
                             await nn_ws_manager.send_json(task_id, {"type": "info", "message": msg_str})
                         else:
                             fitness_score[idx] = -1e7
@@ -983,7 +1039,6 @@ async def run_nn_evolution_background(task_id: str, config: dict):
 
                     # 执行神经网络全头微调
                     if is_online and len(real_X) > 0:
-                        total_online_collected_X.extend(real_X)
                         batch_X = list(real_X)
                         batch_Y = list(real_Y_all)
 
@@ -1050,7 +1105,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                                 for c_idx, cfg in enumerate(outputs_cfg):
                                     name = cfg.get('name', '')
 
-                                    if 'logit' in name.lower() or 'class' in name.lower():
+                                    if _classification_output(cfg):
                                         continue
 
                                     if isinstance(preds, tuple):
@@ -1098,9 +1153,11 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                             db.commit()
                         except Exception as e:
                             db.rollback()
+                            raise RuntimeError(f"第 {gen + 1} 代训练日志写入失败，未发布新模型。") from e
                         finally:
                             db.close()
 
+                        trained_samples += len(real_X)
                         await nn_ws_manager.send_json(task_id, {
                             "type": "info",
                             "message": f"🧠 代理模型自适应微调完成 (Loss: {loss_val:.4f}, 预测误差: {pred_error:.2f})"
@@ -1140,7 +1197,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             else:
                 best_idx_gen = int(np.argmax(fitness_score))
 
-            if best_idx_gen is not None:
+            if best_idx_gen is not None and fitness_score[best_idx_gen] > global_best_score:
                 global_best_score = float(fitness_score[best_idx_gen])
                 global_best_metrics = {
                     "params": {param_names[j]: float(pop[best_idx_gen][j]) for j in range(len(param_names))}
@@ -1218,24 +1275,31 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             await nn_ws_manager.send_json(task_id, ws_payload)
             await asyncio.sleep(0.15)
 
-        if is_online and len(total_online_collected_X) > 0:
-            try:
-                saved_config = _save_finetuned_model(model, NN_STATE["config"], NN_STATE["metadata"])
-                saved_model_id = saved_config["model_id"]
-                NN_STATE.update(model=model, model_id=saved_model_id, config=saved_config)
+        if is_online:
+            if not trained_samples:
+                raise RuntimeError("本次在线校验没有有效训练样本，未发布新模型。请核对测量路径和有效性条件。")
 
-                await nn_ws_manager.send_json(task_id, {
-                    "type": "info",
-                    "message": f"💾 在线学习圆满结束！共探索 {len(total_online_collected_X)} 个真机数据，新模型已保存为: {saved_model_id}"
-                })
+            def record_version(model_id):
+                # 任务状态和新版本号一起落库。提交失败时由发布函数撤回刚创建的文件。
+                with SessionLocal.begin() as db:
+                    task = db.get(Task, task_id)
+                    if task is None:
+                        raise RuntimeError("无法关联在线微调任务")
+                    task.status = "completed"
+                    task.config_json = {**config, "saved_model_id": model_id}
+
+            try:
+                saved_config = _save_finetuned_model(model, NN_STATE["config"], NN_STATE["metadata"],
+                                                     record_version=record_version)
+                saved_model_id = saved_config["model_id"]
             except Exception as e:
                 raise RuntimeError(f"新模型保存失败: {e}") from e
 
-        if is_online:
-            db = SessionLocal()
-            db.query(Task).filter(Task.id == task_id).update({"status": "completed"})
-            db.commit()
-            db.close()
+            NN_STATE.update(model=model, model_id=saved_model_id, config=saved_config)
+            await nn_ws_manager.send_json(task_id, {
+                "type": "info",
+                "message": f"已用 {trained_samples} 个有效样本完成训练，新模型已保存为: {saved_model_id}"
+            })
 
         task_status_flags[task_id] = "completed"
         completion = {"status": "complete"}
@@ -1256,14 +1320,15 @@ async def run_nn_evolution_background(task_id: str, config: dict):
         )
     except Exception as e:
         traceback.print_exc()
-        if 'is_online' in locals() and is_online and 'task_id' in locals():
-            db = SessionLocal()
-            db.query(Task).filter(Task.id == task_id).update({"status": "error"})
-            db.commit()
-            db.close()
-
         task_status_flags[task_id] = "error"
-        await nn_ws_manager.send_json(task_id, {"type": "error", "message": f"后台演化线程异常: {str(e)}"})
+        message = f"后台演化线程异常: {e}"
+        if 'is_online' in locals() and is_online:
+            try:
+                with SessionLocal.begin() as db:
+                    db.query(Task).filter(Task.id == task_id).update({"status": "error"})
+            except Exception as update_error:
+                message += f"。任务异常状态未能写入数据库：{update_error}"
+        await nn_ws_manager.send_json(task_id, {"type": "error", "message": message})
     finally:
         _nn_task_metadata.pop(task_id, None)
         if project is not None:
@@ -1276,6 +1341,9 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 cst_env.close()
             except:
                 pass
+        # 在线微调跑完不留工程副本（设置页选了“复制，成功后删除”时）；停下的留着
+        if task_status_flags.get(task_id) == "completed" and locals().get("cst_path"):
+            remove_working_project(task_id, locals()["source_path"])
 
 @nn_router.get("/global_importance")
 async def get_global_importance():

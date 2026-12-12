@@ -1,5 +1,10 @@
 from contextlib import contextmanager
+from functools import wraps
+from inspect import iscoroutinefunction, signature
+from threading import Event, Lock
 from typing import Dict, Optional
+
+from fastapi.responses import JSONResponse
 
 
 # CST 扫参、联合优化和神经网络演化共用同一份任务状态，
@@ -7,6 +12,52 @@ from typing import Dict, Optional
 task_status_flags: Dict[str, str] = {}
 ACTIVE_TASK_STATUSES = {"running", "stopping"}
 _waiting_tasks = set()
+_admission = Lock()
+_installer_launched = Event()
+
+
+def guard_task_start(fn):
+    """Serialize task admission, workspace changes and update installation across threads.
+
+    Task routes release this lock when returning, before Starlette runs background jobs.
+    A launched installer needs the app to exit, so no new work may start until restart.
+    """
+    def blocked():
+        if _admission.acquire(blocking=False):
+            if not _installer_launched.is_set():
+                return None
+            _admission.release()
+        return JSONResponse(status_code=409, content={
+            "status": "error", "message": "任务正在启动、工作区正在切换或应用正在更新，请稍后重试。",
+        })
+
+    if iscoroutinefunction(fn):
+        @wraps(fn)
+        async def guarded(*args, **kwargs):
+            conflict = blocked()
+            if conflict is not None:
+                return conflict
+            try:
+                return await fn(*args, **kwargs)
+            finally:
+                _admission.release()
+    else:
+        @wraps(fn)
+        def guarded(*args, **kwargs):
+            conflict = blocked()
+            if conflict is not None:
+                return conflict
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _admission.release()
+
+    guarded.__signature__ = signature(fn, eval_str=True)
+    return guarded
+
+
+def mark_installer_launched():
+    _installer_launched.set()
 
 
 @contextmanager

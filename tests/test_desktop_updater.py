@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -27,7 +29,18 @@ class DesktopUpdaterUnitTests(unittest.TestCase):
             pc.DEFAULT_SETTINGS["desktop"]["update_url"],
             desktop_updater.GITHUB_UPDATE_URL,
         )
-        self.assertEqual(pc.get_app_version(), "0.5.1")
+        root = Path(__file__).resolve().parents[1]
+        version = (root / "VERSION").read_text(encoding="utf-8-sig").strip()
+        self.assertRegex(version, r"^\d+\.\d+\.\d+")
+        self.assertEqual(pc.get_app_version(), version)
+        desktop = root / "desktop" / "src-tauri"
+        cfg = json.loads((desktop / "tauri.conf.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(cfg["version"], version)
+        for name in ("Cargo.toml", "Cargo.lock"):
+            text = (desktop / name).read_text(encoding="utf-8")
+            package = re.search(r'name = "hpm-opt-desktop"\s+version = "([^"]+)"', text)
+            self.assertIsNotNone(package)
+            self.assertEqual(package.group(1), version)
 
     def test_check_update_github_manifest_success(self):
         fake_sha = "a" * 64

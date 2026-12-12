@@ -15,6 +15,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 from time import time
+from uuid import uuid4
 
 import numpy as np
 
@@ -136,6 +137,9 @@ def _save_roles(cst_path, run_root, roles):
 
 def with_saved_roles(config_dict, run_root=None):
     """把上次确认过的角色对应表并进配置（页面上手动指定的优先，参数表里已经没有的名字不用）。返回同一个 dict。"""
+    if (config_dict["algo"].get("bo") or {}).get("precheckId"):
+        # 这次体检确认的映射已在 validate_precheck 中恢复，不再混入其他体检后来保存的映射。
+        return config_dict
     saved = saved_roles(config_dict.get("cstPath"), run_root)
     if saved:
         known = {p["name"] for p in config_dict.get("paramsList") or []}
@@ -482,24 +486,68 @@ def run(config_dict, advisor=None, run_root=None):
     report["state"] = "findings" if findings else "passed"
     report["seconds"] = round(time() - started, 1)
     try:
-        _stage(cst_path, run_root, report, prompt)
+        report["precheckId"] = _stage(cst_path, run_root, report, prompt, config_dict)
     except OSError:
-        logger.exception("体检：结果没存下来（不影响启动，只是这个任务的任务记录里不会有这一条）")
+        logger.exception("体检：结果没存下来，无法确认这一次的报告")
+        report.update(state="unavailable", reason="体检结果未能保存，无法核对配置")
     return report
 
 
-def _stage(cst_path, run_root, report, prompt=""):
-    """这一次的结果按工程存一份：用户确认后启动任务时，从这里取角色表来保存、取结果写进任务记录。"""
+def _confirmed_roles(config, report):
+    inferred = {r["role"]: r["name"] for r in report["roles"] if r.get("name")}
+    return {**inferred, **((config["algo"].get("bo") or {}).get("roles") or {})}
+
+
+def _config_hash(config, report):
+    """前端会回填识别出的映射。把回填前后等价的配置规范成同一份，再比较。"""
+    bo = dict(config["algo"].get("bo") or {}, roles=_confirmed_roles(config, report))
+    for key in ("precheckId", "precheckDecision"):
+        bo.pop(key, None)
+    payload = dict(config, algo=dict(config["algo"], bo=bo))
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _stage(cst_path, run_root, report, prompt="", config=None):
+    """每次预检独立保存，同时保留旧客户端使用的最近一份报告。"""
     folder = staging_folder(cst_path, run_root)
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "last.json"
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({
+    key = uuid4().hex
+    content = json.dumps({
+        "precheckId": key, "configHash": _config_hash(config, report) if config else None,
         "ts": time(), "cst_path": str(cst_path), "state": report.get("state"), "roles": report.get("roles") or [],
         "findings": report.get("findings") or [], "notes": report.get("notes") or [], "llm": report.get("llm"),
         "prompt": prompt, "seconds": report.get("seconds"),
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    }, ensure_ascii=False, indent=2)
+    (folder / f"{key}.json").write_text(content, encoding="utf-8")
+    temporary = folder / f"{key}.tmp"
+    temporary.write_text(content, encoding="utf-8")
+    temporary.replace(folder / "last.json")
+    return key
+
+
+def _staged_report(config, run_root):
+    key = ((config.get("algo") or {}).get("bo") or {}).get("precheckId")
+    if key and (len(key) != 32 or any(c not in "0123456789abcdef" for c in key)):
+        return None
+    staged = _read_json(staging_folder(config.get("cstPath"), run_root) / f"{key or 'last'}.json")
+    if key and (not staged or staged.get("precheckId") != key):
+        return None
+    return staged
+
+
+def validate_precheck(config, run_root=None):
+    """只接受与本次启动配置相符的体检。旧客户端省略编号时也必须匹配配置摘要。"""
+    bo = config["algo"].get("bo") or {}
+    decision = bo.get("precheckDecision")
+    if not decision and not bo.get("precheckId"):
+        return
+    staged = _staged_report(config, run_root)
+    if (not staged or not staged.get("precheckId") or not isinstance(staged.get("roles"), list) or not decision
+            or staged.get("state") != ("passed" if decision == "passed" else "findings")
+            or staged.get("configHash") != _config_hash(config, staged)):
+        raise ValueError("体检结果与当前配置不符或已失效，请重新体检")
+    bo["precheckId"] = staged["precheckId"]
+    bo["roles"] = _confirmed_roles(config, staged)
 
 
 def report_text(staged, decision):
@@ -524,7 +572,7 @@ def record_in_task(task_id, config_dict, decision, run_root=None):
     """任务启动时调用（启动请求里带着 precheckDecision，说明用户在体检之后确认过角色对应表）：角色表按工程存下来，
     体检的结果和用户的选择记进这个任务的大模型调用记录。找不到这个工程上一次的体检结果时什么都不做，返回 False。"""
     cst_path = str(config_dict.get("cstPath") or "")
-    staged = _read_json(staging_folder(cst_path, run_root) / "last.json")
+    staged = _staged_report(config_dict, run_root)
     if not staged:
         return False
     try:

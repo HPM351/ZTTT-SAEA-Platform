@@ -58,17 +58,18 @@ from engine.api_settings import (
     is_trusted_host,
     settings_router,
 )
+from engine.api_chat_docs import chat_docs_router
 from database import SessionLocal, Task, Generation, Individual
 from schemas import OptimizationConfig
 from engine.task_saea import run_optimization_task
 from engine.bo_cold import COLD_BO_TYPES, ColdBO
 from engine.task_bo import ARCHIVE_ROOT, run_cold_bo_task
 from engine.checkpoint_manager import load_checkpoint
-from engine.precheck import advisor as precheck_advisor, run as run_precheck, with_saved_roles
+from engine.precheck import advisor as precheck_advisor, run as run_precheck, validate_precheck, with_saved_roles
 from engine import home_summary, llm_store
 from typing import Dict, Any, List, Optional
 from engine.task_sweep import run_sweep_task
-from engine.task_runtime import get_running_task_id, task_status_flags, worker_is_paused
+from engine.task_runtime import get_running_task_id, guard_task_start, task_status_flags, worker_is_paused
 from fastapi import Query
 
 
@@ -297,6 +298,7 @@ app.add_middleware(_LoopbackHostGuard)  # 后加的在最外层，先于跨域�
 app.include_router(nn_router)
 app.include_router(data_center_router)
 app.include_router(settings_router)
+app.include_router(chat_docs_router)
 @app.on_event("startup")
 def on_startup():
     init_db()
@@ -615,13 +617,22 @@ def get_running_task():
     """新增：供前端刷新重连使用，检查是否有正在运行的后台任务"""
     task_id = get_running_task_id()
     if task_id:
+        # A worker can acknowledge pause while the SQL queries are running.
+        control = _control_status(task_id)
+        summary = _running_task_summary(task_id)
+        updated = _control_status(task_id)
+        if updated != control:
+            control = updated
+            summary = _running_task_summary(task_id)
+        if get_running_task_id() != task_id:
+            return {"status": "none"}
         return {
             "status": "success",
             "task_id": task_id,
             # 顶栏胶囊显示用的任务名、工程路径和进度：任务自己的页面不在前台时靠它更新
-            **_running_task_summary(task_id),
+            **summary,
             **get_nn_task_metadata(task_id),
-            **_control_status(task_id),
+            **control,
         }
     return {"status": "none"}
 
@@ -831,6 +842,7 @@ def get_tube_records():
 
 
 @app.post("/api/start_sweep")
+@guard_task_start
 async def start_sweep(config: Dict[str, Any], background_tasks: BackgroundTasks):
     """
     接收前端发来的配置，准备启动网格化扫参引擎
@@ -922,6 +934,7 @@ def precheck_config(config: OptimizationConfig):
 
 
 @app.post("/api/start_optimization")
+@guard_task_start
 async def start_optimization(config: OptimizationConfig, background_tasks: BackgroundTasks):
     """
     接收前端发来的配置，准备启动 SAEA 算法引擎
@@ -970,6 +983,7 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
                 if not os.path.isfile(config.cstPath) or not config.cstPath.lower().endswith(".cst"):
                     raise ValueError("请选择存在的 .cst 项目文件")
                 # 这根管子上次体检确认过的角色对应表并进来（页面上手动指定的优先）：开局点数和任务里用的是同一份
+                validate_precheck(config_dict, ARCHIVE_ROOT)
                 with_saved_roles(config_dict, ARCHIVE_ROOT)
                 config_dict["bo_total_calls"] = ColdBO(config_dict).max_calls
             except (TypeError, ValueError) as exc:
@@ -1011,6 +1025,7 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
 
 
 @app.post("/api/resume_optimization/{task_id}")
+@guard_task_start
 async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
     """
     断点续跑入口：用原始 task_id 重新拉起优化，自动从 checkpoint 恢复
@@ -1082,6 +1097,10 @@ class LlmDiscussRequest(BaseModel):
     provider_id: Optional[str] = None
     model: Optional[str] = None
     thinking_effort: Optional[str] = None
+    # 工作模式（12-12）：task = 只读快照，对着 task_ids 里选中的一个或几个任务；docs = 文档模式（上传的文档，选了任务也附上）。
+    # 对话记在哪个键下由这里定：文档模式是固定的那条；只读快照按选中的任务（task_chat.conversation_key），不看 task_id
+    mode: str = "task"
+    task_ids: Optional[List[str]] = None
 
 class LlmDiscussResponse(BaseModel):
     reply: str
@@ -1105,6 +1124,7 @@ def _round_compact_dict(raw, limit: int = 12):
 
 def _build_task_chat_snapshot(db, task) -> dict:
     """Build a compact, factual read-only snapshot of a task for LLM discussion."""
+    from engine.chat_context import rank_samples, variable_params
     all_inds = (
         db.query(Individual)
         .filter_by(task_id=task.id)
@@ -1126,14 +1146,14 @@ def _build_task_chat_snapshot(db, task) -> dict:
     cfg = task.config_json if isinstance(task.config_json, dict) else {}
     if cfg:
         algo_cfg = cfg.get("algo") if isinstance(cfg.get("algo"), dict) else {}
-        params_cfg = cfg.get("paramsList") if isinstance(cfg.get("paramsList"), list) else []
+        params_cfg = variable_params(task)
         targets_cfg = cfg.get("targetsList") if isinstance(cfg.get("targetsList"), list) else []
         opt_params = [
             {
                 "name": p.get("name"),
                 "min": p.get("min"),
                 "max": p.get("max"),
-                "mode": "opt" if p.get("opt", p.get("isSweep", True)) else "fixed",
+                "mode": "sweep" if task.id.startswith("sweep_") else "opt",
                 "val": p.get("val"),
             }
             for p in params_cfg[:16]
@@ -1155,10 +1175,8 @@ def _build_task_chat_snapshot(db, task) -> dict:
             "目标指标": targets_summary,
         }
 
-    ranked_pool = [ind for ind in valid_inds if ind.score is not None] or [
-        ind for ind in all_inds if ind.score is not None
-    ]
-    top_inds = sorted(ranked_pool, key=lambda x: x.score, reverse=True)[:5]
+    ranked, _ = rank_samples(task, valid_inds)
+    top_inds = [ind for _, ind in ranked[:5]]
     if top_inds:
         snapshot["最优样本 Top 5"] = [
             {
@@ -1189,23 +1207,66 @@ def _build_task_chat_snapshot(db, task) -> dict:
     return snapshot
 
 
+def _chat_mode(req: "LlmDiscussRequest") -> str:
+    from engine import task_chat
+    return req.mode if req.mode in task_chat.CHAT_MODES else "task"
+
+
+def _chat_task_ids(req: "LlmDiscussRequest") -> List[str]:
+    """这一问对着哪些任务：请求里的 task_ids，去重、保持次序，最多 chat_context.MAX_TASKS 个。
+    没带 task_ids 的老请求退回 task_id（一个任务）；带了空的 task_ids 就是没选任务。"""
+    from engine import chat_context
+    raw = req.task_ids if req.task_ids is not None else [req.task_id]
+    ids = list(dict.fromkeys(str(task_id).strip() for task_id in raw if str(task_id or "").strip()))
+    return ids[:chat_context.MAX_TASKS]
+
+
+def _chat_key(req: "LlmDiscussRequest") -> str:
+    """这一问记在哪个对话下：文档模式是那条固定的对话；只读快照按选中的任务定，一个任务就是它自己的对话。"""
+    from engine import chat_context, task_chat
+    if _chat_mode(req) == "docs":
+        return task_chat.DOCS_CONVERSATION
+    return task_chat.conversation_key(_chat_task_ids(req))
+
+
+def _chat_context(db, req: "LlmDiscussRequest"):
+    """这一问附给模型的上下文，按工作模式取（12-12）：只读快照 = 选中的一个或几个任务，每个一段概览加一份详细快照；
+    文档模式 = 上传的文档，选了任务就附上任务的快照。选的任务一个都不存在时只读快照返回 None。"""
+    from engine import chat_context, chat_docs
+
+    def detail(task):
+        return _build_task_chat_snapshot(db, task)
+
+    wanted = _chat_task_ids(req)
+    tasks = [task for task in (db.get(Task, task_id) for task_id in wanted) if task is not None]
+    snapshot = chat_context.build_tasks_snapshot(db, tasks, detail) if tasks else None
+    if _chat_mode(req) == "docs":
+        from engine import task_chat
+        key = req.task_id if req.task_id == task_chat.DOCS_CONVERSATION else task_chat.DOCS_CONVERSATION
+        return chat_docs.build_docs_snapshot(key, snapshot)
+    return snapshot
+
+
 @app.post("/api/llm/discuss", response_model=LlmDiscussResponse)
 def llm_discuss(req: LlmDiscussRequest):
     """Run blocking model I/O in FastAPI's worker pool, with this task's saved facts."""
+    import database
     from engine.task_chat import discuss
     try:
+        workspace = database.engine
         with SessionLocal() as db:
-            task = db.get(Task, req.task_id)
-            if task is None:
-                return LlmDiscussResponse(reply="任务不存在。", error=True)
-            snapshot = _build_task_chat_snapshot(db, task)
+            snapshot = _chat_context(db, req)
+        if snapshot is None:
+            return LlmDiscussResponse(reply="任务不存在。", error=True)
         return LlmDiscussResponse(**discuss(
-            req.task_id,
+            _chat_key(req),
             snapshot,
             req.message,
             provider_id=req.provider_id,
             model=req.model,
             thinking_effort=req.thinking_effort,
+            mode=req.mode,
+            workspace=workspace,
         ))
     except Exception as e:
         return LlmDiscussResponse(reply=f"内部错误: {str(e)}", error=True)
@@ -1219,14 +1280,13 @@ def _format_sse_event(event: str, data: dict) -> str:
 @app.post("/api/llm/discuss/stream")
 async def llm_discuss_stream(req: LlmDiscussRequest):
     """Stream AI task discussion over SSE without blocking the FastAPI event loop."""
+    import database
     from engine.task_chat import discuss_stream
+    workspace = database.engine
 
     def _load_snapshot():
         with SessionLocal() as db:
-            task = db.get(Task, req.task_id)
-            if task is None:
-                return None
-            return _build_task_chat_snapshot(db, task)
+            return _chat_context(db, req)
 
     try:
         snapshot = await asyncio.to_thread(_load_snapshot)
@@ -1246,12 +1306,14 @@ async def llm_discuss_stream(req: LlmDiscussRequest):
     def _producer():
         try:
             for item in discuss_stream(
-                req.task_id,
+                _chat_key(req),
                 snapshot,
                 req.message,
                 provider_id=req.provider_id,
                 model=req.model,
                 thinking_effort=req.thinking_effort,
+                mode=req.mode,
+                workspace=workspace,
             ):
                 if stop_flag.is_set():
                     break
@@ -1289,6 +1351,18 @@ async def llm_discuss_stream(req: LlmDiscussRequest):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.get("/api/llm/chat_tasks")
+def llm_chat_tasks():
+    """AI 面板里选任务用的清单（12-12）：存了点的任务，新的在前。页面当前有任务时面板默认对着它；用户可以在这里另选，一个或几个。"""
+    from engine import chat_context
+    try:
+        with SessionLocal() as db:
+            rows = chat_context.chat_task_rows(db)
+        return {"status": "success", "tasks": rows, "total": len(rows)}
+    except Exception as e:
+        return {"status": "error", "message": str(e), "tasks": []}
 
 
 @app.get("/api/llm/history/{task_id}")

@@ -46,6 +46,6 @@
 - **规律库** `knowledge\lawlib.db`，取自仓库里的发布快照 `knowledge\lawlib.seed.db`：只含整理好的规律（`laws` 表），本机的绑定缓存和用法账本不带。本机在用的 `lawlib.db` 不入库，CI 打包时只有这份快照；规律改过后跑 `python tools\lawlib_export_seed.py` 重新导出。全新安装时后端会把它复制一份到数据目录。
 - **两个内置代理模型**（`S_Band Six_Cavities`、`trihead_magnetron_model` 各三份文件）。桌面模式下数据目录里找不到模型时，后端到 `app\models` 里找。
 
-`runtime\` 是独立的嵌入式 Python 3.11 加上 `requirements-desktop.txt` 里的依赖。
+`runtime\` 是独立的嵌入式 Python 3.10 加上 `requirements-desktop.txt` 里的依赖。
 
 本机的数据库、任务归档（`backups\`）、向量库（`knowledge\kb_data`）、embedding 模型、自己训练的模型、报告和笔记都不在名单里。`engine\` 里的东西会原样进包，别往里放数据。

@@ -7,9 +7,11 @@ from __future__ import annotations
 import json
 import logging
 import time
+from contextlib import contextmanager
 from threading import Lock
 from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple
 
+import database
 from database import SessionLocal, Task, TaskChatMessage
 from project_config import normalize_thinking_effort, resolve_chat_llm_config
 
@@ -133,6 +135,37 @@ class TaskConversation:
 _sessions: Dict[str, TaskConversation] = {}
 _sessions_lock = Lock()
 
+# 不属于任何一个任务的对话（12-12）：文档模式有一条固定的对话，历史用这个键记
+DOCS_CONVERSATION = "__docs__"
+RESERVED_CONVERSATIONS = frozenset({DOCS_CONVERSATION})
+CHAT_MODES = ("task", "docs")
+MULTI_PREFIX = "multi."     # 只读快照对着几个任务时，对话键的前缀；后面是排好序的任务号，用“.”隔开
+
+
+def conversation_key(task_ids) -> str:
+    """一条对话记在哪个键下。只读快照对着一个任务时就是它的任务号（这个任务自己的对话历史，在别的页面打开它也看得到）；
+    对着几个任务时按任务组合记一条：任务号去重、排序后用“.”连起来，前面加 multi.，所以选的次序不影响记在哪。
+    前端用同一条规则拼读历史用的键（ai-panel-modes 测试核对两边写的是同一个前缀和分隔符）。"""
+    ids = sorted({str(task_id).strip() for task_id in task_ids if str(task_id or "").strip()})
+    if not ids:
+        return ""
+    return ids[0] if len(ids) == 1 else MULTI_PREFIX + ".".join(ids)
+
+
+def key_task_ids(key: str) -> List[str]:
+    """组合键里合在一起的是哪几个任务；不是组合键就是空列表。"""
+    return str(key)[len(MULTI_PREFIX):].split(".") if str(key).startswith(MULTI_PREFIX) else []
+
+
+def _conversation_exists(db, key: str) -> bool:
+    """这个键下的对话能不能读、记：文档模式那条固定的，或者任务都在库里（组合键要每个任务都在）。"""
+    if key in RESERVED_CONVERSATIONS:
+        return True
+    members = key_task_ids(key)
+    if members:
+        return all(db.get(Task, task_id) is not None for task_id in members)
+    return db.get(Task, key) is not None
+
 
 def _row_message(row: TaskChatMessage) -> Dict[str, Any]:
     """库里的一行还原成面板收到的消息（键同内存里的：role、content，答带 contextFacts，思考模式带 reasoning）。"""
@@ -148,7 +181,7 @@ def _load_messages(task_id: str, *, allow_empty_on_error: bool = False) -> List[
     """An explicit history fetch reports storage errors; a new conversation may work in memory."""
     try:
         with SessionLocal() as db:
-            if db.get(Task, task_id) is None:
+            if not _conversation_exists(db, task_id):
                 return []
             rows = db.query(TaskChatMessage).filter(TaskChatMessage.task_id == task_id).order_by(TaskChatMessage.id).all()
             return [_row_message(row) for row in rows]
@@ -160,10 +193,11 @@ def _load_messages(task_id: str, *, allow_empty_on_error: bool = False) -> List[
 
 
 def _append_messages(task_id: str, messages: List[Dict[str, Any]]) -> None:
-    """一轮问答落库。只给任务库里真实存在的任务记（测试里的假任务号不进库，同 llm_store.record）。"""
+    """一轮问答落库。只给任务库里真实存在的任务记（测试里的假任务号不进库，同 llm_store.record）；
+    文档模式那条固定对话也记；几个任务合在一起的对话要每个任务都在。"""
     try:
         with SessionLocal.begin() as db:
-            if db.get(Task, task_id) is None:
+            if not _conversation_exists(db, task_id):
                 return
             now = time.time()
             for message in messages:
@@ -180,8 +214,10 @@ def _delete_messages(task_id: str) -> bool:
                     .delete(synchronize_session=False))
 
 
-def _get_or_create_session(task_id: str) -> TaskConversation:
+def _get_or_create_session(task_id: str, workspace=None) -> TaskConversation:
     with _sessions_lock:
+        if workspace is not None and workspace is not database.engine:
+            raise RuntimeError("工作区已切换，请重新发起提问。")
         session = _sessions.get(task_id)
         if session is None:
             session = TaskConversation()
@@ -190,12 +226,28 @@ def _get_or_create_session(task_id: str) -> TaskConversation:
         return session
 
 
+@contextmanager
+def switching_workspace():
+    """Exclude history writes between snapshotting the previous DB and rebinding."""
+    with _sessions_lock:
+        yield
+        _sessions.clear()
+
+
+def _publish_turn(task_id, session, turn):
+    with _sessions_lock:
+        # A late answer after switching workspaces or deleting a task belongs to the old session.
+        if _sessions.get(task_id) is not session:
+            return
+        _append_messages(task_id, turn)
+        session.messages = [*session.messages, *turn]
+
+
 def history(task_id: str) -> List[Dict[str, Any]]:
     with _sessions_lock:
         session = _sessions.get(task_id)
-    # A completed turn is published as one list; readers need not wait for the model.
-    # 内存里没有（后端刚重启、还没人提问）：直接读库，不为看一眼历史建会话
-    return list(session.messages) if session else _load_messages(task_id)
+        # A completed turn is published as one list; readers need not wait for the model.
+        return list(session.messages) if session else _load_messages(task_id)
 
 
 def clear_history(task_id: str) -> bool:
@@ -204,16 +256,27 @@ def clear_history(task_id: str) -> bool:
         if session is None:
             # A first question must not load the old rows while the delete is committing.
             return _delete_messages(task_id)
-    with session.lock:
+    with session.lock, _sessions_lock:
+        if _sessions.get(task_id) is not session:
+            return False
         removed = _delete_messages(task_id) or bool(session.messages)
         session.messages = []
         return removed
 
 
-def forget(task_id: str) -> None:
-    """任务从库里删掉了：内存里它的会话也丢掉，不然后端重启之前面板还读得到已删任务的对话。"""
+def composite_keys(db, task_id: str) -> List[str]:
+    """库里记着的、把这个任务和别的任务合在一起的对话键（删任务时这些对话也跟着走）。"""
+    stored = [str(key) for (key,) in db.query(TaskChatMessage.task_id)
+              .filter(TaskChatMessage.task_id.like(f"{MULTI_PREFIX}%")).distinct() if key]
+    return [key for key in stored if task_id in key_task_ids(key)]
+
+
+def forget(task_id: str, also=()) -> None:
+    """任务从库里删掉了：内存里它的会话也丢掉，不然后端重启之前面板还读得到已删任务的对话。
+    also 是和它合在一起记的那几条对话（调用方删任务时一并把库里的行删了），内存里的也要丢。"""
     with _sessions_lock:
-        _sessions.pop(task_id, None)
+        for key in dict.fromkeys([task_id, *also]):
+            _sessions.pop(key, None)
 
 
 def _extract_chunk_parts(chunk: Any) -> Tuple[str, str]:
@@ -248,16 +311,18 @@ def _extract_chunk_parts(chunk: Any) -> Tuple[str, str]:
     return content_delta, reasoning_delta
 
 
-def _summarize_snapshot_facts(snapshot: Dict[str, Any]) -> List[str]:
-    """Build concise, human-readable inspection chips describing what task facts were provided."""
+def _detail_facts(detail: Any) -> List[str]:
+    """一份详细快照说了它带了什么（单任务对话原来的那几条依据）。"""
+    if not isinstance(detail, dict):
+        return []
     facts: List[str] = []
-    name = snapshot.get("名称") or snapshot.get("任务 ID")
-    status = snapshot.get("状态")
+    name = detail.get("名称") or detail.get("任务 ID")
+    status = detail.get("状态")
     if name:
         facts.append(f"任务：{name}" + (f"（{status}）" if status else ""))
-    samples = snapshot.get("已保存的样本数")
-    valid = snapshot.get("有效样本数")
-    batches = snapshot.get("已保存的批次数")
+    samples = detail.get("已保存的样本数")
+    valid = detail.get("有效样本数")
+    batches = detail.get("已保存的批次数")
     if samples is not None:
         if valid is not None:
             facts.append(f"样本记录：共 {samples} 个（有效 {valid} 个）")
@@ -265,29 +330,105 @@ def _summarize_snapshot_facts(snapshot: Dict[str, Any]) -> List[str]:
             facts.append(f"样本记录：{samples} 个")
     if batches is not None:
         facts.append(f"迭代批次：{batches} 轮")
-    algo = (snapshot.get("算法与配置摘要") or {}).get("算法") if isinstance(snapshot.get("算法与配置摘要"), dict) else None
+    algo = (detail.get("算法与配置摘要") or {}).get("算法") if isinstance(detail.get("算法与配置摘要"), dict) else None
     if algo:
         facts.append(f"优化算法：{algo}")
-    top_n = len(snapshot.get("最优样本 Top 5") or [])
+    top_n = len(detail.get("最优样本 Top 5") or [])
     if top_n > 0:
         facts.append(f"已载入 Top {top_n} 最优样本参数与指标")
-    recent_n = len(snapshot.get("最近 5 条评估记录") or [])
+    recent_n = len(detail.get("最近 5 条评估记录") or [])
     if recent_n > 0:
         facts.append(f"已载入最近 {recent_n} 步评估轨迹")
+    return facts
+
+
+def _summary_line(row: Any) -> str:
+    """一段任务概览写成一句：几个点、几个可行、最佳点是多少、在第几个点上。"""
+    if not isinstance(row, dict):
+        return "没有可用的点"
+    parts: List[str] = []
+    if row.get("点数") is not None:
+        parts.append(f"{row['点数']} 个点")
+    if row.get("可行点") is not None:
+        parts.append(f"可行 {row['可行点']} 个")
+    best = row.get("最佳点") or {}
+    if isinstance(best, dict) and best:
+        if best.get("值") is not None:
+            what = f"最佳{best['主目标']} {best['值']}" if best.get("主目标") else f"最佳 {best['值']}"
+        elif best.get("效率") is not None:
+            what = f"最佳效率 {best['效率']}%"
+        else:
+            what = ""
+        if what:
+            parts.append(what + (f"（第 {best['第几个点']} 个点）" if best.get("第几个点") is not None else ""))
+    return "，".join(parts) if parts else "没有可用的点"
+
+
+def _summarize_snapshot_facts(snapshot: Dict[str, Any]) -> List[str]:
+    """Build concise, human-readable inspection chips describing what task facts were provided."""
+    facts: List[str] = []
+    documents = snapshot.get("用户上传的文档")
+    if documents is not None:
+        # 文档模式：先报文档，后面照常报选中的任务（选了的话）
+        facts.append("已读入文档：" + "、".join(
+            f"{item.get('文件名')}（{item.get('字数')} 字）" for item in documents) if documents else "还没有上传文档")
+        if snapshot.get("没附上的文档"):
+            facts.append(str(snapshot["没附上的文档"]))
+    summaries = snapshot.get("任务概览")
+    if isinstance(summaries, list) and summaries:
+        # 选中的一个或几个任务：先点名，再每个任务一句概览。只选了一个时接着报它的详细快照带了什么
+        names = [str(item.get("名称") or item.get("任务")) for item in summaries]
+        if len(summaries) == 1:
+            details = snapshot.get("任务详细快照")
+            detail_facts = _detail_facts(details[0]) if isinstance(details, list) and details else []
+            facts.extend(detail_facts[:1] or [f"任务：{names[0]}"])
+            facts.append(f"要点：{_summary_line(summaries[0])}")
+            facts.extend(detail_facts[1:])
+        else:
+            facts.append(f"选了 {len(names)} 个任务：" + "、".join(names))
+            facts.extend(f"{name}：{_summary_line(row)}" for name, row in zip(names, summaries))
+        return facts
+    facts.extend(_detail_facts(snapshot))
     return facts or ["已读取当前任务快照"]
 
 
-def _build_prompt(snapshot: Dict[str, Any], messages: List[Dict[str, Any]], question: str) -> List[Tuple[str, str]]:
-    context = json.dumps(snapshot, ensure_ascii=False)
-    system_prompt = (
+# 两种工作模式各有一段开场白（12-12 把全局分析并进了只读快照：选一个或几个任务都走这一段）
+_MODE_PROMPTS = {
+    "task": (
         "你是 HPM-OPT Lab 高功率微波仿真与优化工作台的只读任务分析助手。\n"
         "请严格依据下方提供的任务快照数据，用简洁、专业的中文回答用户问题：\n"
         "1. 优先使用清晰的 Markdown 结构（小标题、要点列表、参数/指标对比表格、行内代码包裹参数名）方便阅读；\n"
         "2. 涉及数值、参数与最优解对比时直接引用快照中的真实数字，不要编造快照里不存在的数据；\n"
         "3. 快照缺失的信息请坦诚说明「当前快照中未记录」；\n"
-        "4. 你处于只读模式，不直接改动实验配置，但可以给出具体的参数范围、约束或策略调整建议。\n"
-        "当前任务快照：" + context
-    )
+        "4. 你处于只读模式，不直接改动实验配置，但可以给出具体的参数范围、约束或策略调整建议；\n"
+        "5. 快照里有几个任务时，每句话要说清是哪个任务的数字；比较之前先核对口径（管子、频率目标、优化变量、算法），"
+        "口径不同的不能直接比高低，要说明原因；用户问到别的任务时，说明这次只带了选中的任务。\n"
+    ),
+    "docs": (
+        "你是 HPM-OPT Lab 高功率微波仿真与优化工作台的文档助手。\n"
+        "下方是用户上传的文档内容（每份都标了文件名和字数，较长的只读了前面一部分），可能还有用户选中的一个或几个任务"
+        "（每个任务一段概览加一份详细快照）。请用简洁、专业的中文回答用户问题：\n"
+        "1. 以文档和快照为依据，引用时说明出自哪份文档或哪个任务；两边都没有的内容不要编造，"
+        "要基于通用知识回答时明确写出这是通用知识；\n"
+        "2. 用户让你写文档（报告、总结、对比、方案、论文段落）时，直接给出完整的文档正文：用 Markdown，"
+        "带标题层级和表格，不写客套话和“以下是我为您整理的”之类的开场，用户会把这条回复存成 Word 或 Markdown；\n"
+        "3. 你不直接读写用户电脑上的文件：文档由用户上传，写出的内容由用户点一下才保存。\n"
+    ),
+}
+_CONTEXT_LABELS = {"task": "任务快照：", "docs": "资料："}
+_STATUS_LABELS = {"task": "已查阅任务快照", "docs": "已查阅资料"}
+
+
+def _mode_key(mode: str) -> str:
+    return mode if mode in _MODE_PROMPTS else "task"
+
+
+def _build_prompt(
+    snapshot: Dict[str, Any], messages: List[Dict[str, Any]], question: str, mode: str = "task",
+) -> List[Tuple[str, str]]:
+    key = _mode_key(mode)
+    context = json.dumps(snapshot, ensure_ascii=False)
+    system_prompt = _MODE_PROMPTS[key] + _CONTEXT_LABELS[key] + context
     prompt: List[Tuple[str, str]] = [("system", system_prompt)]
     for m in messages[-24:]:
         role = m.get("role", "user")
@@ -306,19 +447,21 @@ def discuss(
     provider_id: Optional[str] = None,
     model: Optional[str] = None,
     thinking_effort: Optional[str] = None,
+    mode: str = "task",
+    workspace=None,
 ) -> Dict[str, Any]:
     """Synchronous turn used by POST /api/llm/discuss (backwards-compatible)."""
     client, meta = _resolve_chat_client(provider_id=provider_id, model=model, thinking_effort=thinking_effort)
     if client is None:
         return {"reply": "AI 助手尚未配置，请先在「设置 → 大模型」填写 API Key 与模型。", "error": True}
-    session = _get_or_create_session(task_id)
+    session = _get_or_create_session(task_id, workspace)
     facts = _summarize_snapshot_facts(snapshot)
     if meta.get("model"):
         eff_label = _EFFORT_LABELS.get(meta.get("thinking_effort", "auto"), "默认")
         facts.append(f"对话模型：{meta['model']}（思考强度：{eff_label}）")
     with session.lock:
         messages = session.messages
-        prompt = _build_prompt(snapshot, messages, question)
+        prompt = _build_prompt(snapshot, messages, question, mode)
         try:
             response = client.invoke(prompt)
         except Exception as exc:  # noqa: BLE001
@@ -342,8 +485,7 @@ def discuss(
         if reasoning:
             ai_entry["reasoning"] = reasoning
         turn = [{"role": "user", "content": question}, ai_entry]
-        _append_messages(task_id, turn)
-        session.messages = [*messages, *turn]
+        _publish_turn(task_id, session, turn)
         count = len(session.messages)
     return {
         "reply": reply,
@@ -360,6 +502,8 @@ def discuss_stream(
     provider_id: Optional[str] = None,
     model: Optional[str] = None,
     thinking_effort: Optional[str] = None,
+    mode: str = "task",
+    workspace=None,
 ) -> Generator[Dict[str, Any], None, None]:
     """Stream a read-only conversation turn as structured events for SSE."""
     client, meta = _resolve_chat_client(provider_id=provider_id, model=model, thinking_effort=thinking_effort)
@@ -370,7 +514,7 @@ def discuss_stream(
         }
         return
 
-    session = _get_or_create_session(task_id)
+    session = _get_or_create_session(task_id, workspace)
     facts = _summarize_snapshot_facts(snapshot)
     used_model = meta.get("model") or ""
     used_effort = meta.get("thinking_effort") or "auto"
@@ -380,7 +524,7 @@ def discuss_stream(
         "event": "status",
         "data": {
             "stage": "context",
-            "label": f"已查阅任务快照（{len(facts)} 项上下文）",
+            "label": f"{_STATUS_LABELS[_mode_key(mode)]}（{len(facts)} 项上下文）",
             "facts": facts.copy(),
             "model": used_model,
             "thinking_effort": used_effort,
@@ -389,7 +533,7 @@ def discuss_stream(
 
     with session.lock:
         messages = session.messages
-        prompt = _build_prompt(snapshot, messages, question)
+        prompt = _build_prompt(snapshot, messages, question, mode)
         reply_parts: List[str] = []
         reasoning_parts: List[str] = []
 
@@ -452,8 +596,7 @@ def discuss_stream(
                     if reasoning_parts:
                         ai_entry["reasoning"] = "".join(reasoning_parts)
                     turn = [{"role": "user", "content": question}, ai_entry]
-                    session.messages = [*messages, *turn]
-                    _append_messages(task_id, turn)          # 已经收到一半的回答也给用户留住
+                    _publish_turn(task_id, session, turn)  # 已经收到一半的回答也给用户留住
                 yield {"event": "error", "data": {"message": f"模型响应中断：{exc}"}}
                 return
 
@@ -468,8 +611,7 @@ def discuss_stream(
             ai_entry["reasoning"] = reasoning_text
 
         turn = [{"role": "user", "content": question}, ai_entry]
-        _append_messages(task_id, turn)
-        session.messages = [*messages, *turn]
+        _publish_turn(task_id, session, turn)
         count = len(session.messages)
     yield {
         "event": "done",

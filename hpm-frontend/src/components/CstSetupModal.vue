@@ -454,16 +454,25 @@ const buildDbPayload = () => {
   return { db_mode: mode, db_path: path, link_sibling_workspace: Boolean(linkSiblingWorkspace.value) };
 };
 
+const completeSetup = async (options) => {
+  const db = buildDbPayload();
+  const res = await axios.post("/api/setup/complete_cst", { ...options, ...db });
+  // restart_required 仅表示部分路径需要重启生效，数据库已经切换。
+  if (db.db_mode !== "keep" && res.data.status === "success") {
+    window.dispatchEvent(new CustomEvent("hpm-workspace-changed"));
+  }
+  return res;
+};
+
 const confirmAndEnter = async () => {
   if (submitting.value || !selectedPath.value.trim() || (dbMode.value === "existing" && !existingDbPath.value.trim())) return;
   submitting.value = true;
   try {
-    const res = await axios.post("/api/setup/complete_cst", {
+    const res = await completeSetup({
       path: selectedPath.value.trim(),
       skip: false,
       allow_unverified: allowUnverifiedCst.value,
       trust_path: unverifiedTrustPath.value,
-      ...buildDbPayload(),
     });
     verifyFeedback.value = {
       valid: true,
@@ -490,7 +499,7 @@ const skipForNow = async () => {
   if (submitting.value || (dbMode.value === "existing" && !existingDbPath.value.trim())) return;
   submitting.value = true;
   try {
-    const res = await axios.post("/api/setup/complete_cst", { skip: true, ...buildDbPayload() });
+    const res = await completeSetup({ skip: true });
     visible.value = false;
     if (res.data.restart_required) message.warning("已跳过 CST 配置，请重启应用以切换数据库。");
     else message.info(res.data.message || "已保存数据库选择，可随时在设置中配置 CST。");

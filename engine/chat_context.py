@@ -1,0 +1,185 @@
+"""AI 助手“只读快照”读的东西（只读任务库，不读波形）。
+
+- chat_task_rows：面板里选任务用的清单，有点的任务一行一个，新的在前；
+- task_summary：一个任务的概览（管子、算法、点数、可行点、最佳点），同一口径，几个任务放在一起好横向比；
+- build_tasks_snapshot：用户选中的一个或几个任务的概览加详细快照。概览一行两三百字；逐点细节每个任务都给，
+  由调用方用单任务快照的函数出。"""
+from __future__ import annotations
+
+import math
+import os
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from sqlalchemy import func
+
+from database import Individual, Task
+from .bo_cold import COLD_BO_TYPES
+from .home_summary import METRIC_KEYWORDS, _metric_name, bo_objective
+from .task_runtime import displayed_task_status
+
+MAX_TASKS = 6          # 一次对话最多带几个任务（每个详细快照几千字，带多了提示词太长）
+KINDS = ("efficiency", "power", "frequency")
+SWEEP = "联合扫参"
+
+
+def _config(task) -> Dict[str, Any]:
+    return task.config_json if isinstance(task.config_json, dict) else {}
+
+
+def _number(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _tube(task) -> str:
+    return os.path.splitext(os.path.basename(str(task.cst_path or "")))[0] or "未记录"
+
+
+def _algorithm(config: Dict[str, Any]) -> str:
+    algo = config.get("algo") if isinstance(config.get("algo"), dict) else {}
+    kind = str(algo.get("type") or "")
+    if kind in COLD_BO_TYPES:
+        # 大模型总开关在 algo.bo.llmAssist 里（schemas.BoConfig）；开了就是混合 BO
+        bo = algo.get("bo") if isinstance(algo.get("bo"), dict) else {}
+        llm = bo.get("llmAssist") if isinstance(bo.get("llmAssist"), dict) else {}
+        return "混合 BO" if llm.get("enabled") else "普通 BO"
+    return kind or "未记录"
+
+
+def _frequency_target(config: Dict[str, Any]) -> Optional[str]:
+    """定值模式的频率目标，写成“5.8 ± 0.05”；没有就是 None。"""
+    for target in config.get("targetsList") or []:
+        if not isinstance(target, dict) or target.get("mode") != "target":
+            continue
+        name = str(target.get("name") or "")
+        if "频率" not in name and "freq" not in name.lower():
+            continue
+        center, tolerance = _number(target.get("target_val")), _number(target.get("tolerance"))
+        if center is not None:
+            return f"{center:g} ± {tolerance:g}" if tolerance is not None else f"{center:g}"
+    return None
+
+
+def _measured(metrics: Dict[str, Any], names: Dict[str, Optional[str]]) -> Dict[str, float]:
+    """效率、功率、频率的实测值。指标名按任务配置认（名字可能带单位）；配置里没写这个目标的，直接按“效率”这些名字找。"""
+    measured: Dict[str, float] = {}
+    for kind in KINDS:
+        value = _number(metrics.get(names[kind] or METRIC_KEYWORDS[kind][0]))
+        if value is not None:
+            measured[METRIC_KEYWORDS[kind][0]] = round(value, 4)
+    return measured
+
+
+def variable_params(task):
+    """Sweep inputs carry isSweep, even when a shared configuration also contains opt."""
+    sweep = task.id.startswith("sweep_")
+    return [p for p in _config(task).get("paramsList") or []
+            if isinstance(p, dict) and p.get("name") and (p.get("isSweep") if sweep else p.get("opt", True))]
+
+
+def rank_samples(task, rows):
+    """Use the same unrounded measurement, eligibility and order for both chat views."""
+    config = _config(task)
+    sweep = task.id.startswith("sweep_")
+    is_bo = not sweep and (config.get("algo") or {}).get("type") in COLD_BO_TYPES
+    objective, minimize = bo_objective(config)
+    efficiency = _metric_name(config, "efficiency") or "效率"
+    ranked, feasible = [], []
+    for row in rows:
+        if not row.is_valid:
+            continue
+        metrics = row.metrics_json if isinstance(row.metrics_json, dict) else {}
+        info = metrics.get("_bo") or {}
+        if is_bo:
+            if not isinstance(info, dict) or info.get("status") != "feasible":
+                continue
+            feasible.append(row.gen_index)
+            if info.get("phase") == "confirmation":
+                continue
+            value = _number(metrics.get(objective or efficiency))
+        elif sweep:
+            value = _number(metrics.get(efficiency))
+        else:
+            value = _number(row.score)
+        if value is not None:
+            ranked.append((value, row))
+    direction = 1 if is_bo and minimize else -1
+    ranked.sort(key=lambda item: (direction * item[0], item[1].gen_index or 0, item[1].ind_index or 0))
+    return ranked, feasible
+
+
+def task_summary(db, task, points: int) -> Dict[str, Any]:
+    """按任务的实际记录格式生成概览，复算点计入可行点数，不参与设计排名。"""
+    config = _config(task)
+    is_sweep = task.id.startswith("sweep_")
+    is_bo = not is_sweep and (config.get("algo") or {}).get("type") in COLD_BO_TYPES
+    names = {kind: _metric_name(config, kind) for kind in KINDS}
+    objective, _ = bo_objective(config)
+    rows = db.query(Individual.gen_index, Individual.ind_index, Individual.score,
+                    Individual.is_valid, Individual.metrics_json).filter(Individual.task_id == task.id).all()
+    ranked, feasible = rank_samples(task, rows)
+    summary: Dict[str, Any] = {
+        "任务": task.id,
+        "名称": task.name or "",
+        "管子": _tube(task),
+        "算法": SWEEP if is_sweep else _algorithm(config),
+        "状态": displayed_task_status(task.id, task.status),
+        "时间": str(task.created_at or "")[:16],
+        "点数": points,
+        "频率目标": _frequency_target(config),
+        "优化变量": [p["name"] for p in variable_params(task)],
+    }
+    if is_bo:
+        summary["可行点"] = len(feasible)
+        summary["首次可行点"] = min(feasible) if feasible else None
+    summary["最佳点"] = None
+    if ranked:
+        value, row = ranked[0]
+        metrics = row.metrics_json if isinstance(row.metrics_json, dict) else {}
+        info = metrics.get("_bo") or {}
+        summary["最佳点"] = {
+            "第几个点": row.ind_index if is_sweep else row.gen_index,
+            "来源": info.get("label") if isinstance(info, dict) else None,
+            **({"主目标": objective, "值": round(value, 4)} if is_bo and objective else {}),
+            **_measured(metrics, names),
+        }
+    return summary
+
+
+def point_counts(db) -> Dict[str, int]:
+    return dict(db.query(Individual.task_id, func.count(Individual.id)).group_by(Individual.task_id).all())
+
+
+def chat_task_rows(db) -> List[Dict[str, Any]]:
+    """面板里选任务用的清单：存了点的任务，新的在前。没有点的任务没有可聊的快照，不列。"""
+    counts = point_counts(db)
+    tasks = db.query(Task).filter(Task.status != "archived_logs").order_by(Task.created_at.desc()).all()
+    rows = []
+    for task in tasks:
+        if task.id not in counts:
+            continue
+        is_sweep = task.id.startswith("sweep_")
+        rows.append({
+            "id": task.id, "name": task.name or task.id, "status": displayed_task_status(task.id, task.status),
+            "type": "sweep" if is_sweep else "opt", "points": counts[task.id],
+            "created_at": str(task.created_at or "")[:16], "tube": _tube(task),
+            "algorithm": SWEEP if is_sweep else _algorithm(_config(task)),
+        })
+    return rows
+
+
+def build_tasks_snapshot(db, tasks: Sequence[Any], detail: Callable[[Any], Dict[str, Any]]) -> Dict[str, Any]:
+    """只读快照的上下文：用户选中的一个或几个任务，先各一段概览，再各一份详细快照，两处次序相同（detail 把任务对象
+    变成单任务快照）。超过 MAX_TASKS 的只带前几个。"""
+    tasks = list(tasks)[:MAX_TASKS]
+    counts = point_counts(db)
+    return {
+        "说明": ("下面是用户选中的任务，可以是一个，也可以是几个：先每个任务一段概览，后面每个任务一份详细快照，次序相同。"
+                 "混合 BO 和普通 BO 的“可行点”是约束全部通过的点，“最佳点”只在这些可行点里按主目标挑；"
+                 "遗传算法、粒子群按有效样本的最高分挑，扫参按效率最高的点挑。效率是百分数，功率和频率是任务里记录的原值。"
+                 "比较不同任务之前先看“管子”“频率目标”“优化变量”是不是同一个口径。"),
+        "任务数": len(tasks),
+        "任务概览": [task_summary(db, task, counts.get(task.id, 0)) for task in tasks],
+        "任务详细快照": [detail(task) for task in tasks],
+    }

@@ -137,12 +137,14 @@ def delete_task(task_id: str, db: Session = Depends(get_db)):
     db.query(Generation).filter(Generation.task_id == task_id).delete(synchronize_session=False)
     db.query(NnOnlineLog).filter(NnOnlineLog.task_id == task_id).delete(synchronize_session=False)
     db.query(Checkpoint).filter(Checkpoint.task_id == task_id).delete(synchronize_session=False)
-    # 大模型调用记录和 AI 面板的对话记录也跟着任务走，不然留下没有任务的行
+    # 大模型调用记录和 AI 面板的对话记录也跟着任务走，不然留下没有任务的行。
+    # 只读快照里选了几个任务时，对话是合在一起记的：带这个任务的那些也一起清掉
+    stale_chats = task_chat.composite_keys(db, task_id)
     db.query(LlmCall).filter(LlmCall.task_id == task_id).delete(synchronize_session=False)
-    db.query(TaskChatMessage).filter(TaskChatMessage.task_id == task_id).delete(synchronize_session=False)
+    db.query(TaskChatMessage).filter(TaskChatMessage.task_id.in_([task_id, *stale_chats])).delete(synchronize_session=False)
     db.delete(task)
     db.commit()
-    task_chat.forget(task_id)               # 内存里这个任务的 AI 对话也丢掉
+    task_chat.forget(task_id, stale_chats)   # 内存里这个任务的 AI 对话（和合在一起的那些）也丢掉
     # The deletion is already committed. A busy database can postpone compaction.
     try:
         db.execute(text("VACUUM"))

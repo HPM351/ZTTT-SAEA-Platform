@@ -1041,7 +1041,7 @@ const updateInspectorChart = async () => {
   // 自动从动态目标列表中查找当前激活的 Tab 配置
   const currentTargetConfig = config.targetsList.find(t => t.name === activeWaveTab.value);
   if (currentTargetConfig) {
-      if (currentTargetConfig.extractMethod === 'freq_peak') {
+      if (["freq_peak", "time_fft", "freq_point", "bandwidth"].includes(currentTargetConfig.extractMethod)) {
           xName = "Frequency (GHz)";
           yName = "幅度 (Amplitude)"; 
       } else {
@@ -1102,19 +1102,24 @@ const refreshScatterChart = () => {
   let maxColorVal = -Infinity;
 
   // 组装数据并提取当前颜色维度的极小值与极大值
-  const seriesData = Object.entries(allDataPool).map(([idx, data]) => {
+  const seriesData = Object.entries(allDataPool).flatMap(([idx, data]) => {
+    if (data.is_valid === false) return [];
     const getVal = (key) => {
-      if (data.metrics && data.metrics[key] !== undefined) return data.metrics[key];
-      if (data.params && data.params[key] !== undefined) return data.params[key];
-      return 0; 
+      const raw = data.metrics?.[key] !== undefined ? data.metrics[key] : data.params?.[key];
+      if (raw == null || typeof raw === "boolean" || String(raw).trim() === "") return null;
+      const value = Number(raw);
+      return Number.isFinite(value) ? value : null;
     };
 
+    const x = getVal(scatterConfig.xAxis);
+    const y = getVal(scatterConfig.yAxis);
     const cVal = getVal(scatterConfig.color);
+    if (x == null || y == null || cVal == null) return [];
     if (cVal < minColorVal) minColorVal = cVal;
     if (cVal > maxColorVal) maxColorVal = cVal;
 
     return {
-      value: [getVal(scatterConfig.xAxis), getVal(scatterConfig.yAxis), cVal],
+      value: [x, y, cVal],
       id: idx,
       params: data.params,
     };
@@ -1140,7 +1145,7 @@ const refreshScatterChart = () => {
         if (params.data.params) {
           for (let k in params.data.params) {
             let v = params.data.params[k];
-            paramHtml += `${k}: <span style="color:#3b82f6">${v % 1 !== 0 ? v.toFixed(3) : v}</span><br/>`;
+            paramHtml += `${k}: <span style="color:#3b82f6">${Number.isFinite(v) && v % 1 !== 0 ? v.toFixed(3) : v ?? "—"}</span><br/>`;
           }
         }
         if (!paramHtml)
@@ -1412,7 +1417,7 @@ const connectWebSocket = (taskId, attaching = false) => {
 
       //这里必须加 .value，否则脚本会在此处崩溃导致后续不执行
       logs.value.push(
-        `[PROGRESS] 扫描组合 ${data.current}/${totalCombinations.value} ${data.data?.is_valid === false ? "仿真失败，已跳过" : "完成"}`,
+        `[PROGRESS] 扫描组合 ${data.current}/${totalCombinations.value} ${data.data?.is_valid === false ? "仿真失败或读数缺失，已保留记录并跳过绘点" : "完成"}`,
       );
       scrollToBottom();
     } else if (data.type === "finish") {

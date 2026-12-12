@@ -229,19 +229,47 @@
             </div>
 
             <div class="field-block">
-              <label class="field-label">CST 任务工作副本目录（建议大容量磁盘）</label>
+              <label class="field-label">工程副本</label>
+              <n-select v-model:value="form.project_copy_mode" :options="PROJECT_COPY_OPTIONS" />
+              <span class="field-hint">{{ projectCopyHint }}</span>
+            </div>
+
+            <div v-if="form.project_copy_mode !== 'none'" class="field-block">
+              <label class="field-label">工程副本目录（建议大容量磁盘）</label>
               <div class="path-row">
                 <n-input
                   v-model:value="form.work_dir"
                   :placeholder="runtime.work_dir || '默认位于数据目录下的 task_projects'"
                   clearable
                 />
-                <n-button secondary @click="pickDir('work_dir', '选择 CST 任务工作副本目录')">
+                <n-button secondary @click="pickDir('work_dir', '选择工程副本目录')">
                   <template #icon><FolderOpen :size="15" /></template>
                   浏览
                 </n-button>
               </div>
-              <span class="field-hint">此目录用于存放任务的独立 <code>.cst</code> 工程副本。有任务运行时，更改将在重启后生效。</span>
+              <span class="field-hint">
+                留空：联合扫参、原批次算法和神经网络在线任务的副本在数据目录的 task_projects 下，混合 BO 和普通 BO 的副本在各自的归档目录下。
+                填了目录：所有任务的副本都放到它的 <code>&lt;任务号&gt;</code> 子目录。
+                程序只复制 <code>.cst</code> 这一个文件，工程文件夹里 GB 级的内容是仿真跑出来的结果和缓存。有任务运行时，更改将在重启后生效。
+              </span>
+            </div>
+
+            <div class="field-block">
+              <label class="field-label">AI 助手文档保存位置（Word / Markdown）</label>
+              <div class="path-row">
+                <n-input
+                  v-model:value="form.assistant_docs_dir"
+                  :placeholder="runtime.assistant_docs_dir || '留空使用数据目录下的 assistant_docs'"
+                  clearable
+                />
+                <n-button secondary @click="pickDir('assistant_docs_dir', '选择 AI 助手文档的保存位置')">
+                  <template #icon><FolderOpen :size="15" /></template>
+                  浏览
+                </n-button>
+              </div>
+              <span class="field-hint">
+                AI 助手里点“存为 Word / 存为 Markdown”的文件放在这里。保存设置后立即生效，不用重启；要填本地磁盘上的完整路径。
+              </span>
             </div>
 
             <div class="card-divider"></div>
@@ -282,7 +310,9 @@
                     </span>
                   </div>
                   <div v-if="importPreview.target_existing?.has_data && !importPreview.same_db" class="backup-warn-note">
-                    目标目录已有数据库（{{ importPreview.target_existing.size_mb }} MB / {{ importPreview.target_existing.task_count }} 个任务）。导入前会为该数据库创建带时间戳的备份。
+                    目标目录已有数据库（{{ importPreview.target_existing.size_mb }} MB / {{ importPreview.target_existing.task_count }} 个任务 /
+                    {{ importPreview.target_existing.chat_count || 0 }} 条对话消息 / {{ importPreview.target_existing.llm_call_count || 0 }} 条模型调用）。
+                    导入前会为该数据库创建带时间戳的备份，备份失败则取消导入。
                   </div>
                 </div>
                 <div class="import-preview-actions">
@@ -304,7 +334,7 @@
               <div class="readonly-grid">
                 <div class="ro-item"><span>程序目录</span><code :title="runtime.app_root">{{ runtime.app_root }}</code></div>
                 <div class="ro-item"><span>生效数据库</span><code :title="runtime.db_path">{{ runtime.db_path }}</code></div>
-                <div class="ro-item"><span>工作副本目录</span><code :title="runtime.work_dir">{{ runtime.work_dir }}</code></div>
+                <div class="ro-item"><span>工程副本目录</span><code :title="runtime.work_dir">{{ runtime.project_copy_mode === "none" ? "不复制，直接在源工程上跑" : runtime.work_dir }}</code></div>
                 <div class="ro-item"><span>归档与 LLM 记录</span><code :title="runtime.bo_runs_dir">{{ runtime.bo_runs_dir }}</code></div>
                 <div class="ro-item"><span>设置文件</span><code :title="runtime.settings_file">{{ runtime.settings_file }}</code></div>
                 <div class="ro-item"><span>日志目录</span><code :title="runtime.logs_dir">{{ runtime.logs_dir }}</code></div>
@@ -778,31 +808,27 @@
                     size="small"
                     round
                     :bordered="false"
-                    :type="addons.embedding.ready ? 'success' : addons.embedding.installed ? 'warning' : 'default'"
+                    :type="embeddingStatus.type"
                   >
-                    {{
-                      addons.embedding.ready
-                        ? "已就绪"
-                        : !form.addons.embedding_enabled
-                          ? "已禁用"
-                          : addons.embedding.installed
-                            ? "缺少向量库数据"
-                            : "未安装"
-                    }}
+                    {{ embeddingStatus.label }}
                   </n-tag>
                 </div>
                 <p class="addon-desc">
-                  为调用本地检索工具的功能提供向量搜索。使用前需准备 Embedding 模型、运行库和知识库索引。
+                  下方仅检查运行库和目录。检索结果来自本次启动后，已保存路径下最近一次本地查询。
+                  <span v-if="addons.embedding.last_search?.at">
+                    {{ new Date(addons.embedding.last_search.at * 1000).toLocaleString() }}
+                    {{ addons.embedding.last_search.reason || "" }}
+                  </span>
                 </p>
                 <div class="addon-pills">
                   <span class="mini-pill" :class="{ 'is-ok': addons.embedding.packages_ready }">
                     运行库 {{ addons.embedding.packages_ready ? "✓" : "✗" }}
                   </span>
                   <span class="mini-pill" :class="{ 'is-ok': addons.embedding.model_ready }">
-                    向量模型 {{ addons.embedding.model_ready ? "✓" : "✗" }}
+                    模型目录 {{ addons.embedding.model_ready ? "✓" : "✗" }}
                   </span>
                   <span class="mini-pill" :class="{ 'is-ok': addons.embedding.kb_ready }">
-                    知识库索引 {{ addons.embedding.kb_ready ? "✓" : "✗" }}
+                    索引目录 {{ addons.embedding.kb_ready ? "✓" : "✗" }}
                   </span>
                 </div>
               </div>
@@ -1006,6 +1032,18 @@ const CHAT_EFFORT_OPTIONS = [
   { label: "高思考强度（high）", value: "high" },
   { label: "极高思考强度（max）", value: "max" },
 ];
+// 工程副本（同后端 project_config.PROJECT_COPY_MODES）：任务开始前要不要把源 .cst 复制一份到副本目录。
+// 程序只复制 .cst 这一个文件，工程文件夹里 GB 级的内容是仿真跑出来的
+const PROJECT_COPY_OPTIONS = [
+  { label: "复制并保留（默认）", value: "keep" },
+  { label: "复制，任务成功结束后删除", value: "clean" },
+  { label: "不复制，直接在源工程上跑", value: "none" },
+];
+const PROJECT_COPY_HINTS = {
+  keep: "每个任务在副本目录里有自己的一份 .cst，跑完留着。",
+  clean: "同上；任务正常跑完后自动删掉这个任务的副本，中途停下或出错的任务留着给续跑。",
+  none: "源工程会被改写并存盘：参数停在最后一次仿真的值，结果写进源工程文件夹（每个任务 1 GB 上下）。自己另存了原件再用。",
+};
 
 const DEFAULT_GITHUB_UPDATE_URL =
   "https://github.com/HPM351/ZTTT-SAEA-Platform/releases/latest/download/latest.json";
@@ -1073,6 +1111,8 @@ const form = reactive({
   data_dir: "",
   db_path: "",
   work_dir: "",
+  project_copy_mode: "keep",
+  assistant_docs_dir: "",
   embedding_model_dir: "",
   embedding_kb_dir: "",
   llm: {
@@ -1124,9 +1164,12 @@ const runtime = reactive({
   db_path: "",
   db_size_mb: 0,
   import_backups: { count: 0, size_mb: 0 },
+  project_copy_mode: "keep",
+  project_copy_dir: "",
   work_dir: "",
   bo_runs_dir: "",
   configs_dir: "",
+  assistant_docs_dir: "",
   logs_dir: "",
   error_packages_dir: "",
   models_dir: "",
@@ -1159,7 +1202,18 @@ const addons = reactive({
     kb_ready: false,
     model_dir: "",
     kb_dir: "",
+    last_search: { state: "untested" },
   },
+});
+
+const embeddingStatus = computed(() => {
+  const { last_search: last, ready } = addons.embedding;
+  if (!form.addons.embedding_enabled) return { type: "default", label: "已禁用" };
+  if (last?.state === "degraded") return { type: "warning", label: "最近检索已降级" };
+  if (!ready) return { type: "warning", label: "配置不完整" };
+  if (last?.state === "success") return { type: "success", label: `最近检索成功，命中 ${last.count} 条` };
+  if (last?.state === "empty") return { type: "info", label: "最近检索无命中" };
+  return { type: "default", label: "配置齐全，尚未检索" };
 });
 
 const cstCheckState = reactive({
@@ -1317,6 +1371,8 @@ const llmModelHint = computed(() => {
   return llmModelState.reason ? `${llmModelState.reason}。下面是内置的常用型号，也可以直接输入模型名` : "";
 });
 
+const projectCopyHint = computed(() => PROJECT_COPY_HINTS[form.project_copy_mode] || PROJECT_COPY_HINTS.keep);
+
 const fetchLlmModels = async (force = false) => {
   const base_url = form.llm.base_url.trim();
   if (!base_url) return;
@@ -1385,12 +1441,6 @@ const chatModelOptions = computed(() =>
     label: value,
     value,
   }))
-);
-
-const sharedChatModelOptions = computed(() =>
-  uniqueModels([form.chat_llm.model, chatFallbackModel.value, form.llm.model, fallbackModel.value], llmModelList.value).map(
-    (value) => ({ label: value, value })
-  )
 );
 
 const chatModelHint = computed(() => {
@@ -1473,7 +1523,7 @@ const testChatLlmConnection = async () => {
     const res = await axios.post("/api/settings/test_llm", {
       base_url: isCustom ? form.chat_llm.base_url.trim() : form.llm.base_url.trim(),
       api_key: isCustom ? form.chat_llm.api_key.trim() : form.llm.api_key.trim(),
-      model: String(form.chat_llm.model || form.llm.model || "").trim(),
+      model: String((isCustom ? form.chat_llm.model : form.llm.model) || "").trim(),
       scope: isCustom ? "chat" : "advisor",
     });
     message.success(res.data.message || "前端助手接口连通正常");
@@ -1732,6 +1782,8 @@ const applyResponse = (data) => {
   form.data_dir = s.data_dir || "";
   form.db_path = s.db_path || "";
   form.work_dir = s.work_dir || "";
+  form.project_copy_mode = s.project_copy_mode || "keep";
+  form.assistant_docs_dir = s.assistant_docs_dir || "";
   form.embedding_model_dir = s.embedding_model_dir || "";
   form.embedding_kb_dir = s.embedding_kb_dir || "";
 
@@ -1798,7 +1850,7 @@ const applyResponse = (data) => {
 
   addons.addons_dir = a.addons_dir || "";
   Object.assign(addons.pytorch, a.pytorch || {});
-  Object.assign(addons.embedding, a.embedding || {});
+  Object.assign(addons.embedding, { last_search: { state: "untested" } }, a.embedding || {});
 
   cstCheckState.ok = Boolean(r.cst_alive);
   cstCheckState.text = r.cst_detail || (r.cst_alive ? "CST 接口已就绪" : "尚未识别到可用 CST 路径");
@@ -1991,11 +2043,17 @@ const executeWorkspaceImport = async () => {
     });
     message.success(res.data.message || "历史数据导入成功");
     importPreview.value = null;
+    window.dispatchEvent(new CustomEvent("hpm-workspace-changed"));
     await fetchSettings();
     if (typeof window !== "undefined" && typeof CustomEvent === "function") {
       window.dispatchEvent(new CustomEvent("hpm-llm-settings-updated"));
     }
   } catch (err) {
+    if (err.response?.data?.target_replaced) {
+      importPreview.value = null;
+      window.dispatchEvent(new CustomEvent("hpm-workspace-changed"));
+      await fetchSettings();
+    }
     message.error(err.response?.data?.message || err.response?.data?.detail || err.message);
   } finally {
     importingWorkspace.value = false;
@@ -2042,6 +2100,8 @@ const saveAllSettings = async () => {
       data_dir: form.data_dir.trim(),
       db_path: form.db_path.trim(),
       work_dir: form.work_dir.trim(),
+      project_copy_mode: form.project_copy_mode,
+      assistant_docs_dir: form.assistant_docs_dir.trim(),
       embedding_model_dir: form.embedding_model_dir.trim(),
       embedding_kb_dir: form.embedding_kb_dir.trim(),
       llm: {
@@ -2059,15 +2119,17 @@ const saveAllSettings = async () => {
     if (form.chat_llm) {
       payload.chat_llm = {
         mode: form.chat_llm.mode || "shared",
-        base_url: String(form.chat_llm.base_url || "").trim(),
-        model: String(form.chat_llm.model || "").trim(),
-        fallback_models: Array.isArray(form.chat_llm.fallback_models)
-          ? form.chat_llm.fallback_models.slice(0, 1)
-          : [],
         thinking_effort: form.chat_llm.thinking_effort || "auto",
-        api_key: String(form.chat_llm.api_key || "").trim(),
         clear_api_key: clearChatKeyPending.value && !String(form.chat_llm.api_key || "").trim(),
       };
+      if (form.chat_llm.mode === "custom") {
+        Object.assign(payload.chat_llm, {
+          base_url: String(form.chat_llm.base_url || "").trim(),
+          model: String(form.chat_llm.model || "").trim(),
+          fallback_models: (form.chat_llm.fallback_models || []).slice(0, 1),
+          api_key: String(form.chat_llm.api_key || "").trim(),
+        });
+      }
     }
     if (Array.isArray(form.llm_accounts)) {
       payload.llm_accounts = form.llm_accounts.map((acc) => ({

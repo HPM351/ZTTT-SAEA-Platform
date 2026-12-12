@@ -294,18 +294,21 @@ def extract_freq_point(results_obj, result_path, target_freq, interp=True):
 # 也是对外暴露的唯一接口
 # ==========================================
 def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
-    """
-    通用大网关：接收扁平化的 metrics 字典和动态目标列表 targets_list。
-    根据 algo_type 分发不同的死区惩罚策略。
-    """
+    """Preserve the numeric optimizer API for existing callers."""
+    return score_and_validity(metrics, targets_list, algo_type)[0]
+
+
+def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
+    """Penalty magnitude does not determine whether a measurement is valid."""
+    failed = (_failure_score(algo_type), False)
     # [Level 0] 致命错误：CST 崩溃或未能提取数据
     if not isinstance(metrics, dict) or 'error' in metrics:
-        return _failure_score(algo_type)
+        return failed
 
     if targets_list is None:
         targets_list = []
     elif not isinstance(targets_list, (list, tuple)):
-        return _failure_score(algo_type)
+        return failed
 
     total_score = 0.0
     any_dead = False
@@ -313,7 +316,7 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
     # 遍历所有目标，执行评估
     for t_cfg in targets_list:
         if not isinstance(t_cfg, dict):
-            return _failure_score(algo_type)
+            return failed
 
         mode = t_cfg.get('mode', 'maximize')
 
@@ -322,26 +325,26 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
             continue
 
         if mode not in {'maximize', 'minimize', 'target'}:
-            return _failure_score(algo_type)
+            return failed
 
         t_name = t_cfg.get('name')
         if not t_name:
-            return _failure_score(algo_type)
+            return failed
 
         if t_name not in metrics:
-            return _failure_score(algo_type)
+            return failed
 
         val = _finite_float(metrics[t_name])
         weight = _finite_float(t_cfg.get('weight', 1.0))
         scale = _finite_float(t_cfg.get('reference_scale', 1.0))
         if val is None or weight is None or weight < 0.0 or scale is None or scale <= 0.0:
-            return _failure_score(algo_type)
+            return failed
 
         # [Level 0.5] 检测提取失败的哨兵值 (-1)
         # freq_peak 找不到峰值时返回 -1，这种情况应该直接判为死区
         extract_method = t_cfg.get('extractMethod', 'time_mean')
-        if extract_method == 'freq_peak' and val == -1:
-            is_dead = True
+        if extract_method in {'freq_peak', 'time_fft'} and val == -1:
+            any_dead = True
             depth = 1.0  # 直接判为深度死区
             if algo_type == "BO":
                 smooth_penalty = 500.0 * depth
@@ -350,16 +353,16 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
                 any_dead = True
             continue
         if extract_method == 'bandwidth' and val == 0:
-            return _failure_score(algo_type)
+            return failed
         constraints = t_cfg.get('constraints')
         if constraints is None:
             constraints = {}
         elif not isinstance(constraints, dict):
-            return _failure_score(algo_type)
+            return failed
 
         constraints_enabled = constraints.get('enable', False)
         if not isinstance(constraints_enabled, bool):
-            return _failure_score(algo_type)
+            return failed
 
         is_dead = False
         depth = 0.0
@@ -376,7 +379,7 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
             target_val = _finite_float(t_cfg.get('target_val', 0.0))
             tol = _finite_float(t_cfg.get('tolerance', 0.0))
             if target_val is None or tol is None or tol < 0.0:
-                return _failure_score(algo_type)
+                return failed
             diff = abs(val - target_val)
             if diff <= tol:
                 base_score = 1.0 * weight
@@ -389,10 +392,10 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
         if constraints_enabled and constraints.get('max_fluc') is not None:
             fluc_type = constraints.get('fluc_type', 'relative')
             if fluc_type not in {'relative', 'absolute'}:
-                return _failure_score(algo_type)
+                return failed
             max_fluc_input = _finite_float(constraints.get('max_fluc'))
             if max_fluc_input is None or max_fluc_input < 0.0:
-                return _failure_score(algo_type)
+                return failed
 
             # 智能分发判定基准
             if fluc_type == 'relative':
@@ -405,7 +408,7 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
                 fluc_B = fluc_A * 3.0
 
             if actual_fluc is None or actual_fluc < 0.0:
-                return _failure_score(algo_type)
+                return failed
 
             if actual_fluc > fluc_A:
                 if actual_fluc <= fluc_B:
@@ -432,7 +435,7 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
             ratio_A_input = _finite_float(ratio_A_input)
             ratio_B_input = constraints.get('max_side_ratio_B')
             if ratio_A_input is None or ratio_A_input < 0.0:
-                return _failure_score(algo_type)
+                return failed
 
             ratio_A = ratio_A_input / 100.0
             if ratio_B_input is None:
@@ -440,15 +443,15 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
             else:
                 ratio_B_input = _finite_float(ratio_B_input)
                 if ratio_B_input is None or ratio_B_input < 0.0:
-                    return _failure_score(algo_type)
+                    return failed
                 ratio_B = ratio_B_input / 100.0
 
             if ratio_B < ratio_A:
-                return _failure_score(algo_type)
+                return failed
 
             actual_ratio = _finite_float(metrics[side_ratio_key])
             if actual_ratio is None or actual_ratio < 0.0:
-                return _failure_score(algo_type)
+                return failed
             if actual_ratio > ratio_A:
                 if actual_ratio <= ratio_B:
                     # 缓坡惩罚
@@ -472,7 +475,7 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
             if require_extremum:
                 is_extremum = _finite_float(metrics.get(is_extremum_key, 0.0))
                 if is_extremum is None:
-                    return _failure_score(algo_type)
+                    return failed
                 if is_extremum < 0.5:  # 该点不是极值点
                     # 软惩罚：根据偏离程度递减分数
                     penalty_ratio = 0.8  # 固定惩罚80%
@@ -487,9 +490,9 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
                 if max_diff is not None:
                     max_diff = _finite_float(max_diff)
                     if max_diff is None or max_diff < 0.0:
-                        return _failure_score(algo_type)
+                        return failed
                     if max_diff < tol:
-                        return _failure_score(algo_type)
+                        return failed
                     if abs(val - target_val) > max_diff:
                         is_dead = True
                         depth += (abs(val - target_val) - max_diff) / (max_diff + 1e-6)
@@ -499,14 +502,14 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
                 if min_val is not None:
                     min_val = _finite_float(min_val)
                     if min_val is None:
-                        return _failure_score(algo_type)
+                        return failed
                 if max_val is not None:
                     max_val = _finite_float(max_val)
                     if max_val is None:
-                        return _failure_score(algo_type)
+                        return failed
 
                 if min_val is not None and max_val is not None and min_val > max_val:
-                    return _failure_score(algo_type)
+                    return failed
 
                 if min_val is not None and val < min_val:
                     is_dead = True
@@ -529,13 +532,13 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
             total_score += base_score
 
         if not np.isfinite(total_score):
-            return _failure_score(algo_type)
+            return failed
 
     # ==========================================
     # 最终总评与量级放大
     # ==========================================
     if any_dead and algo_type != "BO":
-        return -1e7  # GA/PSO 只要踩到任何红线，直接打入深渊
+        return failed  # GA/PSO 只要踩到任何红线，直接打入深渊
 
     final_score = total_score * 100.0
-    return final_score if np.isfinite(final_score) else _failure_score(algo_type)
+    return (final_score, not any_dead) if np.isfinite(final_score) else failed

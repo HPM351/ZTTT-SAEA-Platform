@@ -1,0 +1,245 @@
+"""设置页“工程副本”的三种取值（12-13）：复制并保留 / 复制、任务成功结束后删除 / 不复制；副本目录填了，所有任务都放那里。
+只用临时目录和一份临时设置文件，不启动 CST。任务层面的验证在 test_workflow_bo / test_workflow_tasks / test_workflow_nn。"""
+import json
+import os
+import stat
+import sys
+import unittest
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, patch
+
+try:
+    import _winapi
+except ImportError:               # 非 Windows 上没有目录联接
+    _winapi = None
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import project_config as pc
+from engine import job_files
+
+
+@contextmanager
+def copy_settings(folder, **settings):
+    """把设置页的取值写进一份临时设置文件（engine/job_files.py 建副本时现读），环境变量不参与。"""
+    path = Path(folder) / "app_settings.json"
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    with patch.object(pc, "get_settings_path", return_value=path), patch.dict(os.environ):
+        os.environ.pop("HPM_WORK_DIR", None)
+        yield
+
+
+class ProjectCopyTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(TemporaryDirectory()))
+        self.source = self.root / "originals" / "tube.cst"
+        self.source.parent.mkdir()
+        self.source.write_bytes(b"source project")
+        # 扫参 / 批次 / 神经网络的副本默认放 PROJECT_ROOT，混合 BO 和普通 BO 放自己的归档目录
+        self.jobs, self.archive, self.custom = self.root / "jobs", self.root / "runs", self.root / "elsewhere"
+        stack.enter_context(patch.object(job_files, "PROJECT_ROOT", self.jobs))
+        stack.enter_context(patch.dict(os.environ))
+        os.environ.pop("HPM_WORK_DIR", None)
+
+    def test_default_copies_each_task_type_into_its_own_folder(self):
+        with copy_settings(self.root):
+            self.assertEqual(pc.get_project_copy_mode(), "keep")
+            plain = Path(job_files.working_project("sweep_a", self.source))
+            bo = Path(job_files.working_project("sim_b", self.source, self.archive))
+        self.assertEqual((plain, bo), (self.jobs / "sweep_a" / "tube.cst", self.archive / "sim_b" / "tube.cst"))
+        self.assertEqual(plain.read_bytes(), b"source project")
+        self.assertEqual(bo.read_bytes(), b"source project")
+        self.assertEqual([p.name for p in self.source.parent.iterdir()], ["tube.cst"])
+
+    def test_configured_directory_holds_every_task_type(self):
+        for mode in ("keep", "clean", "none"):
+            target = self.custom / mode
+            with self.subTest(mode=mode), copy_settings(self.root, project_copy_mode=mode, work_dir=str(target)):
+                self.assertEqual(pc.get_project_copy_dir(), target)
+                plain = Path(job_files.working_project("sweep_a", self.source))
+                bo = Path(job_files.working_project("sim_b", self.source, self.archive))
+            if mode == "none":
+                self.assertEqual((plain, bo), (self.source.resolve(), self.source.resolve()))
+                self.assertFalse(target.exists())
+            else:
+                self.assertEqual((plain, bo), (target / "sweep_a" / "tube.cst", target / "sim_b" / "tube.cst"))
+
+    def test_environment_variable_holds_every_task_type_as_well(self):
+        with copy_settings(self.root), patch.dict(os.environ, {"HPM_WORK_DIR": str(self.custom)}):
+            self.assertEqual(Path(job_files.working_project("sim_b", self.source, self.archive)),
+                             self.custom / "sim_b" / "tube.cst")
+
+    def test_without_a_copy_the_source_project_is_returned_untouched(self):
+        with copy_settings(self.root, project_copy_mode="none"):
+            self.assertFalse(job_files.copies_enabled())
+            for task_id in ("sweep_a", "sim_b"):
+                self.assertEqual(Path(job_files.working_project(task_id, self.source, self.archive)), self.source.resolve())
+        self.assertEqual((self.jobs.exists(), self.archive.exists()), (False, False))
+        self.assertEqual(self.source.read_bytes(), b"source project")
+
+    def test_unknown_mode_falls_back_to_copying(self):
+        with copy_settings(self.root, project_copy_mode="whenever"):
+            self.assertEqual(pc.get_project_copy_mode(), "keep")
+            self.assertEqual(Path(job_files.working_project("sim_b", self.source, self.archive)),
+                             self.archive / "sim_b" / "tube.cst")
+
+    def test_an_existing_copy_is_reused_and_never_replaced(self):
+        with copy_settings(self.root):
+            work = Path(job_files.working_project("sim_b", self.source, self.archive))
+            work.write_bytes(b"edited by the task")
+            self.source.write_bytes(b"changed since")
+            self.assertEqual(job_files.working_project("sim_b", self.source, self.archive), str(work))
+        self.assertEqual(work.read_bytes(), b"edited by the task")
+
+    def test_invalid_task_ids_are_rejected_in_every_mode(self):
+        for mode in pc.PROJECT_COPY_MODES:
+            with self.subTest(mode=mode), copy_settings(self.root, project_copy_mode=mode):
+                with self.assertRaises(ValueError):
+                    job_files.working_project("../elsewhere", self.source, self.archive)
+                self.assertFalse(job_files.remove_working_project("../elsewhere", self.source, self.archive))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["app_settings.json", "originals"])
+
+    def make_copy(self, levels=5):
+        """建一份副本，再模仿 CST 在它旁边生成工程文件夹：几层深的结果、只读的缓存。"""
+        work = Path(job_files.working_project("sim_b", self.source, self.archive))
+        project = work.with_suffix("")
+        nested = project / "Result" / "PT PIC Solver" / "1" / "e_"
+        for _ in range(levels):
+            nested = nested / "field_component_t"
+        nested.mkdir(parents=True)
+        (nested / "run.bin").write_bytes(b"\0" * 32)
+        locked = project / "ModelCache" / "mesh.sdb"
+        locked.parent.mkdir()
+        locked.write_bytes(b"cache")
+        locked.chmod(stat.S_IREAD)
+        (work.parent / "summary.json").write_text("{}", encoding="utf-8")
+        return work, project, locked, nested
+
+    def test_finished_task_removes_only_its_own_copy(self):
+        with copy_settings(self.root):
+            work, project, locked, nested = self.make_copy()
+            neighbour = job_files.copy_location("sim_other", self.source, self.archive)
+            neighbour.parent.mkdir(parents=True)
+            neighbour.write_bytes(b"another task")
+            with copy_settings(self.root, project_copy_mode="clean"):
+                self.assertTrue(job_files.remove_working_project("sim_b", self.source, self.archive))
+                self.assertTrue(job_files.remove_working_project("sim_b", self.source, self.archive))
+        self.assertEqual((work.exists(), project.exists(), locked.exists(), nested.exists()), (False,) * 4)
+        # 归档正文、别的任务的副本、源工程都不碰
+        self.assertEqual([p.name for p in work.parent.iterdir()], ["summary.json"])
+        self.assertEqual(neighbour.read_bytes(), b"another task")
+        self.assertEqual(self.source.read_bytes(), b"source project")
+
+    def test_deep_result_paths_do_not_stop_the_removal(self):
+        with copy_settings(self.root):
+            _, project, _, nested = self.make_copy()
+        deep = nested
+        for _ in range(10):
+            deep = deep / "field_component_t"
+        extended = Path(job_files._LONG_PATH + str(deep))     # 超过 260 个字符的路径要加前缀才建得出来
+        self.assertGreater(len(str(deep)), 260)
+        extended.mkdir(parents=True)
+        (extended / "run.bin").write_bytes(b"\0")
+        with copy_settings(self.root, project_copy_mode="clean"):
+            self.assertTrue(job_files.remove_working_project("sim_b", self.source, self.archive))
+        self.assertFalse(project.exists())
+
+    def test_task_folders_that_only_held_a_copy_are_taken_away(self):
+        with copy_settings(self.root):
+            work = Path(job_files.working_project("sweep_a", self.source))
+            work.with_suffix("").mkdir()
+            bo = Path(job_files.working_project("sim_b", self.source, self.archive))
+            bo.with_suffix("").mkdir()
+            (bo.parent / "summary.json").write_text("{}", encoding="utf-8")
+        with copy_settings(self.root, project_copy_mode="clean"):
+            self.assertTrue(job_files.remove_working_project("sweep_a", self.source))
+            self.assertFalse((self.jobs / "sweep_a").exists())          # 只放副本的那一层空了就收掉
+            self.assertTrue(job_files.remove_working_project("sim_b", self.source, self.archive))
+            self.assertEqual([p.name for p in (self.archive / "sim_b").iterdir()], ["summary.json"])
+
+    def test_with_a_configured_directory_the_empty_task_folder_is_taken_away_for_bo_too(self):
+        with copy_settings(self.root, work_dir=str(self.custom)):
+            work = Path(job_files.working_project("sim_b", self.source, self.archive))
+            work.with_suffix("").mkdir()
+            self.assertEqual(work.parent, self.custom / "sim_b")
+            self.assertFalse(self.archive.exists())
+        with copy_settings(self.root, project_copy_mode="clean", work_dir=str(self.custom)):
+            self.assertTrue(job_files.remove_working_project("sim_b", self.source, self.archive))
+        self.assertEqual(list(self.custom.iterdir()), [])           # 这一层只放副本，空了就收掉
+
+    def test_nothing_is_removed_in_the_other_modes(self):
+        with copy_settings(self.root):
+            work, project, locked, nested = self.make_copy()
+        for mode in ("keep", "none"):
+            with self.subTest(mode=mode), copy_settings(self.root, project_copy_mode=mode):
+                self.assertFalse(job_files.remove_working_project("sim_b", self.source, self.archive))
+        self.assertEqual((work.is_file(), project.is_dir(), locked.is_file(), nested.is_dir()), (True,) * 4)
+
+    def test_a_task_that_ran_on_the_source_project_is_left_alone_when_the_setting_changes(self):
+        # 开跑时选的是不复制，跑到一半改成“成功后删除”：收尾时没有副本可删，源工程不能被碰
+        with copy_settings(self.root, project_copy_mode="none"):
+            job_files.working_project("sim_b", self.source, self.archive)
+        with copy_settings(self.root, project_copy_mode="clean"):
+            job_files.remove_working_project("sim_b", self.source, self.archive)
+        self.assertEqual(self.source.read_bytes(), b"source project")
+        self.assertFalse(self.archive.exists())
+
+    def test_the_source_project_is_never_removed(self):
+        # 源工程自己就在副本位置上（比如有人把源工程放进了副本目录）：认出来就不删
+        inside = self.jobs / "sweep_a" / "tube.cst"
+        inside.parent.mkdir(parents=True)
+        inside.write_bytes(b"source project")
+        with copy_settings(self.root, project_copy_mode="clean"):
+            self.assertFalse(job_files.remove_working_project("sweep_a", inside))
+        self.assertEqual(inside.read_bytes(), b"source project")
+
+    @unittest.skipUnless(_winapi is not None and hasattr(_winapi, "CreateJunction"), "需要 Windows 目录联接")
+    def test_a_link_in_the_copy_place_is_not_followed(self):
+        inside = self.jobs / "sweep_a" / "tube.cst"
+        inside.parent.mkdir(parents=True)
+        inside.write_bytes(b"copy")
+        link = inside.with_suffix("")
+        _winapi.CreateJunction(str(self.source.parent), str(link))
+        self.addCleanup(os.rmdir, link)
+        with copy_settings(self.root, project_copy_mode="clean"):
+            self.assertTrue(job_files.remove_working_project("sweep_a", self.source))
+        self.assertTrue(link.exists())                           # 联接本身不动，更不会顺着它删到源工程
+        self.assertEqual(self.source.read_bytes(), b"source project")
+
+
+class ProjectCopySettingTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.path = Path(stack.enter_context(TemporaryDirectory())) / "app_settings.json"
+        stack.enter_context(patch.object(pc, "get_settings_path", return_value=self.path))
+        from fastapi.testclient import TestClient
+        import main
+        from engine import api_settings
+        stack.enter_context(patch.object(api_settings, "get_cst_probe", AsyncMock(return_value={})))
+        stack.enter_context(patch.object(api_settings, "detect_cst_installations", return_value=[]))
+        # 写设置要带会话令牌，页面上是自动带的
+        self.client = stack.enter_context(
+            TestClient(main.app, headers={"X-HPM-Token": api_settings.get_session_token()}))
+
+    def test_setting_round_trips_and_rejects_unknown_values(self):
+        shown = self.client.get("/api/settings").json()
+        self.assertEqual((shown["settings"]["project_copy_mode"], shown["runtime"]["project_copy_mode"]), ("keep", "keep"))
+        for mode in ("clean", "none", "keep"):
+            response = self.client.post("/api/settings", json={"project_copy_mode": mode})
+            self.assertEqual(response.status_code, 200, response.text)
+            shown = self.client.get("/api/settings").json()
+            self.assertEqual((shown["settings"]["project_copy_mode"], shown["runtime"]["project_copy_mode"]), (mode, mode))
+        response = self.client.post("/api/settings", json={"project_copy_mode": "sometimes"})
+        self.assertEqual(response.status_code, 400)
+        shown = self.client.get("/api/settings").json()
+        self.assertEqual(shown["settings"]["project_copy_mode"], "keep")      # 认不出的值不写进去
+
+
+if __name__ == "__main__":
+    unittest.main()

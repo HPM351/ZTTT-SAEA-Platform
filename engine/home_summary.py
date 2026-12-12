@@ -15,14 +15,19 @@ FALLBACK = 5        # 时间窗口里一个任务都没有时，退回给最新�
 METRIC_KEYWORDS = {"efficiency": ("效率", "eff"), "power": ("功率", "power"), "frequency": ("频率", "freq")}
 
 
+def _measured_targets(config):
+    targets = [t for t in config.get("targetsList") or [] if isinstance(t, dict)]
+    # Older archives may not store result paths at all.
+    return [t for t in targets if str(t.get("path") or "").strip()] or targets
+
+
 def bo_objective(config):
     """混合 BO 这次的 BO 主目标 (名字, 是不是最小化)；不是混合 BO 或认不出时返回 (None, False)。
     取法同 ColdBO（bo_cold.py）：配置里指定了就用它，没指定先找效率、再取第一个最大/最小化目标。"""
     algo = config.get("algo") or {}
     if algo.get("type") not in COLD_BO_TYPES:
         return None, False
-    targets = [t for t in config.get("targetsList") or []
-               if isinstance(t, dict) and t.get("mode") in ("maximize", "minimize")]
+    targets = [t for t in _measured_targets(config) if t.get("mode") in ("maximize", "minimize")]
     named = (algo.get("bo") or {}).get("objective")
     chosen = (next((t for t in targets if t.get("name") == named), None)
               or next((t for t in targets if "效率" in str(t.get("name", "")) or "efficien" in str(t.get("name", "")).lower()), None)
@@ -30,23 +35,37 @@ def bo_objective(config):
     return (chosen["name"], chosen["mode"] == "minimize") if chosen else (None, False)
 
 
-def _task_row(db, task):
+def _progress(db, tasks):
+    """Aggregate only the listed tasks. Keep the SELECT count independent of list size."""
+    groups = {"opt": [], "nn": [], "sweep": []}
+    for task in tasks:
+        kind = "sweep" if task.id.startswith("sweep_") else "nn" if task.id.startswith("nn_") else "opt"
+        groups[kind].append(task.id)
+    out = {}
+    if groups["opt"]:
+        rows = db.query(Generation.task_id, func.max(Generation.gen_index), func.max(Generation.best_score))
+        for tid, gen, score in rows.filter(Generation.task_id.in_(groups["opt"])).group_by(Generation.task_id):
+            out[tid] = (gen or 0, score)
+    if groups["sweep"]:
+        rows = db.query(Individual.task_id, func.max(Individual.ind_index))
+        for tid, step in rows.filter(Individual.task_id.in_(groups["sweep"])).group_by(Individual.task_id):
+            out[tid] = (step or 0, None)
+    if groups["nn"]:
+        rows = db.query(Individual.task_id, func.max(Individual.gen_index), func.max(Individual.score))
+        for tid, gen, score in rows.filter(Individual.task_id.in_(groups["nn"])).group_by(Individual.task_id):
+            out[tid] = (gen or 0, score)
+        logs = db.query(NnOnlineLog.task_id, func.max(NnOnlineLog.gen_index))
+        for tid, gen in logs.filter(NnOnlineLog.task_id.in_(groups["nn"])).group_by(NnOnlineLog.task_id):
+            current, score = out.get(tid, (0, None))
+            out[tid] = (max(current, gen or 0), score)
+    return out
+
+
+def _task_row(task, progress):
     """一个任务的类型、进度和最高分。"""
     is_sweep = task.id.startswith("sweep_")
     is_nn = task.id.startswith("nn_")
-    if is_sweep:
-        # 扫参任务没有 Generation，进度等于跑完的个体数
-        current = db.query(func.max(Individual.ind_index)).filter(Individual.task_id == task.id).scalar() or 0
-        max_score = None
-    elif is_nn:
-        # Online runs store verified samples and per-generation training logs, not Generation rows.
-        current, max_score = db.query(func.max(Individual.gen_index), func.max(Individual.score)).filter_by(task_id=task.id).one()
-        log_gen = db.query(func.max(NnOnlineLog.gen_index)).filter_by(task_id=task.id).scalar()
-        current = max(current or 0, log_gen or 0)
-    else:
-        # 优化任务按已保存的代数汇总。
-        current = db.query(func.max(Generation.gen_index)).filter(Generation.task_id == task.id).scalar() or 0
-        max_score = db.query(func.max(Generation.best_score)).filter(Generation.task_id == task.id).scalar()
+    current, max_score = progress.get(task.id, (0, None))
     total = 50
     config = task.config_json if isinstance(task.config_json, dict) else {}
     if config:
@@ -78,7 +97,7 @@ def running_task(db, task_id):
     task = db.query(Task).filter(Task.id == task_id).first()
     if task is None:
         return None
-    row = _task_row(db, task)
+    row = _task_row(task, _progress(db, [task]))
     return {"task_name": task.name, "cst_path": task.cst_path,
             "currentGen": row["currentGen"], "totalGen": row["totalGen"]}
 
@@ -104,7 +123,8 @@ def recent_tasks(db, task_type="all", days=0, limit=FALLBACK):
         # 退回时最多给 FALLBACK 个（就算调用方平时不限条数）
         cap = FALLBACK if limit <= 0 else limit
         tasks = query.limit(cap).all()
-    return {"tasks": [_task_row(db, task) for task in tasks], "total": len(tasks), "days": days, "fallback": fallback}
+    progress = _progress(db, tasks)
+    return {"tasks": [_task_row(task, progress) for task in tasks], "total": len(tasks), "days": days, "fallback": fallback}
 
 
 def _same_tube(path, key):
@@ -116,7 +136,7 @@ def _same_tube(path, key):
 
 def _metric_name(config, kind):
     """这个任务的目标里哪一个是对应的物理量；没有返回 None。"""
-    for target in config.get("targetsList") or []:
+    for target in _measured_targets(config):
         name = str((target or {}).get("name") or "")
         if any(word in name or word in name.lower() for word in METRIC_KEYWORDS[kind]):
             return name
@@ -129,6 +149,24 @@ def _split_unit(name):
     return (name[:match.start()], match.group(1).strip()) if match else (name, "")
 
 
+def _comparison_group(kind, name, config):
+    """Only convert explicit compatible units. Keep unlabelled scales separate."""
+    label, unit = _split_unit(name)
+    watts = {"mW": 0.001, "W": 1.0, "kW": 1e3, "KW": 1e3, "MW": 1e6, "GW": 1e9, "TW": 1e12}
+    if kind == "power" and unit in watts:
+        return (kind, "W"), watts[unit]
+    if kind == "efficiency" and unit in ("%", "％"):
+        return (kind, "%"), 1.0
+    target = next((t for t in config.get("targetsList") or []
+                   if isinstance(t, dict) and t.get("name") == name), {})
+    multiplier = target.get("multiplier", 1)
+    try:
+        scale = float(multiplier)
+    except (TypeError, ValueError, OverflowError):
+        scale = str(multiplier)
+    return (kind, label, unit, scale), 1.0
+
+
 def tube_records(db):
     """最近一个任务那根管子的纪录：同一个工程文件的混合 BO 任务里，达标点当中的最高效率和最大功率。
     只有混合 BO 记了“达标”（约束全过），遗传算法和粒子群的点不算进来。
@@ -139,7 +177,7 @@ def tube_records(db):
     if latest is None or not latest.cst_path:
         return empty
     key = os.path.normcase(os.path.abspath(str(latest.cst_path)))
-    best, labels = {}, {}
+    best = {}
     n_tasks = n_points = 0
     for task in db.query(Task).order_by(desc(Task.created_at)).all():
         if not _same_tube(task.cst_path, key):
@@ -148,13 +186,11 @@ def tube_records(db):
         if (config.get("algo") or {}).get("type") not in COLD_BO_TYPES:
             continue
         names = {kind: _metric_name(config, kind) for kind in METRIC_KEYWORDS}
-        for kind, name in names.items():
-            if name:
-                labels.setdefault(kind, name)          # 叫法取最近一个任务的
         if not (names["efficiency"] or names["power"]):
             continue
         n_tasks += 1
         wanted = {kind: name for kind, name in names.items() if name}
+        groups = {k: _comparison_group(k, name, config) for k, name in wanted.items() if k != "frequency"}
         rows = db.query(Individual.gen_index, Individual.metrics_json).filter(
             Individual.task_id == task.id, Individual.is_valid.is_(True)).all()
         for index, metrics in rows:
@@ -168,18 +204,22 @@ def tube_records(db):
                 continue
             n_points += 1
             for kind, value in numbers.items():
-                if kind in ("efficiency", "power") and (kind not in best or value > best[kind]["value"]):
-                    best[kind] = {"value": value, "task": task, "index": index,
-                                  "with": {other: v for other, v in numbers.items() if other != kind}}
+                if kind not in groups:
+                    continue
+                group, scale = groups[kind]
+                comparable = value * scale
+                if group not in best or comparable > best[group]["comparable"]:
+                    best[group] = {"value": value, "task": task, "index": index,
+                                   "comparable": comparable, "names": wanted,
+                                   "with": {other: v for other, v in numbers.items() if other != kind}}
     records = []
-    for kind in ("efficiency", "power"):
-        if kind not in best:
-            continue
-        label, unit = _split_unit(labels.get(kind) or METRIC_KEYWORDS[kind][0])
-        record, task = best[kind], best[kind]["task"]
+    for group, record in sorted(best.items(), key=lambda pair: pair[0][0]):
+        kind = group[0]
+        task = record["task"]
+        label, unit = _split_unit(record["names"][kind])
         companions = {}
         for other, value in record["with"].items():
-            other_label, other_unit = _split_unit(labels.get(other) or METRIC_KEYWORDS[other][0])
+            other_label, other_unit = _split_unit(record["names"][other])
             companions[other] = {"label": other_label, "unit": other_unit, "value": value}
         records.append({"kind": kind, "label": label, "unit": unit, "value": record["value"],
                         "task_id": task.id, "task_name": task.name, "index": record["index"], "with": companions})

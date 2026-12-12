@@ -279,17 +279,18 @@ class ColdBOPolicyTests(unittest.TestCase):
         self.assertEqual(next_point["strategy"], "cEI")
         self.assertIn("Freq_side_ratio", next_point["selection_audit"]["scoring_constraints"])
 
-    def test_explicit_mode_and_stability_are_required_for_objective(self):
+    def test_stability_is_required_for_objective(self):
         payload = config()
         payload["targetsList"][0]["constraints"] = {"enable": True, "max_fluc": 10}
+        # 「目标模式判据」12-12 删掉了：旧存档里还带着这个键，也不该再生效
         payload["targetsList"].append({"name": "Mode", "path": "mode", "extractMethod": "0d_scalar"})
         payload["algo"]["bo"]["modeMetric"] = "Mode"
         policy = ColdBO(payload)
+        self.assertNotIn("Mode", [bound.metric for bound in policy.limits])
         observation = {"Eff": 50, "Freq": 5.8, "Eff_fluc_rel": 0.08}
-        self.assertEqual(policy.assess(observation)["status"], "unavailable")
-        self.assertEqual(policy.assess({**observation, "Mode": 0})["status"], "infeasible")
-        self.assertIsNone(policy.assess({**observation, "Mode": 1, "Eff_fluc_rel": 0.11})["objective"])
-        self.assertTrue(policy.assess({**observation, "Mode": 1})["feasible"])
+        self.assertEqual(policy.assess({"Eff": 50, "Freq": 5.8})["status"], "unavailable")
+        self.assertIsNone(policy.assess({**observation, "Eff_fluc_rel": 0.11})["objective"])
+        self.assertTrue(policy.assess({**observation, "Mode": 0})["feasible"])
 
     def test_band_probability_preserves_order_far_from_band(self):
         probability = log_interval_probability(np.array([10.0, 11.0]), 0.1, 5.7, 5.9)
@@ -2711,9 +2712,9 @@ class IdleModuleNoticeTests(unittest.TestCase):
         cfg["algo"]["bo"]["band"] = {"enabled": True}
         policy = ColdBO(cfg)                                     # 任务刚启动，管型描述还没跑
         self.assertEqual(policy.idle_modules(), [
-            "救活（没认出阳极内半径或磁场；管型描述没读到腔数）", "工作比约束（没读到 阳极内半径、磁场、腔数）"])
-        policy.set_tube_parameters(cavities=12)                   # 只读到腔数：救活还差阳极内半径
-        self.assertEqual(policy.idle_modules(), ["救活（没认出阳极内半径或磁场）", "工作比约束（没读到 阳极内半径、磁场）"])
+            "起振修复（没认出阳极内半径或磁场；管型描述没读到腔数）", "工作比约束（没读到 阳极内半径、磁场、腔数）"])
+        policy.set_tube_parameters(cavities=12)                   # 只读到腔数：起振修复还差阳极内半径
+        self.assertEqual(policy.idle_modules(), ["起振修复（没认出阳极内半径或磁场）", "工作比约束（没读到 阳极内半径、磁场）"])
         policy.set_tube_parameters(anode_inner_radius=22.0, anode_inner_radius_variable="anode_cavity_r", magnetic_field=0.5)
         self.assertEqual(policy.idle_modules(), [])
 

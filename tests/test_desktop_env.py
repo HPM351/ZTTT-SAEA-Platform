@@ -393,7 +393,13 @@ class SettingsSecurityAndMigrationTests(unittest.TestCase):
             (legacy / "configs").mkdir(parents=True)
             (legacy / "configs" / "conf_tube_12345678.json").write_text('{"cstPath":"a.cst"}', encoding="utf-8")
             (legacy / "knowledge").mkdir(parents=True)
-            (legacy / "knowledge" / "lawlib.db").write_bytes(b"lawlib-fixture")
+            library = sqlite3.connect(str(legacy / "knowledge" / "lawlib.db"))
+            try:
+                library.execute("CREATE TABLE laws (id INTEGER PRIMARY KEY)")
+                library.execute("INSERT INTO laws VALUES (123)")
+                library.commit()
+            finally:
+                library.close()
 
             legacy_db = legacy / "saea_data.db"
             conn = sqlite3.connect(str(legacy_db))
@@ -494,6 +500,11 @@ class SettingsSecurityAndMigrationTests(unittest.TestCase):
                     self.assertTrue((target_data / "bo_runs" / "sim_old1" / "summary.json").is_file())
                     self.assertTrue((target_data / "configs" / "conf_tube_12345678.json").is_file())
                     self.assertTrue((target_data / "knowledge" / "lawlib.db").is_file())
+                    library = sqlite3.connect(str(target_data / "knowledge" / "lawlib.db"))
+                    try:
+                        self.assertEqual(library.execute("SELECT id FROM laws").fetchall(), [(123,)])
+                    finally:
+                        library.close()
                     self.assertEqual(Path(database.DB_PATH), existing_target_db.resolve())
             finally:
                 database.rebind_database(orig_db)

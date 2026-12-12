@@ -10,7 +10,10 @@ export const isColdBoConfig = (config) => COLD_BO_TYPES.includes(config?.algo?.t
 
 // 这次混合 BO 的主目标是哪一项，取法同 engine/bo_cold.py：配置里指定了就用它，没指定先找效率、再取第一个最大 / 最小化目标
 export const coldBoObjective = (config) => {
-  const candidates = (config?.targetsList || []).filter((t) => ["maximize", "minimize"].includes(t.mode));
+  const targets = config?.targetsList || [];
+  const measured = targets.filter((t) => String(t?.path || "").trim());
+  // Older records may not have saved paths for any output.
+  const candidates = (measured.length ? measured : targets).filter((t) => ["maximize", "minimize"].includes(t?.mode));
   return candidates.find((t) => t.name === config?.algo?.bo?.objective)
     || candidates.find((t) => /效率|efficien/i.test(t.name || ""))
     || candidates[0]

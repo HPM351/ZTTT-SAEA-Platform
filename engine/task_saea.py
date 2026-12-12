@@ -7,10 +7,10 @@ from database import SessionLocal, Task, Generation, Individual, Waveform, Check
 from sqlalchemy import text
 # 导入底层驱动和打分系统
 from .cst_wrapper import run_single_simulation
-from .evaluator import calc_score
+from .evaluator import score_and_validity
 from .checkpoint_manager import save_checkpoint, load_checkpoint
 from .error_packager import ErrorPackager
-from .job_files import working_project
+from .job_files import remove_working_project, working_project
 
 
 def recorded_batch(task_id, gen, population, names, fixed, planned):
@@ -36,7 +36,7 @@ def recorded_batch(task_id, gen, population, names, fixed, planned):
             # Old checkpoints contain only the previous completed generation.
             population[index - 1] = values
             saved_waves = (wave.waves_json or {}) if wave is not None else {}
-            records[index] = (row.score, row.metrics_json or {}, saved_waves)
+            records[index] = (row.score, row.metrics_json or {}, saved_waves, row.is_valid)
     return records
 
 
@@ -56,7 +56,7 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
         index = i + 1
         p = {**{k: float(v) for k, v in zip(opt_names, Phen[i, :])}, **fixed_dict}
         if index in recorded:
-            scr, metrics, waves = recorded[index]
+            scr, metrics, waves, valid = recorded[index]
         else:
             try:
                 param_key = tuple(round(p[k], 5) for k in sorted(p.keys()))
@@ -70,7 +70,8 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
                         global_cache[param_key] = m
                     else:
                         print(f"[{task_id}] 个体 {index} 求解失败: {m['error']}", flush=True)
-                scr = float(calc_score(m, targets_cfg, algo_type))
+                score, valid = score_and_validity(m, targets_cfg, algo_type)
+                scr = float(score)
                 metrics = {k: v for k, v in m.items() if not k.endswith('_curve') and k != 'error'}
                 waves = {k: v for k, v in m.items() if k.endswith('_curve')}
             except InterruptedError:
@@ -78,7 +79,7 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
             except Exception as exc:
                 print(f"[{task_id}] 第 {gen_idx} 代个体 {index} 评估出错: {exc}", flush=True)
                 scr = -50000.0 if algo_type == "BO" else -1e7
-                metrics, waves = {}, {}
+                metrics, waves, valid = {}, {}, False
                 try:
                     ErrorPackager(
                         name=f"{task_id}_gen{gen_idx}_ind{index}",
@@ -94,17 +95,17 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
                 if db.query(Individual.id).filter_by(task_id=task_id, gen_index=gen_idx, ind_index=index).first():
                     raise RuntimeError(f"第 {gen_idx} 代位置 {index} 已有记录，已保留原数据")
                 row = Individual(task_id=task_id, gen_index=gen_idx, ind_index=index, params_json=p,
-                                 score=scr, metrics_json=metrics, is_valid=scr > -1e6)
+                                 score=scr, metrics_json=metrics, is_valid=valid)
                 db.add(row)
                 db.flush()
                 db.add(Waveform(individual_id=row.id, task_id=task_id, gen_index=gen_idx,
                                 ind_index=index, waves_json=waves))
 
         Fit[i, 0] = scr
-        current_batch_logs.append({"No": index, "Score": scr, "metrics": metrics, "params": p})
+        current_batch_logs.append({"No": index, "Score": scr, "metrics": metrics, "params": p, "is_valid": valid})
         waves_dict[str(index)] = {**waves, "params": p}
         message = {"type": "individual_progress", "gen": gen_idx, "ind": index, "total_ind": n,
-                   "score": scr, "metrics": metrics, "wave_data": waves_dict[str(index)]}
+                   "score": scr, "metrics": metrics, "is_valid": valid, "wave_data": waves_dict[str(index)]}
         asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(json.dumps(message), task_id), loop)
     return Fit, current_batch_logs, waves_dict
 
@@ -320,19 +321,21 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 else:  # SAEA-GA
                     FitnV = ea.ranking(Fit * -1.0)  # 最大化排名：取反后按最小化排序，-1e7 惩罚值天然排最后
 
-                best_idx = np.argmax(Fit)
-                best_ind = batch_logs[best_idx]
+                best_ind = max((row for row in batch_logs if row["is_valid"]),
+                               key=lambda row: row["Score"], default=None)
+                best_score = float(best_ind["Score"]) if best_ind else None
+                best_metrics = best_ind["metrics"] if best_ind else {}
 
                 with SessionLocal.begin() as db:
                     db.execute(text("BEGIN IMMEDIATE"))
                     rows = db.query(Generation).filter_by(task_id=task_id, gen_index=gen).all()
                     if rows:
-                        if (len(rows) != 1 or rows[0].best_score != float(best_ind["Score"])
-                                or rows[0].best_metrics_json != best_ind["metrics"]):
+                        if (len(rows) != 1 or rows[0].best_score != best_score
+                                or rows[0].best_metrics_json != best_metrics):
                             raise ValueError(f"第 {gen} 代汇总与历史记录冲突，已保留原数据")
                     else:
-                        db.add(Generation(task_id=task_id, gen_index=gen, best_score=float(best_ind['Score']),
-                                          best_metrics_json=best_ind['metrics']))
+                        db.add(Generation(task_id=task_id, gen_index=gen, best_score=best_score,
+                                          best_metrics_json=best_metrics))
                     if gen == 1:
                         db.query(Task).filter_by(id=task_id).update({"name": config_dict.get('taskName', 'Unnamed_Task')})
                     if algo_type == 'SAEA-GA' and not save_checkpoint(
@@ -386,8 +389,9 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
 
                 progress_data = {
                     "type": "progress", "gen": gen, "total_gen": n_gen,
-                    "best_metrics": best_ind['metrics'],
-                    "message": f"第 {gen} 批次计算完成！{algo_type} 本轮最高得分: {best_ind['Score']:.2e}",
+                    "best_metrics": best_metrics,
+                    "message": (f"第 {gen} 批次计算完成！{algo_type} 本轮最高得分: {best_score:.2e}"
+                                if best_ind else f"第 {gen} 批次计算完成，本轮没有有效样本"),
                     "batch_logs": batch_logs, "waves_dict": waves_dict,
                     "telemetry": telemetry_data
                 }
@@ -444,3 +448,6 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 cst_env.close()
             except Exception as ce:
                 print(f"[{task_id}] ⚠️ cst_env.close() 失败(忽略): {ce}", flush=True)
+        # 跑完的任务不留工程副本（设置页选了“复制，成功后删除”时）；停下的留着给续跑
+        if cst_path and task_status_flags.get(task_id) == "completed":
+            remove_working_project(task_id, config_dict['cstPath'])

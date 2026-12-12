@@ -49,6 +49,12 @@ def rebind_database(new_db_path: str) -> str:
     new_url = f"sqlite:///{normalized}"
     old_engine = engine
     new_engine = _create_sqlite_engine(new_url)
+    # Validate and migrate the candidate before redirecting the shared session factory.
+    try:
+        _initialize_schema(new_engine)
+    except BaseException:
+        new_engine.dispose()
+        raise
     DB_PATH = normalized
     SQLALCHEMY_DATABASE_URL = new_url
     engine = new_engine
@@ -57,7 +63,6 @@ def rebind_database(new_db_path: str) -> str:
         old_engine.dispose()
     except Exception:
         pass
-    init_db()
     return normalized
 
 # ==========================================
@@ -166,11 +171,52 @@ class TaskChatMessage(Base):
     ts = Column(Float)                       # 写入时刻（epoch 秒）
 
 
-def init_db():
-    Base.metadata.create_all(bind=engine)
-    # Some older releases deleted the task row but kept its learning logs.
-    # Restore only the known identity. Dates, configuration and paths are unknown.
-    with engine.begin() as connection:
+def legacy_columns(connection):
+    """Read-only schema check for existing tables. Only known additive migrations are safe."""
+    optional = {
+        "tasks": {"cst_path", "config_json", "created_at"},
+        "individuals": {"gen_index", "ind_index", "params_json", "score", "metrics_json", "is_valid"},
+        "waveforms": {"individual_id"},
+        "nn_online_logs": {"details_json"},
+    }
+    additions = []
+    for table in Base.metadata.sorted_tables:
+        rows = connection.execute(f'PRAGMA table_info("{table.name}")').fetchall()
+        if not rows:
+            continue
+        names = {row[1] for row in rows}
+        missing = set(table.columns.keys()) - names
+        required = missing - optional.get(table.name, set())
+        if required:
+            raise ValueError(f"数据表 {table.name} 缺少必要字段 {', '.join(sorted(required))}")
+        if {row[1] for row in rows if row[5]} != set(table.primary_key.columns.keys()):
+            raise ValueError(f"数据表 {table.name} 的主键与当前版本不兼容")
+        additions.extend(table.c[name] for name in sorted(missing))
+    return additions
+
+
+def prepare_import(path):
+    """Initialize only the detached import copy. No live connection or setting changes."""
+    candidate = _create_sqlite_engine(f"sqlite:///{path}")
+    try:
+        _initialize_schema(candidate)
+    finally:
+        candidate.dispose()
+
+
+def _initialize_schema(target):
+    with target.begin() as connection:
+        # SQLite's legacy transaction mode does not begin a transaction for DDL.
+        connection.exec_driver_sql("BEGIN")
+        for column in legacy_columns(connection.connection.driver_connection):
+            # Preserve unknown historical values as NULL rather than inventing sample data.
+            sql_type = column.type.compile(dialect=target.dialect)
+            connection.exec_driver_sql(
+                f'ALTER TABLE "{column.table.name}" ADD COLUMN "{column.name}" {sql_type}'
+            )
+        Base.metadata.create_all(bind=connection)
+        # Some older releases deleted the task row but kept its learning logs.
+        # Restore only the known identity. Dates, configuration and paths are unknown.
         connection.execute(text("""
             INSERT INTO tasks (id, name, status)
             SELECT DISTINCT l.task_id, '历史在线学习日志', 'archived_logs'
@@ -178,3 +224,7 @@ def init_db():
             WHERE l.task_id IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM tasks AS t WHERE t.id = l.task_id)
         """))
+
+
+def init_db():
+    _initialize_schema(engine)

@@ -7,6 +7,7 @@
 import json
 import logging
 import time
+from collections import Counter
 from pathlib import Path
 
 from database import LlmCall, SessionLocal, Task
@@ -123,36 +124,54 @@ def call(call_id):
 
 def import_archives(run_root, task_ids=None):
     """把任务归档目录里已有的 llm_log.jsonl 导进库（12-09 之前的调用只落在文件里）。
-    库里已经有这个任务的调用记录就不导（新任务每次调用实时入库）。返回 {任务号: 导入的条数}。"""
+    每条调用按已有的份数去重，允许同一任务部分入库。返回 {任务号: 导入的条数}。"""
     from . import llm_hooks
 
     root = Path(run_root)
     imported = {}
     try:
         with SessionLocal() as db:
-            done = {t for (t,) in db.query(LlmCall.task_id).distinct() if t}
             known = {t for (t,) in db.query(Task.id) if t}       # 只导任务库里还在的任务（删掉的任务归档目录可能还在）
     except Exception:  # noqa: BLE001
         logger.exception("读已有的调用记录失败，没有导入")
         return imported
     for folder in sorted(root.iterdir()) if root.is_dir() else []:
         log = folder / "llm" / "llm_log.jsonl"
-        if folder.name.startswith("_") or folder.name not in known or folder.name in done or not log.is_file():
+        if folder.name.startswith("_") or folder.name not in known or not log.is_file():
             continue
         if task_ids is not None and folder.name not in task_ids:
             continue
+        # Match the fields shared by the JSON log and the live database record.
+        fields = ("ts", "tag", "model", "prompt", "response", "error")
+        with SessionLocal() as db:
+            existing = Counter(tuple(row) for row in db.query(
+                *(getattr(LlmCall, name) for name in fields)
+            ).filter(LlmCall.task_id == folder.name))
         entries = []
         for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 entry = json.loads(line)
             except ValueError:
                 continue          # 任务还在跑时最后一行可能没写完
-            if isinstance(entry, dict):
-                entries.append(entry)
+            if not isinstance(entry, dict):
+                continue
+            key = tuple(entry.get(name) for name in fields)
+            if any(isinstance(value, (list, dict)) for value in key):
+                continue
+            if existing[key]:
+                existing[key] -= 1
+                continue
+            entries.append(entry)
+        if not entries:
+            continue
         policy, records = _archive_context(folder)
         count = 0
         for entry in entries:
-            explanation, point, meta = _imported_note(llm_hooks, policy, records, entry)
+            try:
+                explanation, point, meta = _imported_note(llm_hooks, policy, records, entry)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                # Older summaries can lack the fields needed to reconstruct an explanation.
+                explanation, point, meta = None, None, None
             count += record(folder.name, entry, point, explanation, {**(meta or {}), "imported": True}) is not None
         imported[folder.name] = count
     return imported

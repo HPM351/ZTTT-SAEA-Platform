@@ -91,6 +91,17 @@ class TaskChatStreamingTests(ChatDbCase):
             "已保存的批次数": 4,
         }
 
+        class FakeQuery:
+            # the task summary that now sits next to the snapshot asks for the task's points: none are stored here
+            def filter(self, *args, **kwargs):
+                return self
+
+            def group_by(self, *args, **kwargs):
+                return self
+
+            def all(self):
+                return []
+
         class FakeSessionCtx:
             def __enter__(self):
                 return self
@@ -99,7 +110,10 @@ class TaskChatStreamingTests(ChatDbCase):
                 return False
 
             def get(self, _model, task_id):
-                return SimpleNamespace(id=task_id, name="SSE Demo", status="completed", config_json={})
+                return SimpleNamespace(id=task_id, name="SSE Demo", status="completed", config_json={}, cst_path="", created_at=None)
+
+            def query(self, *args, **kwargs):
+                return FakeQuery()
 
         with patch.object(main, "SessionLocal", return_value=FakeSessionCtx()), patch.object(
             main, "_build_task_chat_snapshot", return_value=fake_snapshot

@@ -11,7 +11,7 @@
           <span>通过交互示例与示意图了解各可选功能的触发条件与运行方式（均采用演示样例参数）</span>
         </div>
       </div>
-      <div class="guide-header-actions">
+      <div v-if="!embedded" class="guide-header-actions">
         <router-link :to="{ name: 'CstOpt' }" class="guide-link-btn">
           <span>前往配置</span>
           <ArrowRight :size="14" :stroke-width="1.9" aria-hidden="true" />
@@ -151,7 +151,7 @@
                 {{ overviewBandSkipped ? "3. 已有可行点：模块 1 不参与" : "3. 尚无可行点且模块 1 命中？" }}
               </text>
               <text x="299" y="208" text-anchor="middle" class="svg-node-sub">
-                {{ overviewBandSkipped ? "只在还没有可行点时出手" : "近带活点拉进带 / 死点救活" }}
+                {{ overviewBandSkipped ? "只在还没有可行点时出手" : "近带活点拉进带 / 死点起振修复" }}
               </text>
             </g>
 
@@ -391,7 +391,7 @@
             class="strategy-svg"
             viewBox="0 0 640 320"
             role="img"
-            :aria-label="bandState.mode === 'pullIn' ? '活点拉进带示意图' : '死点救活示意图'"
+            :aria-label="bandState.mode === 'pullIn' ? '活点拉进带示意图' : '死点起振修复示意图'"
           >
             <defs>
               <marker id="arr-band" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -464,7 +464,7 @@
               </template>
             </template>
 
-            <!-- 支线 B：死点救活 -->
+            <!-- 支线 B：死点起振修复 -->
             <template v-else>
               <rect x="74" y="28" width="528" height="232" rx="10" class="plot-bg" />
               <!-- 曲线下方死区填充 -->
@@ -478,7 +478,7 @@
 
               <!-- 手册公式目标阴极竖线 -->
               <line :x1="rescueVisual.targetX" y1="28" :x2="rescueVisual.targetX" y2="260" class="dashed-success" />
-              <!-- σ 标签放在竖线右侧、不压线；救活点在图的上半部时，标签往下挪，给救活点的名字让位 -->
+              <!-- σ 标签放在竖线右侧、不压线；修复点在图的上半部时，标签往下挪，给修复点的名字让位 -->
               <rect :x="rescueVisual.targetX + 8" :y="rescueVisual.pillY" width="144" height="22" rx="6" class="tag-pill-bg" />
               <text :x="rescueVisual.targetX + 80" :y="rescueVisual.pillY + 15" text-anchor="middle" class="svg-tiny is-success tabular-nums">
                 σ = {{ rescueVisual.sigma.toFixed(3) }} → r_c {{ rescueVisual.targetRc.toFixed(2) }} mm
@@ -498,7 +498,7 @@
               <circle :cx="rescueVisual.deadX" :cy="rescueVisual.deadY" r="7" class="pt-danger" />
               <text :x="rescueVisual.deadX + 10" :y="rescueVisual.deadY + 14" class="svg-tiny is-danger">近带死点 #4 (未起振)</text>
 
-              <!-- 救活箭头与目标点；名字的位置由 rescueVisual 决定，避开 σ 标签和门槛曲线 -->
+              <!-- 起振修复箭头与目标点；名字的位置由 rescueVisual 决定，避开 σ 标签和门槛曲线 -->
               <path :d="rescueVisual.arrowPath" class="action-arrow is-success" marker-end="url(#arr-rescue)" />
               <circle :cx="rescueVisual.targetX" :cy="rescueVisual.targetY" r="8" class="pt-success" />
               <text
@@ -506,7 +506,7 @@
                 :y="rescueVisual.labelY"
                 :text-anchor="rescueVisual.labelLeft ? 'end' : 'start'"
                 class="svg-node-title is-success tabular-nums svg-halo"
-              >救活点 ({{ rescueVisual.targetV.toFixed(0) }} kV)</text>
+              >修复点 ({{ rescueVisual.targetV.toFixed(0) }} kV)</text>
             </template>
           </svg>
 
@@ -1290,7 +1290,7 @@
             <div v-else class="ctrl-grid-2">
               <div class="ctrl-slider-item">
                 <div class="ctrl-slider-head">
-                  <span>救活：门槛电压的倍数</span>
+                  <span>起振修复：门槛电压的倍数</span>
                   <strong class="tabular-nums">{{ bandState.ratio.toFixed(2) }} × V_BH</strong>
                 </div>
                 <n-slider v-model:value="bandState.ratio" :min="1.0" :max="1.35" :step="0.05" />
@@ -1638,7 +1638,7 @@ const OVERVIEW_STAGE_OPTIONS = [
 ];
 const BAND_MODE_OPTIONS = [
   { label: "活点拉进带 (优先)", value: "pullIn" },
-  { label: "死点救活 (其次)", value: "rescue" },
+  { label: "死点起振修复 (其次)", value: "rescue" },
 ];
 const CHALLENGER_STEP_OPTIONS = [
   { label: "① 连续 4 步没进步", value: 1 },
@@ -1764,7 +1764,6 @@ const strategyModules = [
       { label: "驱动算法 (Optimizer)", where: "基本", desc: "选“混合 BO”时才有下面这些模块" },
       { label: "逐点选点次数", where: "基本", desc: "就是 nGen，默认 24；进带、名额、挑战者的步都算在里面" },
       { label: "BO 主目标", where: "基本", desc: "要最大化的指标；留空时优先选名字含“效率”的" },
-      { label: "目标模式判据（可选，数值 ≥ 1 达标）", where: "基本", desc: "额外的约束指标" },
       { label: "末尾复算", where: "内置", desc: "最多 3 次；电压是优化变量时含换电压、换结构的交叉验证" },
     ],
   },
@@ -1785,7 +1784,7 @@ const strategyModules = [
       "第 1 次仿真固定是基准点；然后铺开点覆盖整个参数范围，开了 LLM 就用它给的开局建议顶掉前 N 个铺开位。高级设置里打开「LLM 开局设计排到铺开点之后」时顺序反过来：先仿真铺开点和联合扰动点，再请 LLM 出开局设计（它看得到这些点的实测），仿真次数和调用次数都不变。",
       "最后在基准点附近加联合扰动点：按物理角色找两对变量（阳极腔半径 + 缝隙张角、阴极半径 + 电压），一对里的两个往同一个方向一起挪量程的 10%；有一侧挪出上下限的那对就少一个点。",
       "「参数按 2 位小数取值」打开时，所有点在取整后的网格上取，重复的点只仿一次。",
-      "物理角色表同时管联合扰动、救活、工作比约束和开局设计；换管子或改变量名时在「物理角色」栏核对。",
+      "物理角色表同时管联合扰动、起振修复、工作比约束和开局设计；换管子或改变量名时在「物理角色」栏核对。",
     ],
     terms: ["联合扰动"],
     configs: [
@@ -1867,24 +1866,24 @@ const strategyModules = [
     icon: Target,
     phases: ["search"],
     diagramTitle: "模块 1：还没有可行点时的进带策略",
-    diagramSubtitle: "拉进带和救活共用一个开关；可拉的活点优先，其次可救的死点",
+    diagramSubtitle: "拉进带和起振修复共用一个开关；可拉的活点优先，其次可修复的死点",
     evidence: {
       level: "mixed",
-      text: "拉进带真机生效 1 次（12-04，三臂 B 前 20 点接 12 步：一步拉进带，5.858 GHz / 1.420 GW，复算一致）。救活只跑过 4 次探针，3 个起振，正式运行里还没触发过。",
+      text: "拉进带真机生效 1 次（12-04，三臂 B 前 20 点接 12 步：一步拉进带，5.858 GHz / 1.420 GW，复算一致）。起振修复只跑过 4 次探针，3 个起振，正式运行里还没触发过。",
     },
     points: [
       "只在还没有可行点、并且设了定值频率目标时出手。最多连走 3 步就交回常规搜索；每个出发点只试一次。",
       "先找活点（读数不低于本轮最大值的 5%）里离带最近的：离带不超过 1 个带宽（可在高级设置里改），就只动一个旋钮，把它改到预测频率落到带中心的位置。旋钮是重采样 24 次里方向最稳（至少 80% 同向）、影响最大的那个变量，可能是任何一个优化变量，不一定是几何尺寸。",
-      "没有可拉的活点时才救活死点：找一个离带不超过 1 个带宽的未起振点，几何不动，把阴极半径改成 σ × 阳极内半径（σ = 0.85 − 3.83/腔数），电压改成新阴极的 π 模门槛电压的 1.05 倍。",
-      "救活要求阴极半径和电压都是优化变量，并且读得到阳极内半径、磁场和腔数；缺了就不救，配置页会写出原因。",
+      "没有可拉的活点时才对死点做起振修复：找一个离带不超过 1 个带宽的未起振点，几何不动，把阴极半径改成 σ × 阳极内半径（σ = 0.85 − 3.83/腔数），电压改成新阴极的 π 模门槛电压的 1.05 倍。",
+      "起振修复要求阴极半径和电压都是优化变量，并且读得到阳极内半径、磁场和腔数；缺了就不做，配置页会写出原因。",
     ],
     terms: ["可行点", "活点", "死点", "带内 / 带外", "重采样"],
     configs: [
-      { label: "模块 1 · 尽快进带", where: "基本", desc: "默认开；拉进带和救活绑在一起" },
+      { label: "模块 1 · 尽快进带", where: "基本", desc: "默认开；拉进带和起振修复绑在一起" },
       { label: "离带多远还算近 (GHz)", where: "高级设置", desc: "留空 = 1 个目标带宽" },
       { label: "对频率的最小可辨影响 (GHz)，更小的当作无关", where: "高级设置", desc: "留空 = 带宽的 1/3；影响比它还小的变量不当调频旋钮" },
-      { label: "救活：门槛电压的倍数", where: "高级设置", desc: "默认 1.05" },
-      { label: "救活用的 σ：σ = a − b / 腔数", where: "高级设置", desc: "救活时把阴极半径设成 σ × 阳极内半径；默认 a = 0.85、b = 3.83，来自手册；只有 12 腔验证过" },
+      { label: "起振修复：门槛电压的倍数", where: "高级设置", desc: "默认 1.05" },
+      { label: "起振修复用的 σ：σ = a − b / 腔数", where: "高级设置", desc: "起振修复时把阴极半径设成 σ × 阳极内半径；默认 a = 0.85、b = 3.83，来自手册；只有 12 腔验证过" },
     ],
   },
   {
@@ -2229,14 +2228,14 @@ const pullInVisual = computed(() => {
   };
 });
 
-// 死点救活：电压轴到 860 kV，演示里 offered 的三种腔数、整段倍数滑块都落在图内
+// 死点起振修复：电压轴到 860 kV，演示里 offered 的三种腔数、整段倍数滑块都落在图内
 const RESCUE_CAVITIES = [10, 12, 14];
 const RESCUE_CAVITY_OPTIONS = RESCUE_CAVITIES.map((n) => ({ label: `${n} 腔`, value: n }));
 const RESCUE_VOLT_MAX = 860;
 // 这个 σ 值在每个腔数上的把握。引擎用的是手册计算式 σ = 0.85 − 3.83/N，不是手册表里的范围
 const SIGMA_HINTS = {
-  10: "计算式给 0.47，比手册表里 10 腔的范围（0.50–0.53）还低；已知的 10 腔 ACO 型管子阴极固定在 0.42，实测 55%。这个腔数上救活没试过。",
-  12: "计算式给 0.53，落在手册范围 0.50–0.58 里。12 腔实测 σ < 0.45 的 8 个点没有 1 个效率到 12%；救活探针跑过 4 次，3 个起振。只有这根管子验证过。",
+  10: "计算式给 0.47，比手册表里 10 腔的范围（0.50–0.53）还低；已知的 10 腔 ACO 型管子阴极固定在 0.42，实测 55%。这个腔数上起振修复没试过。",
+  12: "计算式给 0.53，落在手册范围 0.50–0.58 里。12 腔实测 σ < 0.45 的 8 个点没有 1 个效率到 12%；起振修复探针跑过 4 次，3 个起振。只有这根管子验证过。",
   14: "手册表里没有 14 腔，只有计算式的值，没有实测对照。",
 };
 const sigmaHint = computed(() => SIGMA_HINTS[bandState.cavities] || "");
@@ -2264,7 +2263,7 @@ const rescueVisual = computed(() => {
   const midX = (deadX + targetX) / 2;
   const midY = Math.min(deadY, targetY) - 24;
   const curveLabelRc = 8.0 + ((432 - 74) / 528) * 7.0;   // 曲线名放在 x = 432 那一点的上方
-  // 救活点名字：点在右边时放左边，点贴着图顶时放旁边，其余放右上
+  // 修复点名字：点在右边时放左边，点贴着图顶时放旁边，其余放右上
   const labelLeft = targetX > 340 || targetY < 60;
   const labelY = targetY < 60 ? targetY + 4 : targetY - 10;
   return {
@@ -2749,7 +2748,7 @@ const loadRealRunList = async () => {
 
 const runKindLabel = (kind) => (RUN_KINDS.find((k) => k.kind === kind) || { label: "没有记录" }).label;
 const runTip = (point) => {
-  const parts = [`第 ${point.gen} 点：${runKindLabel(point.kind)}${point.label && point.label !== "锁频投影" ? "（" + point.label + "）" : ""}`];
+  const parts = [`第 ${point.gen} 点：${runKindLabel(point.kind)}${point.label && point.label !== "锁频投影" ? "（" + (point.label === "救活" ? "起振修复" : point.label) + "）" : ""}`];
   if (point.status) parts.push(RUN_STATUS[point.status] || point.status);
   if (point.freq !== null) parts.push(`实测 ${point.freq.toFixed(3)} GHz，${point.inBand ? "带内" : "带外"}`);
   return parts.join("；");
@@ -2779,14 +2778,23 @@ const guideTargetFrom = (query) => {
   return { module: moduleId, stage: moduleId === "llm" && LLM_STAGES.includes(stage) ? stage : null };
 };
 
-const openGuideFromQuery = () => {
-  const target = guideTargetFrom(route.query.guide);
+// 从联合优化页的「图解」抽屉里打开时：embedded 不显示“前往配置”（人已经在那一页），guide 是要落到的模块
+const props = defineProps({
+  embedded: { type: Boolean, default: false },
+  guide: { type: String, default: "" },
+});
+
+const landOnGuide = (key) => {
+  const target = guideTargetFrom(key);
   if (!target) return;
   activeModuleId.value = target.module;
   if (target.stage) llmState.stage = target.stage;
 };
 
+const openGuideFromQuery = () => landOnGuide(route.query.guide);
+
 watch(() => route.query.guide, openGuideFromQuery);
+watch(() => props.guide, landOnGuide, { immediate: true });
 
 onMounted(() => {
   openGuideFromQuery();
@@ -2825,8 +2833,8 @@ const liveOutcome = computed(() => {
       return {
         tone: "cyan",
         badge: "优先执行：模块 1 进带",
-        title: "还没有可行点，先拉进带或救活死点",
-        detail: "这一步没命中名额，但有离带够近的点：优先把活点拉进带，没有可拉的活点再救活死点。最多连走 3 步。",
+        title: "还没有可行点，先拉进带或起振修复死点",
+        detail: "这一步没命中名额，但有离带够近的点：优先把活点拉进带，没有可拉的活点再对死点做起振修复。最多连走 3 步。",
       };
     }
     if (p === "challenger") {
@@ -2941,7 +2949,7 @@ const liveOutcome = computed(() => {
     const r = rescueVisual.value;
     return {
       tone: "success",
-      badge: "触发：死点救活",
+      badge: "触发：死点起振修复",
       title: `阴极 → ${r.targetRc.toFixed(2)} mm，电压 → ${r.targetV.toFixed(0)} kV`,
       detail: `${bandState.cavities} 腔的 σ = ${r.sigma.toFixed(3)}，乘阳极内半径 21 mm 得到新阴极；它对应的 π 模门槛电压 V_BH = ${r.targetBh.toFixed(1)} kV，再乘 ${bandState.ratio.toFixed(2)} 设电压。腔体几何保持不变。`,
     };

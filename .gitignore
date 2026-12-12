@@ -45,6 +45,9 @@ experiments/
 # CST 报错快照与实验原始数据（本地保留）
 error_packages/
 
+# AI 助手“存为文档”的默认位置：开发模式下数据目录就是项目根（桌面模式在 %LOCALAPPDATA%\HPM_Opt 下，不在这里）
+assistant_docs/
+
 # 依赖生成脚本（仅本地使用）
 auto_gen_deps.py
 

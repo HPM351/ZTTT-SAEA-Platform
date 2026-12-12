@@ -362,7 +362,7 @@
                           </template>
                           {{ isColdBo ? "开局设计之后，按采集函数和各模块逐步选点的次数（进带、名额、挑战者的步都算在里面）" : "总共进行的代数/轮次" }}
                         </n-tooltip>
-                        <a v-if="isColdBo" class="switch-guide" :href="guideLink('trust')" target="_blank" rel="noopener">图解</a>
+                        <button v-if="isColdBo" type="button" class="switch-guide" @click="openGuide('trust')">图解</button>
                       </template>
                       <n-input-number
                         v-model:value="config.algo.nGen"
@@ -402,19 +402,13 @@
                           clearable placeholder="自动优先选择效率" />
                       </n-form-item>
                     </n-gi>
-                    <n-gi>
-                      <n-form-item label="目标模式判据（可选，数值 ≥ 1 达标）">
-                        <n-select v-model:value="config.algo.bo.modeMetric" :options="boMetricOptions"
-                          clearable placeholder="选择已配置的数值判据" />
-                      </n-form-item>
-                    </n-gi>
                   </n-grid>
 
                   <!-- 模块开关：左边是名字和一句话说明，右边是开关 -->
                   <div class="switch-list">
                     <div class="switch-row">
                       <span class="switch-copy">
-                      <b>LLM 助手<a class="switch-guide" :href="guideLink('llm')" target="_blank" rel="noopener">图解</a></b>
+                      <b>LLM 助手<button type="button" class="switch-guide" @click="openGuide('llm')">图解</button></b>
                       <span>请大模型给开局设计、在搜索中留名额提建议，开跑前体检、收尾写复盘</span>
                       <span v-if="llmOptions.loaded && !llmOptions.available" class="switch-note">
                         后端没有配置大模型：开着也不会调用，名额和复盘会跳过，体检只剩脚本核查那部分
@@ -425,21 +419,21 @@
                   <template v-if="config.algo.bo.llmAssist.enabled">
                     <div class="switch-row is-sub">
                       <span class="switch-copy">
-                        <b>开跑前体检<a class="switch-guide" :href="guideLink('llm.precheck')" target="_blank" rel="noopener">图解</a></b>
+                        <b>开跑前体检<button type="button" class="switch-guide" @click="openGuide('llm.precheck')">图解</button></b>
                         <span>点“启动”之后先体检再建任务，不多花仿真：大模型读管型描述，认出按名字认不出的那几个物理角色；脚本算上下界次序、电压范围够不够得着工作比窗口、基准值贴不贴边。已识别的角色会回填到“物理角色”。有发现时可以跳过，或选择“回去修改”并留在配置页。</span>
                       </span>
                         <n-switch v-model:value="config.algo.bo.llmAssist.precheck" />
                       </div>
                       <div class="switch-row is-sub">
                         <span class="switch-copy">
-                          <b>收尾复盘报告<a class="switch-guide" :href="guideLink('llm.report')" target="_blank" rel="noopener">图解</a></b>
+                          <b>收尾复盘报告<button type="button" class="switch-guide" @click="openGuide('llm.report')">图解</button></b>
                           <span>任务结束后大模型写一份复盘，在“任务记录”里看</span>
                         </span>
                         <n-switch v-model:value="config.algo.bo.llmAssist.report" />
                       </div>
                       <div class="switch-row is-sub">
                         <span class="switch-copy">
-                          <b>搜索阶段留名额<a class="switch-guide" :href="guideLink('llm.quota')" target="_blank" rel="noopener">图解</a></b>
+                          <b>搜索阶段留名额<button type="button" class="switch-guide" @click="openGuide('llm.quota')">图解</button></b>
                           <span>每隔几个搜索步有一步不听采集函数，直接仿真大模型的建议</span>
                         </span>
                         <n-switch v-model:value="config.algo.bo.physics.quota.enabled" />
@@ -479,15 +473,15 @@
                     </template>
                     <div class="switch-row">
                       <span class="switch-copy">
-                        <b>模块 1 · 尽快进带<a class="switch-guide" :href="guideLink('band')" target="_blank" rel="noopener">图解</a></b>
-                        <span>还没有可行点时，把离带近的活点往带里拉，救活离带近的死点</span>
+                        <b>模块 1 · 尽快进带<button type="button" class="switch-guide" @click="openGuide('band')">图解</button></b>
+                        <span>还没有可行点时，把离带近的活点往带里拉，起振修复离带近的死点</span>
                         <span v-if="boIdleReasons.band" class="switch-note">{{ boIdleReasons.band }}</span>
                       </span>
                       <n-switch v-model:value="config.algo.bo.band.enabled" />
                     </div>
                     <div class="switch-row">
                       <span class="switch-copy">
-                        <b>模块 2 · 进带后锁频<a class="switch-guide" :href="guideLink('lock')" target="_blank" rel="noopener">图解</a></b>
+                        <b>模块 2 · 进带后锁频<button type="button" class="switch-guide" @click="openGuide('lock')">图解</button></b>
                         <span>有了可行点之后，预测会出带的候选不选，换成挪回带内的点</span>
                         <span v-if="boIdleReasons.lock" class="switch-note">{{ boIdleReasons.lock }}</span>
                       </span>
@@ -519,7 +513,7 @@
                     </template>
                     <div class="switch-row">
                       <span class="switch-copy">
-                        <b>挑战者<a class="switch-guide" :href="guideLink('challenger')" target="_blank" rel="noopener">图解</a></b>
+                        <b>挑战者<button type="button" class="switch-guide" @click="openGuide('challenger')">图解</button></b>
                         <span>连续 4 个常规步没刷新最佳时换中心搜几步：有“读数更高但差一点就可行”的点就围着它，没有就请大模型换片区</span>
                       </span>
                       <n-switch v-model:value="config.algo.bo.trust.challengers" />
@@ -541,7 +535,7 @@
                     </div>
                     <div class="switch-row">
                       <span class="switch-copy">
-                        <b>工作比约束<a class="switch-guide" :href="guideLink('workingRatio')" target="_blank" rel="noopener">图解</a></b>
+                        <b>工作比约束<button type="button" class="switch-guide" @click="openGuide('workingRatio')">图解</button></b>
                         <span>电压离 π 模门槛太远（工作比不在窗口内）的候选降分</span>
                         <span v-if="boIdleReasons.workingRatio" class="switch-note">{{ boIdleReasons.workingRatio }}</span>
                       </span>
@@ -549,10 +543,10 @@
                     </div>
                   </div>
 
-                  <!-- 物理角色：进带、救活、工作比约束和开局设计都按角色认变量 -->
+                  <!-- 物理角色：进带、起振修复、工作比约束和开局设计都按角色认变量 -->
                   <div class="role-block">
                     <div class="block-head">
-                      <b>物理角色<a class="switch-guide" :href="guideLink('opening')" target="_blank" rel="noopener">图解</a></b>
+                      <b>物理角色<button type="button" class="switch-guide" @click="openGuide('opening')">图解</button></b>
                       <span>引擎按角色认变量（哪个是阴极、哪个是电压）。换管子或改了变量名时核对一遍。</span>
                     </div>
                     <n-grid :x-gap="16" :cols="2">
@@ -571,7 +565,7 @@
                     <n-grid :x-gap="24" :cols="2">
                       <n-gi>
                         <n-form-item>
-                          <template #label>铺开点数（开局设计）<a class="switch-guide" :href="guideLink('opening')" target="_blank" rel="noopener">图解</a></template>
+                          <template #label>铺开点数（开局设计）<button type="button" class="switch-guide" @click="openGuide('opening')">图解</button></template>
                           <n-input-number v-model:value="config.algo.bo.hybridRandom" :min="1" :max="60" />
                         </n-form-item>
                       </n-gi>
@@ -627,12 +621,12 @@
                         </n-form-item>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.band.enabled">
-                        <n-form-item label="救活：门槛电压的倍数">
+                        <n-form-item label="起振修复：门槛电压的倍数">
                           <n-input-number v-model:value="config.algo.bo.band.ratio" :min="1" :max="2" :step="0.05" />
                         </n-form-item>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.band.enabled">
-                        <n-form-item label="救活用的 σ：σ = a − b / 腔数">
+                        <n-form-item label="起振修复用的 σ：σ = a − b / 腔数">
                           <div class="inline-fields">
                             <n-input-number v-model:value="config.algo.bo.band.sigma[0]" :min="0" :step="0.01" :show-button="false" />
                             <span>−</span>
@@ -643,7 +637,7 @@
                       </n-gi>
                       <n-gi>
                         <n-form-item :feedback="boIdleReasons.anchor" validation-status="warning">
-                          <template #label>锚定预测：锚定半径（归一化）<a class="switch-guide" :href="guideLink('anchor')" target="_blank" rel="noopener">图解</a></template>
+                          <template #label>锚定预测：锚定半径（归一化）<button type="button" class="switch-guide" @click="openGuide('anchor')">图解</button></template>
                           <n-input-number v-model:value="config.algo.bo.anchor.radius" clearable :min="0.05" :max="1" :step="0.05"
                             placeholder="留空为不锚定（常用 0.2）" />
                         </n-form-item>
@@ -1699,7 +1693,7 @@
                   size="small"
                   :type="['feasible', 'sampled'].includes(boDisplayStatus(inspectedBO)) ? 'success' : 'warning'"
                 >
-                  {{ inspectedBO.label }} · {{ boStatusLabels[boDisplayStatus(inspectedBO)] }}
+                  {{ boLabelDisplay(inspectedBO.label) }} · {{ boStatusLabels[boDisplayStatus(inspectedBO)] }}
                 </n-tag>
                 <!-- 这个点的来历里值得单独标出来的两种 -->
                 <n-tag v-if="inspectedBO?.restart" size="small" type="warning" :bordered="false">重启步</n-tag>
@@ -1805,6 +1799,17 @@
       @open="aiPanelVisible = true"
       @close="aiPanelVisible = false"
     />
+    <!-- 图解：各开关旁的「图解」在这里打开首页那份图解（同一个组件，落到对应的页签），不离开当前页 -->
+    <n-drawer
+      v-model:show="guideVisible"
+      width="min(1180px, 100vw)"
+      placement="right"
+      class="switch-guide-drawer"
+    >
+      <n-drawer-content title="混合 BO 策略图解" closable body-content-style="padding: 16px 18px 24px;">
+        <BoStrategyGuide v-if="guideVisible" embedded :guide="guideKey" />
+      </n-drawer-content>
+    </n-drawer>
     <!-- 任务记录：这个任务里大模型每次调用的输入和输出（开局设计、体检、名额建议、复盘）。
          内容全部按纯文本显示，不把大模型的回复当网页渲染 -->
     <n-drawer
@@ -1888,7 +1893,7 @@
         >
           <div class="point-detail-body">
             <div v-if="inspectedBO" class="point-detail-tags">
-              <n-tag size="small" :bordered="false" type="info">{{ inspectedBO.label }} · {{ boStatusLabels[boDisplayStatus(inspectedBO)] }}</n-tag>
+              <n-tag size="small" :bordered="false" type="info">{{ boLabelDisplay(inspectedBO.label) }} · {{ boStatusLabels[boDisplayStatus(inspectedBO)] }}</n-tag>
               <n-tag v-if="inspectedBO.restart" size="small" type="warning" :bordered="false">重启步</n-tag>
               <n-tag v-if="inspectedBO.challenger" size="small" type="warning" :bordered="false">
                 {{ inspectedBO.challenger.source === "llm"
@@ -1931,6 +1936,7 @@ import {
   watch,
   inject,
   h,
+  defineAsyncComponent,
 } from "vue";
 import {
   FileText,
@@ -1941,7 +1947,7 @@ import {
   Trash2,
   ChevronUp,
 } from "lucide-vue-next";
-import { useRoute, useRouter } from "vue-router";
+import { useRoute } from "vue-router";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
@@ -1950,6 +1956,7 @@ import { rawScoreLabel } from "../utils/boScore";
 import { controlFromSnapshot, controlLabels, setIslandControl } from "../utils/taskControl";
 import axios from "axios";
 import AIPanel from "@/components/AIPanel.vue";
+import { boLabelDisplay } from "@/utils/boPointAnalysis";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
 
 const OPT_MODE_OPTIONS = [
@@ -1987,6 +1994,8 @@ import {
 } from "../utils/desktopBridge";
 
 const aiPanelVisible = ref(false);
+// 图解组件四千多行，点了「图解」才加载
+const BoStrategyGuide = defineAsyncComponent(() => import("@/components/BoStrategyGuide.vue"));
 const displayedTaskId = ref("");
 // 个体检查台右侧一栏显示参数还是结构（波形常驻左侧）
 const inspectorSide = ref("params");
@@ -2045,10 +2054,15 @@ const WS_BASE = `${WS_PROTOCOL}://${window.location.host}/ws`;
 const message = useMessage();
 const dialog = useDialog();
 const route = useRoute();
-const router = useRouter();
 
-// 开关和字段旁的「图解」：新标签页打开首页的图解并落到对应的页签，这一页填着的配置不会丢
-const guideLink = (guide) => router.resolve({ name: "Home", query: { guide } }).href;
+// 开关和字段旁的「图解」：在当前页的抽屉里打开首页那份图解，落到对应的页签。不开新标签页（桌面壳里
+// 新开窗口会被拦掉，点了没反应），也不离开这一页，填着的配置不会丢
+const guideVisible = ref(false);
+const guideKey = ref("");
+const openGuide = (guide) => {
+  guideKey.value = guide;
+  guideVisible.value = true;
+};
 const currentTaskId = ref(null);
 const generateId = () => Math.random().toString(36).substr(2, 9);
 const stopOptimization = async () => {
@@ -2127,7 +2141,6 @@ const defaultBo = () => ({
   kappa: 2.5, // 探索系数 (LCB)
   xi: 0.01, // 期望提升阈值 (EI)
   objective: null,
-  modeMetric: null,
   centeredSlot: false,
   // 前端·高级
   hybridRandom: 10,
@@ -2326,14 +2339,15 @@ const buildConfigPayload = () => {
   else delete bo.jointPerturbation;
   if (src.anchor.radius == null) delete bo.anchor;
   else bo.anchor = { radius: src.anchor.radius };
-  // 角色：和引擎默认一样的就不用带
+  // 手动选回默认名也要发给后端，否则该工程上次确认的映射会重新生效。
   const roles = {};
   for (const [role, name] of Object.entries(src.roles)) {
-    if (name && name !== DEFAULT_ROLES[role]) roles[role] = name;
+    if (name) roles[role] = name;
   }
   if (Object.keys(roles).length) bo.roles = roles;
   else delete bo.roles;
-  if (bo.parameterDecimals !== 2) delete bo.parameterDecimals;
+  // 明确关闭要保留 null，只有老配置缺少字段时才默认开启。
+  bo.parameterDecimals = src.parameterDecimals === 2 ? 2 : null;
   return payload;
 };
 
@@ -2999,6 +3013,7 @@ let inspectorRequestToken = 0;
 const BO_SOURCE_SHORT = { "基准结构 / 候选电压": "复算·换结构", "候选结构 / 基准电压": "复算·换电压" };
 const boSourceShort = (label) => {
   if (!label) return "";
+  label = boLabelDisplay(label);
   if (BO_SOURCE_SHORT[label]) return BO_SOURCE_SHORT[label];
   if (label.startsWith("联合扰动")) return "联合扰动";
   if (label.startsWith("名额·")) return label.slice(3) || "名额";
@@ -3342,11 +3357,8 @@ const refreshScatterFilter = () => {
   // 还没定过轴（刚进页面）：先按当前算法定默认轴。定过之后不再在这里改，用户选的轴要留着
   if (!scatterConfig.xAxis || !scatterConfig.yAxis) setDefaultScatterAxes();
 
-  // 1. 得分底线：低于底线的不画；清空就是不过滤。混合 BO 没有分数的点（没达标的）照常画
+  // 批次算法跳过明确标为无效的样本；旧记录可能没有此字段。逐点 BO 仍可查看未达标点。
   const floor = scatterFilterScore.value;
-  const filteredData = scatterDataArrayRaw.filter(
-    (d) => floor == null || (isColdBo.value && d.score == null) || d.score >= floor,
-  );
 
   // 2. 核心适配逻辑：从个体对象中根据 Key 提取数值 (兼容参数/指标/得分)
   const getVal = (d, key) => {
@@ -3354,8 +3366,20 @@ const refreshScatterFilter = () => {
     if (key === BO_ATTEMPT_AXIS || key === GEN_AXIS) return d.gen;
     if (d.metrics && d.metrics[key] !== undefined) return d.metrics[key];
     if (d.params && d.params[key] !== undefined) return d.params[key];
-    return isColdBo.value ? null : 0;
+    return null;
   };
+  const coordinate = (d, key) => {
+    const value = getVal(d, key);
+    return value != null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : null;
+  };
+  const eligible = scatterDataArrayRaw.filter((d) =>
+    (isColdBo.value || d.is_valid !== false) &&
+    coordinate(d, scatterConfig.xAxis) != null && coordinate(d, scatterConfig.yAxis) != null &&
+    (scatterConfig.color === "score" || coordinate(d, scatterConfig.color) != null),
+  );
+  const filteredData = eligible.filter(
+    (d) => floor == null || (isColdBo.value && d.score == null) || d.score >= floor,
+  );
 
   // 辅助函数：根据选项值获取中文 Label
   const getLabel = (val) =>
@@ -3365,16 +3389,14 @@ const refreshScatterFilter = () => {
     colorMax = -Infinity;
 
   // 3. 映射为 ECharts 坐标数据并实时扫描颜色极值
-  const plotData = filteredData.filter((d) => !isColdBo.value || (
-    getVal(d, scatterConfig.xAxis) != null && getVal(d, scatterConfig.yAxis) != null
-  )).map((d) => {
-    const cVal = Number(getVal(d, scatterConfig.color)) || 0;
+  const plotData = filteredData.map((d) => {
+    const cVal = coordinate(d, scatterConfig.color) ?? 0;
     if (cVal < colorMin) colorMin = cVal;
     if (cVal > colorMax) colorMax = cVal;
 
     return [
-      Number(getVal(d, scatterConfig.xAxis)) || 0,
-      Number(getVal(d, scatterConfig.yAxis)) || 0,
+      coordinate(d, scatterConfig.xAxis),
+      coordinate(d, scatterConfig.yAxis),
       cVal, // d[2]: 颜色映射值 (交由 visualMap 处理)
       d.gen, // d[3]
       d.ind, // d[4]
@@ -3393,8 +3415,8 @@ const refreshScatterFilter = () => {
   if (isNaN(colorMax) || !isFinite(colorMax)) colorMax = 200;
 
   // 5. 坐标轴极值自适应：从全量数据计算，确保极端值点不被裁切
-  const xVals = scatterDataArrayRaw.map(d => Number(getVal(d, scatterConfig.xAxis))).filter(v => !isNaN(v));
-  const yVals = scatterDataArrayRaw.map(d => Number(getVal(d, scatterConfig.yAxis))).filter(v => !isNaN(v));
+  const xVals = eligible.map(d => coordinate(d, scatterConfig.xAxis));
+  const yVals = eligible.map(d => coordinate(d, scatterConfig.yAxis));
   let xMin = Math.min(...xVals), xMax = Math.max(...xVals);
   let yMin = Math.min(...yVals), yMax = Math.max(...yVals);
   const xPad = (xMax - xMin) * 0.05 || 1;
@@ -3860,9 +3882,9 @@ const niceAxis = (low, high, isIndex, noNegative = isIndex) => {
 const updateScatterBounds = () => {
   if (scatterDataArrayRaw.length === 0) return;
   const scores = scatterDataArrayRaw
-    .filter((d) => !isColdBo.value || d.score != null)
+    .filter((d) => d.score != null && (isColdBo.value || d.is_valid !== false))
     .map((d) => Number(d.score))
-    .filter((v) => !isNaN(v));
+    .filter(Number.isFinite);
   if (scores.length > 0) {
     const minS = Math.min(...scores);
     const maxS = Math.max(...scores);
@@ -3904,6 +3926,13 @@ const fetchHistoryTasks = async () => {
 };
 
 let historyRequest = 0;
+const historyInspectionPoint = (rows) => {
+  const waves = rows.filter((item) => item.has_waveform !== false && (isColdBo.value || item.is_valid !== false));
+  const best = waves.filter((item) => item.score != null && Number.isFinite(Number(item.score)))
+    .reduce((top, item) => !top || Number(item.score) > Number(top.score) ? item : top, null);
+  return best || (isColdBo.value ? latestByAttempt(waves) : waves[0]);
+};
+
 const loadHistoricalTask = async (taskId) => {
   const request = ++historyRequest;
   if (!taskId) {
@@ -4006,6 +4035,7 @@ const loadHistoricalTask = async (taskId) => {
       }
 
       // 4. 更新顶部发光指标卡片为该任务的最终记录
+      Object.keys(bestMetrics).forEach((key) => delete bestMetrics[key]);
       if (trendAxisData.length > 0) {
         currentGen.value = trendAxisData[trendAxisData.length - 1];
         config.targetsList.forEach((t) => {
@@ -4017,26 +4047,14 @@ const loadHistoricalTask = async (taskId) => {
       }
 
       // 5. 历史审查默认定位全局最高分个体，并只加载这一份波形。
-      const candidates = (d.scatter_data || []).filter(
-        (item) =>
-          item.has_waveform !== false &&
-          item.score !== null &&
-          item.score !== undefined &&
-          Number.isFinite(Number(item.score)),
-      );
-      const bestIndividual = candidates.reduce(
-        (best, item) =>
-          !best || Number(item.score) > Number(best.score) ? item : best,
-        null,
-      );
-      const withWaveform = (d.scatter_data || []).filter((item) => item.has_waveform !== false);
-      const fallbackIndividual = isColdBo.value ? latestByAttempt(withWaveform) : withWaveform[0];
-      const defaultIndividual = bestIndividual || fallbackIndividual;
+      const defaultIndividual = historyInspectionPoint(d.scatter_data || []);
 
       autoTrackLatest.value = false;
       if (defaultIndividual) {
         inspectGen.value = Number(defaultIndividual.gen);
         inspectInd.value = Number(defaultIndividual.ind);
+      } else if (!isColdBo.value) {
+        inspectGen.value = inspectInd.value = null;
       }
       await updateInspectorChart();
       // 回顾任务时，右侧一栏也能看到这个任务的结构
@@ -4277,7 +4295,7 @@ const pointDetailModel = (bo, index, paramNames) => {
   const model = {};
   model["来历与状态"] = section([
     ["阶段", BO_PHASE_LABELS[bo.phase] || bo.phase],
-    ["来历", bo.label],
+    ["来历", boLabelDisplay(bo.label)],
     ["状态", boStatusLabels[bo.status] || bo.status],
     ["耗时 (s)", bo.seconds],
     bo.restart && ["重启步", "是"],
@@ -4745,7 +4763,7 @@ const connectWebSocket = (taskId, attaching = false) => {
       const firstVal = data.metrics?.[firstName];
       const valueLabel = firstVal != null && Number.isFinite(Number(firstVal)) ? Number(firstVal).toFixed(2) : "—";
       logs.value.push(
-        `[SYSTEM] 正在计算 Gen ${data.gen} ... [${data.ind}/${data.total_ind}] 完成 | ${firstName}: ${valueLabel}`,
+        `[SYSTEM] 正在计算 Gen ${data.gen} ... [${data.ind}/${data.total_ind}] ${data.is_valid === false ? "样本无效" : "完成"} | ${firstName}: ${valueLabel}`,
       );
       scrollToBottom();
 
@@ -4765,6 +4783,7 @@ const connectWebSocket = (taskId, attaching = false) => {
         gen: data.gen,
         ind: data.ind,
         score: data.score,
+        is_valid: data.is_valid,
         metrics: data.metrics, // 全量字典入库
         params: data.wave_data.params,
       });
@@ -4773,7 +4792,6 @@ const connectWebSocket = (taskId, attaching = false) => {
       //1. 更新顶部发光卡片
       currentGen.value = Math.max(currentGen.value, data.gen);
       if (data.total_gen) runtimeTotal.value = data.total_gen;
-      Object.assign(bestMetrics, data.best_metrics); // 字典无缝覆盖
 
       if (islandState && islandState.CstOpt.isRunning) {
         islandState.CstOpt.progress = Math.round(
@@ -4800,6 +4818,11 @@ const connectWebSocket = (taskId, attaching = false) => {
         return;
       }
 
+      // 有样本的批次才替换卡片。整批无有效样本时清除上轮读数，暂停、日志等空包不影响卡片。
+      if (data.gen === currentGen.value) {
+        Object.keys(bestMetrics).forEach((key) => delete bestMetrics[key]);
+        Object.assign(bestMetrics, data.best_metrics);
+      }
       //2. 覆盖波形数据
       allDataPool[data.gen] = data.waves_dict;
 
@@ -4831,6 +4854,7 @@ const connectWebSocket = (taskId, attaching = false) => {
         gen: data.gen,
         ind: ind.No,
         score: ind.Score,
+        is_valid: ind.is_valid,
         metrics: ind.metrics,
         params: ind.params,
       }));
@@ -4932,7 +4956,8 @@ const errorText = (error, fallback) => {
 
 // ====== 开跑前体检 ======
 // 只对混合 BO、大模型助手和体检开关都开着时做。点“启动”之后、清图表和锁界面之前跑在后端：不建任务、不仿真。
-// precheckBeforeStart 返回 { decision, note }：decision 是 "passed"（没有发现）、"skipped"（有发现，用户选了跳过），
+// 体检和用户确认期间若改动配置，不回填、不启动。通过后携带确认过的载荷和体检编号。
+// decision 是 "passed"（没有发现）、"skipped"（有发现，用户选了跳过），
 // 或者 null（这次没体检或没跑成，照常启动）；note 是写进日志的一句话。
 // 用户选“回去修改”时 decision 是 "back"，启动流程就停在那里，保留已经回填的角色。
 const prechecking = ref(false);
@@ -4970,7 +4995,7 @@ const askPrecheckDecision = (report) => new Promise((resolve) => {
         f.text,
       ])),
       report.notes?.length ? h("p", { class: "precheck-note" }, `没跑成的步骤：${report.notes.join("；")}`) : null,
-      h("p", { class: "precheck-foot" }, "识别结果已回填到“物理角色”。选择“回去修改”时不会启动任务。"),
+      h("p", { class: "precheck-foot" }, "关闭后会把识别结果回填到“物理角色”。选择“回去修改”时不会启动任务。"),
     ].filter(Boolean)),
     positiveText: "跳过，照常跑",
     negativeText: "回去修改",
@@ -4985,23 +5010,35 @@ const askPrecheckDecision = (report) => new Promise((resolve) => {
 const precheckBeforeStart = async () => {
   const assist = config.algo.bo.llmAssist;
   if (!isColdBo.value || !assist.enabled || !assist.precheck) return { decision: null, note: "" };
+  const submitted = buildConfigPayload();
+  // 历史选择也要比对，避免正在加载另一任务时用上一个任务的参数启动。
+  const snapshot = JSON.stringify(config);
+  const changed = () => JSON.stringify(config) !== snapshot;
+  const stale = { decision: "back", stale: true, note: "体检期间配置已变化，本次未启动。请确认配置后重新启动。" };
   try {
-    const { data } = await axios.post(`${API_BASE}/precheck`, buildConfigPayload());
+    const { data } = await axios.post(`${API_BASE}/precheck`, submitted);
+    if (changed()) return stale;
     const report = data?.precheck || {};
-    applyPrecheckRoles(report.roles);
     if (report.state === "findings") {
-      return await askPrecheckDecision(report)
-        ? { decision: "skipped", note: `开跑前体检：${report.findings.length} 项发现，你选择了跳过，照常跑（明细在这个任务的任务记录里）` }
+      const skip = await askPrecheckDecision(report);
+      if (changed()) return stale;
+      applyPrecheckRoles(report.roles);
+      return skip
+        ? { decision: "skipped", precheckId: report.precheckId, payload: buildConfigPayload(),
+            note: `开跑前体检：${report.findings.length} 项发现，你选择了跳过，照常跑（明细在这个任务的任务记录里）` }
         : { decision: "back", note: "开跑前体检：你选择了回去修改。改完再点“启动联合优化”，会重新体检" };
     }
     const meta = report.llm?.model ? `（大模型 ${report.llm.model}，${report.llm.latency_s} 秒）` : "";
     if (report.state === "passed") {
       const known = report.roles.filter((r) => r.name).length;
-      return { decision: "passed", note: `开跑前体检：没有发现问题${meta}。认出 ${known} / ${report.roles.length} 个物理角色` };
+      applyPrecheckRoles(report.roles);
+      return { decision: "passed", precheckId: report.precheckId, payload: buildConfigPayload(),
+        note: `开跑前体检：没有发现问题${meta}。认出 ${known} / ${report.roles.length} 个物理角色` };
     }
     // 没跑成（大模型没配、配置没过引擎的检查、后端出错）：不挡启动，原因写进日志
     return { decision: null, note: `开跑前体检没跑成（${report.reason || "后端没有给出结果"}），照常启动` };
   } catch (error) {
+    if (changed()) return stale;
     return { decision: null, note: `开跑前体检没跑成（${errorText(error, error.message)}），照常启动` };
   }
 };
@@ -5025,10 +5062,18 @@ const startOptimization = async () => {
 
   // 开跑前体检：在清图表、锁界面之前做。有发现就弹窗等用户选；选“回去修改”就停在这里，并保留回填的角色
   prechecking.value = true;
-  const precheck = await precheckBeforeStart();
-  prechecking.value = false;
+  let precheck;
+  try {
+    precheck = await precheckBeforeStart();
+  } catch (error) {
+    message.error(errorText(error, "无法读取当前配置，请检查后重试"));
+    return;
+  } finally {
+    prechecking.value = false;
+  }
   if (isPageUnmounting) return;
   if (precheck.decision === "back") {
+    if (precheck.stale) message.warning(precheck.note);
     logs.value.push(`[SYSTEM] ${precheck.note}`);
     scrollToBottom();
     return;
@@ -5044,9 +5089,10 @@ const startOptimization = async () => {
 
   try {
     // 3. 发送 POST 请求，把配置表交给后端（只带后端读的键）
-    const payload = buildConfigPayload();
+    const payload = precheck.payload ?? buildConfigPayload();
     // 体检跑过、用户确认过角色对应表：后端据此把角色表按工程存下来，并把这次体检记进任务记录
     if (precheck.decision) payload.algo.bo.precheckDecision = precheck.decision;
+    if (precheck.precheckId) payload.algo.bo.precheckId = precheck.precheckId;
     const response = await axios.post(`${API_BASE}/start_optimization`, payload);
 
     if (response.data.status !== "success" || !response.data.task_id) {
@@ -6713,22 +6759,26 @@ watch(isDarkMode, () => {
   color: var(--text-secondary);
 }
 
-/* 开关和字段旁的「图解」：一枚小胶囊链接，点了在新标签页打开首页的图解 */
+/* 开关和字段旁的「图解」：一枚小胶囊按钮，点了在当前页的抽屉里打开图解 */
 .switch-guide {
   display: inline-flex;
   align-items: center;
   height: 20px;
   margin-left: 8px;
   padding: 0 8px;
+  border: 0;
   border-radius: var(--radius-pill);
+  appearance: none;
   background-color: var(--accent-primary-soft);
   color: var(--accent-primary);
+  font-family: inherit;
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
   text-decoration: none;
   vertical-align: middle;
   white-space: nowrap;
+  cursor: pointer;
 }
 
 .switch-guide:hover {

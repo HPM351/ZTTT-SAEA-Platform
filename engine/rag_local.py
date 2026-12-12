@@ -12,6 +12,7 @@ import gc
 import json
 import sys
 import threading
+import time
 from pathlib import Path
 
 from project_config import get_rag_kb_dir, get_rag_model_dir, is_addon_enabled, mount_addon_paths
@@ -23,6 +24,19 @@ MODEL = str(get_rag_model_dir())
 _MODEL = None
 _MODEL_PATH = None
 _MODEL_LOCK = threading.Lock()
+_SEARCH_LOCK = threading.Lock()
+_LAST_SEARCH = {}
+
+
+def last_search(model_dir, kb_dir):
+    """Report prior local searches only. Never open an index or load a model here."""
+    with _SEARCH_LOCK:
+        return dict(_LAST_SEARCH.get((str(model_dir), str(kb_dir)), {"state": "untested"}))
+
+
+def _record_search(key, state, count=0, reason=""):
+    with _SEARCH_LOCK:
+        _LAST_SEARCH[key] = {"state": state, "count": count, "reason": reason, "at": time.time()}
 
 
 def collection_pointer(directory):
@@ -36,9 +50,9 @@ def active_collection(directory):
         return COLLECTION
 
 
-def _get_model():
+def _get_model(model_path=None):
     global _MODEL, _MODEL_PATH
-    model_path = str(get_rag_model_dir())
+    model_path = str(model_path or get_rag_model_dir())
     if _MODEL is None or _MODEL_PATH != model_path:
         with _MODEL_LOCK:
             # 判两次：收尾复盘的 agent 会在几个线程里同时查知识库，都看到模型是空的就各加载一份（12-11 实测 4 份约 10 GB）
@@ -78,27 +92,40 @@ def unload_model():
 
 def search(query, top_k=4):
     """语义检索手册/论文片段。返回 [{content, source, chapter, page, score}]；任何失败返回 []。"""
-    if not is_addon_enabled("embedding"):
-        return []
+    key = None
+    stage = "读取配置"
     try:
+        if not is_addon_enabled("embedding"):
+            return []
+        model_path, kb_dir = str(get_rag_model_dir()), Path(get_rag_kb_dir())
+        key = (model_path, str(kb_dir))
+        stage = "读取向量库目录"
+        if not kb_dir.is_dir():
+            _record_search(key, "degraded", reason="找不到向量库目录")
+            return []
+        stage = "加载本地检索运行库"
         mount_addon_paths()
         import chromadb
-        kb_dir = get_rag_kb_dir()
-        if not kb_dir.exists():
-            return []
-        vec = _get_model().encode([query], prompt_name="query",
-                                  normalize_embeddings=True).tolist()[0]
+        stage = "加载模型或生成向量"
+        vec = _get_model(model_path).encode([query], prompt_name="query",
+                                            normalize_embeddings=True).tolist()[0]
+        stage = "打开本地向量库"
         client = chromadb.PersistentClient(path=str(kb_dir))
         col = client.get_collection(active_collection(kb_dir))
+        stage = "查询向量库"
         results = col.query(query_embeddings=[vec], n_results=top_k)
         docs = (results.get("documents") or [[]])[0]
         metas = (results.get("metadatas") or [[]])[0]
         dists = (results.get("distances") or [[]])[0]
-        return [{"content": d,
+        hits = [{"content": d,
                  "source": (m or {}).get("source", ""),
                  "chapter": (m or {}).get("chapter", ""),
                  "page": (m or {}).get("page", ""),
                  "score": round(1 - dist, 4)}
                 for d, m, dist in zip(docs, metas, dists)]
-    except Exception:  # noqa: BLE001 红线：RAG 不可用时静默降级
+        _record_search(key, "success" if hits else "empty", len(hits))
+        return hits
+    except Exception:  # noqa: BLE001 检索失败不影响调用方，也不记录问题、文档或异常正文
+        if key is not None:
+            _record_search(key, "degraded", reason=stage + "失败")
         return []

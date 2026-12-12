@@ -598,7 +598,7 @@
 <script setup>
 import { NIcon, useMessage, NButton, NTag } from "naive-ui";
 import { ref, onMounted, reactive, h, nextTick, onUnmounted, computed, inject, watch } from "vue";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import {
   Database,
   RefreshCw,
@@ -617,7 +617,7 @@ import axios from "axios";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
-import { analyzePoint, BO_STATUS_META } from "../utils/boPointAnalysis";
+import { analyzePoint, bestRankedPoint, BO_STATUS_META, boLabelDisplay } from "../utils/boPointAnalysis";
 import { coldBoObjective, isColdBoConfig, scoreColumnTitle, trueScore } from "../utils/boScore";
 import { buildDocument, toolTrace } from "../utils/llmDocument";
 
@@ -630,6 +630,7 @@ const TASK_FILTER_OPTIONS = [
 
 const message = useMessage();
 const route = useRoute();
+const router = useRouter();
 const isDarkMode = inject("globalTheme", ref(true));
 const API_BASE = "/api";
 
@@ -671,6 +672,7 @@ let consumedRouteTaskId = "";
 let taskRequest;
 let waveformRequest;
 let taskListRequest;
+let workspaceRequests = new AbortController();
 const individualData = ref([]);
 const selectedTaskStats = reactive({
   totalGens: null,
@@ -891,8 +893,15 @@ const renderSelectedWave = (type) => {
     valueData = data.y;
   }
 
-  const isFreq =
-    type.toLowerCase().includes("freq") || type.toLowerCase().includes("fft");
+  // 扫参的键为原名，优化任务通常附加 _curve。优先使用归档时保存的提取方式。
+  const cfg = selectedTask.value?.config_json;
+  const targets = cfg?.online?.targetsList ?? cfg?.targetsList ?? [];
+  const name = type.replace(/_curve$/i, "");
+  const target = targets.find(t => t.name === type) ?? targets.find(t => t.name === name);
+  const method = target?.extractMethod;
+  const isFreq = method
+    ? ["freq_peak", "time_fft", "freq_point", "bandwidth"].includes(method)
+    : /freq|fft|频率|频谱|频域|带宽/i.test(type);
   const xName = isFreq ? "Frequency (GHz)" : "Time (ns)";
   const yName = isFreq ? "幅度 (Amplitude)" : type;
   const tc = getChartTextColor();
@@ -980,17 +989,20 @@ const isResumable = (task) => !!task.has_checkpoint && !["running", "stopping", 
 const resumingTaskId = ref(null);
 const resumeTask = async (task) => {
   if (!isResumable(task) || resumingTaskId.value) return;
+  const { signal } = workspaceRequests;
   resumingTaskId.value = task.id;
   try {
-    const res = await axios.post(`${API_BASE}/resume_optimization/${encodeURIComponent(task.id)}`);
+    const res = await axios.post(`${API_BASE}/resume_optimization/${encodeURIComponent(task.id)}`, null, { signal });
+    if (signal.aborted) return;
     if (res.data?.status !== "success") throw new Error(res.data?.message || "后台未确认恢复");
     message.success(res.data.message || `[${task.name}] 已恢复运行`);
     await fetchTasks();
   } catch (e) {
+    if (signal.aborted) return;
     const body = e.response?.data;
     message.error(`恢复失败：${(typeof body === "string" ? body : body?.message || body?.detail) || e.message}`);
   } finally {
-    resumingTaskId.value = null;
+    if (!signal.aborted) resumingTaskId.value = null;
   }
 };
 
@@ -1139,13 +1151,14 @@ watch(activeLlmCallId, async (id) => {
   activeLlmCall.value = llmCallCache.get(id) || null;
   if (!id) return;
   const taskId = selectedTaskId.value;
+  const { signal } = taskRequest;
   try {
-    const res = await axios.get(`${API_BASE}/llm_calls/${encodeURIComponent(taskId)}/${id}`);
-    if (selectedTaskId.value !== taskId || activeLlmCallId.value !== id) return;
+    const res = await axios.get(`${API_BASE}/llm_calls/${encodeURIComponent(taskId)}/${id}`, { signal });
+    if (signal.aborted || selectedTaskId.value !== taskId || activeLlmCallId.value !== id) return;
     llmCallCache.set(id, res.data);
     activeLlmCall.value = res.data;
   } catch (e) {
-    message.error("这一条记录的正文没有读到");
+    if (!signal.aborted) message.error("这一条记录的正文没有读到");
   }
 });
 
@@ -1278,7 +1291,7 @@ const selectTask = async (task) => {
               "div",
               { style: "display: flex; align-items: center; gap: 6px; flex-wrap: wrap;" },
               [
-                h("span", { style: "font-weight: 500;" }, bo.label || bo.phase || "--"),
+                h("span", { style: "font-weight: 500;" }, boLabelDisplay(bo.label) || bo.phase || "--"),
                 h(
                   NTag,
                   { size: "tiny", type: st.type, bordered: false, round: true },
@@ -1295,7 +1308,7 @@ const selectTask = async (task) => {
         width: 88,
         render: (row) => {
           const val = row.metrics_json?.[k];
-          return val !== undefined
+          return val != null && Number.isFinite(Number(val))
             ? val > 1000
               ? Number(val).toExponential(2)
               : Number(val).toFixed(2)
@@ -1304,9 +1317,7 @@ const selectTask = async (task) => {
         sorter: (a, b) => (a.metrics_json?.[k] || 0) - (b.metrics_json?.[k] || 0),
       }));
 
-      const bestInd = inds
-        .filter((i) => i.score != null)
-        .reduce((prev, current) => (!prev || current.score > prev.score ? current : prev), null);
+      const bestInd = bestRankedPoint(inds);
       selectedTaskStats.topScore = bestInd?.score ?? null;
       selectedTaskStats.bestMetrics = Object.fromEntries(
         Object.entries(bestInd?.metrics_json || {}).filter(
@@ -1347,6 +1358,8 @@ const selectTask = async (task) => {
 };
 
 onUnmounted(() => {
+  window.removeEventListener("hpm-workspace-changed", onWorkspaceChanged);
+  workspaceRequests.abort();
   taskListRequest?.abort();
   taskRequest?.abort();
   waveformRequest?.abort();
@@ -1361,14 +1374,17 @@ onUnmounted(() => {
 });
 
 const deleteTask = async (id) => {
+  const { signal } = workspaceRequests;
   try {
-    const { data } = await axios.delete(`${API_BASE}/tasks/${encodeURIComponent(id)}`);
+    const { data } = await axios.delete(`${API_BASE}/tasks/${encodeURIComponent(id)}`, { signal });
+    if (signal.aborted) return;
     if (data?.status !== "success") throw new Error(data?.message || "后台未确认删除");
     if (data.compacted === false) message.warning(data.message || "归档记录已删除，数据库文件暂未压缩。");
     else message.success(data.message || "任务已永久删除");
     if (selectedTaskId.value === id) selectTask(null);
     fetchTasks();
   } catch (e) {
+    if (signal.aborted) return;
     const detail =
       e.response?.data?.detail ||
       e.response?.data?.message ||
@@ -1379,14 +1395,17 @@ const deleteTask = async (id) => {
 
 const exportToExcel = async (id) => {
   if (exportingTaskId.value) return;
+  const { signal } = workspaceRequests;
   exportingTaskId.value = id;
   try {
-    const response = await fetch(`${API_BASE}/tasks/${encodeURIComponent(id)}/export`);
+    const response = await fetch(`${API_BASE}/tasks/${encodeURIComponent(id)}/export`, { signal });
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
       throw new Error(error.detail || `服务器返回 HTTP ${response.status}`);
     }
-    const url = URL.createObjectURL(await response.blob());
+    const blob = await response.blob();
+    if (signal.aborted) return;
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
     link.download = `SAEA_Task_${id}.xlsx`;
@@ -1395,9 +1414,9 @@ const exportToExcel = async (id) => {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (error) {
-    message.error(`导出失败：${error.message}`);
+    if (!signal.aborted) message.error(`导出失败：${error.message}`);
   } finally {
-    exportingTaskId.value = null;
+    if (!signal.aborted) exportingTaskId.value = null;
   }
 };
 
@@ -1412,7 +1431,11 @@ watch(
   () => route.query.taskId,
   async (nextId) => {
     const requestedId = String(nextId || "").trim();
-    if (!requestedId || requestedId === consumedRouteTaskId) return;
+    if (!requestedId) {
+      consumedRouteTaskId = "";
+      return;
+    }
+    if (requestedId === consumedRouteTaskId) return;
     const target = tasks.value.find((task) => String(task.id) === requestedId);
     if (!target) return;
     consumedRouteTaskId = requestedId;
@@ -1428,7 +1451,21 @@ watch(
   },
 );
 
+const onWorkspaceChanged = () => {
+  workspaceRequests.abort();
+  workspaceRequests = new AbortController();
+  exportingTaskId.value = resumingTaskId.value = null;
+  aiPanelVisible.value = false;
+  tasks.value = [];
+  selectTask(null);
+  // 路由更新是异步的，刷新列表时也不能拿旧 URL 里的编号选中新库任务。
+  consumedRouteTaskId = String(route.query.taskId || "").trim();
+  if (consumedRouteTaskId) router.replace({ query: { ...route.query, taskId: undefined }, hash: route.hash });
+  return fetchTasks();
+};
+
 onMounted(() => {
+  window.addEventListener("hpm-workspace-changed", onWorkspaceChanged);
   fetchTasks();
 });
 </script>

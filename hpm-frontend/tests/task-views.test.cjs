@@ -8,6 +8,8 @@ const { parse, compileScript } = require("vue/compiler-sfc");
 
 // The shared helpers that say what a task's "score" is (the pages import them; the loader below needs them as bindings).
 const boScore = () => import(pathToFileURL(path.join(__dirname, "../src/utils/boScore.js")).href);
+// The shared point helpers (the page imports them; the loader below needs them as bindings).
+const boPointAnalysis = () => import(pathToFileURL(path.join(__dirname, "../src/utils/boPointAnalysis.js")).href);
 
 // Run the page's event handlers with a mock transport and controlled reply order.
 // Reading the SFC AST keeps the test on the same handlers as the production template.
@@ -65,6 +67,52 @@ test("starting a new sweep replaces the previous sweep's samples", async () => {
   assert.deepEqual(Object.keys(page.allDataPool), []);
   assert.equal(page.currentSweepIdx.value, 0);
   assert.equal(page.currentTaskId.value, "sweep_new");
+});
+
+test("a workspace switch drops the archive selection and does not open a matching id from the old URL", async () => {
+  const pending = [], replacements = [];
+  const page = loadHandlers("DataCenter", ["onWorkspaceChanged", "fetchTasks", "selectTask"], {
+    route: { query: { taskId: "same", filter: "all" } }, router: { replace: value => replacements.push(value) },
+    workspaceRequests: new AbortController(), taskListRequest: null, taskListLoading: ref(false), taskListError: ref(""),
+    consumedRouteTaskId: "", tasks: ref([{ id: "same" }]), aiPanelVisible: ref(true), exportingTaskId: ref("same"), resumingTaskId: ref(null),
+    selectedTaskId: ref("same"), selectedTask: ref({ id: "same" }), activeMainTab: ref("data"), taskFilter: ref("all"),
+    individualData: ref(["old"]), columns: ref([]), selectedTaskStats: {}, currentViewingInd: ref("old"),
+    showWaveformModal: ref(true), fetchedWaves: ref({ old: true }), waveformChart: null, nnLogChart: null,
+    isLogArchive: ref(false), isNnTask: ref(false), taskRequest: new AbortController(), waveformRequest: new AbortController(),
+    llmCalls: ref([]), activeLlmCallId: ref(1), activeLlmCall: ref({}), llmCallCache: new Map([[1, "old"]]),
+    syncMainTabsCapsule() {}, axios: { get: () => new Promise(resolve => pending.push(resolve)) },
+  });
+  const previous = page.fetchTasks();
+  const old = [page.taskListRequest, page.taskRequest, page.waveformRequest, page.workspaceRequests];
+  const current = page.onWorkspaceChanged();
+  assert.ok(old.every(item => item.signal.aborted));
+  assert.deepEqual([page.tasks.value.length, page.selectedTask.value, page.individualData.value.length, page.llmCallCache.size,
+    page.aiPanelVisible.value, page.showWaveformModal.value], [0, null, 0, 0, false, false]);
+  assert.equal(replacements[0].query.taskId, undefined);
+  assert.equal(replacements[0].query.filter, "all");
+  pending[1]({ data: [{ id: "same", name: "new" }] });
+  await current;
+  pending[0]({ data: [{ id: "same", name: "old" }] });
+  await previous;
+  assert.equal(page.selectedTaskId.value, null);
+  assert.equal(page.tasks.value[0].name, "new");
+});
+
+test("the home page drops old task and record responses when the workspace changes", async () => {
+  const pending = [];
+  let refreshes = 0, clears = 0;
+  const page = loadHandlers("Home", ["onWorkspaceChanged", "fetchRecentTasks", "fetchTubeRecords"], {
+    workspaceRequests: new AbortController(), recentWindow: { total: 3 }, RECENT_DAYS: 7,
+    windowTasks: ref(["old"]), recentTasks: ref(["old"]), tubeRecords: ref({ old: true }), recordLoadState: ref("ready"),
+    syncHiddenState() {}, readHiddenIds: () => [], fetchLatestConvergence() { clears++; }, refreshHomePage() { refreshes++; },
+    axios: { get: () => new Promise(resolve => pending.push(resolve)) },
+  });
+  const previous = [page.fetchRecentTasks(), page.fetchTubeRecords()];
+  page.onWorkspaceChanged();
+  assert.deepEqual([refreshes, clears, page.recentWindow.total, page.recentWindow.loading], [1, 1, "—", false]);
+  for (const resolve of pending) resolve({ data: { status: "success", tasks: [{ id: "old" }] } });
+  await Promise.all(previous);
+  assert.deepEqual([page.recentTasks.value.length, page.windowTasks.value.length, page.tubeRecords.value, page.recordLoadState.value], [0, 0, null, "loading"]);
 });
 
 test("late archive responses cannot replace the newly selected task", async () => {
@@ -235,7 +283,7 @@ test("the page sends the engine only the keys it reads", () => {
   assert.equal(page.buildConfigPayload().algo.bo.jointPerturbation, false);
   config.algo.bo.jointPerturbation = true;
   assert.equal("jointPerturbation" in page.buildConfigPayload().algo.bo, false);
-  // the optional numbers are sent only when filled in; a role left at the engine default is not sent
+  // an explicit return to the default must override a saved role for this project
   Object.assign(config.algo.bo, { band: { enabled: true, reach: 0.15 }, lock: { enabled: true, margin: 0.02 },
     anchor: { radius: 0.2 } });
   config.algo.bo.roles.voltage = "Va";
@@ -243,7 +291,7 @@ test("the page sends the engine only the keys it reads", () => {
   assert.deepEqual(snapshot(sent.band), { enabled: true, ratio: 1.05, sigma: [0.85, 3.83], reach: 0.15 });
   assert.deepEqual(snapshot(sent.lock), { enabled: true, margin: 0.02 });
   assert.deepEqual(snapshot(sent.anchor), { radius: 0.2 });
-  assert.equal("roles" in sent, false);
+  assert.deepEqual(snapshot(sent.roles), { voltage: "Va" });
   // other optimizers never carry the BO-only sections
   const other = loadHandlers("CstOpt", ["defaultBo", "sanitizeBo", "buildConfigPayload"], { config, isColdBo: ref(false) });
   config.algo.bo = { ...other.defaultBo(), perturbation: 0.1 };
@@ -420,7 +468,7 @@ test("the sensitivity source list offers earlier tasks with this project's first
   assert.equal(page.sensitivitySourceOptions.value.every(o => o.label.startsWith("别的工程")), true);
 });
 
-test("the phase label counts recorded points, so relay runs that keep numbering stay right", () => {
+test("the phase label counts recorded points, so relay runs that keep numbering stay right", async () => {
   const record = (gen, phase) => ({ gen, ind: 1, metrics: { _bo: { phase, label: "铺开" } } });
   const scatterDataArrayRaw = [record(2, "sensitivity"), record(3, "sensitivity"), record(31, "search"),
     record(32, "search"), record(33, "search"), record(34, "confirmation")];
@@ -429,6 +477,7 @@ test("the phase label counts recorded points, so relay runs that keep numbering 
   const historyTasks = ref([{ id: "sim_relay", status: "completed" }]);
   const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "BO_CONFIRM_COUNT", "BO_PHASE_LABELS", "BO_SOURCE_SHORT", "defaultBo", "boRoleValue", "boJointKept", "coldBoInitialBudget",
     "pointBo", "countPhaseUpTo", "boPhaseLabel", "boPhaseDetail", "boSourceShort"], {
+    ...await boPointAnalysis(),
     config, scatterDataArrayRaw, computed: computedLike, isColdBo: ref(true), currentGen: ref(33), runtimeTotal: ref(13),
     historyTasks, displayedTaskId: ref("sim_relay"),
   });
@@ -451,6 +500,8 @@ test("the phase label counts recorded points, so relay runs that keep numbering 
   assert.equal(page.boSourceShort("联合扰动 anode_cavity_r / slot_angle"), "联合扰动");
   assert.equal(page.boSourceShort("名额·LLM·改进"), "LLM·改进");
   assert.equal(page.boSourceShort("基准结构 / 候选电压"), "复算·换结构");
+  // the label stored on rescue steps is still “救活”; the page shows it under the name it has used since 12-12
+  assert.equal(page.boSourceShort("救活"), "起振修复");
   assert.equal(page.boSourceShort(undefined), "");
 });
 
@@ -704,10 +755,10 @@ test("what the page shows matches what the engine does", () => {
   assert.equal("probe" in page.RECORD_STAGES, false);
 });
 
-test("a point's detail is laid out as titled sections holding only what was stored", () => {
+test("a point's detail is laid out as titled sections holding only what was stored", async () => {
   const names = ["anode_cavity_r", "slot_angle", "cathode_r", "Va"];
   const page = loadHandlers("CstOpt", ["BO_PHASE_LABELS", "RECORD_KEY_LABELS", "boStatusLabels", "boConstraintLabel", "pointDetailModel",
-    "recordValueText", "flattenRecord"], {});
+    "recordValueText", "flattenRecord"], { ...await boPointAnalysis() });
   const rowsOf = (point) => {
     const rows = [];
     page.flattenRecord(page.pointDetailModel(point, 20, names), null, 0, rows);
@@ -747,6 +798,7 @@ test("a point's detail is laid out as titled sections holding only what was stor
   rows = rowsOf({ phase: "search", label: "救活", status: "feasible", seconds: 12, constraints: {}, strategy: "进带", model: "—", radius: 0.7,
     restart: true, band: { kind: "rescue", from: 4, cathode_radius: 11.2, voltage: 525000 }, challenger: { index: 7, objective: 2.063, left: 2 } });
   assert.ok(pairs(rows).includes("进带=从第 4 点出发，阴极改成 11.2 mm、电压改成 525 kV"));
+  assert.ok(pairs(rows).includes("来历=起振修复"));   // the record stores “救活”; the page shows the name it has used since 12-12
   assert.deepEqual(snapshot(pairs(rows).filter(text => /^(重启步|挑战者)=/.test(text))), ["重启步=是", "挑战者=以第 7 点为中心（那个点的主目标读数 2.063）"]);
   // an opening point has only its origin: no sections for what was not stored
   rows = rowsOf({ phase: "sensitivity", label: "联合扰动 anode_cavity_r / slot_angle", status: "feasible", seconds: 3, constraints: {}, pair: [0, 1] });
@@ -819,6 +871,23 @@ test("the precheck runs before the start only when the engine will use it", asyn
   result = await page.precheckBeforeStart();
   assert.equal(result.decision, null);
   assert.equal(result.note, "开跑前体检没跑成（algo：字段不合法），照常启动");
+
+  // The user may select a different configuration while the findings dialog is open.
+  reply = { data: { precheck: precheckReport() } };
+  config.algo.bo.roles = {};
+  page.askPrecheckDecision = async () => { config.algo.nGen += 1; return true; };
+  result = await page.precheckBeforeStart();
+  assert.equal(result.decision, "back");
+  assert.equal(result.stale, true);
+  assert.deepEqual(config.algo.bo.roles, {});
+  page.axios.post = async () => { config.cstPath = "other.cst"; throw new Error("offline"); };
+  result = await page.precheckBeforeStart();
+  assert.equal(result.decision, "back");
+  assert.equal(result.stale, true);
+  page.axios.post = async () => { config.selectedHistoryTask = "sim_pending"; return reply; };
+  result = await page.precheckBeforeStart();
+  assert.equal(result.stale, true);
+  assert.deepEqual(config.algo.bo.roles, {});
 });
 
 test("the precheck dialog shows the roles and the findings and settles once", async () => {
@@ -910,6 +979,7 @@ test("the home page asks for the whole week and keeps the count when tasks are h
   let stored = JSON.stringify(["sim_hidden"]);
   const sent = [];
   const page = loadHandlers("Home", ["fetchRecentTasks"], {
+    workspaceRequests: new AbortController(),
     windowTasks, recentTasks, recentWindow, localStorage: { getItem: () => stored }, syncHiddenState() {}, RECENT_DAYS: 7,
     readHiddenIds: () => JSON.parse(stored),
     fetchLatestConvergence() {},
@@ -919,7 +989,8 @@ test("the home page asks for the whole week and keeps the count when tasks are h
     } },
   });
   await page.fetchRecentTasks();
-  assert.deepEqual(JSON.parse(JSON.stringify(sent[0])), ["/api/recent_tasks", { params: { task_type: "all", days: 7, limit: 0 } }]);
+  assert.equal(sent[0][1].signal, page.workspaceRequests.signal);
+  assert.deepEqual(JSON.parse(JSON.stringify([sent[0][0], sent[0][1].params])), ["/api/recent_tasks", { task_type: "all", days: 7, limit: 0 }]);
   assert.deepEqual([recentWindow.total, recentWindow.fallback, windowTasks.value.length, recentTasks.value.map((t) => t.id).join()],
     [6, false, 6, "sim_a,sim_b,sim_c,sim_d,sim_e"]);                       // the number is the real total; the list drops hidden ones
   stored = "[]";
@@ -1274,19 +1345,37 @@ test("the real-run strip reads each point's source from what the task record sto
   assert.deepEqual(snapshot(options), [{ value: "sim_a", label: "接力 C" }]);
 });
 
-test("the guide links beside the BO switches open the home page's guide at the right tab without leaving the form", () => {
-  const calls = [];
-  const page = loadHandlers("CstOpt", ["guideLink"], {
-    router: { resolve: (to) => { calls.push(snapshot(to)); return { href: "/home?guide=" + to.query.guide }; } },
-  });
-  assert.equal(page.guideLink("llm.quota"), "/home?guide=llm.quota");
-  assert.deepEqual(calls, [{ name: "Home", query: { guide: "llm.quota" } }]);
+test("the guide links beside the BO switches open the guide in a drawer on the same page, so a half-filled form is kept", () => {
+  const guideVisible = ref(false);
+  const guideKey = ref("");
+  const page = loadHandlers("CstOpt", ["openGuide"], { guideVisible, guideKey });
+  page.openGuide("llm.quota");
+  assert.equal(guideVisible.value, true);
+  assert.equal(guideKey.value, "llm.quota");
   const source = fs.readFileSync(path.join(__dirname, "../src/views/CstOpt.vue"), "utf8");
   for (const guide of ["llm", "llm.precheck", "llm.quota", "llm.report", "band", "lock", "challenger", "workingRatio", "opening", "anchor", "trust"]) {
-    assert.ok(source.includes(`guideLink('${guide}')`), "no guide link for " + guide);
+    assert.ok(source.includes(`openGuide('${guide}')`), "no guide link for " + guide);
   }
-  // every link opens a new tab, so a half-filled form on this page is kept
-  assert.equal(source.split('class="switch-guide"').length, source.split('target="_blank" rel="noopener">图解</a>').length);
+  // a new tab cannot open inside the desktop shell (the click did nothing), and routing away would drop the form
+  assert.equal(source.includes('class="switch-guide" :href='), false);
+  assert.equal(source.includes("target=\"_blank\""), false);
+  assert.equal(source.split('class="switch-guide"').length, source.split('@click="openGuide(').length);
+  assert.ok(source.includes('width="min(1180px, 100vw)"') && source.includes('<BoStrategyGuide v-if="guideVisible" embedded :guide="guideKey" />'));
+});
+
+test("the guide lands on the module and stage the joint-optimization page named, and hides its own link back to that page", () => {
+  const activeModuleId = ref("overview");
+  const llmState = { stage: "precheck" };
+  const page = loadHandlers("BoStrategyGuide", ["MODULE_ORDER", "LLM_STAGES", "guideTargetFrom", "landOnGuide"],
+    { ...guideBindings(), activeModuleId, llmState }, "components");
+  page.landOnGuide("llm.quota");
+  assert.deepEqual([activeModuleId.value, llmState.stage], ["llm", "quota"]);
+  page.landOnGuide("band");
+  assert.deepEqual([activeModuleId.value, llmState.stage], ["band", "quota"]);
+  page.landOnGuide("nope");
+  assert.equal(activeModuleId.value, "band");
+  const raw = fs.readFileSync(path.join(__dirname, "../src/components/BoStrategyGuide.vue"), "utf8");
+  assert.ok(raw.includes('<div v-if="!embedded" class="guide-header-actions">'));
 });
 
 // ---- the manual: what it describes can be found, and its search reads every part of an entry ----
@@ -1446,6 +1535,47 @@ test("a blank filter shows every point and the slider bounds leave a blank filte
   assert.equal(page.scatterFilterScore.value, null);                      // blank stays blank
   assert.equal(setOption[1].xAxis.axisLabel.formatter(1149.607), "1,150");
   assert.equal(setOption[1].visualMap.formatter(502176.22), "502,176");
+});
+
+test("batch monitoring preserves invalid flags, skips missing readings and clears a failed batch", async () => {
+  const { rawScoreLabel } = await boScore();
+  let chart;
+  const page = loadHandlers("CstOpt", [...AXES, "updateScatterBounds", "refreshScatterFilter", "axisNumber", "niceAxis",
+    "scatterFilterScore", "scatterSliderMin", "scatterSliderMax", "getThemeColor", "connectWebSocket",
+    "indexColdBoPoints", "historyInspectionPoint", "latestByAttempt"], scatterBindings({
+    scatterDataArrayRaw: [], isColdBo: ref(false), isDarkMode: ref(false), rawScoreLabel,
+    config: { paramsList: [], targetsList: [{ name: "value", mode: "maximize" }], algo: { type: "BO" } },
+    scatterChart: { setOption: option => { chart = option; } },
+    WS_BASE: "ws://local", WebSocket: class {}, ws: null, currentTaskId: ref("sim_test"), isPageUnmounting: false,
+    pendingSnapshot: null, currentGen: ref(0), islandState: null, trendChart: null, trendSeriesData: {}, trendAxisData: [],
+    autoTrackLatest: ref(false), bestMetrics: {}, logs: ref([]), allDataPool: {}, scrollToBottom() {},
+  }));
+  page.connectWebSocket("sim_test");
+  const receive = data => page.ws.onmessage({ data: JSON.stringify(data) });
+  const progress = (gen, batch_logs, best_metrics) =>
+    receive({ type: "progress", gen, batch_logs, best_metrics, waves_dict: {} });
+  await progress(1, [{ No: 1, Score: 4, metrics: { value: 0 }, is_valid: true }], { value: 0 });
+  await progress(1, [], {});
+  assert.equal(page.bestMetrics.value, 0);
+  await receive({ type: "individual_progress", gen: 2, ind: 1, score: -50000, metrics: {}, is_valid: false,
+    wave_data: { params: {} } });
+  assert.equal(page.scatterDataArrayRaw[1].is_valid, false);
+  assert.equal(chart.series[0].data.length, 1);
+  await progress(2, [{ No: 1, Score: -50000, metrics: { value: 99 }, is_valid: false }], {});
+  assert.equal(page.scatterDataArrayRaw[1].is_valid, false);
+  assert.deepEqual(page.bestMetrics, {});
+  assert.deepEqual(snapshot(page.trendSeriesData.value), [0, null]);
+  assert.equal(page.scatterSliderMin.value, -96);
+  const legacy = { gen: 3, score: 5, metrics: { value: 7 } };
+  const invalid = { gen: 4, score: 50, is_valid: false, metrics: { value: 99 } };
+  page.scatterDataArrayRaw.push(legacy, invalid, { gen: 5, score: 2, metrics: { value: null } });
+  page.refreshScatterFilter();
+  assert.deepEqual(snapshot(chart.series[0].data.map(row => row.slice(0, 2))), [[1, 0], [3, 7]]);
+  assert.equal(page.historyInspectionPoint([invalid, legacy]), legacy);
+  assert.equal(page.historyInspectionPoint([invalid]), undefined);
+  page.isColdBo.value = true;
+  const infeasible = { ...invalid, score: null };
+  assert.equal(page.historyInspectionPoint([infeasible]), infeasible);
 });
 
 test("the two ends of a scatter axis land on whole ticks", () => {
@@ -1628,7 +1758,7 @@ test("saving after typing a new CST folder sends that folder, not the previously
   const sent = [];
   const form = {
     cst_install_dir: "D:/CST B", cst_python_path: "",
-    magic_exe_path: "", magic_template_dir: "", data_dir: "", db_path: "", work_dir: "",
+    magic_exe_path: "", magic_template_dir: "", data_dir: "", db_path: "", work_dir: "", assistant_docs_dir: "",
     embedding_model_dir: "", embedding_kb_dir: "",
     llm: { base_url: "", model: "", api_key: "", fallback_models: [] },
     desktop: {}, addons: {},
@@ -1731,7 +1861,7 @@ test("saving sends one backup model, a cleared model as an empty string, and no 
   const sent = [];
   const form = {
     cst_install_dir: "", cst_python_path: "", magic_exe_path: "", magic_template_dir: "", data_dir: "", db_path: "", work_dir: "",
-    embedding_model_dir: "", embedding_kb_dir: "",
+    assistant_docs_dir: " D:/文档 ", embedding_model_dir: "", embedding_kb_dir: "",
     llm: { base_url: "https://x.invalid/v1", model: null, api_key: "", fallback_models: ["a", "b"] },
     desktop: { minimize_to_tray: false, update_channel: "beta", update_url: "" }, addons: {},
   };
@@ -1743,6 +1873,7 @@ test("saving sends one backup model, a cleared model as an empty string, and no 
   await page.saveAllSettings();
   assert.equal(JSON.stringify(sent[0].llm), JSON.stringify({ base_url: "https://x.invalid/v1", model: "", fallback_models: ["a"], api_key: "", clear_api_key: false }));
   assert.equal(JSON.stringify(sent[0].desktop), JSON.stringify({ minimize_to_tray: false, update_url: "" }));
+  assert.equal(sent[0].assistant_docs_dir, "D:/文档");                      // where the assistant's documents go (12-12)
   // the page offers providers, a refresh button and a single backup model; the update channel box is gone
   const source = fs.readFileSync(path.join(__dirname, "../src/views/Settings.vue"), "utf8");
   assert.ok(source.includes('v-model:value="llmProvider"') && source.includes("刷新列表") && source.includes('v-model:value="fallbackModel"'));
@@ -1788,13 +1919,15 @@ test("an import cannot switch to an unpreviewed source while the preview request
 });
 
 test("skipping CST applies an explicitly chosen database; reopening only for CST keeps the current database", async () => {
-  const requests = [];
+  const requests = [], events = [];
   const initialDbSelection = ref(null);
-  const page = loadHandlers("CstSetupModal", ["buildDbPayload", "skipForNow"], {
+  const page = loadHandlers("CstSetupModal", ["buildDbPayload", "completeSetup", "skipForNow", "confirmAndEnter"], {
     dbMode: ref("new"), existingDbPath: ref(""), newDbDir: ref("chosen-folder"),
     linkSiblingWorkspace: ref(true), submitting: ref(false), visible: ref(true), initialDbSelection,
+    selectedPath: ref("test"), allowUnverifiedCst: ref(false), unverifiedTrustPath: ref(""), verifyFeedback: ref(null),
+    window: { dispatchEvent: e => events.push(e.type) }, CustomEvent: class { constructor(type) { this.type = type; } },
     message: { ...message, info() {} }, emit() {},
-    axios: { post: async (_url, body) => { requests.push(body); return { data: {} }; } },
+    axios: { post: async (_url, body) => { requests.push(body); return { data: { status: "success", restart_required: body.skip } }; } },
   }, "components");
   await page.skipForNow();
   assert.equal(requests[0].skip, true);
@@ -1802,6 +1935,14 @@ test("skipping CST applies an explicitly chosen database; reopening only for CST
   assert.equal(requests[0].db_path, "chosen-folder");
   initialDbSelection.value = { mode: "new", path: "chosen-folder" };
   assert.equal(page.buildDbPayload().db_mode, "keep");
+  await page.skipForNow();
+  assert.deepEqual(events, ["hpm-workspace-changed"]);
+  page.newDbDir.value = "other-folder";
+  await page.confirmAndEnter();
+  assert.deepEqual(events, ["hpm-workspace-changed", "hpm-workspace-changed"]);
+  page.axios.post = async () => { throw new Error("failed"); };
+  await page.confirmAndEnter();
+  assert.equal(events.length, 2);
 });
 
 test("the desktop window only exits after the installer has launched", async () => {
@@ -1818,4 +1959,32 @@ test("the desktop window only exits after the installer has launched", async () 
   await page.installAvailableUpdate();
   await page.installAvailableUpdate();
   assert.equal(exits, 1);
+});
+
+test("the project copy setting offers three modes, warns about the source project when copying is off, and is saved with the other paths", async () => {
+  const sent = [];
+  const form = {
+    cst_install_dir: "", cst_python_path: "", magic_exe_path: "", magic_template_dir: "", data_dir: "", db_path: "",
+    work_dir: "", project_copy_mode: "none", assistant_docs_dir: "", embedding_model_dir: "", embedding_kb_dir: "",
+    llm: { base_url: "", model: "", api_key: "", fallback_models: [] },
+    desktop: {}, addons: {},
+  };
+  const page = loadHandlers("Settings", ["PROJECT_COPY_OPTIONS", "PROJECT_COPY_HINTS", "projectCopyHint", "saveAllSettings"], {
+    form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    clearKeyPending: ref(false), restartRequired: ref(false),
+    message, fetchSettings: async () => {}, computed: writableComputed,
+    axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
+  });
+  assert.deepEqual(Array.from(page.PROJECT_COPY_OPTIONS, option => option.value), ["keep", "clean", "none"]);
+  for (const mode of ["keep", "clean", "none"]) {
+    form.project_copy_mode = mode;
+    assert.equal(page.projectCopyHint.value, page.PROJECT_COPY_HINTS[mode]);
+  }
+  assert.ok(page.PROJECT_COPY_HINTS.none.includes("源工程会被改写"));
+  form.project_copy_mode = undefined;
+  assert.equal(page.projectCopyHint.value, page.PROJECT_COPY_HINTS.keep);
+  form.project_copy_mode = "none";
+  await page.saveAllSettings();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].project_copy_mode, "none");
 });

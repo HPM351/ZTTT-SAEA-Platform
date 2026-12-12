@@ -156,9 +156,6 @@ class ColdBO:
             raise ValueError("请指定一个带结果路径、模式为最大化或最小化的 BO 主目标")
         self.objective = primary
         self.sign = 1 if self.targets[primary]["mode"] == "maximize" else -1
-        self.mode_metric = options.get("modeMetric") or None
-        if self.mode_metric and self.mode_metric not in self.targets:
-            raise ValueError("目标模式判据必须对应一个配置了结果路径的输出")
         self.limits = self._limits()
         self.frequency = next((t["name"] for t in self.targets.values()
                                if t.get("mode") == "target" and t.get("extractMethod") in FREQUENCY_METHODS), None)
@@ -233,7 +230,8 @@ class ColdBO:
         # 模块 1（进带，默认开；拉进带和救活共用这一个开关）：还没有可行点时，按“离带最近的点”走一步。
         #   pullIn    活点拉进带：峰离带不超过 reach 的活点，只动一个频率旋钮（全量程对频率影响不低于 discernible 且重采样
         #             方向稳定度不低于 80% 的里面取影响最大的），改到预测的带中心；电压、阴极这些起振条件不动。每个点只拉一次
-        #   rescue    死点救活：峰在带内或离带不超过 reach 的死点，几何不动，阴极改成手册 σ = sigma[0] − sigma[1] / N 对应的
+        #   rescue    死点起振修复（12-12 起界面上的叫法；代码注释和记录里的标签仍写“救活”）：峰在带内或离带不超过 reach 的死点，
+        #             几何不动，阴极改成手册 σ = sigma[0] − sigma[1] / N 对应的
         #             半径、电压改成 π 模门槛的 ratio 倍（按新阴极算）。救活出来的点不再当救活的出发点
         #   reach     峰离带多远还算近（GHz），默认一个带宽
         #   cavities  腔数；不填的话任务启动时从管型描述自动读，读不到就不救活
@@ -255,11 +253,11 @@ class ColdBO:
                      "rescue": module_on and bool(band.get("rescue", True)),
                      "reach": required_number(band.get("reach", band_width or 0.05), "进带模块的离带距离"),
                      "cavities": int(band["cavities"]) if band.get("cavities") is not None else None,
-                     "ratio": required_number(band.get("ratio", 1.05), "救活死点的电压倍数"), "sigma": sigma}
+                     "ratio": required_number(band.get("ratio", 1.05), "起振修复的电压倍数"), "sigma": sigma}
         if self.band["reach"] <= 0 or self.band["ratio"] <= 0:
             raise ValueError("进带模块的离带距离和电压倍数须为正")
         if self.band["cavities"] is not None and (self.band["cavities"] < 2 or self.band["cavities"] % 2):
-            raise ValueError("救活死点需要偶数腔数 cavities")
+            raise ValueError("起振修复需要偶数腔数 cavities")
         # 锚定预测（默认关，没上过机）：候选点离某个活着的、谱干净的已评估点（切比雪夫距离）不超过 radius 时，频率预测 =
         # 那个点的实测频率 + 重采样 GP 的“候选 − 锚点”差的中位数；没有锚点就退回 GP。只管频率
         anchor = options.get("anchor") or {}
@@ -402,7 +400,7 @@ class ColdBO:
                 missing.append("没认出阳极内半径或磁场")
             if self.band["cavities"] is None:
                 missing.append("管型描述没读到腔数")
-            notes.append("救活（" + "；".join(missing) + "）")
+            notes.append("起振修复（" + "；".join(missing) + "）")
         wr = self.physics.get("workingRatio")
         if wr is not None and not self._tube_inputs_ready():
             missing = [label for key, label in (("rA", "阳极内半径"), ("b", "磁场"), ("n", "腔数")) if wr.get(key) is None]
@@ -573,8 +571,6 @@ class ColdBO:
                     self.targets[name]["constraints"] = {**bounds, "max_diff": bounds.get("max_diff") or tol}
             if t.get("extractMethod") == "freq_point" and t.get("require_extremum"):
                 add(name + "_is_extremum", name, low=1.0)
-        if self.mode_metric:
-            add(self.mode_metric, self.mode_metric, low=1.0, required=True)
         return list(limits.values())
 
     def metric(self, raw, key, parent=None):
@@ -782,6 +778,8 @@ class ColdBO:
 
     # ---- 模块 1（进带）、锚定预测、模块 2（锁频投影）：含义和默认值见 __init__ 里的说明 ----
 
+    # 记录里存的点的标签。rescue 在界面上叫“起振修复”（12-12 改的叫法），标签没改：以前的记录都是“救活”，
+    # 界面显示时再换名字（前端 boLabelDisplay）
     BAND_LABELS = {"pullIn": "拉进带", "rescue": "救活"}
     BAND_RUN = 3              # 进带模块最多连走这么多步，然后让常规搜索走一步（来回过冲时不至于把搜索步全占掉）
     LOCK_REACH = 0.2          # 锁频投影一步最多挪多远（归一化）：更远的局部梯度不可信

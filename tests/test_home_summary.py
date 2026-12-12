@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -70,6 +70,26 @@ class Sandbox(unittest.TestCase):
 
 
 class RecentTasksTests(Sandbox):
+    def test_weekly_list_groups_queries_for_104_tasks(self):
+        with self.session.begin() as db:
+            for i in range(100):
+                add_task(db, f"sim_bulk_{i}", "test", 1)
+                db.add(Generation(task_id=f"sim_bulk_{i}", gen_index=i + 1, best_score=i))
+        with self.session() as db:
+            statements = []
+            def counted(*args):
+                statements.append(args[2])
+            engine = db.get_bind()
+            event.listen(engine, "after_cursor_execute", counted)
+            try:
+                result = home_summary.recent_tasks(db, days=7, limit=0)
+            finally:
+                event.remove(engine, "after_cursor_execute", counted)
+            self.assertEqual(result["total"], 104)
+            rows = {r["id"]: r for r in result["tasks"]}
+            self.assertEqual(rows["sim_bulk_99"]["currentGen"], 100)
+            self.assertLessEqual(len(statements), 5)
+
     def test_without_a_window_it_is_still_the_latest_five(self):
         result = home_summary.recent_tasks(self.session())
         self.assertEqual([t["id"] for t in result["tasks"]], ["sim_new", "sweep_1", "nn_1", "sim_week", "sim_old1"])
@@ -106,6 +126,15 @@ class RecentTasksTests(Sandbox):
             db.add(Generation(task_id="sim_bo", gen_index=4, best_score=1.0))
         row = home_summary.recent_tasks(self.session())["tasks"][0]
         self.assertEqual((row["totalGen"], row["currentGen"], row["bestEff"]), (13, 4, "Score: 1.00e+00"))
+
+    def test_objective_skips_unmeasured_target_and_supports_archives_without_paths(self):
+        cfg = {"algo": {"type": "BO-COLD"}, "targetsList": [
+            {"name": "效率", "path": " ", "mode": "maximize"},
+            {"name": "cost", "path": "value", "mode": "minimize"}]}
+        self.assertEqual(home_summary.bo_objective(cfg), ("cost", True))
+        for target in cfg["targetsList"]:
+            del target["path"]
+        self.assertEqual(home_summary.bo_objective(cfg), ("效率", False))
 
     def test_a_cold_bo_row_says_which_objective_the_number_is(self):
         # 混合 BO 的最高分不是综合分，是最优可行点的主目标：行里带上是哪个目标、是不是最小化（最小化目标库里记的是相反数）。
@@ -156,6 +185,32 @@ class TubeRecordTests(unittest.TestCase):
         self.assertEqual({k: (v["label"], v["unit"], v["value"]) for k, v in efficiency["with"].items()},
                          {"power": ("功率", "GW", 1.975), "frequency": ("频率", "GHz", 5.812)})
         self.assertEqual((power["kind"], power["value"], power["task_id"]), ("power", 2.06, "sim_b"))
+
+    def test_convert_explicit_units_and_keep_winners_own_companion_units(self):
+        with self.session.begin() as db:
+            for name, days, metric, power, efficiency in [
+                ("old", 3, "功率 (MW)", 1200, 40), ("new", 2, "功率 (GW)", 1, 50),
+                ("raw", 1, "Power", 2000, 42),
+            ]:
+                add_task(db, name, name, days, config=bo_config(metric))
+                add_point(db, name, 1, efficiency, power, 2, power_name=metric)
+        with self.session() as db:
+            records = home_summary.tube_records(db)["records"]
+        self.assertEqual([(r["task_id"], r["value"], r["unit"]) for r in records if r["kind"] == "power"],
+                         [("raw", 2000, ""), ("old", 1200, "MW")])
+        self.assertEqual(records[0]["with"]["power"], {"unit": "GW", "label": "功率", "value": 1})
+
+    def test_unlabelled_metrics_separate_scales_but_normalize_numeric_formats(self):
+        with self.session.begin() as db:
+            for i, scale in enumerate((1, 1.0, "1", 0, 100)):
+                task_id = f"sim_scale{i}"
+                config = bo_config("Power")
+                config["targetsList"][1]["multiplier"] = scale
+                add_task(db, task_id, task_id, i, config=config)
+                add_point(db, task_id, 1, 30, i + 1, 2, power_name="Power")
+        with self.session() as db:
+            records = home_summary.tube_records(db)["records"]
+        self.assertEqual([r["value"] for r in records if r["kind"] == "power"], [3, 4, 5])
 
     def test_the_latest_task_decides_which_tube_and_its_naming(self):
         with self.session.begin() as db:

@@ -1,0 +1,402 @@
+"""逐点任务的 HTTP 行为、断点与记录。仅使用临时文件、通用数值样本和本地替身。"""
+from copy import deepcopy
+import json
+import sys
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
+
+import database
+import main
+import project_config
+from database import Checkpoint, Task
+from engine import api_data_center, checkpoint_manager, llm_store, precheck, task_bo, task_runtime
+
+
+class PointWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(TemporaryDirectory()))
+        self.source = root / "synthetic.cst"
+        self.source.write_bytes(b"source")
+        self.archive = root / "runs"
+        engine = database._create_sqlite_engine(f"sqlite:///{(root / 'test.db').as_posix()}")
+        stack.callback(engine.dispose)
+        self.sessions = sessionmaker(bind=engine, autoflush=False)
+        stack.enter_context(patch.object(database, "engine", engine))
+        for module in (database, main, api_data_center, checkpoint_manager, llm_store, task_bo):
+            stack.enter_context(patch.object(module, "SessionLocal", self.sessions))
+        for module in (main, task_bo):
+            stack.enter_context(patch.object(module, "ARCHIVE_ROOT", self.archive))
+        stack.enter_context(patch.object(main, "manager", main.ConnectionManager()))
+        stack.enter_context(patch.dict(main.task_status_flags, clear=True))
+
+        interface = ModuleType("cst.interface")
+        self.environment = Mock()
+        self.environment.pid.return_value = 0
+        interface.DesignEnvironment = SimpleNamespace(new=lambda: self.environment)
+        if interface.__name__ in sys.modules:
+            stack.callback(sys.modules.__setitem__, interface.__name__, sys.modules[interface.__name__])
+        else:
+            stack.callback(sys.modules.pop, interface.__name__, None)
+        sys.modules[interface.__name__] = interface
+        self.solver = stack.enter_context(patch.object(task_bo, "run_single_simulation"))
+        self.solver.return_value = {"cost": 2.0}
+        self.advisor = SimpleNamespace(available=False, model="offline", fallback_models=[])
+        stack.enter_context(patch.object(main, "precheck_advisor", return_value=self.advisor))
+        stack.enter_context(patch.object(task_bo, "LLMAdvisor", return_value=self.advisor))
+        stack.enter_context(patch.object(task_bo, "release_rag_model"))
+        stack.enter_context(patch.object(precheck.tube_describe, "describe", return_value=("", {}, {})))
+        stack.enter_context(patch.object(precheck.lawlib, "binding_block", return_value=(None, "")))
+        stack.enter_context(patch.object(precheck.lawlib, "agent_bind"))
+        self.client = stack.enter_context(TestClient(main.app))
+        self.options = {
+            "hybridRandom": 1, "jointPerturbation": False, "confirmationCount": 0,
+            "objective": "cost", "band": {"enabled": False}, "lock": {"enabled": False},
+            "physics": {"workingRatio": False}, "trust": {"challengers": False},
+        }
+        self.payload = {
+            "cstPath": str(self.source), "taskName": "通用测试",
+            "env": {"stableTime": 3.0}, "algo": {"type": "BO-COLD", "nPop": 1, "nGen": 1,
+                                                  "bo": self.options},
+            "paramsList": [self.variable("x")],
+            "targetsList": [{"name": "cost", "mode": "minimize", "path": "synthetic"}],
+        }
+
+    @staticmethod
+    def variable(name):
+        return {"id": name, "name": name, "min": 0, "max": 1, "val": .5, "opt": True}
+
+    def request(self, method, path, **kwargs):
+        response = self.client.request(method, "/api/" + path, **kwargs)
+        self.assertEqual(response.status_code, 200, response.text[:300])
+        return response.json()
+
+    def start(self, expected=3):
+        data = self.request("POST", "start_optimization", json=self.payload)
+        self.assertEqual((data["status"], data["total_gen"]), ("success", expected))
+        return data["task_id"]
+
+    def rows(self, task_id):
+        return self.request("GET", f"tasks/{task_id}/individuals")["individuals"]
+
+    def test_bad_parameters_and_absent_objectives_create_no_task(self):
+        for changed in ({"paramsList": [self.variable("x"), self.variable("x")]},
+                        {"paramsList": [{**self.variable("x"), "val": 2}]},
+                        {"targetsList": [{"name": "cost", "mode": "minimize", "path": ""}]}):
+            with self.subTest(changed=changed):
+                response = self.client.post("/api/start_optimization", json={**self.payload, **changed})
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.json()["status"], "error")
+        self.assertEqual(self.request("GET", "tasks"), [])
+        self.environment.open_project.assert_not_called()
+        self.solver.assert_not_called()
+
+    def test_minimum_and_missing_value_agree_across_history_and_archive(self):
+        self.options.update(confirmationCount=1, parameterDecimals=2)
+        self.solver.side_effect = [{"cost": None}, {"cost": 4}, {"cost": 2}, {"cost": 2}]
+        task_id = self.start(expected=4)
+        rows = self.rows(task_id)
+        self.assertEqual([r["score"] for r in rows], [None, -4, -2, -2])
+        self.assertEqual([r["is_valid"] for r in rows], [False, True, True, True])
+        self.assertEqual([r["metrics_json"]["_bo"]["phase"] for r in rows],
+                         ["baseline", "sensitivity", "search", "confirmation"])
+        self.assertEqual(rows[0]["metrics_json"]["_bo"]["status"], "unavailable")
+        self.assertEqual(rows[-1]["params_json"], rows[-2]["params_json"])
+        history = self.request("GET", f"get_task_data/{task_id}?include_waveforms=false")
+        self.assertEqual(history["total_gen"], 4)
+        self.assertEqual(history["trend_data"]["cost"], [None, 4, 2, 2])
+        summary = json.loads((self.archive / task_id / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual((summary["status"], summary["completed"], summary["budget"]), ("completed", 4, 4))
+        self.assertTrue(summary["candidate_confirmed"])
+        self.assertEqual(summary["pre_confirmation_candidate"]["index"], 3)
+        for call in self.solver.call_args_list:
+            self.assertEqual(call.args[3]["parameterPrecision"], {"x": 2})
+            self.assertEqual(Path(call.args[4]), self.archive / task_id / self.source.name)
+        self.assertEqual(self.source.read_bytes(), b"source")
+
+    def copy_mode(self, mode, **settings):
+        """设置页“工程副本”的取值写进一份临时设置文件（engine/job_files.py 建副本时现读）。"""
+        path = Path(self.source).parent / f"copy_{mode}_{'_'.join(sorted(settings))}.json"
+        path.write_text(json.dumps({"project_copy_mode": mode, **settings}), encoding="utf-8")
+        return patch.object(project_config, "get_settings_path", return_value=path)
+
+    def test_copy_is_kept_by_default_and_removed_after_a_finished_task_when_configured(self):
+        def sample(project, params, targets, cfg, path, env):
+            # 模仿 CST：打开副本后在它旁边生成工程文件夹（结果和缓存）
+            folder = Path(path).with_suffix("")
+            (folder / "Result").mkdir(parents=True, exist_ok=True)
+            (folder / "Result" / "run.bin").write_bytes(b"\0" * 16)
+            return {"cost": 2.0}
+
+        self.solver.side_effect = sample
+        kept = self.start()
+        self.assertTrue((self.archive / kept / self.source.name).is_file())
+        self.assertTrue((self.archive / kept / self.source.stem / "Result" / "run.bin").is_file())
+        with self.copy_mode("clean"):
+            removed = self.start()
+        self.assertEqual([p.name for p in (self.archive / removed).iterdir()], ["summary.json"])
+        self.assertEqual(self.source.read_bytes(), b"source")
+
+    def test_stopped_task_keeps_its_copy_for_resume_even_when_removal_is_configured(self):
+        self.solver.side_effect = [InterruptedError("fixture"), {"cost": 4}, {"cost": 3}]
+        with self.copy_mode("clean"):
+            task_id = self.start()
+            self.assertTrue((self.archive / task_id / self.source.name).is_file())
+            self.request("POST", f"resume_optimization/{task_id}")
+        self.assertEqual([p.name for p in (self.archive / task_id).iterdir()], ["summary.json"])
+        self.assertEqual(self.solver.call_count, 3)
+
+    def test_without_a_copy_the_task_runs_on_the_source_project(self):
+        with self.copy_mode("none"):
+            task_id = self.start()
+        self.environment.open_project.assert_called_once_with(str(self.source.resolve()))
+        for call in self.solver.call_args_list:
+            self.assertEqual(Path(call.args[4]), self.source.resolve())
+        self.assertEqual([p.name for p in (self.archive / task_id).iterdir()], ["summary.json"])
+        self.assertEqual(self.source.read_bytes(), b"source")
+
+    def test_configured_directory_holds_bo_copies_too(self):
+        target = Path(self.source).parent / "copies"
+        with self.copy_mode("keep", work_dir=str(target)):
+            task_id = self.start()
+        for call in self.solver.call_args_list:
+            self.assertEqual(Path(call.args[4]), target / task_id / self.source.name)
+        self.assertTrue((target / task_id / self.source.name).is_file())
+        self.assertEqual([p.name for p in (self.archive / task_id).iterdir()], ["summary.json"])
+
+    def test_pause_request_can_be_withdrawn_then_acknowledged_and_resumed(self):
+        entered, release = Event(), Event()
+
+        def sample(*args):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("synthetic solver not released")
+            return {"cost": 2.0}
+
+        self.solver.side_effect = sample
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            future = workers.submit(self.start)
+            try:
+                self.assertTrue(entered.wait(5))
+                task_id = self.request("GET", "get_running_task")["task_id"]
+                pause, resume = f"pause_optimization/{task_id}", f"resume_pause/{task_id}"
+                first = self.request("POST", pause)
+                self.assertEqual((first["pause_state"], first["paused"]), ("pending", False))
+                self.assertEqual(self.request("POST", resume)["pause_state"], "none")
+                self.assertEqual(self.request("POST", pause)["pause_state"], "pending")
+                release.set()
+                deadline = monotonic() + 5
+                while monotonic() < deadline:
+                    state = self.request("GET", "get_running_task")
+                    if state.get("paused"):
+                        break
+                    Event().wait(.02)
+                self.assertEqual(state["pause_state"], "paused")
+                # Once the worker is known to be paused, read a fresh, stable snapshot.
+                stable = self.request("GET", "get_running_task")
+                self.assertEqual((stable["pause_state"], stable["currentGen"]), ("paused", 1))
+                self.assertEqual(self.solver.call_count, 1)
+                self.assertEqual(len(self.rows(task_id)), 1)
+                resumed = self.request("POST", resume)
+                self.assertFalse(resumed["pause_requested"])
+                self.assertIn(resumed["pause_state"], ("resuming", "none"))
+                self.assertEqual(future.result(timeout=12), task_id)
+            finally:
+                # Never leave a paused background thread alive during fixture teardown.
+                if not future.done():
+                    for key in tuple(main.task_status_flags):
+                        if main.task_status_flags[key] == "running":
+                            main.task_status_flags[key] = "stopping"
+                release.set()
+        self.assertEqual(self.solver.call_count, 3)
+        self.assertEqual(self.request("GET", "get_running_task"), {"status": "none"})
+        self.assertEqual(self.request("POST", pause)["status"], "error")
+        self.assertEqual(self.request("POST", resume)["status"], "error")
+        self.assertFalse((self.archive / task_id / "pause_requested").exists())
+
+    def test_poll_during_pause_acknowledgement_does_not_mix_old_progress_with_new_state(self):
+        # Reproduce the transition during a single GET without timing-dependent sleeps.
+        task_id = "sim_mid_poll"
+        with self.sessions.begin() as db:
+            db.add(Task(id=task_id, name="poll", config_json=self.payload, status="running"))
+        main.task_status_flags[task_id] = "running"
+        self.request("POST", f"pause_optimization/{task_id}")
+        read = main._running_task_summary
+        with ExitStack() as stack:
+            def advance_after_read(tid):
+                snapshot = read(tid)
+                if snapshot["currentGen"] == 0:
+                    with self.sessions.begin() as db:
+                        db.add(database.Generation(task_id=tid, gen_index=1, best_score=-2))
+                    stack.enter_context(task_runtime.waiting_at_pause(tid))
+                return snapshot
+
+            with patch.object(main, "_running_task_summary", side_effect=advance_after_read):
+                transition = self.request("GET", "get_running_task")
+            stable = self.request("GET", "get_running_task")
+            self.assertEqual((stable["pause_state"], stable["currentGen"]), ("paused", 1))
+            self.assertIn((transition["pause_state"], transition["currentGen"]), [("pending", 0), ("paused", 1)])
+
+    def test_interrupted_attempt_survives_resume_and_is_not_submitted_again(self):
+        self.solver.side_effect = [InterruptedError("fixture"), {"cost": 4}, {"cost": 3}]
+        task_id = self.start()
+        first, = self.rows(task_id)
+        self.assertEqual(first["metrics_json"]["_bo"]["status"], "interrupted")
+        self.assertFalse(first["is_valid"])
+        with self.sessions() as db:
+            self.assertEqual(db.get(Task, task_id).status, "stopped")
+            self.assertEqual(db.get(Checkpoint, task_id).gen, 1)
+        resumed = self.request("POST", f"resume_optimization/{task_id}")
+        self.assertEqual((resumed["task_id"], resumed["resume_gen"]), (task_id, 2))
+        rows = self.rows(task_id)
+        self.assertEqual(first, rows[0])
+        self.assertEqual([r["gen_index"] for r in rows], [1, 2, 3])
+        self.assertEqual(self.solver.call_count, 3)
+        with self.sessions() as db:
+            self.assertEqual(db.get(Task, task_id).status, "completed")
+            self.assertIsNone(db.get(Checkpoint, task_id))
+
+    def test_precheck_report_is_attached_once_to_both_readers(self):
+        self.options["llmAssist"] = {"enabled": True, "precheck": True, "report": False}
+        report = self.request("POST", "precheck", json=self.payload)["precheck"]
+        self.assertEqual(report["state"], "findings")
+        self.assertTrue(report["findings"])
+        self.assertEqual(self.request("GET", "tasks"), [])
+        self.solver.assert_not_called()
+        self.options.update(precheckDecision="skipped", precheckId=report["precheckId"])
+        self.solver.side_effect = [InterruptedError("fixture"), {"cost": 3}, {"cost": 2}]
+        task_id = self.start()
+        self.request("POST", f"resume_optimization/{task_id}")
+        archive = f"llm/records/{task_id}"
+        calls = f"llm_calls/{task_id}"
+        entry, = self.request("GET", archive)["records"]
+        call, = self.request("GET", calls)["calls"]
+        for item in (entry, call):
+            self.assertEqual(item["tag"], "precheck")
+            self.assertTrue({"system", "response", "reasoning", "prompt"}.isdisjoint(item))
+        stored = self.request("GET", f"{calls}/{call['id']}")
+        log = self.request("GET", f"{archive}/{entry['id']}")
+        self.assertEqual(stored["response"], log["response"])
+        self.assertIn(report["findings"][0]["text"], stored["response"])
+        self.assertEqual(stored["meta"]["decision"], "skipped")
+        self.assertEqual(self.client.get(f"/api/llm_calls/sim_other/{call['id']}").status_code, 404)
+
+    def test_precheck_rejects_changed_inputs_and_keeps_same_project_reports_separate(self):
+        self.options["llmAssist"] = {"enabled": True, "report": False}
+        first = self.request("POST", "precheck", json=self.payload)["precheck"]
+        changed = deepcopy(self.payload)
+        changed["paramsList"][0]["max"] = .5
+        second = self.request("POST", "precheck", json=changed)["precheck"]
+        self.assertNotEqual(first["precheckId"], second["precheckId"])
+        self.assertNotEqual(first["findings"], second["findings"])
+        self.options.update(precheckDecision="skipped", precheckId=first["precheckId"])
+        other = self.source.with_name("other.cst")
+        other.write_bytes(b"other")
+        for mutate in (
+            lambda p: p.update(cstPath=str(other)),
+            lambda p: p["paramsList"][0].update(max=2),
+            lambda p: p["algo"]["bo"].update(precheckId=second["precheckId"]),
+            lambda p: p["algo"]["bo"].update(precheckDecision="passed"),
+            lambda p: p["algo"]["bo"].update(roles={"voltage": "x"}),
+        ):
+            body = deepcopy(self.payload)
+            mutate(body)
+            result = self.client.post("/api/start_optimization", json=body)
+            self.assertEqual(result.status_code, 422, result.text)
+            self.assertIn("体检", result.json()["message"])
+        self.assertEqual(self.request("GET", "tasks"), [])
+        self.solver.assert_not_called()
+        task_id = self.start()
+        with self.sessions() as db:
+            saved = db.get(Task, task_id).config_json["algo"]["bo"]
+            self.assertEqual(saved["precheckId"], first["precheckId"])
+        entry, = self.request("GET", f"llm/records/{task_id}")["records"]
+        self.assertEqual(entry["tag"], "precheck")
+        detail = self.request("GET", f"llm/records/{task_id}/{entry['id']}")
+        self.assertEqual(detail["response"], precheck.report_text(first, "skipped"))
+
+    def test_file_records_skip_incomplete_lines_and_project_review_fields(self):
+        folder = self.archive / "sim_fixture" / "llm"
+        folder.mkdir(parents=True)
+        entry = {"tag": "review", "response": "A" * 190, "reasoning": "fixture", "prompt": "input",
+                 "model": "local-stub", "ts": 1, "usage": {"total_tokens": 7}}
+        (folder / "llm_log.jsonl").write_text(json.dumps(entry) + '\n{"unfinished":', encoding="utf-8")
+        review = {"agent_reply": "合成记录", "tool_calls": [{"tool": "summary", "details": "fixture"}]}
+        (folder / "review.json").write_text(json.dumps(review), encoding="utf-8")
+        route = "llm/records/sim_fixture"
+        log, report = self.request("GET", route)["records"]
+        self.assertEqual((log["id"], log["preview"], log["tokens"]), ("log-0", "A" * 160, 7))
+        self.assertTrue(log["has_reasoning"])
+        detail = self.request("GET", route + "/log-0")
+        self.assertEqual((detail["response"], detail["prompt"]), ("A" * 190, "input"))
+        self.assertEqual(report["preview"], "合成记录")
+        self.assertEqual(json.loads(self.request("GET", route + "/review")["response"]),
+                         {"复盘报告": "合成记录", "用过的工具": ["summary"]})
+        for record_id in ("log-1", "log-20", "unknown"):
+            self.assertEqual(self.client.get(f"/api/{route}/{record_id}").status_code, 404)
+
+    def test_resume_retains_saved_opening_order_when_model_becomes_unavailable(self):
+        self.check_opening_order(legacy=False)
+
+    def test_legacy_checkpoint_restores_delayed_opening_order_from_saved_suggestions(self):
+        self.check_opening_order(legacy=True)
+
+    def check_opening_order(self, legacy):
+        self.payload["paramsList"].append(self.variable("y"))
+        self.options.update(hybridRandom=3, jointPerturbation=True, llmAssist={
+            "enabled": True, "precheck": False, "report": False,
+            "warmStart": {"count": 2, "afterSpread": True},
+        })
+        self.advisor.available = True
+        staged = [[.25, .25], [.75, .75]]
+        self.solver.side_effect = [*[{"cost": 1}] * 4, InterruptedError("fixture"), {"cost": 2}, {"cost": 3}]
+        with patch.object(task_bo.llm_hooks, "run_warm_start", return_value=staged) as suggest:
+            task_id = self.start(expected=7)
+            with self.sessions.begin() as db:
+                row = db.get(Checkpoint, task_id)
+                checkpoint = deepcopy(row.state_json)
+                saved = checkpoint["bo_state"]
+                self.assertEqual(saved["warm_points"], staged)
+                self.assertEqual(len(saved["records"]), 5)
+                plan = saved["opening_plan"]["points"]
+                self.assertEqual([p["x"] for p in plan[4:]], staged)
+                if legacy:
+                    del saved["opening_plan"]
+                    row.state_json = checkpoint
+            self.advisor.available = False
+            self.request("POST", f"resume_optimization/{task_id}")
+            suggest.assert_called_once()
+        rows = self.rows(task_id)
+        self.assertEqual(len(rows), 7)
+        self.assertEqual(rows[5]["params_json"], {"x": .75, "y": .75})
+        self.assertEqual([r["params_json"] for r in rows[:6]], [dict(zip(("x", "y"), p["x"])) for p in plan])
+
+    def test_resume_keeps_existing_plan_when_model_becomes_available(self):
+        self.options["llmAssist"] = {"enabled": True, "report": False, "warmStart": {"count": 1}}
+        self.solver.side_effect = [InterruptedError("fixture"), {"cost": 2}, {"cost": 3}]
+        task_id = self.start()
+        with self.sessions() as db:
+            plan = db.get(Checkpoint, task_id).state_json["bo_state"]["opening_plan"]["points"]
+        self.advisor.available = True
+        with patch.object(task_bo.llm_hooks, "run_warm_start", return_value=[[.3]]) as suggest, \
+                patch.object(task_bo.ColdBO, "_initial_points", side_effect=AssertionError("plan rebuilt")):
+            self.request("POST", f"resume_optimization/{task_id}")
+            suggest.assert_not_called()
+        rows = self.rows(task_id)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[1]["params_json"], {"x": plan[1]["x"][0]})
+
+
+if __name__ == "__main__":
+    unittest.main()

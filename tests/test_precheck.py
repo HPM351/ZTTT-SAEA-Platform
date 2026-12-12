@@ -88,6 +88,8 @@ class Sandbox(unittest.TestCase):
         finally:
             db.close()
         for patcher in (patch.object(lawlib, "DB_PATH", self.db_path),
+                        patch.object(precheck.llm_store, "record"),
+                        patch.object(precheck.llm_store, "explain"),
                         patch.object(tube_describe, "describe", lambda path, policy=None: TUBE_TEXT),
                         patch.object(tube_describe, "tube_section", lambda *a, **k: "（管型节）")):
             patcher.start()
@@ -260,7 +262,7 @@ class RunTests(Sandbox):
                 # 电压认不出来就不硬认；不硬认的后果由引擎自己说的那句交代
                 self.assertIn("没认出的物理角色：电压、阳极内半径、轴向磁场、阳极腔半径、缝隙张角", texts)
                 self.assertIn("这次不生效：工作比约束（没认出哪个变量是电压）", texts)
-                self.assertIn("这次不生效：救活（阴极半径和电压要都是优化变量；没认出阳极内半径或磁场）", texts)
+                self.assertIn("这次不生效：起振修复（阴极半径和电压要都是优化变量；没认出阳极内半径或磁场）", texts)
                 self.assertTrue(any(t.startswith("开局的联合扰动只有 0 对，改成同时扰动前两个变量") for t in texts), texts)
                 self.assertEqual(report["roles"][1]["name"], None)
 
@@ -293,7 +295,7 @@ class RunTests(Sandbox):
         self.assertEqual(report["tube"], {})
         # 管型描述读不到时，引擎里救活和工作比约束都不工作——体检照实说（磁场是参数表里的固定参数，读得到）
         texts = [f["text"] for f in report["findings"]]
-        self.assertIn("这次不生效：救活（管型描述没读到腔数）", texts)
+        self.assertIn("这次不生效：起振修复（管型描述没读到腔数）", texts)
         self.assertIn("这次不生效：工作比约束（没读到 阳极内半径、腔数）", texts)
 
     def test_a_failed_call_falls_back_to_the_separate_binding_call(self):
@@ -392,6 +394,7 @@ class EndpointAndRunnerTests(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(main, "SessionLocal", self.session))
         stack.enter_context(patch.object(task_bo, "SessionLocal", self.session))
+        stack.enter_context(patch.object(precheck.llm_store, "SessionLocal", self.session))
         stack.enter_context(patch("engine.checkpoint_manager.SessionLocal", self.session))
         stack.enter_context(patch.object(task_bo, "ARCHIVE_ROOT", self.root))
         stack.enter_context(patch.object(main, "ARCHIVE_ROOT", self.root))
@@ -428,11 +431,16 @@ class EndpointAndRunnerTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["run_root"], self.root)
 
     def test_starting_after_a_precheck_records_it_and_does_not_bind_laws_again(self):
+        body = self.payload()
         precheck._stage(str(self.source), self.root, {
             "state": "findings", "roles": [{"role": "voltage", "name": "Va", "source": "默认名"}],
-            "findings": [], "notes": []}, "")
-        body = self.payload()
+            "findings": [], "notes": []}, "", main.OptimizationConfig(**body).model_dump())
+        # Older clients omit the report ID. Accept only the last matching configuration.
         body["algo"]["bo"]["precheckDecision"] = "skipped"                # 页面在体检弹窗上选了“跳过，照常跑”
+        changed = copy.deepcopy(body)
+        changed["algo"]["nGen"] += 1
+        self.assertEqual(self.client.post("/api/start_optimization", json=changed).status_code, 422)
+        self.run.assert_not_called()
         response = self.client.post("/api/start_optimization", json=body)
         self.assertEqual(response.status_code, 200, response.text)
         task_id = response.json()["task_id"]
@@ -445,6 +453,21 @@ class EndpointAndRunnerTests(unittest.TestCase):
         self.assertEqual(precheck.saved_roles(str(self.source), self.root), {})
         detail = self.client.get(f"/api/llm/records/{task_id}/{records[0]['id']}").json()
         self.assertIn("用户的选择：看过这些发现，选择跳过、照常跑", detail["response"])
+
+    def test_explicit_default_role_overrides_a_saved_mapping_before_and_after_precheck(self):
+        body = self.payload()
+        precheck._save_roles(str(self.source), self.root, {"voltage": "Bz"})
+        body["algo"]["bo"]["roles"] = {"voltage": "Va"}
+        cfg = main.OptimizationConfig(**body).model_dump()
+        precheck.with_saved_roles(cfg, self.root)
+        self.assertEqual(cfg["algo"]["bo"]["roles"]["voltage"], "Va")
+        with patch.object(main, "precheck_advisor", return_value=None):
+            report = self.client.post("/api/precheck", json=body).json()["precheck"]
+        self.assertEqual(next(r["name"] for r in report["roles"] if r["role"] == "voltage"), "Va")
+        cfg["algo"]["bo"].update(precheckId=report["precheckId"],
+                                  precheckDecision="passed" if report["state"] == "passed" else "skipped")
+        precheck.validate_precheck(cfg, self.root)
+        self.assertEqual(cfg["algo"]["bo"]["roles"]["voltage"], "Va")
 
     def test_starting_without_a_precheck_still_binds_laws_at_task_start(self):
         response = self.client.post("/api/start_optimization", json=self.payload())

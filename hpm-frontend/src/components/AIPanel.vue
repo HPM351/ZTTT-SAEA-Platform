@@ -60,14 +60,13 @@
           </div>
 
           <div class="ai-header-actions">
-            <span class="ai-readonly-pill">只读快照</span>
             <button
               v-if="messages.length > 0"
               type="button"
               class="ai-tool-btn"
               :disabled="loading || clearingConversation"
-              title="清空当前任务对话"
-              aria-label="清空当前任务对话"
+              title="清空当前对话"
+              aria-label="清空当前对话"
               @click="clearConversation"
             >
               <Trash2 :size="15" :stroke-width="1.8" />
@@ -94,6 +93,58 @@
           </div>
         </header>
 
+        <!-- 工作模式和这一轮对话对着谁：两种模式共用同一个选择，一个或几个任务。没手动选过时默认对着页面当前的任务 -->
+        <div class="ai-context-bar">
+          <SegmentedToggle
+            v-model="mode"
+            :options="MODE_OPTIONS"
+            size="small"
+            block
+            class="ai-mode-toggle"
+            aria-label="助手的工作模式"
+          />
+          <n-select
+            :value="selectedTaskIds"
+            :options="taskSelectOptions"
+            :filter="taskFilter"
+            :render-tag="renderTaskTag"
+            :loading="taskListLoading"
+            :placeholder="taskPlaceholder"
+            multiple
+            filterable
+            size="small"
+            class="ai-task-select"
+            aria-label="选择要对话的任务，可以多选"
+            @update:show="(show) => show && loadTasks(false)"
+            @update:value="onTasksPicked"
+          />
+        </div>
+
+        <!-- 文档模式：上传文档、已上传的清单。存到哪里在设置页“数据与存储路径”里定 -->
+        <div v-if="mode === 'docs'" class="ai-docs-bar">
+          <button type="button" class="ai-doc-btn" :disabled="uploading" @click="fileInput?.click()">
+            <Upload :size="13" :stroke-width="1.9" aria-hidden="true" />
+            <span>{{ uploading ? "读取中…" : "上传文档" }}</span>
+          </button>
+          <input
+            ref="fileInput"
+            type="file"
+            multiple
+            hidden
+            :accept="DOC_ACCEPT"
+            @change="onFilesPicked"
+          />
+          <span class="ai-doc-hint">{{ docsHint }}</span>
+          <div v-if="docs.length" class="ai-doc-list">
+            <span v-for="doc in docs" :key="doc.id" class="ai-doc-chip" :title="doc.name">
+              <FileText :size="12" :stroke-width="1.9" aria-hidden="true" />
+              <span class="ai-doc-name">{{ doc.name }}</span>
+              <em>{{ docChars(doc) }}</em>
+              <button type="button" class="ai-doc-remove" aria-label="移除这份文档" @click="removeDoc(doc.id)">×</button>
+            </span>
+          </div>
+        </div>
+
         <!-- 文档流对话主体 -->
         <div
           ref="chatContainer"
@@ -107,20 +158,12 @@
               <div class="ai-empty-emblem" aria-hidden="true">
                 <Sparkles :size="20" :stroke-width="1.8" />
               </div>
-              <h3 class="ai-empty-title">
-                {{ taskId ? "基于当前任务快照进行深度分析" : "尚未选定实验任务" }}
-              </h3>
-              <p class="ai-empty-desc">
-                {{
-                  taskId
-                    ? "助手会自动读取当前任务的样本数、Top 5 最优解、最近评估轨迹及配置边界，支持 Markdown 对比表格与实时流式输出。"
-                    : "请先在工作台启动任务或加载一条历史任务记录，即可开始对话分析。"
-                }}
-              </p>
+              <h3 class="ai-empty-title">{{ emptyTitle }}</h3>
+              <p class="ai-empty-desc">{{ emptyDesc }}</p>
 
-              <div v-if="taskId" class="ai-quick-prompts">
+              <div v-if="canChat" class="ai-quick-prompts">
                 <button
-                  v-for="prompt in QUICK_PROMPTS"
+                  v-for="prompt in quickPrompts"
                   :key="prompt"
                   type="button"
                   class="ai-prompt-chip"
@@ -159,7 +202,7 @@
                 >
                   <summary class="ai-disclosure-summary">
                     <Database :size="13" :stroke-width="1.8" aria-hidden="true" />
-                    <span>已查阅任务快照（{{ msg.contextFacts.length }} 项依据）</span>
+                    <span>{{ factsLabel }}（{{ msg.contextFacts.length }} 项依据）</span>
                     <ChevronDown :size="13" class="disclosure-chevron" aria-hidden="true" />
                   </summary>
                   <ul class="ai-facts-list">
@@ -205,6 +248,18 @@
                     <Copy v-else :size="13" :stroke-width="1.8" />
                     <span>{{ copiedIndex === i ? "已复制" : "复制" }}</span>
                   </button>
+                  <!-- 文档模式：把这条回复存成本机的 Word 或 Markdown -->
+                  <button
+                    v-for="format in mode === 'docs' ? docFormats : []"
+                    :key="format.value"
+                    type="button"
+                    class="ai-action-btn"
+                    :disabled="Boolean(savingDoc)"
+                    @click="saveAsDocument(msg, format.value)"
+                  >
+                    <Save :size="13" :stroke-width="1.8" />
+                    <span>{{ savingDoc === format.value ? "保存中…" : `存为${format.label}` }}</span>
+                  </button>
                   <button
                     v-if="i === messages.length - 1 && !loading && !clearingConversation"
                     type="button"
@@ -223,13 +278,13 @@
         <!-- 底部自适应多行输入舱 -->
         <footer class="ai-composer-wrap">
           <div class="ai-composer-inner">
-            <div class="ai-composer-box" :class="{ 'is-no-task': !taskId }">
+            <div class="ai-composer-box" :class="{ 'is-no-task': !canChat }">
               <textarea
                 ref="inputRef"
                 v-model="inputText"
                 class="ai-textarea"
-                :placeholder="taskId ? '输入问题（Enter 发送，Shift+Enter 换行）…' : '请先在工作台选择或启动一个任务'"
-                :disabled="!taskId"
+                :placeholder="canChat ? '输入问题（Enter 发送，Shift+Enter 换行）…' : '先在上面的下拉框里选一个任务'"
+                :disabled="!canChat"
                 rows="1"
                 @input="autoResizeTextarea"
                 @keydown.enter.exact.prevent="sendMessage"
@@ -239,7 +294,7 @@
                   <n-select
                     v-model:value="selectedModelKey"
                     class="ai-model-select"
-                    size="tiny"
+                    size="small"
                     filterable
                     :loading="refreshingOptions"
                     :title="selectedModelTitle"
@@ -263,7 +318,7 @@
                   <n-select
                     v-model:value="selectedEffort"
                     class="ai-effort-select"
-                    size="tiny"
+                    size="small"
                     :options="effortSelectOptions"
                     :disabled="loading"
                     :consistent-menu-width="false"
@@ -284,7 +339,7 @@
                   v-else
                   type="button"
                   class="ai-send-btn"
-                  :disabled="!taskId || clearingConversation || !inputText.trim()"
+                  :disabled="!canChat || clearingConversation || !inputText.trim()"
                   title="发送 (Enter)"
                   aria-label="发送"
                   @click="sendMessage"
@@ -301,8 +356,8 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from "vue";
-import { useMessage } from "naive-ui";
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, h } from "vue";
+import { useMessage, NTag } from "naive-ui";
 import {
   ArrowUp,
   ArrowUpRight,
@@ -311,16 +366,22 @@ import {
   ChevronDown,
   Copy,
   Database,
+  FileText,
   Maximize2,
   Minimize2,
   RefreshCw,
   RotateCcw,
+  Save,
   Sparkles,
   Square,
   Trash2,
+  Upload,
   X,
 } from "lucide-vue-next";
+import axios from "axios";
 import { renderSafeMarkdown } from "../utils/safeMarkdown";
+import SegmentedToggle from "./SegmentedToggle.vue";
+import { installAuthInterceptor } from "../utils/desktopBridge";
 
 const props = defineProps({
   visible: Boolean,
@@ -335,12 +396,41 @@ const props = defineProps({
 const emit = defineEmits(["open", "close"]);
 const toast = useMessage();
 
-const QUICK_PROMPTS = [
-  "总结当前任务的整体进展与最优解",
-  "用表格对比前 3 个高分样本的参数与指标差异",
-  "分析最近几步是否存在停滞或约束拦截",
-  "结合现有数据，给出下一步参数范围或策略建议",
+// 两种工作模式（12-12 晚把全局分析并进了只读快照）：只读快照 = 对着选中的一个或几个任务问答，每个任务带概览和详细快照，
+// 可以横向比较；文档模式 = 读用户上传的文档，回复可以一键存成本机的 Word 或 Markdown。两种模式共用同一个任务选择
+const MODE_OPTIONS = [
+  { label: "只读快照", value: "task" },
+  { label: "文档模式", value: "docs" },
 ];
+// 文档模式不属于哪个任务，用一条固定的对话记历史（和后端 task_chat 里的键一致）
+const DOCS_CONVERSATION = "__docs__";
+// 一次对话最多带几个任务（后端 chat_context.MAX_TASKS 也是这个数）
+const MAX_SELECTED_TASKS = 6;
+const DOC_ACCEPT = ".txt,.md,.markdown,.docx,.pdf,.csv,.tsv,.json,.log,.py,.m,.tex,.bib,.yaml,.yml,.xml,.ini";
+// 保存位置原来记在面板里（本机存储），12-12 晚挪到了设置页：面板第一次打开时把原来选的文件夹带过去
+const LEGACY_DOC_FOLDER_KEY = "hpm_ai_doc_folder";
+const DEFAULT_DOC_FORMATS = [{ value: "docx", label: "Word" }, { value: "md", label: "Markdown" }];
+const TASK_STATUS_LABELS = { completed: "已完成", stopped: "已停止", error: "出错", running: "运行中", paused: "已暂停", stopping: "停止中" };
+
+const QUICK_PROMPTS = {
+  task: [
+    "总结当前任务的整体进展与最优解",
+    "用表格对比前 3 个高分样本的参数与指标差异",
+    "分析最近几步是否存在停滞或约束拦截",
+    "结合现有数据，给出下一步参数范围或策略建议",
+  ],
+  compare: [
+    "比较这几个任务的可行点数和最佳效率，做成一张表",
+    "它们的最佳点分别在第几个点上、靠哪类选点找到的",
+    "这几个任务的结果为什么不一样：先核对口径，再说原因",
+    "综合这几个任务，下一步该怎么跑",
+  ],
+  docs: [
+    "总结这份文档的核心结论和方法",
+    "文档里有哪些做法可以用到我们的优化流程里",
+    "结合所选任务的数据和文档，写一份分析报告",
+  ],
+};
 
 const WIDTH_STORAGE_KEY = "hpm_ai_drawer_width";
 const MODEL_STORAGE_KEY = "hpm_ai_chat_model";
@@ -364,6 +454,116 @@ const readStoredStr = (key, fallback = "") => {
   } catch {
     return fallback;
   }
+};
+
+// 这一轮对话对着哪些任务：没手动选过时默认对着页面当前的任务（在跑的那个，或者在历史优化里选的那个）；
+// 在面板里选了就按选的来，直到页面换了任务
+const mode = ref("task");
+const pickedTaskIds = ref(null);
+const followPageTask = ref(true);
+const taskRows = ref([]);
+const taskListLoading = ref(false);
+const taskListLoaded = ref(false);
+
+// 文档模式：上传的文档只留在后端内存里；存到哪里在设置页里定
+const docs = ref([]);
+const uploading = ref(false);
+const docFormats = ref([...DEFAULT_DOC_FORMATS]);
+const docLimits = ref({ docs: 6, chars: 30000, total_chars: 60000 });
+const savingDoc = ref("");
+const fileInput = ref(null);
+
+const defaultTaskIds = computed(() => {
+  if (!followPageTask.value) return [];
+  const id = String(props.taskId || "").trim();
+  return id ? [id] : [];
+});
+const selectedTaskIds = computed(() => pickedTaskIds.value ?? defaultTaskIds.value);
+const selectedCount = computed(() => selectedTaskIds.value.length);
+// 对话记在哪个键下（和后端 task_chat.conversation_key 是同一条规则，测试核对两边写得一样）：
+// 文档模式是固定的一条；只读快照对着一个任务就是那个任务自己的对话，对着几个任务按任务组合记一条
+const conversationKeyFor = (ids) => {
+  const unique = [...new Set(ids.map((id) => String(id || "").trim()).filter(Boolean))].sort();
+  if (!unique.length) return "";
+  return unique.length === 1 ? unique[0] : `multi.${unique.join(".")}`;
+};
+const conversationKey = computed(() => (mode.value === "docs" ? DOCS_CONVERSATION : conversationKeyFor(selectedTaskIds.value)));
+const canChat = computed(() => mode.value === "docs" || selectedCount.value > 0);
+const quickPrompts = computed(() => (
+  mode.value === "docs" ? QUICK_PROMPTS.docs : selectedCount.value > 1 ? QUICK_PROMPTS.compare : QUICK_PROMPTS.task
+));
+const factsLabel = computed(() => (mode.value === "docs" ? "已查阅资料" : "已查阅任务快照"));
+const emptyTitle = computed(() => {
+  if (mode.value === "docs") return "读文档、写文档";
+  if (!selectedCount.value) return "尚未选定任务";
+  return selectedCount.value === 1 ? "基于当前任务快照进行深度分析" : `对比选中的 ${selectedCount.value} 个任务`;
+});
+const emptyDesc = computed(() => {
+  if (mode.value === "docs") {
+    return selectedCount.value
+      ? "上传文档后可以就文档内容提问；助手同时读得到所选任务的数据。让它写报告、总结时，回复下面的按钮能把它存成 Word 或 Markdown。"
+      : "上传文档后可以就文档内容提问；让助手写报告、总结时，回复下面的按钮能把它存成 Word 或 Markdown。在上面选了任务的话，它也读得到那些任务的数据。";
+  }
+  if (!selectedCount.value) return "在上面的下拉框里选一个或几个历史任务，或者先在工作台启动任务，就可以开始对话分析。";
+  return selectedCount.value === 1
+    ? "助手会自动读取当前任务的样本数、可行点与最佳点、最近评估轨迹及配置边界，支持 Markdown 对比表格与实时流式输出。"
+    : "助手会读取这几个任务各自的概览（管子、算法、可行点数、最佳点）和详细快照，可以横向比较；比较之前它会先核对口径。";
+});
+
+// 下拉框里一行任务：名称 · 几个点 · 状态 · 日期
+const taskOptionLabel = (row) => [
+  row.name || row.id,
+  Number.isFinite(row.points) ? `${row.points} 点` : "",
+  TASK_STATUS_LABELS[row.status] || "",
+  row.created_at ? String(row.created_at).slice(5, 16) : "",
+].filter(Boolean).join(" · ");
+// 下拉框里按名称、编号、管子都搜得到（过滤不认 value，所以另存一个 search 字段）
+const taskSearchText = (row) => `${row.id || ""} ${row.name || ""} ${row.tube || ""}`.toLowerCase();
+const taskFilter = (pattern, option) => String(option.search || option.label || "")
+  .includes(String(pattern || "").trim().toLowerCase());
+// 页面当前的任务不在清单里时（刚开跑还没有点，或者清单没读到）也列进去：默认对着它，得看得到它是哪个
+// tag 是选中以后框里那一小块写的字：只写任务名，几个任务才排得开；重名的任务带上日期分得清
+const taskTagLabel = (row, rows = []) => {
+  const name = row.name || row.id;
+  const sameName = rows.filter((other) => (other.name || other.id) === name).length > 1;
+  return sameName && row.created_at ? `${name} · ${String(row.created_at).slice(5, 16)}` : name;
+};
+const taskSelectOptions = computed(() => {
+  const options = taskRows.value.map((row) => ({
+    value: row.id, label: taskOptionLabel(row), tag: taskTagLabel(row, taskRows.value), search: taskSearchText(row),
+  }));
+  const current = defaultTaskIds.value[0];
+  if (current && !taskRows.value.some((row) => row.id === current)) {
+    const label = String(props.contextLabel || "").trim();
+    options.unshift({
+      value: current, label: label && label !== current ? `${current} · ${label}` : current, tag: label || current,
+      search: `${current} ${label}`.toLowerCase(),
+    });
+  }
+  return options;
+});
+// 选中的任务在框里全部列出来，不折叠成“+N”；鼠标停在那一块上能看到下拉清单里的那一长串
+const renderTaskTag = ({ option, handleClose }) => h(NTag, {
+  size: "small",
+  closable: true,
+  bordered: false,
+  title: option.label,
+  internalCloseIsButtonTag: false,
+  internalCloseFocusable: false,
+  onClose: handleClose,
+}, { default: () => option.tag || option.label });
+const taskPlaceholder = computed(() => {
+  if (taskListLoaded.value && !taskRows.value.length && !defaultTaskIds.value.length) return "任务库里还没有任务";
+  return mode.value === "docs" ? "选任务（可选，可多选）：把任务的数据也带给助手" : "选择要对话的任务，可以多选";
+});
+// 在下拉框里选了就记成面板自己的选择；超过上限的那一下不收（下拉框的值是受控的，不收就还是原样）
+const onTasksPicked = (ids) => {
+  const next = [...new Set((Array.isArray(ids) ? ids : []).filter(Boolean))];
+  if (next.length > MAX_SELECTED_TASKS) {
+    toast.warning(`一次最多对着 ${MAX_SELECTED_TASKS} 个任务`);
+    return;
+  }
+  pickedTaskIds.value = next;
 };
 
 const chatGroups = ref([]);
@@ -501,7 +701,7 @@ const messages = ref([]);
 const inputText = ref("");
 const loading = ref(false);
 const clearingTasks = ref(new Set());
-const clearingConversation = computed(() => clearingTasks.value.has(props.taskId));
+const clearingConversation = computed(() => clearingTasks.value.has(conversationKey.value));
 const copiedIndex = ref(-1);
 const stickToBottom = ref(true);
 
@@ -511,16 +711,25 @@ const inputRef = ref(null);
 
 let revision = 0;
 let activeAbortController = null;
+let workspaceRequests = new AbortController();
 let copyResetTimer = null;
 let msgSeq = 0;
 
 const nextMsgId = () => `m_${++msgSeq}_${Date.now()}`;
 
 const displayContext = computed(() => {
-  const label = String(props.contextLabel || "").trim();
-  const id = String(props.taskId || "").trim();
-  if (label && id && label !== id) return `${label} · ${id}`;
-  return label || id || "未绑定任务";
+  // 页面给的名称只对页面自己那个任务有效；别的任务用清单里的名称
+  const nameOf = (id) => {
+    const pageLabel = id === defaultTaskIds.value[0] ? String(props.contextLabel || "").trim() : "";
+    if (pageLabel && pageLabel !== id) return pageLabel;
+    const row = taskRows.value.find((item) => item.id === id);
+    return row && row.name && row.name !== row.id ? row.name : id;
+  };
+  const ids = selectedTaskIds.value;
+  const names = ids.map(nameOf);
+  if (mode.value === "docs") return names.length ? `文档 + ${names.length} 个任务：${names.join("、")}` : "文档模式 · 未选任务";
+  if (!names.length) return "未绑定任务";
+  return names.length === 1 && names[0] !== ids[0] ? `${names[0]} · ${ids[0]}` : `${names.length} 个任务：${names.join("、")}`;
 });
 
 const panelInlineStyle = computed(() => {
@@ -569,6 +778,18 @@ const startResize = (event) => {
 };
 
 // ================= 全局快捷键：Ctrl+J 开关 / Esc 退回或收起 =================
+// 面板里的下拉菜单开着时，Esc 只收菜单（控件自己收），不收面板。
+// 这个监听挂在捕获阶段：下拉控件处理完 Esc 会当场收起菜单，等按键冒泡到 window 就认不出它了。
+// “开着”要同时满足两条：菜单画在页面上（收起后它还留着，只是不显示），按下拉控件自己也还认为菜单开着
+// （可搜索的下拉只要输入框有焦点就一直算激活，所以光看激活标记不行；菜单淡出的那零点几秒里它已经不算了）
+// 页面上不止一个下拉（页面自己的历史任务下拉开过一次，关着的菜单就排在最前面），所以是“有没有哪个菜单画着”
+const escapeBelongsToDropdown = (event) => {
+  const menuDrawn = [...document.querySelectorAll(".n-base-select-menu")]
+    .some((menu) => menu.getBoundingClientRect().height > 0);
+  if (!menuDrawn) return false;
+  return !!event.target?.closest?.(".ai-studio .n-base-selection--active");
+};
+
 const onGlobalKeydown = (event) => {
   if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "j") {
     event.preventDefault();
@@ -577,6 +798,7 @@ const onGlobalKeydown = (event) => {
     return;
   }
   if (event.key === "Escape" && props.visible) {
+    if (escapeBelongsToDropdown(event)) return;
     if (isFocusMode.value) {
       isFocusMode.value = false;
     } else {
@@ -589,15 +811,41 @@ const onSettingsUpdated = () => {
   loadChatOptions();
 };
 
+const onWorkspaceChanged = () => {
+  revision++;
+  taskRequest++;
+  stopStreaming();
+  workspaceRequests.abort();
+  workspaceRequests = new AbortController();
+  // 页面可能还显示旧任务。同名 ID 也要等新工作区明确选中后才绑定。
+  followPageTask.value = false;
+  pickedTaskIds.value = null;
+  taskRows.value = [];
+  taskListLoaded.value = taskListLoading.value = false;
+  messages.value = [];
+  clearingTasks.value.clear();
+  inputText.value = "";
+  docs.value = [];
+  uploading.value = false;
+  savingDoc.value = "";
+  if (fileInput.value) fileInput.value.value = "";
+  mode.value = "task";
+  emit("close");
+};
+
 onMounted(() => {
-  window.addEventListener("keydown", onGlobalKeydown);
+  window.addEventListener("keydown", onGlobalKeydown, true);
   window.addEventListener("hpm-llm-settings-updated", onSettingsUpdated);
+  window.addEventListener("hpm-workspace-changed", onWorkspaceChanged);
   loadChatOptions();
+  carryOverLegacyDocFolder();
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener("keydown", onGlobalKeydown);
+  window.removeEventListener("keydown", onGlobalKeydown, true);
   window.removeEventListener("hpm-llm-settings-updated", onSettingsUpdated);
+  window.removeEventListener("hpm-workspace-changed", onWorkspaceChanged);
+  workspaceRequests.abort();
   stopResize();
   stopStreaming();
   if (copyResetTimer) window.clearTimeout(copyResetTimer);
@@ -645,8 +893,15 @@ const normalizeStoredMessage = (raw) => {
   };
 };
 
+// 页面换了任务（新任务开跑，或者在历史优化里选了别的）就以页面的为准，面板里另选的作废
+watch(() => props.taskId, () => {
+  pickedTaskIds.value = null;
+  followPageTask.value = true;
+});
+
+// 换了对话对象（换了任务、换了模式）就从头加载那条对话
 watch(
-  () => props.taskId,
+  conversationKey,
   () => {
     stopStreaming();
     revision++;
@@ -654,7 +909,7 @@ watch(
     inputText.value = "";
     loading.value = false;
     nextTick(autoResizeTextarea);
-    if (props.visible && props.taskId) loadHistory();
+    if (props.visible && conversationKey.value) loadHistory();
   },
   { immediate: true },
 );
@@ -664,20 +919,55 @@ watch(
   async (v) => {
     if (v) {
       loadChatOptions();
+      loadTasks();
+      if (mode.value === "docs") loadDocs();
       await nextTick();
       autoResizeTextarea();
       inputRef.value?.focus();
-      if (messages.value.length === 0 && props.taskId) loadHistory();
+      if (messages.value.length === 0 && conversationKey.value) loadHistory();
       scrollToBottom(true);
     }
   },
 );
 
+watch(mode, (value) => {
+  if (!props.visible) return;
+  loadTasks();
+  if (value === "docs") loadDocs();
+});
+
+// 任务清单：存了点的任务。面板打开和换模式时取一次；展开下拉框时没有取到过就再试
+let taskRequest = 0;
+async function loadTasks(force = false) {
+  if (taskListLoading.value || (!force && taskListLoaded.value)) return;
+  const request = ++taskRequest;
+  taskListLoading.value = true;
+  try {
+    const res = await fetch("/api/llm/chat_tasks", { signal: workspaceRequests.signal });
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+    const data = await res.json();
+    if (request !== taskRequest) return;
+    if (data.status !== "success" || !Array.isArray(data.tasks)) {
+      throw new Error(data.message || `HTTP ${res.status}`);
+    }
+    taskRows.value = data.tasks;
+    taskListLoaded.value = true;
+  } catch (err) {
+    if (request !== taskRequest) return;
+    // 404 是后端还是改动前的进程（没重启）：说清楚该怎么办。页面当前有任务时不用清单也能对话，默认就对着它
+    if (err?.status === 404) toast.error("后端还没有这个接口：重启后端后再试", { duration: 6000 });
+    else toast.error("任务清单读取失败，展开下拉框可以重试");
+  } finally {
+    if (request === taskRequest) taskListLoading.value = false;
+  }
+}
+
 async function loadHistory() {
-  if (!props.taskId) return;
+  const key = conversationKey.value;
+  if (!key) return;
   const version = ++revision;
   try {
-    const res = await fetch(`/api/llm/history/${encodeURIComponent(props.taskId)}`);
+    const res = await fetch(`/api/llm/history/${encodeURIComponent(key)}`, { signal: workspaceRequests.signal });
     const data = await res.json();
     if (version === revision && data.status === "success" && Array.isArray(data.messages)) {
       messages.value = data.messages.map(normalizeStoredMessage);
@@ -687,21 +977,23 @@ async function loadHistory() {
 }
 
 async function clearConversation() {
-  const taskId = props.taskId;
-  if (!taskId || loading.value || clearingConversation.value) return;
-  clearingTasks.value.add(taskId);
+  const key = conversationKey.value;
+  if (!key || loading.value || clearingConversation.value) return;
+  const { signal } = workspaceRequests;
+  clearingTasks.value.add(key);
   try {
-    const res = await fetch(`/api/llm/history/${encodeURIComponent(taskId)}`, { method: "DELETE" });
+    const res = await fetch(`/api/llm/history/${encodeURIComponent(key)}`, { method: "DELETE", signal });
     const result = await res.json();
+    if (signal.aborted) return;
     if (!res.ok || result.status !== "success") throw new Error(result.message || `HTTP ${res.status}`);
-    if (props.taskId === taskId) {
+    if (conversationKey.value === key) {
       revision++;
       messages.value = [];
     }
   } catch (err) {
-    if (props.taskId === taskId) toast.error(`清空对话失败：${err.message}`);
+    if (!signal.aborted && conversationKey.value === key) toast.error(`清空对话失败：${err.message}`);
   } finally {
-    clearingTasks.value.delete(taskId);
+    if (!signal.aborted) clearingTasks.value.delete(key);
   }
 }
 
@@ -750,13 +1042,13 @@ function parseSseFrames(buffer, onFrame) {
 }
 
 const askPrompt = (text) => {
-  if (!props.taskId || loading.value) return;
+  if (!canChat.value || loading.value) return;
   inputText.value = text;
   sendMessage();
 };
 
 const regenerateLast = () => {
-  if (loading.value || !props.taskId) return;
+  if (loading.value || !canChat.value) return;
   // Find the most recent user message and resend
   for (let idx = messages.value.length - 1; idx >= 0; idx--) {
     if (messages.value[idx].role === "user") {
@@ -768,9 +1060,20 @@ const regenerateLast = () => {
   }
 };
 
+// 发给后端的一问：记在哪个对话键下、哪种模式、对着哪些任务（后端按这份名单取快照，也按它定对话键）
+const chatRequestBody = (text, thinkingEffort, selection = {}) => ({
+  task_id: conversationKey.value,
+  task_ids: [...selectedTaskIds.value],
+  message: text,
+  thinking_effort: thinkingEffort,
+  mode: mode.value,
+  ...(selection.provider_id ? { provider_id: selection.provider_id } : {}),
+  ...(selection.model ? { model: selection.model } : {}),
+});
+
 async function sendMessage() {
   const text = inputText.value.trim();
-  if (!text || loading.value || clearingConversation.value || !props.taskId) return;
+  if (!text || loading.value || clearingConversation.value || !canChat.value) return;
 
   const version = ++revision;
   messages.value.push({
@@ -806,13 +1109,7 @@ async function sendMessage() {
   activeAbortController = controller;
 
   try {
-    const reqBody = {
-      task_id: props.taskId,
-      message: text,
-      thinking_effort,
-    };
-    if (provider_id) reqBody.provider_id = provider_id;
-    if (model) reqBody.model = model;
+    const reqBody = chatRequestBody(text, thinking_effort, { provider_id, model });
 
     const res = await fetch("/api/llm/discuss/stream", {
       method: "POST",
@@ -916,6 +1213,125 @@ async function sendMessage() {
       loading.value = false;
       scrollToBottom(false);
     }
+  }
+}
+
+// ================= 文档模式：上传、移除、选保存位置、把回复存成文档 =================
+const docChars = (doc) => `${doc.chars}${doc.truncated ? "+" : ""} 字`;
+
+const docsHint = computed(() => {
+  if (uploading.value) return "正在读取…";
+  if (!docs.value.length) {
+    return `支持文本、Markdown、Word、PDF；每份最多读入前 ${Math.round(docLimits.value.chars / 1000) / 10} 万字，后端重启后要重新上传`;
+  }
+  const total = docs.value.reduce((sum, doc) => sum + (Number(doc.chars) || 0), 0);
+  return `已上传 ${docs.value.length} 份，共 ${total} 字`;
+});
+
+// 后端拒绝时把原因带出来（FastAPI 的 HTTPException 放在 detail 里）
+const apiErrorText = (err, fallback) => {
+  const detail = err?.response?.data?.detail;
+  return typeof detail === "string" && detail ? detail : err?.message || fallback;
+};
+
+async function loadDocs() {
+  const { signal } = workspaceRequests;
+  try {
+    const res = await fetch(`/api/llm/docs/${encodeURIComponent(DOCS_CONVERSATION)}`, { signal });
+    const data = await res.json();
+    if (signal.aborted) return;
+    if (!res.ok || data.status !== "success") throw new Error(data.message || `HTTP ${res.status}`);
+    docs.value = Array.isArray(data.docs) ? data.docs : [];
+    if (Array.isArray(data.formats) && data.formats.length) docFormats.value = data.formats;
+    if (data.limits) docLimits.value = data.limits;
+  } catch {}
+}
+
+function onFilesPicked(event) {
+  const files = Array.from(event.target.files || []);
+  event.target.value = "";                       // 同一份文件再选一次也要触发 change
+  if (files.length) uploadDocs(files);
+}
+
+async function uploadDocs(files) {
+  if (uploading.value) return;
+  const { signal } = workspaceRequests;
+  const form = new FormData();
+  form.append("conversation", DOCS_CONVERSATION);
+  files.forEach((file) => form.append("files", file));
+  uploading.value = true;
+  installAuthInterceptor();                      // 这几个接口要会话令牌，拦截器会带上
+  try {
+    const res = await axios.post("/api/desktop/chat_docs/upload", form, { signal });
+    if (signal.aborted) return;
+    const data = res.data || {};
+    if (data.status !== "success") throw new Error(data.message || "上传失败");
+    docs.value = Array.isArray(data.docs) ? data.docs : docs.value;
+    const errors = Array.isArray(data.errors) ? data.errors : [];
+    const added = files.length - errors.length;
+    if (added > 0) toast.success(`已读入 ${added} 份文档`);
+    errors.forEach((text) => toast.warning(text, { duration: 6000 }));
+  } catch (err) {
+    if (!signal.aborted) toast.error(`上传失败：${apiErrorText(err, "未知错误")}`);
+  } finally {
+    if (!signal.aborted) uploading.value = false;
+  }
+}
+
+async function removeDoc(docId) {
+  const { signal } = workspaceRequests;
+  installAuthInterceptor();
+  try {
+    const res = await axios.post("/api/desktop/chat_docs/remove", { conversation: DOCS_CONVERSATION, doc_id: docId }, { signal });
+    if (signal.aborted) return;
+    docs.value = Array.isArray(res.data?.docs) ? res.data.docs : docs.value.filter((doc) => doc.id !== docId);
+  } catch (err) {
+    if (!signal.aborted) toast.error(`移除失败：${apiErrorText(err, "未知错误")}`);
+  }
+}
+
+// 保存位置原先记在本机存储里（在面板里改的那个）。现在以设置页为准：第一次打开时把原来选的文件夹带过去，带成功了就把旧的删掉
+async function carryOverLegacyDocFolder() {
+  let folder = "";
+  try {
+    folder = String(localStorage.getItem(LEGACY_DOC_FOLDER_KEY) || "").trim();
+  } catch {
+    return;
+  }
+  if (!folder) return;
+  installAuthInterceptor();
+  try {
+    await axios.post("/api/settings", { assistant_docs_dir: folder });
+    localStorage.removeItem(LEGACY_DOC_FOLDER_KEY);
+  } catch {}                                      // 带不过去就算了：以后存到设置里的位置
+}
+
+// 存成文档时的文件名：取回复的第一个标题，没有就按日期时间；路径符和特殊字符由后端换成下划线
+const documentStem = (content, now = new Date()) => {
+  const heading = String(content || "").split("\n").find((line) => /^#{1,6}\s+\S/.test(line));
+  if (heading) return heading.replace(/^#{1,6}\s+/, "").slice(0, 60);
+  const pad = (value) => String(value).padStart(2, "0");
+  return `AI助手文档_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+};
+
+// 存到哪里不在这里给：后端只认设置页里定的那个位置
+async function saveAsDocument(msg, format) {
+  if (savingDoc.value || !msg?.content) return;
+  const { signal } = workspaceRequests;
+  savingDoc.value = format;
+  installAuthInterceptor();
+  try {
+    const res = await axios.post("/api/desktop/chat_docs/save", {
+      content: msg.content,
+      filename: documentStem(msg.content),
+      format,
+    }, { signal });
+    if (signal.aborted) return;
+    toast.success(res.data?.path ? `已保存：${res.data.path}` : "已保存", { duration: 6000 });
+  } catch (err) {
+    if (!signal.aborted) toast.error(`保存失败：${apiErrorText(err, "未知错误")}`);
+  } finally {
+    if (!signal.aborted) savingDoc.value = "";
   }
 }
 
@@ -1148,15 +1564,143 @@ async function onThreadDelegatedClick(event) {
   flex-shrink: 0;
 }
 
-.ai-readonly-pill {
-  padding: 3px 9px;
+/* ================= 工作模式与对话对象 ================= */
+/* 模式开关一行、对着谁一行：面板不宽，挤在一行时多选的标签只剩几个字 */
+.ai-context-bar {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 16px 10px 18px;
+  border-bottom: 1px solid var(--table-divider);
+}
+
+.ai-mode-toggle {
+  min-width: 0;
+}
+
+.ai-task-select {
+  width: 100%;
+  min-width: 0;
+}
+
+/* 选中的任务名字有长有短：一块标签最宽占满一行，再长就省略，停上去看全称 */
+.ai-task-select :deep(.n-tag) {
+  max-width: 100%;
+}
+
+.ai-task-select :deep(.n-tag__content) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 文档模式：上传、已上传的文档（同一行放不下就另起一行，清单整体在第二行） */
+.ai-docs-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 16px 10px 18px;
+  border-bottom: 1px solid var(--table-divider);
+}
+
+.ai-doc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
   border-radius: var(--radius-pill);
-  background: var(--tray-bg);
-  box-shadow: var(--tray-shadow);
-  font-size: 11.5px;
-  font-weight: 500;
+  background-color: var(--ctl-bg);
+  box-shadow: var(--ctl-shadow);
   color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    color 140ms var(--ease-out),
+    transform 140ms var(--ease-out),
+    box-shadow 140ms var(--ease-out);
+}
+
+.ai-doc-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+@media (hover: hover) {
+  .ai-doc-btn:not(:disabled):hover {
+    color: var(--text-primary);
+  }
+}
+
+.ai-doc-btn:not(:disabled):active {
+  transform: scale(0.96);
+  box-shadow: var(--ctl-pressed);
+}
+
+.ai-doc-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ai-doc-list {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-doc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 6px 3px 9px;
+  border-radius: var(--radius-pill);
+  background-color: var(--tray-bg);
+  box-shadow: var(--tray-shadow);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.ai-doc-chip em {
+  font-style: normal;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ai-doc-name {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-doc-remove {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .ai-doc-remove:hover {
+    background-color: var(--accent-primary-soft);
+    color: var(--text-primary);
+  }
 }
 
 .ai-tool-btn {
@@ -1724,8 +2268,8 @@ async function onThreadDelegatedClick(event) {
 }
 
 .ai-refresh-models-btn {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   border: 0;
   border-radius: 7px;
   background: transparent;

@@ -646,6 +646,7 @@ const recheckService = async () => {
 const RECENT_DAYS = 7;
 const recentTasks = ref([]);
 const windowTasks = ref([]);
+let workspaceRequests = new AbortController();
 const recentWindow = reactive({ total: "—", fallback: false, error: false, loading: false, closed: false });
 const hasHiddenTasks = ref(false);
 
@@ -798,13 +799,15 @@ const tubeRecords = ref(null);
 const recordLoadState = ref("loading");
 
 const fetchTubeRecords = async () => {
+  const { signal } = workspaceRequests;
   try {
-    const res = await axios.get(`${API_BASE}/tube_records`);
+    const res = await axios.get(`${API_BASE}/tube_records`, { signal });
+    if (signal.aborted) return;
     if (res.data?.status !== "success") throw new Error("读取纪录失败");
     tubeRecords.value = res.data;
     recordLoadState.value = "ready";
   } catch {
-    recordLoadState.value = "error";
+    if (!signal.aborted) recordLoadState.value = "error";
   }
 };
 
@@ -814,6 +817,7 @@ const recordCard = (data) => {
   const efficiency = records.find((r) => r.kind === "efficiency");
   const power = records.find((r) => r.kind === "power");
   const main = efficiency || power;
+  const separateUnits = records.length > Number(Boolean(efficiency)) + Number(Boolean(power));
   if (!main) {
     return {
       value: "—",
@@ -831,15 +835,15 @@ const recordCard = (data) => {
     value: formatScore(main.value),
     unit: main.unit,
     stats: [
-      main === efficiency ? shown("最大功率", power) : shown("最高效率", efficiency),
+      main === efficiency ? shown(separateUnits ? "功率纪录" : "最大功率", power) : shown("最高效率", efficiency),
       frequency ? `这一点频率 ${formatScore(frequency.value)}${frequency.unit ? ` ${frequency.unit}` : ""}` : null,
     ].filter(Boolean),
     // 哪一项、第几点写在前面，任务名放在最后：卡片窄，截掉的是任务名（完整文字在 title 里）
     subtitle: `${data.tube} · ${main.label}纪录出自第 ${main.index} 点 ·「${main.task_name}」`,
     taskId: main.task_id,
     // 角标要短，长了会把标题挤成几行；任务数放到提示里
-    chip: `${data.points} 个达标点`,
-    chipTitle: `${data.tasks} 个混合 BO 任务的达标点里挑出来的`,
+    chip: separateUnits ? "按单位分组" : `${data.points} 个达标点`,
+    chipTitle: separateUnits ? "历史任务单位或倍率无法统一，分别显示各指标最近一组的纪录" : `${data.tasks} 个混合 BO 任务的达标点里挑出来的`,
   };
 };
 
@@ -1096,13 +1100,15 @@ const fetchLatestConvergence = async (force = false) => {
 
 const fetchRecentTasks = async () => {
   if (recentWindow.loading || recentWindow.closed) return;
+  const { signal } = workspaceRequests;
   recentWindow.loading = true;
   syncHiddenState();
   try {
     const res = await axios.get(`${API_BASE}/recent_tasks`, {
+      signal,
       params: { task_type: "all", days: RECENT_DAYS, limit: 0 },
     });
-    if (recentWindow.closed) return;
+    if (signal.aborted || recentWindow.closed) return;
     if (res.data.status === "success" && Array.isArray(res.data.tasks)) {
       recentWindow.error = false;
       const all = res.data.tasks;
@@ -1116,9 +1122,9 @@ const fetchRecentTasks = async () => {
       recentWindow.error = true;
     }
   } catch {
-    recentWindow.error = true;
+    if (!signal.aborted) recentWindow.error = true;
   } finally {
-    recentWindow.loading = false;
+    if (!signal.aborted) recentWindow.loading = false;
   }
 };
 
@@ -1147,6 +1153,18 @@ const clearTaskDisplay = () => {
 // ================= 生命周期 =================
 let pollInterval = null;
 
+const onWorkspaceChanged = () => {
+  workspaceRequests.abort();
+  workspaceRequests = new AbortController();
+  recentTasks.value = [];
+  windowTasks.value = [];
+  Object.assign(recentWindow, { total: "—", fallback: false, error: false, loading: false });
+  fetchLatestConvergence();
+  tubeRecords.value = null;
+  recordLoadState.value = "loading";
+  refreshHomePage();
+};
+
 const handleResize = () => {
   convergenceChart?.resize();
 };
@@ -1156,6 +1174,7 @@ watch(isDarkMode, () => {
 });
 
 onMounted(() => {
+  window.addEventListener("hpm-workspace-changed", onWorkspaceChanged);
   syncHiddenState();
   refreshHomePage();
   openGuideFromQuery();
@@ -1172,6 +1191,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener("hpm-workspace-changed", onWorkspaceChanged);
+  workspaceRequests.abort();
   recentWindow.closed = true;
   convergenceRequest?.controller.abort();
   if (pollInterval) window.clearInterval(pollInterval);

@@ -1,0 +1,57 @@
+# 前后端回归检查
+
+在仓库根目录用 PowerShell 运行。普通开发建议用第一条，发布验收用第二条。
+
+```powershell
+.\.venv\Scripts\python.exe tools\check_project.py
+.\.venv\Scripts\python.exe tools\check_project.py --rust --strict
+```
+
+命令会显示本次 `reports/checks_时间戳/summary.md` 的位置。该目录已由 Git 忽略。每次运行都会保留独立日志和接口记录，失败的浏览器用例还会尝试保存截图。
+
+## 环境
+
+- 使用安装了 `requirements.txt` 依赖的开发环境，完整套件需要 PyTorch、scikit-learn、geatpy、FastAPI、httpx 等。验证环境为 Windows、Python 3.10.11 和 Node 24.18.0。
+- 首次检出或前端锁文件变化后运行 `npm --prefix hpm-frontend ci`。浏览器测试通过开发依赖 `playwright-core` 使用已安装的 Chrome、Edge 或 Chromium。搜索不到时用 `$env:CHROME_PATH` 指定浏览器可执行文件的绝对路径。
+- `--rust` 额外运行桌面外壳的 `cargo test --locked --offline -j 4`。需要桌面构建工具和本机 Cargo 依赖缓存。首次准备环境可在 `desktop/src-tauri` 执行 `cargo fetch --locked`。临时目录要有足够的编译空间。
+- 无需启动前后端服务，也无需安装真实求解器、提供工程文件或填写大模型密钥。
+
+## 选择运行范围
+
+| 参数 | 做什么 |
+|---|---|
+| 无 | Python 全套、Node 前端测试、Vite 生产构建、浏览器联调 |
+| `--only backend` | Python unittest 全套，含接口、后台任务、文档、数据库、桌面启动和下载页 |
+| `--only frontend` | 运行 `hpm-frontend` 的 `npm test`，包含 Vue 函数测试 |
+| `--only browser` | 重新构建到临时目录，通过本机独立服务执行浏览器流程 |
+| `--only rust` | 只运行桌面 Rust 测试 |
+| `--strict` | 可与上述参数组合。已知问题、跳过项都会使进程返回非零。后端和浏览器同时运行时，还要求每个公开操作至少有一次成功响应或握手 |
+
+### 怎么看结果
+
+- **常规模式**会保留已知问题清单，不把这些用例计入通过数。新的普通失败、执行错误、构建失败、缺少结果或已知失败用例意外通过都会令检查返回非零。常规模式退出码为 0 仍需查看已知问题栏。
+- **严格模式**适合发布检查。只要仍有已知失败，即使没有新增失败也会返回 1。先看 `summary.md`，再在 `backend.log` 搜索 `KNOWN:`、`FAIL:`、`ERROR:`，或在 `frontend.log` 搜索 `审阅`。已知用例实际执行了断言。
+- `routes.json` 统计主应用 OpenAPI 中的方法和模板路径，以及注册的 WebSocket 路径。`backend.json` 和 `browser.json` 分列各阶段。`observed` 记录收到响应头或 WS 握手/关闭事件的操作，`accepted` 记录至少一次 2xx 或握手成功的操作。路由命中率不能代表分支覆盖率。业务错误也可能通过 HTTP 200 返回。
+- 2026-12-13 审阅中的 20 个后端和 7 个前端已知失败用例现已转为普通回归测试。保留原始复现条件和正确行为断言。后续失败先查原因，避免通过新增预期失败或跳过标记绕过检查。
+
+## 覆盖范围
+
+| 文件 | 主要断言 |
+|---|---|
+| `test_workflow_workspace.py` | 工作区预览、备份、切库、旧库兼容、配置、会话隔离、历史、波形、训练日志、单位、Excel、旧调用回填 |
+| `test_workflow_tasks.py` | 工程副本、参数、配置、预检、扫参、批量算法、互斥、终止与断点恢复、WS、归档与删除 |
+| `test_workflow_bo.py` | 逐点任务、暂停撤销与确认、进度读取时序、停止续跑、建议顺序、复盘和调用详情 |
+| `test_workflow_assistant.py` | 多任务和文档模式、流中断、模型回退、上下文、历史隔离、排序、Word 与 Markdown |
+| `test_workflow_nn.py` | 临时 TorchScript 模型、预测及梯度、三维扫描、离线演化、增量回放、在线训练、重新加载、写库失败 |
+| `test_workflow_desktop.py`、`test_workflow_desktop_entry.py` | 登录会话、引导、目录联动、探测、设置、更新与任务互斥，区分导入模块和脚本启动 |
+| [Vue 边界回归](../hpm-frontend/tests/contract-regressions.test.cjs) | 使用 Vue 编译器读取视图中的实际函数，在受控环境模拟预检返回顺序、配置重载、手动映射、频谱坐标轴、零概率和跨模型历史 |
+| [浏览器工作流](../hpm-frontend/e2e/workflows.test.mjs) | 首页到指定任务、波形和导出，设置保存与重载，扫参和优化分别保存、启动、接收 WS 并回查每条记录，文档上传和流式回答、保存和移除，神经网络加载和预测显示，切换波形后核对图表实际绘制的时间和频率轴 |
+| `test_home_summary.py`、`test_rag_model_lifecycle.py` | 首页多单位纪录、104 项混合任务的查询数上限，检索状态、路径隔离与模型生命周期 |
+
+### 测试隔离与边界
+
+[统一入口](../tools/check_project.py) 在临时目录复制后端源码、测试和少量仓库资源，过滤本项目的路径及模型配置环境变量。Vue 在现有前端目录运行测试和构建，构建输出指向临时目录。浏览器服务仅绑定 `127.0.0.1` 的临时端口。使用临时 SQLite、项目副本、合成样本和浏览器上下文。不要直接运行 `check_api.py`，也不要把浏览器测试指向正在使用的服务。
+
+真实 Vue、FastAPI、SQLite、序列化、推送和文件读写参与联调。文件选择、求解器、模型服务、安装器等外部边界采用替身。测试里的模型只负责验证程序输入输出与持久化。桌面脚本入口用 TestClient 接管服务启动。Rust 现有用例只验证窗口布局。
+
+发布前仍需在可丢弃的工作区单独验收真实外部软件兼容性、模型账号、桌面打包后的文档解析、托盘与退出、安装升级和长任务中断恢复。自动检查没有覆盖所有实际硬件、网络、文档或历史数据组合。
