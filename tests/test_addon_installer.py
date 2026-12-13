@@ -321,11 +321,16 @@ class InstallerTemplateTests(unittest.TestCase):
         self.assertTrue(data.startswith(b"\xef\xbb\xbf"), "makensis 靠 BOM 认 UTF-8，丢了安装器里就是乱码")
         text = data.decode("utf-8-sig").replace("\r\n", "\n")
         for language in ("LANG_SIMPCHINESE", "LANG_ENGLISH"):
-            for name in ("HpmAddonTitle", "HpmAddonSubtitle", "HpmAddonIntro", "HpmAddonPytorch", "HpmAddonEmbedding"):
+            for name in ("HpmAddonTitle", "HpmAddonSubtitle", "HpmAddonIntro", "HpmAddonPytorch", "HpmAddonEmbedding",
+                         "HpmDeleteDataBox", "HpmDeleteDataNote"):
                 self.assertIn(f"LangString {name} ${{{language}}} ", text)
         for function in ("HpmAddonRememberPrevious", "HpmAddonPageCreate", "HpmAddonPageLeave",
                          "HpmAddonPytorchClicked", "HpmAddonEmbeddingClicked"):
             self.assertIn(f"Function {function}\n", text)
+        # 卸载确认页先照 Tauri 的原样建，再把“删除应用程序数据”的文字换掉
+        confirm = text[text.index("Function un.HpmConfirmShow"):]
+        self.assertIn("Call un.ConfirmShow\n", confirm)
+        self.assertIn("SendMessage $DeleteAppDataCheckbox ${WM_SETTEXT} 0", confirm)
 
     def test_the_template_is_the_default_one_plus_the_marked_blocks_and_stays_ascii(self):
         data = (self.TAURI / "installer.nsi").read_bytes()
@@ -338,11 +343,19 @@ class InstallerTemplateTests(unittest.TestCase):
             ("${If} $HpmAddonPageShown = 1", 1),
             ("Call HpmAddonRememberPrevious", 1),
             ('RMDir /r "$INSTDIR\\app"', 1),
+            ("MUI_PAGE_CUSTOMFUNCTION_SHOW un.HpmConfirmShow", 1),
+            ('RmDir /r "$LOCALAPPDATA\\HPM_Opt"', 1),
         ):
             self.assertEqual(text.count(marker), count, marker)
         # 卸载时先清掉列出来的文件，再把两个程序目录整个拿掉：运行时写下的 .pyc 缓存不在清单里
         self.assertLess(text.index("Section Uninstall"), text.index('RMDir /r "$INSTDIR\\app"'))
         self.assertLess(text.index('RMDir /r "$INSTDIR\\app"'), text.index('Delete "$INSTDIR\\addon_selection.json"'))
+        # 数据目录只在卸载确认页勾了“删除应用程序数据”才删，升级时勾了也不删
+        tick = text.index("${If} $DeleteAppDataCheckboxState = 1")
+        data_dir = text.index('RmDir /r "$LOCALAPPDATA\\HPM_Opt"')
+        self.assertLess(tick, data_dir)
+        self.assertLess(data_dir, text.index("${EndIf}", data_dir))
+        self.assertIn("${AndIf} $UpdateMode <> 1", text[tick:data_dir])
         # 上次的勾选在安装器一启动时就读：升级时旧版本会先被卸掉，文件在那之前就没了
         self.assertLess(text.index("Call RestorePreviousInstallLocation"), text.index("Call HpmAddonRememberPrevious"))
         # 这一页夹在选安装目录之后、开始菜单之前
@@ -360,6 +373,9 @@ class InstallerTemplateTests(unittest.TestCase):
         for name in ("requirements-addons-nn.txt", "requirements-addons-rag.txt"):
             self.assertIn(f'"{name}"', script)
             self.assertEqual(sum(spec["requirements"] == name for spec in ai.ADDON_SPECS.values()), 1)
+        # 知识库内容随包带：它不入库，工作区里没有时构建要停下来，不发一个查不到知识的包
+        self.assertIn('Join-Path $StagingAppDir "knowledge\\kb_data"', script)
+        self.assertIn("Missing the knowledge base", script)
 
 
 class InstallerTests(unittest.TestCase):

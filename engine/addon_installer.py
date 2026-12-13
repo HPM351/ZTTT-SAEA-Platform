@@ -229,7 +229,7 @@ def addon_status() -> Dict[str, Any]:
             "dismissed": is_dismissed(name, selection),
         }
         if name == "embedding":
-            # 知识库内容（向量库 kb_data）不在下载范围里：它是本机的资料，由使用者自己放进去
+            # 知识库内容（向量库 kb_data）不在下载范围里：安装包带了一份（app\knowledge\kb_data），找不到时提示自己放
             kb_dir = get_rag_kb_dir()
             item["kb_dir"] = str(kb_dir)
             item["kb_ready"] = Path(kb_dir).is_dir() and any(Path(kb_dir).iterdir())

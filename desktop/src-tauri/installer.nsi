@@ -293,7 +293,9 @@ FunctionEnd
 ; Uninstaller Pages
 ; 1. Confirm uninstall page
 !include "pages\uninstall-confirm.nsh"
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow
+; HPM: the confirm page's show function is wrapped so that the "delete app data" tick says what it removes for
+; this program, and so that the tick also removes the program's data folder (see Section Uninstall)
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.HpmConfirmShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
 !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -704,6 +706,11 @@ Section Uninstall
     SetShellVarContext current
     RmDir /r "$APPDATA\${BUNDLEID}"
     RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    ; HPM: the same tick also removes the program's own data folder: the database, the task archives, the
+    ; settings, the law library copy and the downloaded optional components. Without the tick it stays, so a
+    ; later installation goes on with the same data. A data folder moved elsewhere in the program's settings is
+    ; not looked up here and stays.
+    RmDir /r "$LOCALAPPDATA\HPM_Opt"
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL

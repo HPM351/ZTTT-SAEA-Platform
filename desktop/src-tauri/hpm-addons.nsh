@@ -118,3 +118,45 @@ Function HpmAddonPageLeave
   ${NSD_GetState} $HpmAddonPytorchBox $HpmAddonPytorch
   ${NSD_GetState} $HpmAddonEmbeddingBox $HpmAddonEmbedding
 FunctionEnd
+
+; -------------------------------- 卸载确认页 --------------------------------
+; Tauri 的确认页上有一个“删除应用程序数据”的勾选框，原来只删窗口的缓存目录。installer.nsi 把这一页的显示函数
+; 换成了下面的 un.HpmConfirmShow：先照原样建页，再把勾选框的文字说清楚、在下面加一行说明；卸载段里勾了才删数据目录。
+
+LangString HpmDeleteDataBox ${LANG_SIMPCHINESE} "同时删除数据目录（数据库、任务归档、设置、已下载的组件）"
+LangString HpmDeleteDataNote ${LANG_SIMPCHINESE} "数据目录在当前用户的 AppData\Local\HPM_Opt。删了恢复不了；不勾就原样留着，重新安装后还能接着用。"
+
+LangString HpmDeleteDataBox ${LANG_ENGLISH} "Also delete the data folder of this program"
+LangString HpmDeleteDataNote ${LANG_ENGLISH} "It holds the database, the task archives, the settings and the downloaded components. This cannot be undone. Leave it unticked to keep them for a later installation."
+
+!ifndef WS_CHILD
+  !define WS_CHILD 0x40000000
+!endif
+!ifndef WS_VISIBLE
+  !define WS_VISIBLE 0x10000000
+!endif
+!ifndef SS_LEFT
+  !define SS_LEFT 0x00000000
+!endif
+!ifndef SS_NOPREFIX
+  !define SS_NOPREFIX 0x00000080
+!endif
+!ifndef SS_EDITCONTROL
+  !define SS_EDITCONTROL 0x00002000
+!endif
+
+Var HpmNoteLabel
+Var HpmNoteTop
+Var HpmNoteHeight
+
+Function un.HpmConfirmShow
+  Call un.ConfirmShow
+  SendMessage $DeleteAppDataCheckbox ${WM_SETTEXT} 0 "STR:$(HpmDeleteDataBox)"
+
+  ; 勾选框下方的一行说明，宽度同勾选框，文字放不下自动换行
+  ${ScaleToDpi} 128 $ConfirmPageDpi $HpmNoteTop
+  ${ScaleToDpi} 46 $ConfirmPageDpi $HpmNoteHeight
+  System::Call 'user32::CreateWindowExW(i 0, w "STATIC", w "$(HpmDeleteDataNote)", i ${WS_CHILD}|${WS_VISIBLE}|${SS_LEFT}|${SS_NOPREFIX}|${SS_EDITCONTROL}, i $CheckboxX, i $HpmNoteTop, i $CheckboxWidth, i $HpmNoteHeight, p $ConfirmPageDialog, p0, p0, p0) p .s'
+  Pop $HpmNoteLabel
+  SendMessage $HpmNoteLabel ${WM_SETFONT} $ConfirmPageFont 1
+FunctionEnd

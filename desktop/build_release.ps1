@@ -103,7 +103,7 @@ if (-not (Test-Path (Join-Path $DistDir "index.html"))) {
 }
 
 # 3. Stage clean application payload -> staging/app/
-#    进包的只有运行要用的：后端源码、前端构建产物、规律库 lawlib.db、两个内置代理模型。
+#    进包的只有运行要用的：后端源码、前端构建产物、规律库 lawlib.db、知识库内容 kb_data、两个内置代理模型。
 #    本机的数据库、任务归档、向量库、自己训练的模型、报告和笔记都不在名单里，不会进安装包。
 Write-Host "[2/5] Staging clean Python backend & dist/..." -ForegroundColor Yellow
 if (Test-Path $StagingDir) {
@@ -155,6 +155,24 @@ if (-not (Test-Path $lawlibSource)) {
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $StagingAppDir "knowledge") | Out-Null
 Copy-Item -Path $lawlibSource -Destination (Join-Path $StagingAppDir "knowledge\lawlib.db") -Force
+
+# 知识库内容（向量库 knowledge\kb_data）：装好的程序直接用 app\knowledge\kb_data 这一份（project_config.get_rag_kb_dir）。
+# 它不入库（.gitignore 里有 knowledge\kb_data\），所以只有本机出包时带得上；找不到就让构建停下来，不发一个查不到知识的包。
+# 这个库是按 SQLite 的 WAL 方式打开的：有还没合并回去的 -wal 文件时不打包，免得打进去一份不完整的库
+$kbSource = Join-Path $RepoRoot "knowledge\kb_data"
+if (-not (Test-Path (Join-Path $kbSource "chroma.sqlite3"))) {
+    throw "Missing the knowledge base knowledge\kb_data (chroma.sqlite3). It is not kept in the repository, so put it next to the checkout before building."
+}
+$kbWal = @(Get-ChildItem -Path $kbSource -File | Where-Object { $_.Name -match '-(wal|shm)$' -and $_.Length -gt 0 })
+if ($kbWal.Count -gt 0) {
+    throw "knowledge\kb_data has a write-ahead log that is not merged yet ($($kbWal -join ', ')): close the program and build again"
+}
+$kbDest = Join-Path $StagingAppDir "knowledge\kb_data"
+New-Item -ItemType Directory -Force -Path $kbDest | Out-Null
+& robocopy $kbSource $kbDest /E /NFL /NDL /NJH /NJS /NC /NS /XF "*-wal" "*-shm" | Out-Null
+if ($LASTEXITCODE -ge 8) {
+    throw "robocopy failed ($kbSource -> $kbDest) with exit code $LASTEXITCODE"
+}
 
 # 内置的两个代理模型：桌面模式下数据目录里找不到时，后端到 app\models 里找（engine\nn_service.py）。
 # 只带这几份；自己训练或微调出来的模型、embedding 模型留在本机
