@@ -1,0 +1,3 @@
+# 知识库内容是数据库和向量索引：一律按二进制存，不让 git 改换行符
+# （本机 core.autocrlf 打开着，被当成文本的文件在检出时会被转换，向量就坏了）
+knowledge/kb_data/** binary

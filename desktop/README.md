@@ -45,7 +45,7 @@
 - **前端构建产物** `dist\`（`dist\download` 是下载页，不带）。
 - **规律库** `knowledge\lawlib.db`，取自仓库里的发布快照 `knowledge\lawlib.seed.db`：只含整理好的规律（`laws` 表），本机的绑定缓存和用法账本不带。本机在用的 `lawlib.db` 不入库，CI 打包时只有这份快照；规律改过后跑 `python tools\lawlib_export_seed.py` 重新导出。全新安装时后端会把它复制一份到数据目录。
 - **两个内置代理模型**（`S_Band Six_Cavities`、`trihead_magnetron_model` 各三份文件）。桌面模式下数据目录里找不到模型时，后端到 `app\models` 里找。
-- **知识库内容**（向量库 `knowledge\kb_data`）：装好的程序直接用 `app\knowledge\kb_data` 这一份，随版本更新。它不入库，出包时从工作区取；工作区里没有它，构建会停下来（CI 上也一样，要先把这份文件放到检出目录里）。
+- **知识库内容**（向量库 `knowledge\kb_data`）：装好的程序直接用 `app\knowledge\kb_data` 这一份，随版本更新。它在仓库里（12-14 起入库，向量加各段正文），出包时从检出的目录里取；找不到时构建会停下来。
 
 `runtime\` 是独立的嵌入式 Python 3.10 加上 `requirements-desktop.txt` 里的依赖。
 

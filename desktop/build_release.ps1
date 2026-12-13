@@ -148,7 +148,7 @@ Copy-CleanTree $DistDir (Join-Path $StagingAppDir "dist") @("__pycache__", ".pyt
 
 # 规律库：仓库里带一份发布快照 knowledge\lawlib.seed.db（只含整理好的规律，由 tools\lawlib_export_seed.py 从本机在用的库导出）。
 # CI 打包时只有它——本机在用的 lawlib.db 被入库规则挡着。全新安装时后端会从 app\knowledge\lawlib.db 复制一份到数据目录
-# （project_config.get_lawlib_db_path）。审阅笔记和向量库都不进包
+# （project_config.get_lawlib_db_path）。审阅笔记不进包；知识库内容在下面单独处理
 $lawlibSource = Join-Path $RepoRoot "knowledge\lawlib.seed.db"
 if (-not (Test-Path $lawlibSource)) {
     throw "Missing the law library snapshot knowledge\lawlib.seed.db (run: python tools\lawlib_export_seed.py)"
@@ -157,11 +157,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $StagingAppDir "knowledge")
 Copy-Item -Path $lawlibSource -Destination (Join-Path $StagingAppDir "knowledge\lawlib.db") -Force
 
 # 知识库内容（向量库 knowledge\kb_data）：装好的程序直接用 app\knowledge\kb_data 这一份（project_config.get_rag_kb_dir）。
-# 它不入库（.gitignore 里有 knowledge\kb_data\），所以只有本机出包时带得上；找不到就让构建停下来，不发一个查不到知识的包。
+# 它在仓库里（12-14 起入库，向量加各段正文），本机和 CI 出包都从检出的目录里取；找不到就让构建停下来，不发一个查不到知识的包。
 # 这个库是按 SQLite 的 WAL 方式打开的：有还没合并回去的 -wal 文件时不打包，免得打进去一份不完整的库
 $kbSource = Join-Path $RepoRoot "knowledge\kb_data"
 if (-not (Test-Path (Join-Path $kbSource "chroma.sqlite3"))) {
-    throw "Missing the knowledge base knowledge\kb_data (chroma.sqlite3). It is not kept in the repository, so put it next to the checkout before building."
+    throw "Missing the knowledge base knowledge\kb_data (chroma.sqlite3). It is part of the repository, so the checkout is incomplete."
 }
 $kbWal = @(Get-ChildItem -Path $kbSource -File | Where-Object { $_.Name -match '-(wal|shm)$' -and $_.Length -gt 0 })
 if ($kbWal.Count -gt 0) {
