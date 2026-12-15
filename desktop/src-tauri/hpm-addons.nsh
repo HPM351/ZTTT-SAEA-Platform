@@ -124,10 +124,10 @@ FunctionEnd
 ; 换成了下面的 un.HpmConfirmShow：先照原样建页，再把勾选框的文字说清楚、在下面加一行说明；卸载段里勾了才删数据目录。
 
 LangString HpmDeleteDataBox ${LANG_SIMPCHINESE} "同时删除数据目录（数据库、任务归档、设置、已下载的组件）"
-LangString HpmDeleteDataNote ${LANG_SIMPCHINESE} "数据目录在当前用户的 AppData\Local\HPM_Opt。删了恢复不了；不勾就原样留着，重新安装后还能接着用。"
+LangString HpmDeleteDataNote ${LANG_SIMPCHINESE} "数据目录在安装目录的 data 里，旧版本在 AppData\Local\HPM_Opt。删了恢复不了；不勾就原样留着，重新安装后还能接着用。"
 
 LangString HpmDeleteDataBox ${LANG_ENGLISH} "Also delete the data folder of this program"
-LangString HpmDeleteDataNote ${LANG_ENGLISH} "It holds the database, the task archives, the settings and the downloaded components. This cannot be undone. Leave it unticked to keep them for a later installation."
+LangString HpmDeleteDataNote ${LANG_ENGLISH} "It is the data subfolder of the install folder, previously AppData\Local\HPM_Opt. Deleting cannot be undone. Untick to keep it."
 
 !ifndef WS_CHILD
   !define WS_CHILD 0x40000000

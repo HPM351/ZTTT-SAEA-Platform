@@ -1,5 +1,6 @@
 """Tests for desktop environment separation, CST Authenticode verification, auth/CORS, DB wizard & workspace migration."""
 
+import contextlib
 import json
 import logging
 import os
@@ -110,6 +111,67 @@ class DesktopPathAndConfigTests(unittest.TestCase):
                 self.assertEqual(pc.get_task_projects_dir(), data_dir / "task_projects")
                 self.assertEqual(pc.get_bo_runs_dir(), data_dir / "bo_runs")
                 self.assertEqual(pc.get_logs_dir(), data_dir / "logs")
+
+    def _packaged_backend(self, root: Path):
+        """装好的程序的样子：代码在 <安装目录>\\app（旁边是 runtime\\），后端没被指定数据目录，
+        旧数据目录在改过的 LOCALAPPDATA 下。"""
+        install = root / "HPM-OPT Lab"
+        (install / "app").mkdir(parents=True)
+        (install / "runtime").mkdir()
+        (install / "runtime" / "python.exe").write_bytes(b"")
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(
+            os.environ, {"HPM_DESKTOP_MODE": "1", "LOCALAPPDATA": str(root / "Local")}, clear=False,
+        ))
+        for key in ("HPM_DATA_DIR", "DB_PATH", "HPM_SETTINGS_FILE", "HPM_BOOTSTRAP_FILE", "HPM_ADDONS_DIR"):
+            os.environ.pop(key, None)
+        stack.enter_context(patch.object(pc, "APP_ROOT", install / "app"))
+        stack.enter_context(patch.object(pc, "_DEFAULT_DESKTOP_DATA_DIR", None))
+        return install, root / "Local" / "HPM_Opt"
+
+    def test_a_fresh_install_keeps_its_data_next_to_the_program(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install, legacy = self._packaged_backend(Path(tmp))
+            self.assertFalse(legacy.exists())
+            self.assertEqual(pc.get_data_dir(), install / "data")
+            self.assertEqual(list((install / "data").iterdir()), [])
+            self.assertEqual(pc.get_settings_path(), install / "data" / "settings.json")
+            self.assertEqual(pc.get_logs_dir(), install / "data" / "logs")
+
+    def test_a_data_folder_left_by_an_earlier_version_stays_in_use(self):
+        # 从 0.7.0 及更早的版本升上来：设置、归档、组件都在旧位置，接着用，不另起一个数据目录
+        with tempfile.TemporaryDirectory() as tmp:
+            install, legacy = self._packaged_backend(Path(tmp))
+            legacy.mkdir(parents=True)
+            (legacy / "settings.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(pc.get_data_dir(), legacy)
+            self.assertEqual(pc.get_settings_path(), legacy / "settings.json")
+            self.assertFalse((install / "data").exists())
+
+    def test_bootstrap_json_alone_does_not_pull_a_fresh_install_back_to_the_old_folder(self):
+        # 引导文件不管数据目录在哪都写在旧位置，只有它不算“旧位置在用”
+        with tempfile.TemporaryDirectory() as tmp:
+            install, legacy = self._packaged_backend(Path(tmp))
+            legacy.mkdir(parents=True)
+            (legacy / "bootstrap.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(pc.get_data_dir(), install / "data")
+
+    def test_an_install_folder_that_cannot_take_the_data_folder_falls_back_and_is_left_as_it_was(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install, legacy = self._packaged_backend(Path(tmp))
+            (install / "data").write_bytes(b"not a folder")
+            self.assertEqual(pc.get_data_dir(), legacy)
+            self.assertEqual((install / "data").read_bytes(), b"not a folder")
+
+    def test_the_development_layouts_keep_the_old_default(self):
+        # 开发目录不叫 app：和以前一样落在 %LOCALAPPDATA%\HPM_Opt
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, legacy = self._packaged_backend(root)
+            with patch.object(pc, "APP_ROOT", root / "HPM_opt_Web"), \
+                    patch.object(pc, "_DEFAULT_DESKTOP_DATA_DIR", None):
+                self.assertEqual(pc.get_data_dir(), legacy)
 
     def test_forged_cst_with_empty_marker_exe_is_rejected_by_signature_check(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -83,7 +83,7 @@
 
 | 内容 | 源码运行（默认） | Windows 桌面版（默认） |
 |---|---|---|
-| 数据根目录 | 项目根目录 | 安装时指定的目录，未指定时为 `%LOCALAPPDATA%\HPM_Opt` |
+| 数据根目录 | 项目根目录 | `bootstrap.json` 里指定的 `data_dir`；没指定时是 `<安装目录>\data`（0.7.0 及更早版本留下的 `%LOCALAPPDATA%\HPM_Opt` 里已有数据就接着用），规则见 `desktop\README.md` |
 | 任务数据库 | `saea_data.db` | `saea_data.db` |
 | 应用设置 | `configs/app_settings.json` | `settings.json` |
 | 页面配置 | `configs/` | `configs/` |

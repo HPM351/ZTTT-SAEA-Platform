@@ -68,6 +68,77 @@ def _default_user_app_dir() -> Path:
     return Path.home() / f".{APP_NAME.lower()}"
 
 
+def _folder_in_use(path: Path) -> bool:
+    # bootstrap.json is always written at the default location, whatever data folder is in use, so it alone
+    # does not count.
+    try:
+        return any(entry.name != "bootstrap.json" for entry in path.iterdir())
+    except OSError:
+        return False
+
+
+def _packaged_install_dir() -> Optional[Path]:
+    # The folder a packaged program is installed in: <install>\app is this file's folder and runtime\ sits
+    # next to it. The development layouts get None and keep their data where they always did.
+    if APP_ROOT.name.lower() != "app":
+        return None
+    install_dir = APP_ROOT.parent
+    if (install_dir / "runtime" / "python.exe").is_file():
+        return install_dir
+    return None
+
+
+def _can_write_in(path: Path) -> bool:
+    # Create the folder when missing and make sure a file can be written and removed in it. A folder created
+    # here is taken away again when the probe fails, so an install folder that cannot be written is left as
+    # it was.
+    created = False
+    try:
+        path.mkdir()
+        created = True
+    except FileExistsError:
+        pass
+    except OSError:
+        return False
+    probe = path / f".write-probe-{os.getpid()}"
+    try:
+        probe.write_bytes(b"probe")
+        probe.unlink()
+    except OSError:
+        if created:
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+        return False
+    return True
+
+
+_DEFAULT_DESKTOP_DATA_DIR: Optional[Path] = None
+
+
+def _default_desktop_data_dir() -> Path:
+    """The data folder of a packaged program when nothing else says where it is.
+
+    The desktop shell applies the same order in backend.rs (resolve_default_data_dir) and hands its result
+    to the back end, so this only decides when the back end is started by hand. Keep the two in step:
+    1. The data folder of an earlier version (%LOCALAPPDATA%\\HPM_Opt) stays in use as soon as it holds
+       anything but bootstrap.json.
+    2. Otherwise <install>\\data, where upgrade and uninstall leave it alone.
+    3. %LOCALAPPDATA%\\HPM_Opt again when <install>\\data cannot be created or written.
+    """
+    global _DEFAULT_DESKTOP_DATA_DIR
+    if _DEFAULT_DESKTOP_DATA_DIR is None:
+        legacy_dir = _default_user_app_dir()
+        chosen = legacy_dir
+        if not _folder_in_use(legacy_dir):
+            install_dir = _packaged_install_dir()
+            if install_dir is not None and _can_write_in(install_dir / "data"):
+                chosen = install_dir / "data"
+        _DEFAULT_DESKTOP_DATA_DIR = chosen
+    return _DEFAULT_DESKTOP_DATA_DIR
+
+
 def get_bootstrap_path() -> Path:
     custom = os.getenv("HPM_BOOTSTRAP_FILE", "").strip()
     if custom:
@@ -131,7 +202,7 @@ def get_data_dir() -> Path:
         boot_dir = _clean_path(bootstrap.get("data_dir"))
         if boot_dir is not None:
             return boot_dir
-        return _default_user_app_dir()
+        return _default_desktop_data_dir()
     # Non-desktop mode: honor user-configured data_dir from the fixed dev settings file
     dev_settings = _read_json_dict(_dev_settings_path())
     configured_dir = _clean_path(dev_settings.get("data_dir"))

@@ -52,3 +52,13 @@
 本机的数据库、任务归档（`backups\`）、embedding 模型、自己训练的模型、报告和笔记都不在名单里。`engine\` 里的东西会原样进包，别往里放数据。
 
 PyTorch 运行库和本地知识库的运行库、向量模型不进包：安装器的“可选组件”页勾选后，程序第一次启动时下载到数据目录（`engine\addon_installer.py`）。
+
+## 数据目录在哪
+
+数据库、任务归档、设置、日志和下载的组件都在一个数据目录里。桌面外壳（`src-tauri\src\backend.rs`）和后端单独启动时（`project_config.py`）按同一条规则定它的位置，改一处要改两处：
+
+1. 0.7.0 及更早版本留下的 `%LOCALAPPDATA%\HPM_Opt` 里已经有东西（只有 `bootstrap.json` 不算）：接着用它，升级后数据不动。
+2. 否则是 `<安装目录>\data`。升级只换 `app\` 和 `runtime\`，卸载默认也不动它，重装后接着用。
+3. `<安装目录>\data` 建不出来或写不了（比如装在普通用户没有写权限的目录）：退回 `%LOCALAPPDATA%\HPM_Opt`。
+
+`bootstrap.json` 始终在 `%LOCALAPPDATA%\HPM_Opt`。卸载时勾了“同时删除数据目录”才会删：`<安装目录>\data` 和 `%LOCALAPPDATA%\HPM_Opt` 两处都删；在设置页里改到别处的目录不会去找。这两处是整个递归删除的，NSIS 会顺着目录联接（junction）删到它指向的地方，所以数据目录里不要放联接，要借用别处的文件夹就走设置页的路径项或 `bootstrap.json`。

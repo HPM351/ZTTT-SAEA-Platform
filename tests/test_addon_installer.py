@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from PIL import ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -25,6 +26,20 @@ from engine import addon_installer as ai
 SHA = lambda data: hashlib.sha256(data).hexdigest()
 TORCH_URL = "https://example.invalid/torch-2.11.0-cp310-cp310-win_amd64.whl"
 CHROMA_URL = "https://example.invalid/chromadb-1.5.9-cp39-abi3-win_amd64.whl"
+# 卸载确认页的说明文字：中文由微软雅黑、英文由 Segoe UI 9 磅显示
+UNINSTALL_NOTE_FONTS = (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\segoeui.ttf")
+
+
+def _uninstall_note_lines(text, font_path):
+    """这段说明在卸载确认页的说明栏（400 像素宽）里要占几行：按字体的实际宽度换行，汉字逐字可断，英文整词换行。"""
+    font = ImageFont.truetype(font_path, 12)
+    lines, line = 1, ""
+    for word in re.findall(r"[A-Za-z0-9_\\.-]+|.", text):
+        if line and font.getlength(line + word) > 400:
+            lines, line = lines + 1, word
+        else:
+            line += word
+    return lines
 
 
 def plan_item(name, version, url, requires=()):
@@ -331,6 +346,19 @@ class InstallerTemplateTests(unittest.TestCase):
         confirm = text[text.index("Function un.HpmConfirmShow"):]
         self.assertIn("Call un.ConfirmShow\n", confirm)
         self.assertIn("SendMessage $DeleteAppDataCheckbox ${WM_SETTEXT} 0", confirm)
+        # 说明要点明数据目录的新位置（安装目录下的 data）和旧版本用的位置
+        for language in ("LANG_SIMPCHINESE", "LANG_ENGLISH"):
+            note = re.search(r"LangString HpmDeleteDataNote \$\{" + language + r'\} "(.*)"', text).group(1)
+            self.assertIn("data", note)
+            self.assertIn("AppData\\Local\\HPM_Opt", note)
+
+    @unittest.skipUnless(all(Path(p).is_file() for p in UNINSTALL_NOTE_FONTS), "量宽度要用的系统字体不在这台机器上")
+    def test_the_uninstall_note_fits_the_two_lines_of_the_confirm_page(self):
+        # 说明栏只有两行的高度（400 × 46），第三行会被裁掉。0.7.0 的英文说明就是三行
+        text = (self.TAURI / "hpm-addons.nsh").read_bytes().decode("utf-8-sig")
+        for language, font in zip(("LANG_SIMPCHINESE", "LANG_ENGLISH"), UNINSTALL_NOTE_FONTS):
+            note = re.search(r"LangString HpmDeleteDataNote \$\{" + language + r'\} "(.*)"', text).group(1)
+            self.assertEqual(_uninstall_note_lines(note, font), 2, note)
 
     def test_the_template_is_the_default_one_plus_the_marked_blocks_and_stays_ascii(self):
         data = (self.TAURI / "installer.nsi").read_bytes()
@@ -343,6 +371,7 @@ class InstallerTemplateTests(unittest.TestCase):
             ("${If} $HpmAddonPageShown = 1", 1),
             ("Call HpmAddonRememberPrevious", 1),
             ('RMDir /r "$INSTDIR\\app"', 1),
+            ('RmDir /r "$INSTDIR\\data"', 1),
             ("MUI_PAGE_CUSTOMFUNCTION_SHOW un.HpmConfirmShow", 1),
             ('RmDir /r "$LOCALAPPDATA\\HPM_Opt"', 1),
         ):
@@ -350,12 +379,21 @@ class InstallerTemplateTests(unittest.TestCase):
         # 卸载时先清掉列出来的文件，再把两个程序目录整个拿掉：运行时写下的 .pyc 缓存不在清单里
         self.assertLess(text.index("Section Uninstall"), text.index('RMDir /r "$INSTDIR\\app"'))
         self.assertLess(text.index('RMDir /r "$INSTDIR\\app"'), text.index('Delete "$INSTDIR\\addon_selection.json"'))
-        # 数据目录只在卸载确认页勾了“删除应用程序数据”才删，升级时勾了也不删
+        # 数据目录只在卸载确认页勾了“删除应用程序数据”才删，升级时勾了也不删：安装目录下的 data
+        # 和 0.7.0 及更早版本用的 %LOCALAPPDATA%\HPM_Opt 都删；没勾时 data 留着，安装目录也跟着留下
         tick = text.index("${If} $DeleteAppDataCheckboxState = 1")
-        data_dir = text.index('RmDir /r "$LOCALAPPDATA\\HPM_Opt"')
-        self.assertLess(tick, data_dir)
+        old_data_dir = text.index('RmDir /r "$LOCALAPPDATA\\HPM_Opt"')
+        data_dir = text.index('RmDir /r "$INSTDIR\\data"')
+        self.assertLess(tick, old_data_dir)
+        self.assertLess(old_data_dir, data_dir)
         self.assertLess(data_dir, text.index("${EndIf}", data_dir))
-        self.assertIn("${AndIf} $UpdateMode <> 1", text[tick:data_dir])
+        self.assertIn("${AndIf} $UpdateMode <> 1", text[tick:old_data_dir])
+        # 上面那次 RMDir 是非递归的：data 还在时安装目录删不掉，要等数据删掉以后再删一次
+        remove_install_dir = [m.start() for m in re.finditer(r'RMDir "\$INSTDIR"\r?\n', text)]
+        self.assertEqual(len(remove_install_dir), 2)
+        self.assertLess(remove_install_dir[0], tick)
+        self.assertLess(data_dir, remove_install_dir[1])
+        self.assertLess(remove_install_dir[1], text.index("${EndIf}", data_dir))
         # 上次的勾选在安装器一启动时就读：升级时旧版本会先被卸掉，文件在那之前就没了
         self.assertLess(text.index("Call RestorePreviousInstallLocation"), text.index("Call HpmAddonRememberPrevious"))
         # 这一页夹在选安装目录之后、开始菜单之前

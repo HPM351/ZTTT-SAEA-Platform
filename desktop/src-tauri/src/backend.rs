@@ -431,6 +431,57 @@ fn default_local_app_dir() -> PathBuf {
     env::temp_dir().join("HPM_Opt")
 }
 
+/// The data folder when nothing else says where it is. The back end applies the same order in
+/// project_config.get_data_dir, so keep the two in step:
+/// 1. The data folder of an earlier version (%LOCALAPPDATA%\HPM_Opt) stays in use as soon as it holds anything
+///    but bootstrap.json, so an upgrade finds the settings, archives and components already there.
+/// 2. A packaged install keeps its data in <install>\data; upgrade and uninstall leave that folder alone.
+/// 3. Otherwise %LOCALAPPDATA%\HPM_Opt, which is also where <install>\data cannot be created or written.
+fn resolve_default_data_dir(install_dir: Option<&Path>, legacy_dir: &Path) -> PathBuf {
+    if folder_in_use(legacy_dir) {
+        return legacy_dir.to_path_buf();
+    }
+    if let Some(install) = install_dir {
+        let candidate = install.join("data");
+        if can_write_in(&candidate) {
+            return candidate;
+        }
+    }
+    legacy_dir.to_path_buf()
+}
+
+/// bootstrap.json is always written at the default location, whatever data folder is in use, so it alone
+/// does not count.
+fn folder_in_use(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().any(|entry| entry.file_name().to_string_lossy() != "bootstrap.json"),
+        Err(_) => false,
+    }
+}
+
+/// Create the folder when missing and make sure a file can be written and removed in it. A folder created
+/// here is taken away again when the probe fails, so an install folder that cannot be written is left as it was.
+fn can_write_in(dir: &Path) -> bool {
+    let created = match fs::create_dir(dir) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(_) => return false,
+    };
+    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+    let writable = fs::write(&probe, b"probe").is_ok() && fs::remove_file(&probe).is_ok();
+    if !writable && created {
+        let _ = fs::remove_dir(dir);
+    }
+    writable
+}
+
+/// The folder a packaged program is installed in (<install>\hpm-opt-desktop.exe next to app\ and runtime\),
+/// or None for the development layouts, which keep their data where they always did.
+fn packaged_install_dir() -> Option<PathBuf> {
+    let exe_dir = env::current_exe().ok()?.parent()?.to_path_buf();
+    exe_dir.join("app").join("main.py").is_file().then_some(exe_dir)
+}
+
 fn resolve_app_dir() -> PathBuf {
     if let Ok(explicit) = env::var("HPM_APP_DIR") {
         let p = PathBuf::from(explicit.trim());
@@ -522,18 +573,14 @@ fn resolve_launch_config() -> LaunchConfig {
         .map(PathBuf::from)
         .unwrap_or_else(|| default_local_app_dir().join("bootstrap.json"));
 
-    let data_dir = if let Ok(explicit) = env::var("HPM_DATA_DIR") {
-        if !explicit.trim().is_empty() {
-            PathBuf::from(explicit.trim())
-        } else if is_dev_hot_mode {
-            app_dir.clone()
-        } else {
-            read_bootstrap_data_dir(&bootstrap_file).unwrap_or_else(default_local_app_dir)
-        }
-    } else if is_dev_hot_mode {
-        app_dir.clone()
-    } else {
-        read_bootstrap_data_dir(&bootstrap_file).unwrap_or_else(default_local_app_dir)
+    let legacy_data_dir = default_local_app_dir();
+    let default_data_dir = resolve_default_data_dir(packaged_install_dir().as_deref(), &legacy_data_dir);
+
+    // An empty HPM_DATA_DIR counts as not set.
+    let data_dir = match env::var("HPM_DATA_DIR").ok().filter(|s| !s.trim().is_empty()) {
+        Some(explicit) => PathBuf::from(explicit.trim()),
+        None if is_dev_hot_mode => app_dir.clone(),
+        None => read_bootstrap_data_dir(&bootstrap_file).unwrap_or(default_data_dir),
     };
 
     let settings_file = env::var("HPM_SETTINGS_FILE")
@@ -593,4 +640,116 @@ fn wait_for_http_ready(url: &str, timeout: Duration) -> Result<(), String> {
         thread::sleep(Duration::from_millis(120));
     }
     Err(format!("服务连接超时：{}", url))
+}
+
+#[cfg(test)]
+mod default_data_dir_tests {
+    use super::{can_write_in, folder_in_use, resolve_default_data_dir};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    /// A private folder under the temp folder: the tests never touch a real install or the real %LOCALAPPDATA%.
+    fn scratch() -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let name = format!(
+            "hpm_data_dir_{}_{nanos}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(&root).expect("scratch folder");
+        root
+    }
+
+    /// What an installed copy looks like from the outside: <install>\app\main.py.
+    fn install_layout(root: &Path) -> PathBuf {
+        let install = root.join("HPM-OPT Lab");
+        fs::create_dir_all(install.join("app")).unwrap();
+        fs::write(install.join("app").join("main.py"), b"").unwrap();
+        install
+    }
+
+    fn legacy_layout(root: &Path) -> PathBuf {
+        let legacy = root.join("Local").join("HPM_Opt");
+        fs::create_dir_all(&legacy).unwrap();
+        legacy
+    }
+
+    #[test]
+    fn a_fresh_install_keeps_its_data_next_to_the_program() {
+        let root = scratch();
+        let (install, legacy) = (install_layout(&root), legacy_layout(&root));
+        let chosen = resolve_default_data_dir(Some(&install), &legacy);
+        assert_eq!(chosen, install.join("data"));
+        assert!(chosen.is_dir());
+        assert_eq!(fs::read_dir(&chosen).unwrap().count(), 0, "the probe leaves nothing behind");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_folder_left_by_an_earlier_version_stays_in_use() {
+        let root = scratch();
+        let (install, legacy) = (install_layout(&root), legacy_layout(&root));
+        fs::write(legacy.join("settings.json"), b"{}").unwrap();
+        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), legacy);
+        assert!(!install.join("data").exists(), "no second data folder is started beside the first");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bootstrap_json_alone_does_not_pull_a_fresh_install_back_to_the_legacy_folder() {
+        // bootstrap.json is written there whatever data folder is in use, so it must not count as "in use".
+        let root = scratch();
+        let (install, legacy) = (install_layout(&root), legacy_layout(&root));
+        fs::write(legacy.join("bootstrap.json"), b"{}").unwrap();
+        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), install.join("data"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_install_folder_that_cannot_take_the_data_folder_falls_back_and_is_left_as_it_was() {
+        let root = scratch();
+        let (install, legacy) = (install_layout(&root), legacy_layout(&root));
+        // Something else already uses the name "data", so the folder cannot be created there.
+        fs::write(install.join("data"), b"not a folder").unwrap();
+        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), legacy);
+        assert_eq!(fs::read(install.join("data")).unwrap(), b"not a folder");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_legacy_folder_counts_as_unused() {
+        let root = scratch();
+        let install = install_layout(&root);
+        let legacy = root.join("Local").join("HPM_Opt");
+        assert!(!legacy.exists());
+        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), install.join("data"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_development_layouts_keep_the_old_default() {
+        let root = scratch();
+        let legacy = legacy_layout(&root);
+        assert_eq!(resolve_default_data_dir(None, &legacy), legacy);
+        assert_eq!(fs::read_dir(&legacy).unwrap().count(), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn can_write_in_creates_the_folder_and_leaves_nothing_behind_where_it_cannot() {
+        let root = scratch();
+        assert!(can_write_in(&root.join("new")));
+        assert!(root.join("new").is_dir());
+        assert!(!folder_in_use(&root.join("new")));
+        // The parent is a file: nothing can be created there, and nothing is left behind.
+        fs::write(root.join("file"), b"x").unwrap();
+        assert!(!can_write_in(&root.join("file").join("data")));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

@@ -635,7 +635,8 @@ Section Uninstall
   {{/each}}
   ; HPM: while the program runs, the interpreter writes compiled caches (*.pyc under __pycache__) beside the
   ; sources. They are not in the lists above and would keep app\ and runtime\ from going away. Both folders
-  ; hold program files only (the data folder is elsewhere), so they are removed entirely.
+  ; hold program files only (the data folder is a sibling of them, or at the old location under %LOCALAPPDATA%),
+  ; so they are removed entirely.
   RMDir /r "$INSTDIR\app"
   RMDir /r "$INSTDIR\runtime"
   ; HPM: the selection only matters while the program is installed; an update keeps it
@@ -707,10 +708,14 @@ Section Uninstall
     RmDir /r "$APPDATA\${BUNDLEID}"
     RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
     ; HPM: the same tick also removes the program's own data folder: the database, the task archives, the
-    ; settings, the law library copy and the downloaded optional components. Without the tick it stays, so a
-    ; later installation goes on with the same data. A data folder moved elsewhere in the program's settings is
-    ; not looked up here and stays.
+    ; settings, the law library copy and the downloaded optional components. It is <install>\data since this
+    ; version and was %LOCALAPPDATA%\HPM_Opt before, so both go. Without the tick they stay, so a later
+    ; installation goes on with the same data. A data folder moved elsewhere in the program's settings is not
+    ; looked up here and stays.
     RmDir /r "$LOCALAPPDATA\HPM_Opt"
+    RmDir /r "$INSTDIR\data"
+    ; With the data gone the install folder itself may be empty now
+    RMDir "$INSTDIR"
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL
