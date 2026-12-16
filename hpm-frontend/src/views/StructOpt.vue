@@ -476,7 +476,7 @@ const geomParams = reactive({
 });
 
 const config = reactive({
-  cstPath: "F:\\cst files\\20260518\\C_260515\\C_260515.cst",
+  cstPath: "",
   taskName: "FullCavity_Struct_Demo",
   selectedHistoryTask: null,
   targetsList: [

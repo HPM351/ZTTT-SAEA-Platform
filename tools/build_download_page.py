@@ -51,9 +51,19 @@ def _load_manifest(path: Path) -> Optional[Dict[str, Any]]:
 
 def _asset(manifest: Optional[Dict[str, Any]], downloads_prefix: str) -> Optional[Dict[str, str]]:
     """下载地址、校验码、大小、文件名。地址不是该站点发行版下的 https 链接就不采信。"""
-    entry = ((manifest or {}).get("platforms") or {}).get(PLATFORM) or {}
+    platforms = (manifest or {}).get("platforms")
+    entry = platforms.get(PLATFORM) if isinstance(platforms, dict) else None
+    if not isinstance(entry, dict):
+        return None
     url = str(entry.get("url") or "")
     if not url.startswith(downloads_prefix):
+        return None
+    tag, _, filename = url[len(downloads_prefix):].partition("/")
+    version = str(manifest.get("version") or "").lstrip("vV")
+    filename = unquote(filename)
+    if (not re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][\w.-]+)?", tag)
+            or (version and tag != f"v{version}") or not filename.lower().endswith(".exe")
+            or re.search(r'[\\/:*?"<>|\x00-\x1f#]', filename)):
         return None
     try:
         size = f"{int(entry.get('size')) / 1048576:.1f} MB"
@@ -63,7 +73,7 @@ def _asset(manifest: Optional[Dict[str, Any]], downloads_prefix: str) -> Optiona
         "url": url,
         "sha256": str(entry.get("sha256") or ""),
         "size": size,
-        "file": unquote(url.rsplit("/", 1)[-1]),
+        "file": filename,
     }
 
 
@@ -171,6 +181,13 @@ def render_page(
     """GitHub 排在前面作为主下载入口，Gitee 镜像确实带着安装包时作为备选。"""
     github = _asset(latest, GITHUB_DOWNLOADS)
     gitee = _asset(gitee_latest, GITEE_DOWNLOADS) if gitee_ok else None
+    if github and gitee:
+        # The two buttons share one verification card. Never offer a stale or different mirror.
+        if (github["url"][len(GITHUB_DOWNLOADS):] != gitee["url"][len(GITEE_DOWNLOADS):]
+                or not re.fullmatch(r"[0-9a-f]{64}", github["sha256"], re.I)
+                or github["sha256"].lower() != gitee["sha256"].lower()
+                or latest["platforms"][PLATFORM].get("size") != gitee_latest["platforms"][PLATFORM].get("size")):
+            gitee = None
     sources = [(label, hint, asset) for label, hint, asset in (
         ("从 GitHub 下载", "官方发布源", github),
         ("从 Gitee 下载", "国内镜像备选", gitee),

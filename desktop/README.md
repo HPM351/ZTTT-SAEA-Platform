@@ -1,64 +1,62 @@
-# HPM-OPT Lab 桌面端框架 (`desktop/`)
+# HPM-OPT Lab 桌面端
 
-基于 **Tauri 2 (Rust + Edge WebView2)** 构建的 Windows 桌面外壳，保留现有 PyCharm 全栈开发工作流 100% 不变。
+[Windows 下载安装指南](../README.md#1-下载安装) · [回归检查与验收](../tests/README.md)
 
-## 两种日常使用方式
+桌面版使用 Tauri 2、Edge WebView2 和本地 FastAPI 服务。生产模式启动内置 Python，在本机空闲端口提供前端和接口。用户无需安装开发环境。
 
-### 1. 热重载开发模式（边看独立桌面窗口，边改代码实时生效）
+## 开发和预览
+
+在 Windows x64 上准备好[源码运行环境](../README.md#3-从源码运行)、Rust stable MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK 和 WebView2。从仓库根目录运行。
+
+| 命令 | 用途与数据范围 |
+|---|---|
+| `.\desktop\dev.ps1` | 启动或复用后端和 Vite，再打开桌面窗口。默认端口为 8000 和 5173。会使用开发环境的数据。 |
+| `.\desktop\run_sandbox.ps1` | 用本地源码、开发 Python 和生产前端预览桌面版。默认临时创建数据库、设置、日志和窗口状态。 |
+| `.\desktop\build_release.ps1` | 在临时目录组装正式安装包，输出到 `release_out\`。 |
+
+- `dev.ps1` 启动的后端默认监听源码变更，`-NoReloadBackend` 可以关闭监听。复用的服务沿用原来的启动选项。修改 Rust 或启动页后需重启外壳。
+- `run_sandbox.ps1` 复用已有的 `dist\` 和桌面程序。可传 `-RebuildFrontend`、`-RebuildShell` 强制重建。`-KeepData` 或显式指定 `-SandboxDir` 时保留数据。预览仍可读取开发环境配置，编译也会使用前端和 Cargo 缓存。不要在预览中联动真实工作区做删除、导入或升级测试。
+- 外壳采用单实例模式。切换预览、开发和安装版前，先用托盘菜单「彻底退出」。启动页遇到错误可打开日志，后端日志通常位于数据目录的 `logs\backend.log`。
+
+## 构建安装包
+
+需要可读取 Git 提交的完整检出目录，以及 npm、PyPI、Python 嵌入式发行包和 Rust 依赖的下载能力或相应缓存。脚本使用项目的 `.venv\Scripts\python.exe` 或 PATH 中的 `python`。建议使用 Python 3.10.11 和较短的可写临时目录。
 
 ```powershell
-.\desktop\dev.ps1
+.\desktop\build_release.ps1
+# 也可指定版本、更新说明和独立输出目录
+.\desktop\build_release.ps1 -Version 0.7.1 -NotesFile .\release_notes.md -OutputDir .\release_out
 ```
 
-- **Vue / CSS / Naive UI / ECharts**：保存即热更新（Vite HMR），无需重启桌面窗口。
-- **Python / FastAPI 后端**：代码保存自动热重载；如果 PyCharm 里已经跑了 `8000` 端口后端，脚本会自动复用且退出时不会关闭它。
-- **Rust 外壳 / 启动画面 (`desktop/src-tauri` 或 `desktop/splash`)**：修改后关闭桌面窗口重新执行 `.\desktop\dev.ps1`（增量编译仅需数秒）。
+- 默认读取根目录的 `VERSION`。版本只写入临时打包副本，源码版本文件保持原样。发布前应核对版本、标签和提交。新建的源码模块需先纳入 Git 跟踪，发布数据需先审核并提交。
+- 默认在临时目录执行 `npm ci` 和生产构建。`-SkipFrontendBuild` 会复用本机 `dist\` 的入口及所引用资源，仅适合已确认来源和版本的构建结果。
+- 编译使用 `@tauri-apps/cli@2.13.0` 和自定义 [NSIS 模板](src-tauri/installer.nsi)。升级 CLI 时一起核对模板、[可选组件和卸载提示](src-tauri/hpm-addons.nsh)以及 [资源目录映射](src-tauri/tauri.release.conf.json)。请保持 `hpm-addons.nsh` 为带 BOM 的 UTF-8。
+- 构建会检查内置 Python 导入、PDF 文本读取、空工作区启动、页面和接口、发布文件及本机路径。成功后生成 `HPM-OPT-Lab_<版本>_x64-setup.exe`、`latest.json`、`latest-gitee.json` 和 `SHA256SUMS.txt`。脚本清理临时工作目录，工具缓存和输出目录保留。
+- [发布工作流](../.github/workflows/release-desktop.yml)由 `v*` 标签或手动触发。GitHub 是主下载源，Gitee 为可选镜像。[下载页生成器](../tools/build_download_page.py)根据清单生成单页，工作流将其写到 `site` 分支。发布后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。本地构建不会发布或更新网站。
 
-### 2. 独立隔离沙盒预览（模拟全新安装的 `.exe`，零污染原项目数据）
+## 安装包内容
 
-```powershell
-.\desktop\run_sandbox.ps1
-```
+[发布资源脚本](../tools/release_payload.py)将程序和数据分开处理。
 
-常用参数：
-- `-KeepData`：退出后保留 `%TEMP%\hpm_desktop_sandbox_*` 目录，方便检查 `settings.json` 与 `logs\backend.log`。
-- `-RebuildFrontend`：强制重新 `npm run build` 更新 `dist/` 后再启动。
-- `-RebuildShell`：强制重新编译 Rust 桌面壳后再启动。
+| 位置 | 来源和用途 |
+|---|---|
+| `app\` | 后端入口、数据库与配置代码、版本、引擎 Python 模块和两个组件依赖清单。 |
+| `app\dist\` | Vue 生产页面、所引用的静态资源和界面图标。下载页和开发预览文件不随包发布。 |
+| `app\knowledge\lawlib.db` | 从 Git `HEAD` 的 `knowledge\lawlib.seed.db` 检查并压实。首次使用时初始化到用户数据目录。更新快照可用 `tools\lawlib_export_seed.py`，提交前核对内容。 |
+| `app\knowledge\kb_data\` | 从同一提交读取手册向量库和当前有效的向量索引。随程序更新。 |
+| `app\models\` | 同一提交中的两个内置代理模型及对应元数据。 |
+| `runtime\` | Python 3.10 嵌入式运行时和 `requirements-desktop.txt` 所需依赖。组件安装通过内置 Python 调用 pip。 |
 
-> 注意：桌面壳内置单实例锁（防止双击启动多个重复主窗口）。在启动沙盒预览前，请先通过系统托盘“彻底退出”正在运行的热重载桌面窗口。
+用户任务库、工作区配置、密钥文件、工程、归档、文档、日志、自训练模型和本机扩展目录均不属于发布资源。PyTorch 及本地知识库的运行库和向量模型由用户选择下载，默认存放在数据目录的 `addons\` 下。
 
-## 内置桌面体验特性
+## 数据目录与卸载
 
-- **莱茵生命几何线条启动页** (`desktop/splash/index.html`)：无边框圆角、双色逆向环轨与标尺进度，主界面首屏绘制完成后无缝淡出切换（零白屏闪烁），异常时原地展示“打开日志 / 重试 / 退出”。
-- **多分辨率与多 DPI 自适应窗口** (`desktop/src-tauri/src/window_layout.rs`)：
-  - 小屏 / 高缩放笔记本自动最大化；标准 1080p / 2K / 4K 按逻辑工作区约 84% 居中打开；
-  - 记住上次位置、尺寸、最大化状态与深浅主题；拔掉外接显示器后自动拉回主屏可见区域；
-  - 原生 Windows 标题栏随深浅色主题自动同步，保留 Win11 分屏贴靠。
-- **系统托盘与任务守护**：关闭窗口遵循“设置 → 桌面与托盘”中的最小化到托盘选项；彻底退出前若检测到仿真任务仍在运行会弹窗确认；内置 Windows Job Object 防止遗留孤儿 Python 进程。
-- **桌面增强交互**：支持 `Ctrl+` / `Ctrl-` / `Ctrl0` 缩放、任务完成系统原生通知、直接把 `.cst` 文件拖进“联合优化 / 联合扫参”窗口自动载入路径。
+默认引导文件是 `%LOCALAPPDATA%\HPM_Opt\bootstrap.json`。桌面外壳和 Python 后端分别在 [backend.rs](src-tauri/src/backend.rs) 和 [project_config.py](../project_config.py) 决定数据目录。
 
-## 安装包里带什么（`build_release.ps1`）
+1. 显式指定的 `HPM_DATA_DIR` 优先，其次是引导文件中的 `data_dir`。
+2. 如果旧版目录 `%LOCALAPPDATA%\HPM_Opt` 已有数据，继续沿用它。只有 `bootstrap.json` 时按新安装处理。
+3. 新安装默认使用 `<安装目录>\data`，无法写入时回退到旧版目录。具体位置以「设置 → 数据与存储路径」为准。
 
-打包按白名单暂存，不是把整个项目目录拷进去。安装目录下的 `app\` 只有：
+升级前先备份工作区。`app\` 和 `runtime\` 由安装器管理，不要把个人文件放进去。普通卸载会移除程序文件和快捷方式，保留数据及上次安装位置。重装时使用原位置即可复用保留的数据。
 
-- **后端源码**：`main.py`、`database.py`、`project_config.py`、`schemas.py`、`VERSION` 和 `engine\`（不带 `__pycache__`）。
-- **前端构建产物** `dist\`（`dist\download` 是下载页，不带）。
-- **规律库** `knowledge\lawlib.db`，取自仓库里的发布快照 `knowledge\lawlib.seed.db`：只含整理好的规律（`laws` 表），本机的绑定缓存和用法账本不带。本机在用的 `lawlib.db` 不入库，CI 打包时只有这份快照；规律改过后跑 `python tools\lawlib_export_seed.py` 重新导出。全新安装时后端会把它复制一份到数据目录。
-- **两个内置代理模型**（`S_Band Six_Cavities`、`trihead_magnetron_model` 各三份文件）。桌面模式下数据目录里找不到模型时，后端到 `app\models` 里找。
-- **知识库内容**（向量库 `knowledge\kb_data`）：装好的程序直接用 `app\knowledge\kb_data` 这一份，随版本更新。它在仓库里（12-14 起入库，向量加各段正文），出包时从检出的目录里取；找不到时构建会停下来。
-
-`runtime\` 是独立的嵌入式 Python 3.10 加上 `requirements-desktop.txt` 里的依赖。
-
-本机的数据库、任务归档（`backups\`）、embedding 模型、自己训练的模型、报告和笔记都不在名单里。`engine\` 里的东西会原样进包，别往里放数据。
-
-PyTorch 运行库和本地知识库的运行库、向量模型不进包：安装器的“可选组件”页勾选后，程序第一次启动时下载到数据目录（`engine\addon_installer.py`）。
-
-## 数据目录在哪
-
-数据库、任务归档、设置、日志和下载的组件都在一个数据目录里。桌面外壳（`src-tauri\src\backend.rs`）和后端单独启动时（`project_config.py`）按同一条规则定它的位置，改一处要改两处：
-
-1. 0.7.0 及更早版本留下的 `%LOCALAPPDATA%\HPM_Opt` 里已经有东西（只有 `bootstrap.json` 不算）：接着用它，升级后数据不动。
-2. 否则是 `<安装目录>\data`。升级只换 `app\` 和 `runtime\`，卸载默认也不动它，重装后接着用。
-3. `<安装目录>\data` 建不出来或写不了（比如装在普通用户没有写权限的目录）：退回 `%LOCALAPPDATA%\HPM_Opt`。
-
-`bootstrap.json` 始终在 `%LOCALAPPDATA%\HPM_Opt`。卸载时勾了“同时删除数据目录”才会删：`<安装目录>\data` 和 `%LOCALAPPDATA%\HPM_Opt` 两处都删；在设置页里改到别处的目录不会去找。这两处是整个递归删除的，NSIS 会顺着目录联接（junction）删到它指向的地方，所以数据目录里不要放联接，要借用别处的文件夹就走设置页的路径项或 `bootstrap.json`。
+选择「同时删除数据目录」会删除 `<安装目录>\data`、`%LOCALAPPDATA%\HPM_Opt` 以及该程序的 WebView 缓存。位于这些路径之外的工作区会留下。卸载时不会沿目录联接继续删除目标文件。旧版卸载器的行为可能不同，卸载旧版时请先备份并取消勾选删除数据。

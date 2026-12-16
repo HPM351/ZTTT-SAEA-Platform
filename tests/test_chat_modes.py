@@ -60,18 +60,18 @@ class TaskDbCase(unittest.TestCase):
         start = datetime(2026, 12, 12, 3, 33, 22)
         plain = {**bo_config(False), "taskName": "plain"}
         ga = {**bo_config(False), "algo": {"type": "SAEA-GA", "nGen": 5}}
-        sweep = {"cstPath": "F:/cst files/12cavity.cst", "taskName": "sweep", "env": {}, "paramsList": [], "targetsList": [],
+        sweep = {"cstPath": "D:/Sample Projects/SampleSweep.cst", "taskName": "sweep", "env": {}, "paramsList": [], "targetsList": [],
                  "algo": {"type": "SWEEP", "nGen": 1, "nPop": 1}, "task_type": "sweep"}
         rows = [
-            Task(id="sim_a", name="混合 BO 甲", cst_path="F:\\cst files\\ACO FR.cst", status="completed",
+            Task(id="sim_a", name="混合 BO 甲", cst_path="D:\\Sample Projects\\Sample A.cst", status="completed",
                  config_json=bo_config(True), created_at=start),
-            Task(id="sim_b", name="普通 BO 乙", cst_path="F:\\cst files\\ACO FR.cst", status="completed",
+            Task(id="sim_b", name="普通 BO 乙", cst_path="D:\\Sample Projects\\Sample A.cst", status="completed",
                  config_json=plain, created_at=start - timedelta(days=1)),
-            Task(id="sim_c", name="GA 丙", cst_path="F:\\cst files\\ACO FR.cst", status="completed",
+            Task(id="sim_c", name="GA 丙", cst_path="D:\\Sample Projects\\Sample A.cst", status="completed",
                  config_json=ga, created_at=start - timedelta(days=2)),
-            Task(id="sweep_d", name="扫参 丁", cst_path="F:\\cst files\\12cavity.cst", status="completed",
+            Task(id="sweep_d", name="扫参 丁", cst_path="D:\\Sample Projects\\SampleSweep.cst", status="completed",
                  config_json=sweep, created_at=start - timedelta(days=3)),
-            Task(id="sim_empty", name="没有点", cst_path="F:\\cst files\\ACO FR.cst", status="stopped",
+            Task(id="sim_empty", name="没有点", cst_path="D:\\Sample Projects\\Sample A.cst", status="stopped",
                  config_json=plain, created_at=start - timedelta(hours=1)),
             Task(id="sim_old", name="归档日志", cst_path="", status="archived_logs", config_json={}, created_at=start),
         ]
@@ -100,7 +100,7 @@ class ChatContextTests(TaskDbCase):
     def test_a_hybrid_run_is_summarised_from_its_feasible_points_only(self):
         with self.session() as db:
             summary = chat_context.task_summary(db, db.get(Task, "sim_a"), 5)
-        self.assertEqual((summary["算法"], summary["管子"], summary["状态"], summary["点数"]), ("混合 BO", "ACO FR", "completed", 5))
+        self.assertEqual((summary["算法"], summary["管子"], summary["状态"], summary["点数"]), ("混合 BO", "Sample A", "completed", 5))
         self.assertEqual((summary["可行点"], summary["首次可行点"]), (3, 2))
         # the 99 % point is infeasible (its frequency is far out of band), so it is never the best point;
         # the closing re-run of the best design (51 %) is the same design again and does not count as a new best
@@ -125,7 +125,7 @@ class ChatContextTests(TaskDbCase):
         self.assertEqual([row["id"] for row in rows], ["sim_a", "sim_b", "sim_c", "sweep_d"])
         self.assertEqual((rows[0]["name"], rows[0]["points"], rows[0]["type"], rows[0]["algorithm"]),
                          ("混合 BO 甲", 5, "opt", "混合 BO"))
-        self.assertEqual((rows[1]["algorithm"], rows[3]["type"], rows[3]["tube"]), ("普通 BO", "sweep", "12cavity"))
+        self.assertEqual((rows[1]["algorithm"], rows[3]["type"], rows[3]["tube"]), ("普通 BO", "sweep", "SampleSweep"))
 
     def test_the_snapshot_holds_the_chosen_tasks_each_with_a_summary_and_a_detail(self):
         def detail(task):

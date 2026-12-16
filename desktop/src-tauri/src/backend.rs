@@ -183,6 +183,7 @@ impl BackendManager {
 
         let mut cmd = Command::new(&self.config.python_exe);
         cmd.current_dir(&self.config.app_dir)
+            .arg("-B")
             .arg("-u")
             .arg(&main_py)
             .arg("--desktop")

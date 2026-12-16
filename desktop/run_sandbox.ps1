@@ -2,7 +2,7 @@
 .SYNOPSIS
     HPM-OPT Lab 独立隔离沙盒桌面端预览脚本
 .DESCRIPTION
-    完全模拟“全新安装好的桌面 .exe”真实运行环境，但不污染当前项目目录或 %LOCALAPPDATA%\HPM_Opt：
+    使用本地源码和开发 Python 环境预览生产模式桌面窗口。
     - 使用独立临时数据目录（数据库、设置、窗口状态、日志全部隔离）
     - 由 Tauri 桌面壳自动拉起隐藏的 Python 生产模式后端（随机空闲端口 + 静态 dist/）
     - 完整体验莱茵生命风格启动画面、首次启动 CST + 数据库配置向导、托盘驻留与多分辨率适配
@@ -82,7 +82,7 @@ if ($RebuildShell -or (-not (Test-Path $DesktopExe))) {
 # 3. Prepare isolated sandbox directory
 $AutoCreated = $false
 if ([string]::IsNullOrWhiteSpace($SandboxDir)) {
-    $Stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+    $Stamp = [Guid]::NewGuid().ToString("N")
     $SandboxDir = Join-Path $env:TEMP "hpm_desktop_sandbox_$Stamp"
     $AutoCreated = $true
 }
@@ -109,7 +109,7 @@ Write-Host "========================================================" -Foregroun
 Write-Host "  沙盒目录 : $SandboxDir" -ForegroundColor Gray
 Write-Host "  沙盒日志 : $DataDir\logs\backend.log" -ForegroundColor Gray
 Write-Host "  退出清理 : $(if ($KeepData -or (-not $AutoCreated)) { '保留沙盒数据' } else { '退出后自动删除沙盒目录' })" -ForegroundColor Gray
-Write-Host "  隔离保障 : 不会写入 F:\HPM_opt_Web\saea_data.db 或 %LOCALAPPDATA%\HPM_Opt" -ForegroundColor Green
+Write-Host "  数据位置 : 本次预览使用上面指定的沙盒数据库和设置" -ForegroundColor Green
 Write-Host ""
 
 # Build isolated environment (explicitly clear dev hot-reload flags)
@@ -149,7 +149,13 @@ try {
     if ($AutoCreated -and (-not $KeepData)) {
         Start-Sleep -Milliseconds 400
         try {
-            Remove-Item -Path $SandboxDir -Recurse -Force -ErrorAction SilentlyContinue
+            $folder = Get-Item -LiteralPath $SandboxDir -Force -ErrorAction Stop
+            if ($folder.Parent.FullName -ne [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') -or
+                $folder.Name -ne "hpm_desktop_sandbox_$Stamp" -or
+                ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Unexpected sandbox path, leaving it intact."
+            }
+            Remove-Item -LiteralPath $folder.FullName -Recurse -Force -ErrorAction Stop
             Write-Host "已自动清理临时沙盒目录：$SandboxDir" -ForegroundColor DarkGray
         } catch {
             Write-Host "提示：临时沙盒目录未能完全删除，可手动清理：$SandboxDir" -ForegroundColor DarkYellow

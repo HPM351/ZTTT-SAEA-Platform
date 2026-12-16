@@ -45,7 +45,7 @@ export function sendDesktopNotification(title, body) {
 }
 
 export function quitDesktopApp() {
-  return invokeTauri("force_quit_app");
+  return invokeTauri("quit_desktop_app");
 }
 
 export function onCstFileDropped(handler) {

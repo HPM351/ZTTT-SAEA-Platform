@@ -367,23 +367,34 @@ class InstallerTemplateTests(unittest.TestCase):
         for marker, count in (
             ("Page custom HpmAddonPageCreate HpmAddonPageLeave", 1),
             ('!include "${TAURIDIR}\\hpm-addons.nsh"', 1),
-            ("$INSTDIR\\addon_selection.json", 2),
+            ('FileOpen $0 "$INSTDIR\\addon_selection.json" w', 1),
+            ('Delete "$INSTDIR\\addon_selection.json"', 1),
+            ('!insertmacro HpmRejectLink "$INSTDIR\\addon_selection.json"', 1),
+            ('IfFileExists "$INSTDIR\\addon_selection.json" invalid', 1),
             ("${If} $HpmAddonPageShown = 1", 1),
             ("Call HpmAddonRememberPrevious", 1),
-            ('RMDir /r "$INSTDIR\\app"', 1),
-            ('RmDir /r "$INSTDIR\\data"', 1),
+            ("Function HpmValidateTarget", 1),
+            ("Call HpmValidateTarget", 1),
+            ("MUI_PAGE_CUSTOMFUNCTION_LEAVE HpmValidateTarget", 1),
+            ("Function un.HpmRemoveTree", 1),
             ("MUI_PAGE_CUSTOMFUNCTION_SHOW un.HpmConfirmShow", 1),
-            ('RmDir /r "$LOCALAPPDATA\\HPM_Opt"', 1),
         ):
             self.assertEqual(text.count(marker), count, marker)
-        # 卸载时先清掉列出来的文件，再把两个程序目录整个拿掉：运行时写下的 .pyc 缓存不在清单里
-        self.assertLess(text.index("Section Uninstall"), text.index('RMDir /r "$INSTDIR\\app"'))
-        self.assertLess(text.index('RMDir /r "$INSTDIR\\app"'), text.index('Delete "$INSTDIR\\addon_selection.json"'))
+        # 卸载逐级检查目录联接，不能跟随联接删除外部文件，也不能只删清单漏掉运行时缓存。
+        self.assertNotRegex(text, r"(?i)rmdir\s+/r")
+        walk = text[text.index("Function un.HpmRemoveTree"):text.index("Function .onInit")]
+        self.assertLess(walk.index("0x400"), walk.index("FindFirst"))
+        self.assertIn("Call un.HpmRemoveTree", walk)
+        for tree in (r"$INSTDIR\app", r"$INSTDIR\runtime", r"$INSTDIR\data", r"$LOCALAPPDATA\HPM_Opt"):
+            self.assertRegex(text, rf'Push "{re.escape(tree)}"\s+Call un\.HpmRemoveTree')
+        app = text.index('Push "$INSTDIR\\app"')
+        self.assertLess(text.index("Section Uninstall"), app)
+        self.assertLess(app, text.index('Delete "$INSTDIR\\addon_selection.json"'))
         # 数据目录只在卸载确认页勾了“删除应用程序数据”才删，升级时勾了也不删：安装目录下的 data
         # 和 0.7.0 及更早版本用的 %LOCALAPPDATA%\HPM_Opt 都删；没勾时 data 留着，安装目录也跟着留下
         tick = text.index("${If} $DeleteAppDataCheckboxState = 1")
-        old_data_dir = text.index('RmDir /r "$LOCALAPPDATA\\HPM_Opt"')
-        data_dir = text.index('RmDir /r "$INSTDIR\\data"')
+        old_data_dir = text.index('Push "$LOCALAPPDATA\\HPM_Opt"')
+        data_dir = text.index('Push "$INSTDIR\\data"')
         self.assertLess(tick, old_data_dir)
         self.assertLess(old_data_dir, data_dir)
         self.assertLess(data_dir, text.index("${EndIf}", data_dir))
@@ -411,7 +422,7 @@ class InstallerTemplateTests(unittest.TestCase):
         for name in ("requirements-addons-nn.txt", "requirements-addons-rag.txt"):
             self.assertIn(f'"{name}"', script)
             self.assertEqual(sum(spec["requirements"] == name for spec in ai.ADDON_SPECS.values()), 1)
-        # 知识库内容随包带：它不入库，工作区里没有时构建要停下来，不发一个查不到知识的包
+        # 知识库内容来自提交中的快照，缺失时停止构建。
         self.assertIn('Join-Path $StagingAppDir "knowledge\\kb_data"', script)
         self.assertIn("Missing the knowledge base", script)
 

@@ -21,6 +21,7 @@
     "allow-app-ready",
     "allow-set-window-theme",
     "allow-set-app-zoom",
+    "allow-quit-desktop-app",
     "allow-notify-user"
   ]
 }

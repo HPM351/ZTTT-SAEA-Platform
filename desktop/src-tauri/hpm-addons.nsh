@@ -3,6 +3,20 @@
 ; 勾选结果写在安装目录的 addon_selection.json 里，程序第一次启动时照它下载（engine/addon_installer.py）。
 ; 这个文件里有中文：必须存成带 BOM 的 UTF-8，否则安装器里是乱码。
 
+LangString HpmUnsafeTarget ${LANG_SIMPCHINESE} "这个位置是磁盘根目录、目录链接，或含有其他程序的数据。请选择一个新的空文件夹，或原有 HPM-OPT Lab 安装目录。"
+LangString HpmUnsafeTarget ${LANG_ENGLISH} "Select an empty folder or an existing HPM-OPT Lab installation. Drive roots, linked directories and unrelated application folders cannot be used."
+
+!macro HpmRejectLink Path
+  StrCpy $0 "${Path}"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i.r1'
+  ${If} $1 != -1
+    IntOp $1 $1 & 0x400
+    ${If} $1 != 0
+      Goto invalid
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 LangString HpmAddonTitle ${LANG_SIMPCHINESE} "可选组件"
 LangString HpmAddonSubtitle ${LANG_SIMPCHINESE} "安装包里不带这两样，勾选的在程序第一次启动时从网上下载"
 LangString HpmAddonIntro ${LANG_SIMPCHINESE} "不勾也能用：CST 扫参、混合 BO、数据库和 LLM 助手都不受影响，以后可以在程序的设置页里再装。"

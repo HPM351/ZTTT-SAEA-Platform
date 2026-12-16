@@ -19,9 +19,10 @@ if __package__ in (None, ""):
 
 from engine.rag_local import KB_DIR, COLLECTION, MODEL, active_collection, collection_pointer
 
-HANDBOOK_PDF = Path(r"F:\wechat files\xwechat_files\wxid_j085apsdh79x12_356a\msg\file\2025-10\磁控管设计手册_10783958.pdf")
-LIT_DIR = Path(r"F:\本地文献知识库")
-ANDEEV = Path(r"F:\HPM_opt_Web\experiments\llm_replay\out\kb_sizing\Andreev_RM_Review_2019.pdf")
+ROOT = Path(__file__).resolve().parents[1]
+LIT_DIR = Path(os.environ.get("HPM_LITERATURE_DIR") or ROOT.parent / "本地文献知识库")
+ANDEEV = Path(os.environ.get("HPM_REVIEW_PDF") or
+              ROOT / "experiments" / "llm_replay" / "out" / "kb_sizing" / "Andreev_RM_Review_2019.pdf")
 HPM2 = LIT_DIR / "HPM2.pdf"
 CHUNK_SIZE, OVERLAP = 640, 80  # Qwen3 长 ctx 下放宽块长度，减少公式被腰斩
 

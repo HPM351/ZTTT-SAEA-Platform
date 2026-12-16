@@ -4,6 +4,11 @@ __pycache__/
 .venv/
 venv/
 .env
+.env.*
+!.env.example
+pip-build-tracker-*/
+pip-ephem-wheel-cache-*/
+pip-install-*/
 
 # 前端依赖
 node_modules/
@@ -46,7 +51,7 @@ experiments/
 # CST 报错快照与实验原始数据（本地保留）
 error_packages/
 
-# AI 助手“存为文档”的默认位置：开发模式下数据目录就是项目根（桌面模式在 %LOCALAPPDATA%\HPM_Opt 下，不在这里）
+# AI 助手“存为文档”的默认位置（开发模式的数据目录默认是项目根）
 assistant_docs/
 
 # 依赖生成脚本（仅本地使用）
@@ -58,6 +63,11 @@ tools/lit_init/
 
 # 桌面端运行配置、日志、选装扩展及未来 Tauri 编译产物
 configs/app_settings.json
+configs/conf_*.json
+configs/*.tmp
+*.db.bak_*
+*.db-journal
+*.import_tmp
 logs/
 addons/
 desktop/src-tauri/target/

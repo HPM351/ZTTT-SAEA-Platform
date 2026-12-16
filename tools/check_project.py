@@ -19,6 +19,7 @@ def stage(dst, rust=False):
     for pattern in ("*.py", "VERSION", "engine/*.py", "tools/*.py", "tools/download_page/*.html",
                     "tests/*.py", "desktop/src-tauri/icons/128x128.png",
                     "desktop/src-tauri/tauri.conf.json", "desktop/src-tauri/tauri.release.conf.json",
+                    "desktop/src-tauri/build.rs", "desktop/src-tauri/src/lib.rs", "desktop/src-tauri/capabilities/*.json",
                     "desktop/src-tauri/Cargo.*", "desktop/src-tauri/installer.nsi", "desktop/src-tauri/hpm-addons.nsh",
                     "requirements-desktop.txt", "requirements-addons-*.txt", "desktop/build_release.ps1",
                     "knowledge/lawlib.seed.db", "hpm-frontend/src/**/*.vue",

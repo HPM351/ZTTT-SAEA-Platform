@@ -398,6 +398,12 @@ fn retry_backend_boot(app: AppHandle) {
 }
 
 #[tauri::command]
+fn quit_desktop_app(app: AppHandle) {
+    // The main window uses the same task guard as the tray exit action.
+    thread::spawn(move || perform_guarded_quit(&app));
+}
+
+#[tauri::command]
 fn force_quit_app(app: AppHandle, state: State<'_, AppState>) {
     state.quitting.store(true, Ordering::SeqCst);
     state.backend.stop();
@@ -429,6 +435,7 @@ pub fn run() {
             notify_user,
             open_logs_dir,
             retry_backend_boot,
+            quit_desktop_app,
             force_quit_app,
         ])
         .setup(|app| {

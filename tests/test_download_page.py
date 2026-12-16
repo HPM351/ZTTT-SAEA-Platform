@@ -44,6 +44,26 @@ class DownloadPageTests(unittest.TestCase):
         self.assertNotIn(GITEE_URL, out)
         self.assertIn(f'<a class="btn btn-primary" href="{GITHUB_URL}"', out)
 
+    def test_mirror_must_match_version_digest_and_exact_byte_count(self):
+        for key, value in (("sha256", "df" * 32), ("size", 90_000_001), ("url", GITEE_URL.replace("0.6.1", "0.6.0"))):
+            with self.subTest(key=key):
+                mirror = _manifest(GITEE_URL)
+                mirror["platforms"]["windows-x86_64"][key] = value
+                out = page.render_page(_manifest(GITHUB_URL), mirror, True)
+                self.assertNotIn(page.GITEE_DOWNLOADS, out)
+                self.assertIn(GITHUB_URL, out)
+
+    def test_invalid_entries_and_nested_or_wrong_tag_downloads_are_not_linked(self):
+        for bad in (_manifest(GITHUB_URL.replace("v0.6.1", "v0.6.2")),
+                    _manifest(GITHUB_URL.replace("HPM-", "..%2FHPM-")),
+                    _manifest(GITHUB_URL + ".zip"), {"platforms": [1]}):
+            self.assertIn("安装包整理中", page.render_page(bad, None))
+
+    def test_installation_guide_covers_first_run_and_both_data_choices(self):
+        out = page.render_page(_manifest(GITHUB_URL), None)
+        for text in ("WebView2", "暂不配置 CST", "彻底退出", "卸载", "默认保留数据", "旧版", "仍要运行"):
+            self.assertIn(text, out)
+
     def test_unreadable_gitee_manifest_falls_back_to_github(self):
         out = page.render_page(_manifest(GITHUB_URL), None, gitee_ok=True)
         self.assertNotIn("gitee.com/HPM-ZTTT/ZTTT-SAEA-Platform/releases/download", out)

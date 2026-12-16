@@ -46,6 +46,7 @@ jobs:
           } else {
             throw "Unable to determine release version"
           }
+          if ($ver -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') { throw "Invalid version" }
           $tag = "v$ver"
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -67,6 +68,11 @@ jobs:
           $enc = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText((Join-Path $PWD "release_notes.md"), $notesText, $enc)
 
+      - name: Setup Python for release checks
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
@@ -87,7 +93,15 @@ jobs:
         shell: pwsh
         run: |
           npm ci
+          if ($LASTEXITCODE) { throw "npm ci failed" }
           npm test
+
+      - name: Check packaging rules and download page
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p test_release_payload.py
+          if ($LASTEXITCODE) { throw "Release payload tests failed" }
+          python -B -m unittest discover -s tests -p test_download_page.py
 
       - name: Build Windows NSIS full-package installer & manifests
         shell: pwsh
@@ -95,6 +109,10 @@ jobs:
           powershell -ExecutionPolicy Bypass -File desktop\build_release.ps1 `
             -Version "${{ steps.meta.outputs.version }}" `
             -NotesFile "release_notes.md"
+
+      - name: Verify the installer on the clean Windows runner before publication
+        shell: pwsh
+        run: python -B -X utf8 tools\check_release.py --version "${{ steps.meta.outputs.version }}" --install
 
       - name: Compose full release notes with SHA256 & install guide
         shell: pwsh
@@ -112,9 +130,12 @@ jobs:
           ---
 
           ### 安装与校验说明
-          - 本安装包已内置精简 Python 运行时与前端工作台，无需单独配置 Python 环境；覆盖安装将完整保留用户的历史数据库与配置。
-          - 首次在 Windows 上运行未签名安装包时，如弹出 Microsoft Defender SmartScreen 提示，点击 **「更多信息」→「仍要运行」** 即可。
-          - 校验码（SHA256）：
+          - Windows 10 / 11 x64，内置 Python 和前端。当前安装包未签名，运行前请核对来源和下方 SHA256。
+          - 首次运行未签名安装包时，如弹出 Microsoft Defender SmartScreen 提示，点击 **「更多信息」→「仍要运行」** 即可。
+          - 为当前用户安装，使用默认位置或单独的可写目录。缺少 WebView2 时需联网安装。可选组件可稍后在设置中下载。
+          - 首次启动可新建数据库或指向已有数据库。没有 CST 时可先跳过配置。
+          - 更新前先备份工作区，从托盘选择「彻底退出」，再安装到原目录。卸载默认保留数据，勾选删除会清除安装目录下的 data 和旧版 AppData\Local\HPM_Opt 目录。
+          - 校验码（SHA256）
           ``````text
           $sums
           ``````
@@ -130,17 +151,29 @@ jobs:
           body_path: release_body.md
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           files: |
-            release_out/HPM-OPT-Lab_*_x64-setup.exe
+            release_out/HPM-OPT-Lab_${{ steps.meta.outputs.version }}_x64-setup.exe
             release_out/latest.json
             release_out/SHA256SUMS.txt
+
+      - name: Check public GitHub download before updating the site
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -Raw "release_out\latest.json" | ConvertFrom-Json
+          $asset = $manifest.platforms.'windows-x86_64'
+          $file = Join-Path $env:RUNNER_TEMP "github-installer.exe"
+          Invoke-WebRequest -Uri $asset.url -OutFile $file -TimeoutSec 180 -MaximumRetryCount 3 -RetryIntervalSec 10
+          if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $asset.sha256) {
+            throw "Public GitHub installer SHA256 mismatch"
+          }
 
       - name: Mirror Release to Gitee (optional via GITEE_TOKEN secret)
         shell: pwsh
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
-          $exe = (Get-ChildItem "release_out\HPM-OPT-Lab_*_x64-setup.exe" | Select-Object -First 1).FullName
+          $exe = (Get-Item -LiteralPath "release_out\HPM-OPT-Lab_${{ steps.meta.outputs.version }}_x64-setup.exe").FullName
           python tools\sync_gitee_release.py `
             --owner "HPM-ZTTT" `
             --repo "ZTTT-SAEA-Platform" `
@@ -150,30 +183,25 @@ jobs:
             --target-branch "${{ github.event.repository.default_branch || 'main' }}" `
             --files "$exe" "release_out\latest-gitee.json" "release_out\SHA256SUMS.txt"
 
-      # The sync step only warns when an upload fails (for example over Gitee's 100 MB attachment
-      # cap), so ask Gitee what is really there before the download page offers the mirror.
-      - name: Check whether the Gitee mirror carries the installer
+      # An asset name alone cannot establish that the anonymous mirror download is current.
+      - name: Check public Gitee download
         id: gitee_check
         shell: pwsh
         env:
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          HAS_MIRROR: ${{ secrets.GITEE_TOKEN != '' }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $exe = (Get-ChildItem "release_out\HPM-OPT-Lab_*_x64-setup.exe" | Select-Object -First 1).Name
           $ok = "false"
-          if ($env:GITEE_TOKEN) {
-            # Asked without the token on purpose: the link only helps when it works for anonymous
-            # visitors, which it does not while the Gitee repository is private.
-            $api = "https://gitee.com/api/v5/repos/HPM-ZTTT/ZTTT-SAEA-Platform/releases"
+          if ($env:HAS_MIRROR -eq "true") {
+            $manifest = Get-Content -Raw "release_out\latest-gitee.json" | ConvertFrom-Json
+            $asset = $manifest.platforms.'windows-x86_64'
+            $file = Join-Path $env:RUNNER_TEMP "gitee-installer.exe"
             try {
-              $release = Invoke-RestMethod -Uri "$api/tags/${tag}" -Method Get -TimeoutSec 30
-              $names = @($release.assets | ForEach-Object { $_.name })
-              if ($names -contains $exe) { $ok = "true" }
+              Invoke-WebRequest -Uri $asset.url -OutFile $file -TimeoutSec 180
+              if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $asset.sha256) { $ok = "true" }
             } catch {
-              Write-Host "Gitee release lookup failed ($($_.Exception.Message)); the page will link GitHub only."
+              Write-Host "Gitee download unavailable. The page will link GitHub only."
             }
           }
-          Write-Host "Gitee mirror has ${exe}: $ok"
           "ok=$ok" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Generate download page

@@ -1,6 +1,6 @@
 ; HPM-OPT Lab installer. This is the NSIS template shipped with tauri-cli 2.13.0
 ; (crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi) plus the blocks marked "HPM":
-; an optional-components page whose ticked set is written to addon_selection.json.
+; optional component selection, target checks and safe data retention on uninstall.
 ; When upgrading the Tauri CLI, start from its new default template and re-apply the HPM blocks.
 ; Keep this file ASCII: the Chinese strings live in hpm-addons.nsh (UTF-8 with BOM).
 Target {{installer_target}}
@@ -248,6 +248,7 @@ Page custom PageReinstall PageLeaveReinstall
 
 ; 5. Choose install directory page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE HpmValidateTarget
 !insertmacro MUI_PAGE_DIRECTORY
 
 ; HPM: optional components page (PyTorch runtime / local knowledge base). Its text and functions
@@ -320,6 +321,94 @@ LangString choowHowToInstall 0 ""
 {{/each}}
 ; HPM: strings and functions of the optional components page (the languages are inserted above)
 !include "${TAURIDIR}\hpm-addons.nsh"
+
+; HPM: app and runtime are reserved for our installer. Never merge them with an
+; unrelated project. The data directory left by a normal uninstall is reusable.
+Function HpmValidateTarget
+  Push $0
+  Push $1
+  ${GetRoot} "$INSTDIR" $0
+  StrCmp "$INSTDIR" "$0" invalid
+  StrCmp "$INSTDIR" "$0\" invalid
+  StrCmp "$INSTDIR" "" invalid
+  !insertmacro HpmRejectLink "$INSTDIR"
+  !insertmacro HpmRejectLink "$INSTDIR\app"
+  !insertmacro HpmRejectLink "$INSTDIR\runtime"
+  !insertmacro HpmRejectLink "$INSTDIR\data"
+  !insertmacro HpmRejectLink "$INSTDIR\addon_selection.json"
+  !insertmacro HpmRejectLink "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro HpmRejectLink "$INSTDIR\uninstall.exe"
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" existing
+  IfFileExists "$INSTDIR\uninstall.exe" invalid
+  IfFileExists "$INSTDIR\app\*.*" invalid
+  IfFileExists "$INSTDIR\runtime\*.*" invalid
+  ; Only a previous install at this location can claim an existing data folder.
+  ; An arbitrary settings.json is not evidence of ownership.
+  ReadRegStr $1 SHCTX "${MANUPRODUCTKEY}" ""
+  StrCmp "$1" "$INSTDIR" done
+  IfFileExists "$INSTDIR\addon_selection.json" invalid
+  IfFileExists "$INSTDIR\data\*.*" invalid done
+  existing:
+    IfFileExists "$INSTDIR\app\main.py" done
+    IfFileExists "$INSTDIR\uninstall.exe" done invalid
+  invalid:
+    Pop $1
+    Pop $0
+    MessageBox MB_OK|MB_ICONSTOP "$(HpmUnsafeTarget)" /SD IDOK
+    Abort
+  done:
+    Pop $1
+    Pop $0
+FunctionEnd
+
+; HPM: remove a directory tree without descending into Windows directory
+; junctions or symlinks. Use this instead of deleting manifest paths through
+; an unchecked parent and instead of a recursive RMDir.
+Function un.HpmRemoveTree
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  System::Call 'kernel32::GetFileAttributesW(w r0) i.r3'
+  IntCmp $3 -1 done
+  IntOp $4 $3 & 0x10
+  IntCmp $4 0 done
+  IntOp $4 $3 & 0x400
+  IntCmp $4 0 walk remove remove
+  walk:
+    ClearErrors
+    FindFirst $1 $2 "$0\*.*"
+    IfErrors remove
+  item:
+    StrCmp $2 "" close
+    StrCmp $2 "." next
+    StrCmp $2 ".." next
+    StrCpy $4 "$0\$2"
+    System::Call 'kernel32::GetFileAttributesW(w r4) i.r3'
+    IntCmp $3 -1 next
+    IntOp $3 $3 & 0x10
+    IntCmp $3 0 file
+    Push $4
+    Call un.HpmRemoveTree
+    Goto next
+  file:
+    Delete "$4"
+  next:
+    ClearErrors
+    FindNext $1 $2
+    IfErrors close item
+  close:
+    FindClose $1
+  remove:
+    RMDir "$0"
+  done:
+    Pop $4
+    Pop $3
+    Pop $2
+    Pop $1
+    Pop $0
+FunctionEnd
 
 Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
@@ -415,6 +504,7 @@ Var InstalledFileCount
 Var InstalledDirCount
 
 Section Install
+  Call HpmValidateTarget
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
@@ -565,6 +655,18 @@ Function un.onInit
 
   !insertmacro MUI_UNGETLANGUAGE
 
+  ; HPM: a copied uninstaller must never delete an unrelated app or data tree.
+  !insertmacro HpmRejectLink "$INSTDIR"
+  ReadRegStr $1 SHCTX "${MANUPRODUCTKEY}" ""
+  StrCmp "$1" "$INSTDIR" verified
+  StrCmp "$1" "" 0 invalid
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 invalid
+  IfFileExists "$INSTDIR\app\main.py" verified
+  invalid:
+    MessageBox MB_OK|MB_ICONSTOP "$(HpmUnsafeTarget)" /SD IDOK
+    Abort
+  verified:
+
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -601,10 +703,11 @@ Section Uninstall
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
 
-  ; Delete resources
-  {{#each resources}}
-    Delete "$INSTDIR\\{{this.[1]}}"
-  {{/each}}
+  ; HPM: all bundled resources are under these two program directories.
+  Push "$INSTDIR\app"
+  Call un.HpmRemoveTree
+  Push "$INSTDIR\runtime"
+  Call un.HpmRemoveTree
 
   ; Delete external binaries
   {{#each binaries}}
@@ -630,15 +733,6 @@ Section Uninstall
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
 
-  {{#each resources_ancestors}}
-  RMDir /REBOOTOK "$INSTDIR\\{{this}}"
-  {{/each}}
-  ; HPM: while the program runs, the interpreter writes compiled caches (*.pyc under __pycache__) beside the
-  ; sources. They are not in the lists above and would keep app\ and runtime\ from going away. Both folders
-  ; hold program files only (the data folder is a sibling of them, or at the old location under %LOCALAPPDATA%),
-  ; so they are removed entirely.
-  RMDir /r "$INSTDIR\app"
-  RMDir /r "$INSTDIR\runtime"
   ; HPM: the selection only matters while the program is installed; an update keeps it
   ${If} $UpdateMode <> 1
     Delete "$INSTDIR\addon_selection.json"
@@ -705,15 +799,19 @@ Section Uninstall
     DeleteRegKey /ifempty HKCU "${MANUKEY}"
 
     SetShellVarContext current
-    RmDir /r "$APPDATA\${BUNDLEID}"
-    RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    Push "$APPDATA\${BUNDLEID}"
+    Call un.HpmRemoveTree
+    Push "$LOCALAPPDATA\${BUNDLEID}"
+    Call un.HpmRemoveTree
     ; HPM: the same tick also removes the program's own data folder: the database, the task archives, the
     ; settings, the law library copy and the downloaded optional components. It is <install>\data since this
     ; version and was %LOCALAPPDATA%\HPM_Opt before, so both go. Without the tick they stay, so a later
     ; installation goes on with the same data. A data folder moved elsewhere in the program's settings is not
     ; looked up here and stays.
-    RmDir /r "$LOCALAPPDATA\HPM_Opt"
-    RmDir /r "$INSTDIR\data"
+    Push "$LOCALAPPDATA\HPM_Opt"
+    Call un.HpmRemoveTree
+    Push "$INSTDIR\data"
+    Call un.HpmRemoveTree
     ; With the data gone the install folder itself may be empty now
     RMDir "$INSTDIR"
   ${EndIf}

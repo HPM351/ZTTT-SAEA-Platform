@@ -1,54 +1,37 @@
-> 阅读提示：如果您正在使用 VS Code，请按下 `Ctrl + Shift + V`（macOS 为 `Cmd + Shift + V`）或点击右上角的预览按钮，以获取最佳的文档排版与阅读体验。PyCharm 用户可直接在右侧分栏查看渲染效果。
+# HPM-OPT Lab
 
-# 高功率微波优化 Web 平台 (HPM_OPT_WEB)
+HPM-OPT Lab 是一款 Windows 桌面应用，提供 CST 联合扫参、联合优化、任务归档、神经网络和 AI 助手。桌面版使用 Tauri 2、Vue 和 FastAPI，也可以从源码启动本地网页。
 
-[前后端回归检查与发布验收](tests/README.md) 提供一键命令、环境要求、测试范围和结果解读。
+[下载安装包](https://zttt-lab.com/) · [GitHub Releases](https://github.com/HPM351/ZTTT-SAEA-Platform/releases) · [桌面开发和打包](desktop/README.md) · [回归与发布验收](tests/README.md)
 
-本项目是一个专业的高功率微波优化 Web 平台。平台集成了 CST 仿真参数扫描、代理模型辅助的演化算法优化（SAEA）、神经网络预测以及大语言模型分析等核心引擎。系统整体采用全模块化、去物理化的数据契约设计，保障了极高的扩展性。
+## 1. 下载安装
 
----
+1. 在 Windows 10 或 11 x64 上打开[下载页](https://zttt-lab.com/)，点击 GitHub 下载。若页面列出 Gitee 镜像，也可选择该入口。
+2. 当前安装包没有代码签名。展开下载页的「安装指南 · SHA256 校验 · 更新日志」，在安装包所在目录打开 PowerShell，运行页面提供的 `Get-FileHash` 命令。确认来源、版本和 SHA256 一致再运行，校验不一致时请停止安装。
+3. 双击 `HPM-OPT-Lab_<版本>_x64-setup.exe`，使用默认路径或单独的可写文件夹。安装仅面向当前 Windows 用户。已内置 Python 3.10 和前端，缺少 WebView2 时安装器会尝试联网安装。
+4. 两个可选组件可以先不勾选。需要时可在「设置 → 可选功能组件」里下载。仅使用数据库或查看历史记录无需先安装 CST。运行仿真需另行安装和配置 CST，推荐 2024 或更新版本。
 
-## 1. 运行环境准备
+## 2. 首次启动、更新与卸载
 
-在开始部署之前，请确保您的本地计算机已安装以下基础运行环境：
+- **首次启动**时可选择新建数据库或直接指向已有的 `saea_data.db`，也可按向导联动同级目录。暂时没有 CST 时可点「保存数据库选择，暂不配置 CST」。进入首页后在设置中核对实际数据位置，详见[工作区与文件位置](#7-工作区与文件位置)。
+- **退出**时，默认关闭窗口会最小化到系统托盘。在托盘图标的右键菜单选择「彻底退出」才能结束桌面程序。运行中的任务会受退出影响。
+- **更新**前先结束任务、备份工作区并彻底退出。使用原安装目录，保留数据。单独复制数据库不会带走工程、归档、对话文档等文件。
+- **卸载**时，在 Windows「设置 → 应用」中找到 HPM-OPT Lab。默认保留用户数据，重装到原位置后可继续使用。勾选删除数据会清除 `<安装目录>\data`、`%LOCALAPPDATA%\HPM_Opt` 和应用的 WebView 缓存。保存在这两个数据目录以外的自定义工作区不会随之删除。需要保留的文件请提前备份。
 
-* **后端环境**：当前锁定的依赖要求 Python 3.10 或更高版本。本项目在 Windows、Python 3.10.11 上验证。
-* **前端环境**：Node.js 与 npm 包管理工具。
-* **仿真环境**：CST Studio Suite 并建议使用2024及以后的版本。
-* **本人采用的环境配套为3.10.11+CST 2024，实际运行较为稳定可以借鉴**
+## 3. 从源码运行
 
----
+开发环境使用 Windows x64、Python 3.10.11、Node.js 和 npm。先检出仓库，在根目录用 PowerShell 执行以下命令。
 
-## 2. 后端部署
+```powershell
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm --prefix hpm-frontend ci
+.\.venv\Scripts\python.exe start.py
+```
 
-项目后端主要基于 Python 构建，入口文件为 main.py。请按照以下步骤启动：
+`start.py` 同时启动 `main.py` 和 Vite。待后端初始化完成，打开 Vite 输出的本地地址，按 `Ctrl+C` 停止。需要单独调试时，可在两个终端分别运行 `.\.venv\Scripts\python.exe main.py` 和 `npm --prefix hpm-frontend run dev`。
 
-1. 进入项目根目录 HPM_OPT_WEB/。
-2. 安装后端依赖。在终端中执行以下命令读取 requirements.txt 并安装必要库：
-
-   pip install -r requirements.txt
-
-
----
-
-## 3. 前端部署
-
-项目前端代码位于 hpm-frontend/ 目录，基于 Vite 框架进行构建。
-
-1. 在终端中切换至前端项目目录：
-
-   cd hpm-frontend
-
-2. 安装前端核心依赖项。系统将读取 package.json 和 package-lock.json 进行精准安装：
-
-   npm install
-
-3. 如需使用源码配置向导，请返回项目根目录运行 `python setup_env.py`。向导将 CST 路径和可选的 LLM 配置保存在项目根目录的 `.env` 中。重新运行向导时，API Key 留空会保留已有配置。后端启动时读取该文件，已有的进程环境变量优先。已有本地 LLM 配置可通过 `HPM_LLM_CONFIG` 指定 JSON 文件，该文件优先于 `LLM_API_KEY`、`LLM_BASE_URL` 和 `LLM_MODEL`。更新这些文件后需重启后端。
-> 注意：当前有两种启动方式。一般情况下推荐第一种，直接运行start.py，终端打印出“数据库与 SAEA 引擎初始化完成”以及网址后即为启动成功，直接去网页登录网址即可
->
-> 如果这个方法无法使用，采用方法二手动启动。先运行main.py，随后打开终端，输入cd hpm-frontend，执行成功后接着输入npm run dev
-
----
+可选的 `.\.venv\Scripts\python.exe setup_env.py` 会把 CST 和 LLM 设置写入根目录的 `.env`。重新运行时留空 API Key 会保留已有值。进程环境变量优先于 `.env`，`HPM_LLM_CONFIG` 指定的 JSON 配置优先于 `LLM_API_KEY`、`LLM_BASE_URL` 和 `LLM_MODEL`。更新后重启后端，避免提交本机配置和凭据。
 
 ## 4. 任务与历史记录
 
@@ -73,8 +56,8 @@
 
 - **后端 BO 顾问**的连接和模型在「设置 → 后端 BO 顾问（LLM）」管理。后端也兼容用户主目录的 `.hpm_llm.json`。混合 BO 的「LLM 助手」默认关闭。打开后可设置「LLM 开局设计数」和开局顺序，还可以分别控制「开跑前体检」「搜索阶段留名额」和「收尾复盘报告」。新配置默认勾选体检和复盘，关闭搜索阶段留名额。历史任务沿用保存的配置。
 - **前端 AI 优化助手**提供「只读快照」和「文档模式」，可以选择一个或多个任务。它可与后端顾问共用凭据，也可在设置中独立配置。对话不会修改任务参数。
-- **本地向量知识库**是选装组件，依赖本地模型和运行库（索引 `kb_data` 随安装包带）。设置页可查看组件状态。旧归档中可能保留带知识库的搜索建议记录，当前混合 BO 页面没有 `useKb` 开关。
-- **选装组件不在安装包里**：PyTorch 运行库，以及本地知识库的运行库和向量模型。安装器的“可选组件”页可以勾选；程序第一次启动时从网上下载、校验后装到数据目录的 `addons\` 下，装好立即生效。当时跳过的，在「设置 → 可选功能组件」里点“下载安装”。开发环境不受影响（这两样来自 venv 和 `models\embedding`）。向量库内容 `kb_data` 随安装包带（`app\knowledge\kb_data`），不用另外下载。代码在 `engine/addon_installer.py`；安装器的这一页在 `desktop/src-tauri/installer.nsi`（Tauri 2.13.0 的默认安装脚本模板加了几处标着 HPM 的改动）和同目录的 `hpm-addons.nsh` 里。
+- **可选组件**包括 PyTorch 运行库、本地知识库运行库和向量模型。后者依赖 PyTorch。安装时勾选后，程序首次启动会提示下载，也可以跳过，以后在「设置 → 可选功能组件」中安装。组件默认保存在数据目录的 `addons\` 下。
+- **本地知识库**的索引和手册正文随桌面版提供。使用本地检索还需安装对应的可选组件。源码版则使用开发环境依赖和 `models\embedding` 中的模型。
 - **尚未开放的页面功能**包括结构优化和 MAGIC 交叉验证。`/struct-opt` 当前会返回首页。设置页可填写 MAGIC 程序和模板路径，仓库保留 Python 脚本接口，网页暂无执行或查看结果的入口。
 
 ## 7. 工作区与文件位置
@@ -83,7 +66,7 @@
 
 | 内容 | 源码运行（默认） | Windows 桌面版（默认） |
 |---|---|---|
-| 数据根目录 | 项目根目录 | `bootstrap.json` 里指定的 `data_dir`；没指定时是 `<安装目录>\data`（0.7.0 及更早版本留下的 `%LOCALAPPDATA%\HPM_Opt` 里已有数据就接着用），规则见 `desktop\README.md` |
+| 数据根目录 | 项目根目录 | 新安装优先使用 `<安装目录>\data`。旧目录已有数据或安装目录不可写时使用 `%LOCALAPPDATA%\HPM_Opt`。显式指定路径时以配置为准，详见[桌面数据目录](desktop/README.md#数据目录与卸载) |
 | 任务数据库 | `saea_data.db` | `saea_data.db` |
 | 应用设置 | `configs/app_settings.json` | `settings.json` |
 | 页面配置 | `configs/` | `configs/` |
@@ -92,4 +75,4 @@
 
 混合 BO 的归档目录可包含任务摘要 `summary.json` 和大模型调用记录 `llm/llm_log.jsonl`。只复制数据库无法带走这些文件。通过向导联动旧工作区或自定义目录后，实际路径可能与表中不同。源码运行时若指定了其他数据根目录，工程副本和归档默认直接放在该目录下的 `task_projects/` 和 `bo_runs/`。设置页「数据与存储路径 → 工程副本」可以把副本改为任务成功结束后删除，或不复制、直接在源工程上运行；填写工程副本目录后，所有任务的副本都放到该目录的 `<任务 ID>/` 子目录，混合 BO 的归档仍在 `bo_runs/`。
 
-知识库和规律库的工具脚本位于 `tools/`。本地实验脚本和报告分别放在 `experiments/` 和 `reports/`，这两个目录默认不纳入版本控制。
+知识库和规律库的维护工具位于 `tools/`。仅维护者重建知识库时需要原始资料，`tools/kb_rebuild.py` 可用环境变量 `HPM_LITERATURE_DIR` 和 `HPM_REVIEW_PDF` 指定本机文献目录与综述文件。日常安装或打包使用仓库中的发布快照。`configs/conf_*.json`、`experiments/` 和 `reports/` 都是本机内容，默认不纳入版本控制。

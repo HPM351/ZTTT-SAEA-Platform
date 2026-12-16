@@ -1,6 +1,6 @@
 [package]
 name = "hpm-opt-desktop"
-version = "0.7.1"
+version = "0.7.2"
 description = "HPM-OPT Lab Desktop Shell (Tauri 2)"
 authors = ["HPM-OPT Lab"]
 edition = "2021"

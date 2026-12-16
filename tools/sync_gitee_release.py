@@ -47,7 +47,8 @@ def _upload_multipart(
     url: str,
     token: str,
     file_path: Path,
-    timeout: float = 300.0,
+    # 12-15 发版时 95.9 MB 的安装包在 300 秒内没传完（只警告，下载页因此只放了 GitHub 链接），12-16 放宽到 900 秒
+    timeout: float = 900.0,
 ) -> Dict[str, Any]:
     boundary = f"----HpmOptBoundary{uuid.uuid4().hex}"
     mime_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"

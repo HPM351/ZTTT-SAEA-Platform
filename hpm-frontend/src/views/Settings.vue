@@ -282,7 +282,7 @@
               <div class="path-row">
                 <n-input
                   v-model:value="importSourcePath"
-                  placeholder="选择旧项目根目录（如 F:\HPM_opt_Web）或旧的 saea_data.db 文件"
+                  placeholder="选择旧工作区目录或其中的 saea_data.db 文件"
                   clearable
                 />
                 <n-button secondary @click="pickImportSourceDir">选项目目录</n-button>
