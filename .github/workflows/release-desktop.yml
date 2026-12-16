@@ -101,6 +101,8 @@ jobs:
         run: |
           python -B -m unittest discover -s tests -p test_release_payload.py
           if ($LASTEXITCODE) { throw "Release payload tests failed" }
+          python -B -m unittest discover -s tests -p test_mirror_gitee_local.py
+          if ($LASTEXITCODE) { throw "Gitee mirror tests failed" }
           python -B -m unittest discover -s tests -p test_download_page.py
 
       - name: Build Windows NSIS full-package installer & manifests
@@ -168,42 +170,10 @@ jobs:
             throw "Public GitHub installer SHA256 mismatch"
           }
 
-      - name: Mirror Release to Gitee (optional via GITEE_TOKEN secret)
-        shell: pwsh
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-        run: |
-          $exe = (Get-Item -LiteralPath "release_out\HPM-OPT-Lab_${{ steps.meta.outputs.version }}_x64-setup.exe").FullName
-          python tools\sync_gitee_release.py `
-            --owner "HPM-ZTTT" `
-            --repo "ZTTT-SAEA-Platform" `
-            --tag "${{ steps.meta.outputs.tag }}" `
-            --name "HPM-OPT Lab ${{ steps.meta.outputs.tag }}" `
-            --body-file "release_body.md" `
-            --target-branch "${{ github.event.repository.default_branch || 'main' }}" `
-            --files "$exe" "release_out\latest-gitee.json" "release_out\SHA256SUMS.txt"
-
-      # An asset name alone cannot establish that the anonymous mirror download is current.
-      - name: Check public Gitee download
-        id: gitee_check
-        shell: pwsh
-        env:
-          HAS_MIRROR: ${{ secrets.GITEE_TOKEN != '' }}
-        run: |
-          $ok = "false"
-          if ($env:HAS_MIRROR -eq "true") {
-            $manifest = Get-Content -Raw "release_out\latest-gitee.json" | ConvertFrom-Json
-            $asset = $manifest.platforms.'windows-x86_64'
-            $file = Join-Path $env:RUNNER_TEMP "gitee-installer.exe"
-            try {
-              Invoke-WebRequest -Uri $asset.url -OutFile $file -TimeoutSec 180
-              if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $asset.sha256) { $ok = "true" }
-            } catch {
-              Write-Host "Gitee download unavailable. The page will link GitHub only."
-            }
-          }
-          "ok=$ok" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
+      # GitHub's runners upload to Gitee at well under 1 Mbps: the installer timed out at 300 s on 12-15 and at 900 s
+      # on 12-16, so the mirror is not made here. After the release, tools\mirror_gitee_local.py is run on a machine
+      # in China; it uploads the published files, checks the anonymous Gitee download and publishes this page again
+      # with both links. Until then the page links GitHub only.
       - name: Generate download page
         shell: pwsh
         run: |
@@ -211,7 +181,7 @@ jobs:
           python tools\build_download_page.py `
             --latest "release_out\latest.json" `
             --gitee-latest "release_out\latest-gitee.json" `
-            --gitee-ok "${{ steps.gitee_check.outputs.ok }}" `
+            --gitee-ok "false" `
             --out "$env:RUNNER_TEMP\site\index.html"
           if ($LASTEXITCODE -ne 0) { throw "build_download_page.py failed with code $LASTEXITCODE" }
 

@@ -32,7 +32,14 @@
 - 默认在临时目录执行 `npm ci` 和生产构建。`-SkipFrontendBuild` 会复用本机 `dist\` 的入口及所引用资源，仅适合已确认来源和版本的构建结果。
 - 编译使用 `@tauri-apps/cli@2.13.0` 和自定义 [NSIS 模板](src-tauri/installer.nsi)。升级 CLI 时一起核对模板、[可选组件和卸载提示](src-tauri/hpm-addons.nsh)以及 [资源目录映射](src-tauri/tauri.release.conf.json)。请保持 `hpm-addons.nsh` 为带 BOM 的 UTF-8。
 - 构建会检查内置 Python 导入、PDF 文本读取、空工作区启动、页面和接口、发布文件及本机路径。成功后生成 `HPM-OPT-Lab_<版本>_x64-setup.exe`、`latest.json`、`latest-gitee.json` 和 `SHA256SUMS.txt`。脚本清理临时工作目录，工具缓存和输出目录保留。
-- [发布工作流](../.github/workflows/release-desktop.yml)由 `v*` 标签或手动触发。GitHub 是主下载源，Gitee 为可选镜像。[下载页生成器](../tools/build_download_page.py)根据清单生成单页，工作流将其写到 `site` 分支。发布后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。本地构建不会发布或更新网站。
+- [发布工作流](../.github/workflows/release-desktop.yml)由 `v*` 标签或手动触发。GitHub 是主下载源，Gitee 为可选镜像。[下载页生成器](../tools/build_download_page.py)根据清单生成单页，工作流将其写到 `site` 分支。本地构建不会发布或更新网站。
+- **工作流不往 Gitee 传安装包**：GitHub 的机器传到 Gitee 不到 0.8 Mbps，12-15 和 12-16 两次都超时，所以刚发完时下载页只有 GitHub 链接。发版后在本机运行下面这条命令补镜像：
+
+  ```powershell
+  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 0.7.2
+  ```
+
+  它从 GitHub 下载发布的安装包和两份清单并互相核对，用 `git push` 到 gitee.com 时已经保存的登录上传（也可以用环境变量 `GITEE_TOKEN` 指定，令牌不会打印出来），再不带令牌从 Gitee 把安装包下载回来比校验码，一致才带着两个链接重新生成下载页并推到 `site` 分支。手工在 Gitee 网页上传过的，加 `--page-only` 只做核对和下载页。之后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。
 
 ## 安装包内容
 

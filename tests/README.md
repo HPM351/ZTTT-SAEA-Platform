@@ -67,6 +67,6 @@
 .\.venv\Scripts\python.exe -B tools\check_release.py --version 0.7.1 --folder .\release_out
 ```
 
-[发布工作流](../.github/workflows/release-desktop.yml)在发布前另用 `--install` 在干净的 GitHub 托管 Windows 环境中运行真实安装器，检查注册信息、安装内容、内置后端启动、默认卸载保留数据、重装复用和显式删除数据。此模式会拒绝个人机器和已有安装环境。发布后，工作流核对公开 GitHub 下载文件的 SHA256，再更新下载页。可选镜像只有在匿名下载校验通过时才显示。
+[发布工作流](../.github/workflows/release-desktop.yml)在发布前另用 `--install` 在干净的 GitHub 托管 Windows 环境中运行真实安装器，检查注册信息、安装内容、内置后端启动、默认卸载保留数据、重装复用和显式删除数据。此模式会拒绝个人机器和已有安装环境。发布后，工作流核对公开 GitHub 下载文件的 SHA256，再更新下载页；这时的下载页只有 GitHub 链接。Gitee 镜像由本机的 `tools\mirror_gitee_local.py` 在发版后补上，它上传后以不带令牌下载回来的校验码为准，一致才重新出下载页；[它的测试](test_mirror_gitee_local.py)只用合成文件，不上传也不推送。
 
 人工验收可使用可丢弃的 Windows 用户环境。从[下载页](https://zttt-lab.com/)点击下载，核对校验码，按向导安装。分别检查首次引导、可选组件跳过和补装、设置跨重启保留、托盘退出和两种卸载选项。只改安装路径无法隔离同一用户的注册表、快捷方式和旧数据。真实求解器、外部模型账号和长任务中断恢复仍需独立验证。
