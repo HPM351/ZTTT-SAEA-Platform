@@ -5,6 +5,7 @@
 //! - Single-instance focus wakeup + native notifications + native .cst drag-and-drop
 
 mod backend;
+mod update;
 mod window_layout;
 
 use backend::BackendManager;
@@ -404,6 +405,53 @@ fn quit_desktop_app(app: AppHandle) {
 }
 
 #[tauri::command]
+async fn launch_desktop_update(
+    app: AppHandle,
+    window: WebviewWindow,
+    version: String,
+    from_version: String,
+    kind: String,
+    sha256: String,
+    signature: String,
+) -> Result<bool, String> {
+    let state = app.state::<AppState>();
+    let base = state.backend.active_api_base().ok_or("本地服务尚未就绪。")?;
+    let config = &state.backend.config;
+    let origin = window
+        .url()
+        .map_err(|e| e.to_string())?
+        .origin()
+        .ascii_serialization();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if window.label() != "main"
+        || origin != base
+        || config.is_dev_hot_mode
+        || exe.parent().is_none_or(|p| p.join("app") != config.app_dir)
+        || state.quitting.load(Ordering::SeqCst)
+    {
+        return Err("仅可在已安装的桌面应用主窗口中更新。".into());
+    }
+    let token = config.session_token.clone();
+    let package = update::Package {
+        version,
+        from_version,
+        kind,
+        sha256,
+        signature,
+    };
+    tauri::async_runtime::spawn_blocking(move || package.launch(&base, &token))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    // Release the IPC response first. A successful launch holds the backend's task reservation.
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        perform_guarded_quit(&app);
+    });
+    Ok(true)
+}
+
+#[tauri::command]
 fn force_quit_app(app: AppHandle, state: State<'_, AppState>) {
     state.quitting.store(true, Ordering::SeqCst);
     state.backend.stop();
@@ -436,6 +484,7 @@ pub fn run() {
             open_logs_dir,
             retry_backend_boot,
             quit_desktop_app,
+            launch_desktop_update,
             force_quit_app,
         ])
         .setup(|app| {

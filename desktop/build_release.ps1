@@ -7,6 +7,9 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File desktop\build_release.ps1 -Version 0.7.0
 
+.EXAMPLE
+  .\desktop\build_release.ps1 -Version 0.7.4 -PatchFrom 0.7.3,0.7.2 -BaseDir D:\hpm-bases
+
 .NOTES
   安装器带一页“可选组件”勾选（PyTorch 运行库 / 本地知识库）。安装脚本模板是 desktop\src-tauri\installer.nsi，
   在 tauri-cli 2.13.0 的默认模板上加了标着 HPM 的几段；下面的命令行版本号是钉死的，升级时两处一起动。
@@ -20,7 +23,10 @@ param(
     [string]$NotesFile = "",
     [string]$PythonVersion = "3.10.11",
     [string]$OutputDir = "",
-    [switch]$SkipFrontendBuild
+    [switch]$SkipFrontendBuild,
+    [string[]]$PatchFrom = @(),
+    [string]$BaseDir = "",
+    [string]$SevenZip = ""
 )
 
 Set-StrictMode -Version Latest
@@ -312,6 +318,28 @@ if "HPM PDF check" not in extract_text("check.pdf", pdf.getvalue()):
     }
     Write-Utf8NoBom (Join-Path $OutputDir "latest-gitee.json") ($giteeManifest | ConvertTo-Json -Depth 5)
 
+    if ($PatchFrom.Count) {
+        $patchTool = Join-Path $RepoRoot "tools\build_patches.py"
+        $patchArgs = @("--output", $OutputDir, "--version", $Version, "--from-versions", ($PatchFrom -join ","))
+        if ($BaseDir) { $patchArgs += @("--base-dir", $BaseDir) }
+        if ($SevenZip) { $patchArgs += @("--seven-zip", $SevenZip) }
+        $signer = $null
+        foreach ($candidate in @($builder, "python")) {
+            & $candidate -B -c "import importlib.util, importlib.metadata, sys; sys.exit(0 if importlib.util.find_spec('cryptography') and int(importlib.metadata.version('cryptography').split('.')[0]) >= 40 else 1)"
+            if ($LASTEXITCODE -eq 0) { $signer = $candidate; break }
+        }
+        if (-not $signer) { throw "Install cryptography >= 40 in the release Python environment first." }
+        try {
+            $env:HPM_UPDATE_SIGNING_KEY = $signingKey
+            & $signer -B -X utf8 $patchTool @patchArgs
+            if ($LASTEXITCODE -ne 0) { throw "Unable to build and sign desktop patches" }
+        } finally {
+            Remove-Item Env:HPM_UPDATE_SIGNING_KEY -ErrorAction SilentlyContinue
+        }
+        & $signer -B -X utf8 (Join-Path $RepoRoot "tools\check_release.py") --folder $OutputDir --version $Version --require-signature
+        if ($LASTEXITCODE -ne 0) { throw "Invalid signed desktop release" }
+    }
+
     Write-Host ""
     Write-Host "========================================================" -ForegroundColor Green
     Write-Host " Release build complete!" -ForegroundColor Green
@@ -322,9 +350,13 @@ if "HPM PDF check" not in extract_text("check.pdf", pdf.getvalue()):
 }
 
 New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
+# Keep npm, package installers, Rust and smoke tests out of the signing environment.
+$signingKey = $env:HPM_UPDATE_SIGNING_KEY
 try {
+    Remove-Item Env:HPM_UPDATE_SIGNING_KEY -ErrorAction SilentlyContinue
     Build-DesktopRelease
 } finally {
+    if ($null -ne $signingKey) { $env:HPM_UPDATE_SIGNING_KEY = $signingKey }
     $env:CARGO_TARGET_DIR = $oldTarget
     $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags
     foreach ($v in $oldVite) { [Environment]::SetEnvironmentVariable($v.Name, $v.Value, "Process") }

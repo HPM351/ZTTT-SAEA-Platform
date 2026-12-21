@@ -1,19 +1,13 @@
-"""Full-package desktop updater with GitHub (default) + Gitee (no-proxy fallback) support.
-
-Supports:
-- Standard `latest.json` manifests (GitHub Releases `/releases/latest/download/latest.json` or custom JSON feeds)
-- Gitee Releases API v5 (`/api/v5/repos/<owner>/<repo>/releases/latest`)
-- Automatic GitHub -> Gitee fallback when GitHub is unreachable without a proxy
-- Strict HTTPS trusted-host checks and mandatory SHA-256 verification before launching the NSIS installer
-"""
+"""Select and stage desktop updates. Only the Rust shell can verify signatures and launch them."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
-import subprocess
+import stat
 import tempfile
 import urllib.error
 import urllib.parse
@@ -47,14 +41,12 @@ UPDATE_SOURCE_PRESETS: List[Dict[str, str]] = [
     },
 ]
 
-TRUSTED_DOWNLOAD_HOSTS = {
-    "github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-    "codeload.github.com",
-    "gitee.com",
+_OFFICIAL_RELEASES = {
+    GITHUB_UPDATE_URL: GITHUB_RELEASES_PAGE,
+    GITEE_UPDATE_URL: GITEE_RELEASES_PAGE,
 }
 
+_VERSION_RE = re.compile(r"[0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10}")
 _SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -125,7 +117,10 @@ def _http_get_bytes(url: str, timeout: float = 10.0, user_agent: str = "HPM-OPT-
         method="GET",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        data = resp.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024:
+            raise ValueError("更新清单过大。")
+        return data
 
 
 def _parse_sha256sums(text: str, target_filename: str = "") -> str:
@@ -175,7 +170,11 @@ def parse_manifest_payload(
         download_url = str(win_entry.get("url") or payload.get("url") or "").strip()
         sha256 = str(win_entry.get("sha256") or payload.get("sha256") or "").strip().lower()
         size = win_entry.get("size") if win_entry.get("size") is not None else payload.get("size")
-        release_page = str(payload.get("release_page_url") or source_meta["releases_page"]).strip()
+        signature = win_entry.get("signature") or payload.get("signature")
+        patches = win_entry.get("patches")
+        release_page = source_meta["releases_page"]
+        if _VERSION_RE.fullmatch(version):
+            release_page += f"/tag/v{version}"
 
         return {
             "version": version,
@@ -183,7 +182,9 @@ def parse_manifest_payload(
             "pub_date": pub_date,
             "download_url": download_url,
             "sha256": sha256 if _SHA256_RE.match(sha256) else "",
-            "size": int(size) if isinstance(size, (int, float)) and size > 0 else None,
+            "size": size if type(size) is int and size > 0 else None,
+            "signature": signature,
+            "patches": patches if isinstance(patches, list) else [],
             "release_page_url": release_page,
             "source_id": source_meta["id"],
             "source_label": source_meta["short_label"],
@@ -209,6 +210,9 @@ def parse_manifest_payload(
             dl_url = str(asset.get("browser_download_url") or "").strip()
             if not dl_url:
                 continue
+            official = _OFFICIAL_RELEASES.get(source_url)
+            if official and dl_url != f"{official}/download/v{version}/{name}":
+                continue
             if name_lower in {"latest-gitee.json", "latest.json"}:
                 manifest_asset = asset
             elif name_lower.endswith(".exe") and ("setup" in name_lower or exe_asset is None):
@@ -220,6 +224,8 @@ def parse_manifest_payload(
             try:
                 raw_json = fetcher(str(manifest_asset["browser_download_url"]), 8.0)
                 sub_payload = json.loads(raw_json.decode("utf-8-sig"))
+                if normalize_version_text(sub_payload.get("version")) != version:
+                    raise ValueError("发布标签和更新清单版本不符。")
                 parsed = parse_manifest_payload(sub_payload, source_url, fetcher=fetcher)
                 if not parsed["notes"] and notes:
                     parsed["notes"] = notes
@@ -247,7 +253,7 @@ def parse_manifest_payload(
                 sha256 = m_sha.group(1).lower()
 
         size_val = (exe_asset or {}).get("size")
-        release_page = str(payload.get("html_url") or source_meta["releases_page"]).strip()
+        release_page = source_meta["releases_page"]
         return {
             "version": version,
             "notes": notes,
@@ -279,6 +285,47 @@ def fetch_release_manifest(
     return parse_manifest_payload(payload, url, fetcher=http_fetch)
 
 
+def _signed_asset(manifest: Dict[str, Any], current: str, source_url: str, kind: str) -> Optional[Dict[str, Any]]:
+    """Filter metadata only. The shell verifies the actual signature against its pinned key."""
+    releases = _OFFICIAL_RELEASES.get(source_url)
+    version = manifest["version"]
+    if not releases or not _VERSION_RE.fullmatch(version) or not _VERSION_RE.fullmatch(current):
+        return None
+    if not is_newer_version(version, current):
+        return None
+    if kind == "patch":
+        matches = [p for p in manifest.get("patches", []) if isinstance(p, dict) and p.get("from_version") == current]
+        if len(matches) != 1:
+            return None
+        entry = matches[0]
+        filename = f"HPM-OPT-Lab_{current}_to_{version}_x64-patch.exe"
+        url = entry.get("url")
+    elif kind == "full":
+        entry = manifest
+        filename = f"HPM-OPT-Lab_{version}_x64-setup.exe"
+        url = entry.get("download_url")
+    else:
+        return None
+
+    if url != f"{releases}/download/v{version}/{filename}":
+        return None
+    size = entry.get("size")
+    if type(size) is not int or not 0 < size <= 2 * 1024**3:
+        return None
+    if kind == "patch" and manifest.get("size") and size >= manifest["size"]:
+        return None
+    digest = str(entry.get("sha256") or "").lower()
+    signature = entry.get("signature")
+    if not _SHA256_RE.fullmatch(digest) or not isinstance(signature, str) or len(signature) != 88:
+        return None
+    try:
+        if len(base64.b64decode(signature, validate=True)) != 64:
+            return None
+    except ValueError:
+        return None
+    return {"filename": filename, "download_url": url, "sha256": digest, "size": size, "signature": signature}
+
+
 def check_for_update(
     current_version: str,
     preferred_url: Optional[str] = None,
@@ -304,6 +351,10 @@ def check_for_update(
             )
             latest_ver = manifest.get("version") or ""
             has_update = is_newer_version(latest_ver, current_version)
+            current = normalize_version_text(current_version)
+            patch = _signed_asset(manifest, current, candidate_url, "patch")
+            full = _signed_asset(manifest, current, candidate_url, "full")
+            selected = patch or full or manifest
             return {
                 "status": "success",
                 "current_version": normalize_version_text(current_version),
@@ -311,9 +362,13 @@ def check_for_update(
                 "has_update": has_update,
                 "notes": manifest.get("notes") or "",
                 "pub_date": manifest.get("pub_date") or "",
-                "download_url": manifest.get("download_url") or "",
-                "sha256": manifest.get("sha256") or "",
-                "size": manifest.get("size"),
+                "kind": "patch" if patch else "full",
+                "can_install": bool(patch or full),
+                "download_url": selected.get("download_url") or "",
+                "sha256": selected.get("sha256") or "",
+                "size": selected.get("size"),
+                "full_size": manifest.get("size"),
+                "full_sha256": full["sha256"] if full else "",
                 "source_id": manifest.get("source_id") or "github",
                 "source_label": manifest.get("source_label") or "GitHub 官方源",
                 "source_url": candidate_url,
@@ -343,87 +398,61 @@ def check_for_update(
     }
 
 
-def validate_download_url(url: str) -> str:
-    text = (url or "").strip()
-    parsed = urllib.parse.urlsplit(text)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme.lower() != "https" or not host:
-        raise ValueError("安装包下载地址必须使用 HTTPS 协议。")
-    if host not in TRUSTED_DOWNLOAD_HOSTS:
-        raise ValueError(f"拒绝从不受信任的域名下载更新包：{host}")
-    return text
-
-
-def download_and_launch_installer(
-    download_url: str,
-    version: str = "",
-    expected_sha256: str = "",
-    launch: bool = True,
+def download_update(
+    current_version: str,
+    source_url: str,
+    version: str,
+    kind: str,
+    expected_sha256: str,
     timeout: float = 120.0,
 ) -> Dict[str, Any]:
-    """Download the full Windows NSIS installer, verify SHA256 when provided, and launch it."""
-    safe_url = validate_download_url(download_url)
-    expected = (expected_sha256 or "").strip().lower()
-    if expected and not _SHA256_RE.match(expected):
-        raise ValueError("提供的 SHA256 校验值格式无效。")
+    """Re-check the official feed, then stage only the asset the user selected."""
+    if source_url not in _OFFICIAL_RELEASES or kind not in {"patch", "full"}:
+        raise ValueError("请选择官方更新源和有效的更新类型。")
+    if not _VERSION_RE.fullmatch(version) or not _SHA256_RE.fullmatch(expected_sha256):
+        raise ValueError("缺少有效的版本号或 SHA256 校验值，请重新检查更新。")
+    current = normalize_version_text(current_version)
+    manifest = fetch_release_manifest(source_url, current)
+    asset = _signed_asset(manifest, current, source_url, kind)
+    if not asset or manifest["version"] != version or asset["sha256"] != expected_sha256.lower():
+        raise ValueError("官方清单已变化或缺少有效的签名信息，请重新检查更新。")
 
-    safe_ver = re.sub(r"[^0-9A-Za-z._-]", "", normalize_version_text(version)) or "latest"
-    target_dir = Path(tempfile.gettempdir()) / "HPM-OPT-Lab-Update"
+    # Rust supplies the exact folder because Python and Windows may resolve TEMP and TMP differently.
+    update_dir = os.getenv("HPM_UPDATE_DIR")
+    target_dir = Path(update_dir) if update_dir else Path(tempfile.gettempdir()) / "HPM-OPT-Lab-Update"
     target_dir.mkdir(parents=True, exist_ok=True)
-    final_path = target_dir / f"HPM-OPT-Lab_{safe_ver}_x64-setup.exe"
-    part_path = target_dir / f"HPM-OPT-Lab_{safe_ver}_x64-setup.exe.part"
-
-    req = urllib.request.Request(
-        safe_url,
-        headers={"User-Agent": f"HPM-OPT-Lab/{safe_ver}"},
-        method="GET",
-    )
-
+    if target_dir.is_symlink() or getattr(target_dir.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("更新临时目录不能是链接。")
+    req = urllib.request.Request(asset["download_url"], headers={"User-Agent": f"HPM-OPT-Lab/{current}"})
     hasher = hashlib.sha256()
-    total_bytes = 0
+    total = 0
+    part = tempfile.NamedTemporaryFile(dir=target_dir, suffix=".part", delete=False)
+    part_path = Path(part.name)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, part_path.open("wb") as fh:
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                fh.write(chunk)
+        with part, urllib.request.urlopen(req, timeout=timeout) as resp:
+            if urllib.parse.urlsplit(resp.geturl()).scheme != "https":
+                raise ValueError("安装包下载地址必须使用 HTTPS 协议。")
+            while chunk := resp.read(256 * 1024):
+                total += len(chunk)
+                if total > asset["size"]:
+                    raise ValueError("更新包超出清单所示大小，已停止下载。")
                 hasher.update(chunk)
-                total_bytes += len(chunk)
-    except Exception:
-        try:
-            part_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+                part.write(chunk)
+        if total != asset["size"] or hasher.hexdigest() != asset["sha256"]:
+            raise ValueError("更新包大小或 SHA256 校验未通过，请重试。")
+        part_path.replace(target_dir / asset["filename"])
+    finally:
+        part_path.unlink(missing_ok=True)
 
-    actual_sha256 = hasher.hexdigest().lower()
-    if expected and actual_sha256 != expected:
-        try:
-            part_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise ValueError(
-            f"安装包 SHA256 校验未通过，已自动删除损坏文件（预期 {expected[:12]}…，实际 {actual_sha256[:12]}…）。"
-        )
-
-    part_path.replace(final_path)
-
-    launched = False
-    if launch:
-        if os.name == "nt":
-            os.startfile(str(final_path))  # type: ignore[attr-defined]
-        else:
-            subprocess.Popen([str(final_path)])
-        launched = True
-
+    # No executable path crosses the webview. Rust independently derives the filename,
+    # verifies the Ed25519 signature and on-disk digest, then reserves and launches.
     return {
         "status": "success",
-        "installer_path": str(final_path),
-        "sha256": actual_sha256,
-        "verified": bool(expected),
-        "bytes": total_bytes,
-        "launched": launched,
-        "message": ("安装包已下载并通过 SHA256 校验。" if expected else "安装包已下载，发布源未提供 SHA256 校验码。")
-                   + ("安装程序已启动。" if launched else ""),
+        "update": {
+            "version": version,
+            "fromVersion": current if kind == "patch" else "",
+            "kind": kind,
+            "sha256": asset["sha256"],
+            "signature": asset["signature"],
+        },
     }

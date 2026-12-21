@@ -1,0 +1,118 @@
+"""Exercise the patch engine against mock files only, never the registered installation."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+import zipfile
+
+from tools import build_patches as bp, update_signing as signing
+
+
+class PatchGeneration(unittest.TestCase):
+    def test_rejects_unmanaged_files_links_and_invalid_transitions(self):
+        for path in ("data/a", ".env", "runtime/../data/b", "app//x", "app/a./x", "app/COM1.txt",
+                     "app/a:b", "app/a|b", "/app/ver", "uninstall.exe", "app/foo\\bar"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                bp.validate_path(path)
+        for base in ("0.7.1", "0.7.4", "0.8.0", "../0.7.2", "00.7.2", "0.7.2-rc1"):
+            with self.assertRaises(ValueError):
+                bp.validate_versions("0.7.4", [base])
+        with self.assertRaises(ValueError):
+            bp.validate_versions("0.7.4", ["0.7.3", "0.7.3"])
+
+    def test_message_binds_package_type_versions_and_digest(self):
+        patch_entry = {"from_version": "0.7.3", "sha256": "a" * 64}
+        self.assertEqual(signing.message(patch_entry, "0.7.4"),
+                         b"HPM-OPT-Lab-update-v1\npatch\n0.7.3\n0.7.4\n" + b"a" * 64 + b"\n")
+        self.assertNotEqual(signing.message(patch_entry, "0.7.4"),
+                            signing.message({"sha256": "a" * 64}, "0.7.4"))
+        # Signature validation is exercised by check_release on the actual signed release.
+
+    def test_baseline_is_not_trusted_from_its_manifest_alone(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp)
+            folder = cache / "v0.7.3"
+            folder.mkdir()
+            name = bp.installer_name("0.7.3")
+            (folder / name).write_bytes(b"MZ")
+            entry = {"url": f"{bp.GITHUB}/v0.7.3/{name}", "sha256": bp.digest(folder / name), "size": 2}
+            (folder / "latest.json").write_text(json.dumps(
+                {"version": "0.7.3", "platforms": {bp.PLATFORM: entry}}))
+            with self.assertRaisesRegex(ValueError, "legacy"):
+                bp.get_baseline(cache, "0.7.3")
+
+
+@unittest.skipUnless(os.name == "nt", "Native Windows patch runner")
+class PatchEngine(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        scratch = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(scratch.cleanup)
+        cls.root = Path(scratch.name)
+        cls.old = {"app/VERSION": b"0.7.3\n", "app/main.py": b"old", "app/dist/index.html": b"old",
+                   "app/dist/obsolete.js": b"old", bp.SHELL: b"old", "runtime/python.exe": b"keep"}
+        cls.new = {**cls.old, "app/VERSION": b"0.7.4\n", "app/main.py": b"new", "app/dist/index.html": b"new",
+                   "app/dist/new.js": b"new", bp.SHELL: b"new"}
+        del cls.new["app/dist/obsolete.js"]
+        for name, data in (("before", cls.old), ("after", cls.new)):
+            cls.write_files(cls.root / name, data)
+        archive = cls.root / "payload.zip"
+        bp.make_payload(bp.inventory(cls.root / "before", "0.7.3"),
+                        bp.inventory(cls.root / "after", "0.7.4"), cls.root / "after", "0.7.3", "0.7.4", archive)
+        with zipfile.ZipFile(archive) as z:
+            assert b"runtime/python.exe" in z.read("stable") and b"runtime/python.exe" not in z.read("manifest")
+        cls.exe = cls.root / "test-engine.exe"
+        bp.compile_patch(archive, cls.exe, test=True)
+
+    @staticmethod
+    def write_files(root, data):
+        for name, raw in data.items():
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+
+    def setUp(self):
+        self.install = self.root / self._testMethodName / "安装位置 with space"
+        self.personal = {"data/saea_data.db": b"personal", "data/addons/m": b"keep",
+                         "addon_selection.json": b"{}", "uninstall.exe": b"old uninstaller"}
+        self.write_files(self.install, {**self.old, **self.personal, "mock-registry": b"0.7.3"})
+
+    def run_patch(self, expected=0, **options):
+        result = subprocess.run([self.exe, self.install], timeout=30, capture_output=True,
+                                env={**os.environ, "PATCH_FAIL": "", "PATCH_INTERRUPT": "", **options})
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def check_files(self, data, version):
+        self.assertEqual({p.relative_to(self.install).as_posix(): p.read_bytes()
+                          for p in self.install.rglob("*") if p.is_file()},
+                         {**data, **self.personal, "mock-registry": version})
+
+    def test_update_and_decline_a_second_application(self):
+        self.run_patch()
+        self.check_files(self.new, b"0.7.4")
+        self.run_patch(1)
+        self.check_files(self.new, b"0.7.4")
+
+    def test_preserves_edited_and_unmanaged_files(self):
+        for name in ("app/main.py", "runtime/python.exe", "app/dist/new.js"):
+            with self.subTest(path=name):
+                file = self.install / name
+                file.write_bytes(b"private")
+                self.run_patch(1)
+                self.check_files({**self.old, name: b"private"}, b"0.7.3")
+                if name in self.old:
+                    file.write_bytes(self.old[name])
+                else:
+                    file.unlink()
+
+    def test_rolls_back_after_file_replacement(self):
+        for index in ("0", "2", "5"):
+            self.run_patch(1, PATCH_FAIL=index)
+            self.check_files(self.old, b"0.7.3")
+
+    def test_recovers_after_abrupt_interruption(self):
+        self.run_patch(73, PATCH_INTERRUPT="3")
+        self.run_patch()
+        self.check_files(self.new, b"0.7.4")

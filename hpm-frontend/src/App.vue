@@ -230,6 +230,9 @@
         <n-modal
           v-model:show="updatePromptVisible"
           preset="card"
+          :closable="!installingAutoUpdate"
+          :mask-closable="!installingAutoUpdate"
+          :close-on-esc="!installingAutoUpdate"
           :title="`发现新版本 v${pendingUpdate?.latest_version || ''}`"
           style="width: min(480px, 92vw)"
           :bordered="false"
@@ -242,18 +245,30 @@
               </n-tag>
             </div>
             <pre v-if="pendingUpdate.notes" class="update-modal-notes">{{ pendingUpdate.notes }}</pre>
-            <p v-else class="update-modal-hint">下载 Windows 安装包后，按安装向导完成更新。</p>
-            <p v-if="installerLaunched" class="update-modal-hint" role="status">安装程序已启动。如果窗口仍然打开，请退出应用后继续安装。</p>
+            <p class="update-modal-hint" role="status">
+              <template v-if="installerLaunched">更新程序已启动，正在退出应用。</template>
+              <template v-else-if="installingAutoUpdate">正在下载并校验更新包，请稍候。</template>
+              <template v-else-if="pendingUpdate.can_install">校验通过后将退出应用并安装更新。请先保存工作。</template>
+              <template v-else>此版本缺少可验证的官方更新包，请前往发布页下载。</template>
+            </p>
             <p v-if="updateInstallError" role="alert" class="update-modal-hint">{{ updateInstallError }}</p>
             <div class="update-modal-actions">
               <n-button secondary :disabled="installingAutoUpdate" @click="updatePromptVisible = false">{{ installerLaunched ? "关闭提示" : "暂不更新" }}</n-button>
               <n-button
-                v-if="pendingUpdate.download_url && !installerLaunched"
-                type="primary"
-                :loading="installingAutoUpdate"
-                @click="startAutoUpdateInstall"
+                v-if="pendingUpdate.kind === 'patch' && pendingUpdate.full_sha256 && !installerLaunched"
+                secondary
+                :disabled="installingAutoUpdate"
+                @click="startAutoUpdateInstall('full')"
               >
-                立即下载并安装
+                {{ updateDownloadLabel(pendingUpdate, "full") }}
+              </n-button>
+              <n-button
+                v-if="pendingUpdate.can_install && !installerLaunched"
+                type="primary"
+                :disabled="installingAutoUpdate"
+                @click="startAutoUpdateInstall()"
+              >
+                {{ updateDownloadLabel(pendingUpdate) }}
               </n-button>
               <n-button
                 v-else-if="!installerLaunched && pendingUpdate.release_page_url"
@@ -287,6 +302,7 @@ import {
 import { useRoute } from "vue-router";
 import { darkTheme } from "naive-ui";
 import { controlFromSnapshot, setIslandControl } from "./utils/taskControl";
+import { installDesktopUpdate, updateDownloadLabel } from "./utils/desktopUpdate";
 import PlatformManual from "./components/PlatformManual.vue";
 import CstSetupModal from "./components/CstSetupModal.vue";
 import AddonSetupModal from "./components/AddonSetupModal.vue";
@@ -294,7 +310,6 @@ import { STRUCT_OPT_ENABLED } from "./featureFlags";
 import {
   isTauriDesktop,
   notifyAppReady,
-  quitDesktopApp,
   syncWindowTheme,
   sendDesktopNotification,
 } from "./utils/desktopBridge";
@@ -712,24 +727,14 @@ const runStartupUpdateCheck = async () => {
   }
 };
 
-const startAutoUpdateInstall = async () => {
+const startAutoUpdateInstall = async (kind) => {
   const info = pendingUpdate.value;
-  if (!info?.download_url || installingAutoUpdate.value || installerLaunched.value) return;
+  if (!info?.can_install || installingAutoUpdate.value || installerLaunched.value) return;
   updateInstallError.value = "";
   installingAutoUpdate.value = true;
   try {
-    const { data } = await axios.post("/api/desktop/install_update", {
-      download_url: info.download_url,
-      version: info.latest_version,
-      sha256: info.sha256 || "",
-    });
-    if (data?.status !== "success" || !data.launched) {
-      throw new Error(data?.message || "安装程序尚未启动。");
-    }
+    await installDesktopUpdate(info, kind);
     installerLaunched.value = true;
-    window.setTimeout(() => {
-      quitDesktopApp();
-    }, 900);
   } catch (error) {
     updateInstallError.value = error.response?.data?.message || error.message || "更新失败，请重试。";
   } finally {
@@ -1524,6 +1529,7 @@ watch(
 
 .update-modal-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 10px;
   margin-top: 4px;

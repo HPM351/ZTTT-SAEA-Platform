@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
+import os
 import re
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -105,40 +109,119 @@ class DesktopUpdaterUnitTests(unittest.TestCase):
         self.assertEqual(res["sha256"], fake_sha)
         self.assertTrue(res["download_url"].startswith("https://gitee.com/"))
 
-    def test_validate_download_url_blocks_untrusted_host_and_http(self):
-        with self.assertRaises(ValueError):
-            desktop_updater.validate_download_url("http://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v0.6.0/a.exe")
-        with self.assertRaises(ValueError):
-            desktop_updater.validate_download_url("https://evil.example.com/setup.exe")
-        ok = desktop_updater.validate_download_url(
-            "https://gitee.com/HPM-ZTTT/ZTTT-SAEA-Platform/releases/download/v0.6.0/HPM-OPT-Lab_0.6.0_x64-setup.exe"
-        )
-        self.assertTrue(ok.startswith("https://gitee.com/"))
+    @staticmethod
+    def signed_manifest(base=desktop_updater.GITHUB_RELEASES_PAGE):
+        # The signature is deliberately a placeholder. Verification belongs to the Rust shell.
+        def asset(name, data):
+            return {"url": f"{base}/download/v0.7.5/HPM-OPT-Lab_{name}.exe",
+                    "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                    "signature": base64.b64encode(bytes(64)).decode()}
 
-    def test_download_rejects_sha256_mismatch(self):
-        class FakeResp:
-            def __init__(self, data: bytes):
-                self._buf = [data, b""]
+        full = asset("0.7.5_x64-setup", b"MZ full installer")
+        full["patches"] = [{"from_version": "0.7.4", **asset("0.7.4_to_0.7.5_x64-patch", b"MZ patch")}]
+        return {"version": "0.7.5", "platforms": {"windows-x86_64": full}}
 
-            def read(self, _n=-1):
-                return self._buf.pop(0) if self._buf else b""
+    def test_selects_only_a_smaller_patch_for_the_exact_source_version(self):
+        manifest = self.signed_manifest()
+        win = manifest["platforms"]["windows-x86_64"]
+        delta = win["patches"][0]
 
-            def __enter__(self):
-                return self
+        def check(current="0.7.4"):
+            return desktop_updater.check_for_update(current, fetcher=lambda *_: json.dumps(manifest).encode())
 
-            def __exit__(self, *args):
-                return False
+        info = check()
+        self.assertTrue(info["can_install"])
+        self.assertEqual((info["kind"], info["size"], info["full_size"]), ("patch", delta["size"], win["size"]))
+        self.assertEqual((info["sha256"], info["full_sha256"]), (delta["sha256"], win["sha256"]))
+        self.assertEqual(check("0.7.3")["kind"], "full")
+        self.assertFalse(check("0.7.5")["can_install"])
+        for patches in ([delta, delta], [{"from_version": "0.7.4"}], [{**delta, "signature": ""}],
+                        [{**delta, "size": win["size"]}], [{**delta, "url": win["url"]}],
+                        [{**delta, "sha256": "bad"}], [{**delta, "size": True}], "invalid"):
+            with self.subTest(patches=patches):
+                win["patches"] = patches
+                self.assertEqual((check()["kind"], check()["can_install"]), ("full", True))
+        del win["signature"]
+        self.assertTrue(check()["has_update"])
+        self.assertFalse(check()["can_install"])
 
-        good_bytes = b"MZ-fake-installer-binary"
-        wrong_sha = hashlib.sha256(b"different").hexdigest()
-        with patch("urllib.request.urlopen", return_value=FakeResp(good_bytes)):
-            with self.assertRaises(ValueError):
-                desktop_updater.download_and_launch_installer(
-                    "https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v0.6.0/setup.exe",
-                    version="0.6.0",
-                    expected_sha256=wrong_sha,
-                    launch=False,
-                )
+    def test_gitee_release_uses_mirrored_patch_for_the_same_baseline(self):
+        manifest = self.signed_manifest(desktop_updater.GITEE_RELEASES_PAGE)
+        attachment = desktop_updater.GITEE_RELEASES_PAGE + "/download/v0.7.5/latest-gitee.json"
+        release = {"tag_name": "v0.7.5", "assets": [
+            {"name": "latest-gitee.json", "browser_download_url": attachment},
+        ]}
+        feeds = {desktop_updater.GITEE_UPDATE_URL: release, attachment: manifest}
+        info = desktop_updater.check_for_update("0.7.4", desktop_updater.GITEE_UPDATE_URL,
+                                                fetcher=lambda url, _: json.dumps(feeds[url]).encode())
+        self.assertEqual(info["kind"], "patch")
+        self.assertTrue(info["download_url"].startswith(desktop_updater.GITEE_RELEASES_PAGE))
+
+    def test_install_refuses_untrusted_sources_changed_feeds_and_wrong_repositories(self):
+        manifest = self.signed_manifest()
+        win = manifest["platforms"]["windows-x86_64"]
+        source = desktop_updater.GITHUB_UPDATE_URL
+        with patch.object(desktop_updater, "_http_get_bytes") as fetch, patch("urllib.request.urlopen") as download:
+            for url in ("http://github.com/anything", "https://evil.example.com/latest.json", source + "?x=1"):
+                with self.assertRaises(ValueError):
+                    desktop_updater.download_update("0.7.4", url, "0.7.5", "full", win["sha256"])
+            fetch.assert_not_called()
+            fetch.return_value = json.dumps(manifest).encode()
+            for current, target, kind, digest in (
+                ("0.7.3", "0.7.5", "patch", win["patches"][0]["sha256"]),
+                ("0.7.4", "0.7.6", "full", win["sha256"]),
+                ("0.7.4", "0.7.5", "full", "f" * 64),
+                ("0.7.5", "0.7.5", "full", win["sha256"]),
+            ):
+                with self.assertRaises(ValueError):
+                    desktop_updater.download_update(current, source, target, kind, digest)
+            for bad_url in (win["url"].replace("HPM351", "someone"), win["url"].replace("https", "http"),
+                            win["url"] + "?x", win["url"].replace("github.com", "evil.example.com")):
+                win["url"] = bad_url
+                fetch.return_value = json.dumps(manifest).encode()
+                with self.assertRaises(ValueError):
+                    desktop_updater.download_update("0.7.4", source, "0.7.5", "full", win["sha256"])
+            download.assert_not_called()
+
+    def test_stages_selected_file_only_after_hash_and_size_checks(self):
+        manifest = self.signed_manifest()
+        win = manifest["platforms"]["windows-x86_64"]
+        source = desktop_updater.GITHUB_UPDATE_URL
+        client = TestClient(main.app)
+        self.addCleanup(client.close)
+        headers = {"X-HPM-Token": api_settings.get_session_token()}
+
+        class Response(io.BytesIO):
+            def geturl(self):
+                return "https://release-assets.githubusercontent.com/file"
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HPM_UPDATE_DIR": tmp}), \
+                patch.object(desktop_updater, "_http_get_bytes", return_value=json.dumps(manifest).encode()), \
+                patch.object(api_settings, "get_app_version", return_value="0.7.4"), \
+                patch.object(api_settings, "is_desktop_mode", return_value=True), \
+                patch("urllib.request.urlopen") as download:
+            info = client.post("/api/desktop/check_update", headers=headers, json={"update_url": source}).json()
+            self.assertTrue(info["can_install"])
+            self.assertEqual(info["kind"], "patch")
+            for kind, asset, content in (("patch", win["patches"][0], b"MZ patch"), ("full", win, b"MZ full installer")):
+                with self.subTest(kind=kind):
+                    target = Path(tmp) / asset["url"].rsplit("/", 1)[-1]
+                    for damaged in (content[:-1], content + b"!", content[:-1] + b"!"):
+                        download.return_value = Response(damaged)
+                        with self.assertRaises(ValueError):
+                            desktop_updater.download_update("0.7.4", source, "0.7.5", kind, asset["sha256"])
+                        self.assertFalse(target.exists())
+                        self.assertFalse(list(Path(tmp).glob("*.part")))
+                    download.return_value = Response(content)
+                    result = client.post("/api/desktop/install_update", headers=headers, json={
+                        "source_url": info["source_url"], "version": info["latest_version"], "kind": kind,
+                        "sha256": info["sha256"] if kind == "patch" else info["full_sha256"],
+                    }).json()
+                    self.assertEqual(download.call_args.args[0].full_url, asset["url"])
+                    self.assertEqual(target.read_bytes(), content)
+                    self.assertEqual(result, {"status": "success", "update": {
+                        "kind": kind, "version": "0.7.5", "fromVersion": asset.get("from_version", ""),
+                        "sha256": asset["sha256"], "signature": asset["signature"]}})
 
     def test_settings_and_check_update_api_endpoints(self):
         client = TestClient(main.app)

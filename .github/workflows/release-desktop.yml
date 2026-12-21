@@ -1,4 +1,4 @@
-name: Release Desktop (Windows Full Installer)
+name: Release Desktop (Windows Installer and Patches)
 
 on:
   push:
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build-and-release-windows:
-    name: Build & Publish Windows Full Package
+    name: Build & Publish Windows Installer and Patches
     runs-on: windows-latest
 
     steps:
@@ -46,19 +46,24 @@ jobs:
           } else {
             throw "Unable to determine release version"
           }
-          if ($ver -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') { throw "Invalid version" }
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Signed releases require a stable version" }
           $tag = "v$ver"
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $tags = git tag --list 'v*'
+          if ($LASTEXITCODE) { throw "Cannot enumerate release tags" }
+          $bases = @($tags | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' } |
+            ForEach-Object { $_.Substring(1) } |
+            Where-Object { [version]$_ -ge [version]'0.7.2' -and [version]$_ -lt [version]$ver } |
+            Sort-Object { [version]$_ } -Descending | Select-Object -First 2)
+          if (-not $bases.Count) { throw "No compatible release tag found for patch generation" }
+          "bases=$($bases -join ',')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           $notesText = $env:INPUT_NOTES
           if (-not $notesText) {
-            $prevTag = git describe --tags --abbrev=0 "$tag^" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $prevTag) {
-              $commits = git log "$prevTag..HEAD" --pretty=format:"- %s" --no-merges
-            } else {
-              $commits = git log -n 15 --pretty=format:"- %s" --no-merges
-            }
+            $prevTag = "v$($bases[0])"
+            $commits = git log "$prevTag..HEAD" --pretty=format:"- %s" --no-merges
+            if ($LASTEXITCODE) { throw "Cannot read commits since $prevTag" }
             if ($commits) {
               $notesText = ($commits -join "`n")
             } else {
@@ -72,6 +77,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
+
+      - name: Install release signing dependency
+        run: 'python -m pip install --only-binary=:all: cryptography==49.0.0'
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
@@ -101,6 +109,8 @@ jobs:
         run: |
           python -B -m unittest discover -s tests -p test_release_payload.py
           if ($LASTEXITCODE) { throw "Release payload tests failed" }
+          python -B -m unittest discover -s tests -p test_build_patches.py
+          if ($LASTEXITCODE) { throw "Patch generation tests failed" }
           python -B -m unittest discover -s tests -p test_mirror_gitee_local.py
           if ($LASTEXITCODE) { throw "Gitee mirror tests failed" }
           python -B -m unittest discover -s tests -p test_download_page.py
@@ -112,27 +122,53 @@ jobs:
             -Version "${{ steps.meta.outputs.version }}" `
             -NotesFile "release_notes.md"
 
-      - name: Verify the installer on the clean Windows runner before publication
+      - name: Generate patches and sign the release
         shell: pwsh
-        run: python -B -X utf8 tools\check_release.py --version "${{ steps.meta.outputs.version }}" --install
+        env:
+          HPM_UPDATE_SIGNING_KEY: ${{ secrets.HPM_UPDATE_SIGNING_KEY }}
+        run: |
+          if (-not $env:HPM_UPDATE_SIGNING_KEY) { throw "Missing HPM_UPDATE_SIGNING_KEY release secret" }
+          python -B -X utf8 tools\build_patches.py --output release_out `
+            --version "${{ steps.meta.outputs.version }}" --from-versions "${{ steps.meta.outputs.bases }}" `
+            --base-dir "$env:RUNNER_TEMP\hpm-bases" --seven-zip (Get-Command 7z.exe).Source
 
-      - name: Compose full release notes with SHA256 & install guide
+      - name: Verify signed files, upgrades and full installation on the clean Windows runner
+        shell: pwsh
+        run: |
+          python -B -X utf8 tools\check_release.py --version "${{ steps.meta.outputs.version }}" `
+            --require-signature --install --base-dir "$env:RUNNER_TEMP\hpm-bases"
+
+      - name: Select verified release assets and compose release notes
+        id: assets
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           $ver = "${{ steps.meta.outputs.version }}"
           $sums = (Get-Content -Raw "release_out\SHA256SUMS.txt").Trim()
           $rawNotes = (Get-Content -Raw "release_notes.md").Trim()
+          $entry = (Get-Content -Raw "release_out\latest.json" | ConvertFrom-Json).platforms.'windows-x86_64'
+          $files = @("release_out/latest.json", "release_out/SHA256SUMS.txt", "release_out/$($entry.url.Split('/')[-1])")
+          $patchNotes = foreach ($patch in $entry.patches) {
+            $name = $patch.url.Split('/')[-1]
+            $files += "release_out/$name"
+            "- 从 v$($patch.from_version) 升级到 $tag，下载 $name（$([math]::Round($patch.size / 1MB, 1)) MB）。"
+          }
+          @('files<<FILES') + $files + @('FILES') | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $patchGuide = if ($patchNotes) {
+            "### 已安装旧版`n先结束任务并备份工作区，从托盘选择「彻底退出」，再运行与当前版本对应的补丁。其他版本或补丁不适用时，请使用完整安装包。`n" + ($patchNotes -join "`n")
+          } else { "" }
           $body = @"
-          ## HPM-OPT Lab $tag（Windows 整包安装版）
+          ## HPM-OPT Lab $tag（Windows x64）
 
           ### 本次更新内容
           $rawNotes
 
+          $patchGuide
+
           ---
 
           ### 安装与校验说明
-          - Windows 10 / 11 x64，内置 Python 和前端。当前安装包未签名，运行前请核对来源和下方 SHA256。
+          - Windows 10 / 11 x64，完整安装包内置 Python 和前端。发布清单含更新签名，EXE 未使用 Windows 代码签名，手动运行前请核对来源和下方 SHA256。
           - 首次运行未签名安装包时，如弹出 Microsoft Defender SmartScreen 提示，点击 **「更多信息」→「仍要运行」** 即可。
           - 为当前用户安装，使用默认位置或单独的可写目录。缺少 WebView2 时需联网安装。可选组件可稍后在设置中下载。
           - 首次启动可新建数据库或指向已有数据库。没有 CST 时可先跳过配置。
@@ -154,20 +190,24 @@ jobs:
           draft: false
           prerelease: false
           fail_on_unmatched_files: true
-          files: |
-            release_out/HPM-OPT-Lab_${{ steps.meta.outputs.version }}_x64-setup.exe
-            release_out/latest.json
-            release_out/SHA256SUMS.txt
+          files: ${{ steps.assets.outputs.files }}
 
       - name: Check public GitHub download before updating the site
         shell: pwsh
+        env:
+          RELEASE_FILES: ${{ steps.assets.outputs.files }}
         run: |
           $manifest = Get-Content -Raw "release_out\latest.json" | ConvertFrom-Json
-          $asset = $manifest.platforms.'windows-x86_64'
-          $file = Join-Path $env:RUNNER_TEMP "github-installer.exe"
-          Invoke-WebRequest -Uri $asset.url -OutFile $file -TimeoutSec 180 -MaximumRetryCount 3 -RetryIntervalSec 10
-          if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $asset.sha256) {
-            throw "Public GitHub installer SHA256 mismatch"
+          $entry = $manifest.platforms.'windows-x86_64'
+          $base = $entry.url.Substring(0, $entry.url.LastIndexOf('/'))
+          foreach ($local in ($env:RELEASE_FILES -split '\r?\n')) {
+            if (-not $local) { continue }
+            $name = Split-Path -Leaf $local
+            $file = Join-Path $env:RUNNER_TEMP $name
+            Invoke-WebRequest -Uri "$base/$name" -OutFile $file -TimeoutSec 180 -MaximumRetryCount 3 -RetryIntervalSec 10
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash) {
+              throw "Public GitHub SHA256 mismatch for $name"
+            }
           }
 
       # GitHub's runners upload to Gitee at well under 1 Mbps: the installer timed out at 300 s on 12-15 and at 900 s

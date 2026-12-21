@@ -17,6 +17,7 @@ fn main() {
                 "open_logs_dir",
                 "retry_backend_boot",
                 "quit_desktop_app",
+                "launch_desktop_update",
                 "force_quit_app",
             ]),
         ),

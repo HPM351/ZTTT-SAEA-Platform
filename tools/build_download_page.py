@@ -22,6 +22,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
+if __package__:
+    from . import check_release
+else:
+    import check_release
+
 GITHUB_REPO = "HPM351/ZTTT-SAEA-Platform"
 GITEE_REPO = "HPM-ZTTT/ZTTT-SAEA-Platform"
 GITHUB_RELEASES = f"https://github.com/{GITHUB_REPO}/releases"
@@ -120,7 +125,7 @@ def _download_block(sources: List[Tuple[str, str, Dict[str, str]]], manifest: Di
     version = str(manifest.get("version") or tag).lstrip("vV")
     meta = [text for text in (
         f"发布于 {_release_date(manifest.get('pub_date'))}" if manifest.get("pub_date") else "",
-        f"安装包 {head['size']}" if head["size"] else "",
+        f"完整安装包 {head['size']}" if head["size"] else "",
     ) if text]
     buttons = []
     for index, (label, hint, asset) in enumerate(sources):
@@ -148,29 +153,87 @@ def _placeholder_block() -> str:
     )
 
 
+def _terminal(sha256: str, file_name: str, suffix: str = "") -> str:
+    literal_name = html.escape(file_name.replace("'", "''"), quote=False)
+    return f"""
+      <div class="terminal">
+        <div class="terminal-title">
+          <span lang="en"><i aria-hidden="true"></i><i aria-hidden="true"></i><i aria-hidden="true"></i>PowerShell · SHA256</span>
+          <button class="copy" id="copy-cmd{suffix}" data-copy="verify-cmd{suffix}" type="button" aria-live="polite">复制命令</button>
+        </div>
+        <div class="terminal-cmd"><code id="verify-cmd{suffix}">Get-FileHash -LiteralPath '.\\{literal_name}' -Algorithm SHA256</code></div>
+        <div class="digest">
+          <div><span class="digest-label">SHA256</span><code id="sha{suffix}">{html.escape(sha256)}</code></div>
+          <button class="copy" id="copy-sha{suffix}" data-copy="sha{suffix}" type="button" aria-live="polite">复制校验码</button>
+        </div>
+      </div>"""
+
+
 def _verification_card(sha256: str, file_name: str) -> str:
     if not sha256.strip():
         return ""
-    literal_name = html.escape(file_name.replace("'", "''"), quote=False)
     return f"""
     <section class="reference" aria-labelledby="verify-title">
       <div class="section-head">
         <span class="section-label" lang="en">INTEGRITY CHECK</span>
-        <h2 id="verify-title">校验安装包</h2>
+        <h2 id="verify-title">校验完整安装包</h2>
       </div>
       <p>在下载目录打开 PowerShell，运行以下命令，将结果与发布的 SHA256 校验码比对。</p>
-      <div class="terminal">
-        <div class="terminal-title">
-          <span lang="en"><i aria-hidden="true"></i><i aria-hidden="true"></i><i aria-hidden="true"></i>PowerShell · SHA256</span>
-          <button class="copy" id="copy-cmd" type="button" aria-live="polite">复制命令</button>
-        </div>
-        <div class="terminal-cmd"><code id="verify-cmd">Get-FileHash -LiteralPath '.\\{literal_name}' -Algorithm SHA256</code></div>
-        <div class="digest">
-          <div><span class="digest-label">SHA256</span><code id="sha">{html.escape(sha256)}</code></div>
-          <button class="copy" id="copy-sha" type="button" aria-live="polite">复制校验码</button>
-        </div>
-      </div>
+      {_terminal(sha256, file_name)}
     </section>"""
+
+
+def _patch_assets(manifest, site):
+    # The release check verifies signatures before publication. Here, also constrain
+    # every link to the current release and reject ambiguous source versions.
+    try:
+        assets = check_release.release_assets(manifest, manifest["version"], site)
+    except (KeyError, TypeError, ValueError):
+        return {}
+    return {name: entry for name, entry in assets.items()
+            if entry.get("from_version") and entry.get("signature")}
+
+
+def _patch_section(latest, gitee_latest) -> Tuple[str, str]:
+    patches = _patch_assets(latest, GITHUB_RELEASES)
+    if not patches:
+        return "", ""
+    mirrors = _patch_assets(gitee_latest, GITEE_RELEASES)
+    version = latest["version"]
+    rows = []
+    for index, (name, patch) in enumerate(sorted(
+            patches.items(), key=lambda item: tuple(map(int, item[1]["from_version"].split("."))), reverse=True)):
+        source = patch["from_version"]
+        size = f"{patch['size'] / 1048576:.1f} MB"
+        links = [("GitHub", patch["url"])]
+        mirror = mirrors.get(name)
+        if mirror and all(mirror[field] == patch[field] for field in ("size", "sha256", "signature")):
+            links.append(("Gitee", mirror["url"]))
+        buttons = "".join(
+            f'<a href="{html.escape(url, quote=True)}" aria-label="从 {site} 下载适用于 v{source} 的补丁">'
+            f'<svg aria-hidden="true"><use href="#download-icon"></use></svg>{site}</a>' for site, url in links)
+        rows.append(f"""
+        <div class="patch">
+          <div class="history">
+            <h3>从 v{source} 升级 <span>{size}</span></h3>{buttons}
+          </div>
+          <details>
+            <summary>校验补丁 SHA256</summary>
+            {_terminal(patch["sha256"], name, f"-patch-{index}")}
+          </details>
+        </div>""")
+    link = '<a class="patch-link" href="#patches">已安装旧版？选择升级补丁 <span aria-hidden="true">→</span></a>'
+    section = f"""
+    <section class="reference" id="patches" aria-labelledby="patch-title">
+      <div class="section-head">
+        <span class="section-label" lang="en">UPDATE</span>
+        <h2 id="patch-title">升级到 v{version}</h2>
+      </div>
+      <p>按当前版本选择一个补丁。在下载目录打开 PowerShell 核对 SHA256。确认无误后，结束仿真任务、备份工作区，从托盘选择“彻底退出”，再双击补丁。</p>
+      {"".join(rows)}
+      <p>如果找不到当前版本或补丁不适用，请下载完整安装包并安装到原目录。</p>
+    </section>"""
+    return link, section
 
 
 def render_page(
@@ -193,13 +256,15 @@ def render_page(
         ("从 Gitee 下载", "国内镜像备选", gitee),
     ) if asset]
 
-    verify_card = notes_card = notes_nav = ""
+    verify_card = notes_card = notes_nav = patch_card = patch_link = ""
     details_label = "运行环境与安装指南"
     if sources:
         manifest = latest if sources[0][2] is github else gitee_latest
         download = _download_block(sources, manifest or {})
         asset = sources[0][2]
         verify_card = _verification_card(asset["sha256"], asset["file"])
+        if github:
+            patch_link, patch_card = _patch_section(latest, gitee_latest if gitee else None)
         details_label = "安装指南 · SHA256 校验 · 更新日志" if verify_card else "安装指南与更新日志"
         notes = _notes_html((manifest or {}).get("notes")) or "<p>此版本的更新详情可查阅发布记录。</p>"
         notes_nav = '<a href="#notes">更新日志</a>'
@@ -232,6 +297,8 @@ def render_page(
         nav_download_target="" if sources else ' target="_blank" rel="noopener noreferrer"',
         details_label=details_label,
         download=download,
+        patch_link=patch_link,
+        patch_card=patch_card,
         verify_card=verify_card,
         notes_card=notes_card,
         notes_nav=notes_nav,

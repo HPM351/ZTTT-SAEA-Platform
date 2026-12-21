@@ -5,13 +5,13 @@
 GitHub's runners upload to Gitee at well under 1 Mbps: the installer did not get through in 300 s
 on 12-15, nor in 900 s on 12-16, so the release workflow no longer tries. Run this on the maintainer's
 machine after each release. It
-1. fetches the published installer, latest.json and SHA256SUMS.txt from GitHub and checks that they
+1. fetches the published installer, patches, latest.json and SHA256SUMS.txt from GitHub and checks that they
    agree (tools\\check_release.py); a folder that already holds them is reused;
-2. writes latest-gitee.json from latest.json (same digest and size, the two Gitee addresses);
-3. uploads the three files to the Gitee release of the tag with tools\\sync_gitee_release.py. The
+2. writes latest-gitee.json from latest.json (mirror URLs, preserving sizes, digests and signatures);
+3. uploads those files to the Gitee release of the tag with tools\\sync_gitee_release.py. The
    token is the one `git push` to gitee.com already uses (Git's credential helper) unless GITEE_TOKEN
    is set; it stays in memory and in the child's environment, and is never printed;
-4. downloads the installer back from Gitee without a token and compares the digest;
+4. verifies the public Gitee assets without a token;
 5. renders the download page with both links and force-pushes it to the `site` branch, the way the
    workflow does.
 --page-only skips step 3 (the file was uploaded by hand on the Gitee page); --skip-page stops after
@@ -37,7 +37,6 @@ TOOLS = Path(__file__).resolve().parent
 GITHUB_REPO = "HPM351/ZTTT-SAEA-Platform"
 GITEE_OWNER, GITEE_REPO = "HPM-ZTTT", "ZTTT-SAEA-Platform"
 PLATFORM = "windows-x86_64"
-MANIFESTS = ("latest.json", "latest-gitee.json")
 
 try:  # started as a script from tools\, or imported as tools.mirror_gitee_local
     import check_release
@@ -50,9 +49,13 @@ def installer_name(version: str) -> str:
 
 
 def gitee_manifest(latest: Dict[str, Any], tag: str) -> Dict[str, Any]:
-    """latest-gitee.json is latest.json with the two Gitee addresses; digest and size are the published file's."""
-    entry = dict(latest["platforms"][PLATFORM])
-    entry["url"] = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}/releases/download/{tag}/{entry['url'].rsplit('/', 1)[-1]}"
+    """URLs are host-specific. Signatures cover the same file and versions on either host."""
+    def mirrored(asset):
+        return {**asset, "url": f"{check_release.GITEE_RELEASES}/download/{tag}/{asset['url'].rsplit('/', 1)[-1]}"}
+
+    entry = mirrored(latest["platforms"][PLATFORM])
+    if "patches" in entry:
+        entry["patches"] = [mirrored(patch) for patch in entry["patches"]]
     manifest = dict(latest)
     manifest["release_page_url"] = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}/releases/tag/{tag}"
     manifest["platforms"] = {PLATFORM: entry}
@@ -97,28 +100,52 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def sync_arguments(installer: Path, folder: Path, tag: str, notes: Path) -> list:
+def sync_arguments(installer: Path, folder: Path, tag: str, notes: Path, patches=()) -> list:
     """The command line of the upload. The token travels in the environment only, never in it."""
     return [sys.executable, str(TOOLS / "sync_gitee_release.py"),
             "--owner", GITEE_OWNER, "--repo", GITEE_REPO, "--tag", tag, "--name", f"HPM-OPT Lab {tag}",
             "--body-file", str(notes), "--target-branch", "master",
-            "--files", str(installer), str(folder / "latest-gitee.json"), str(folder / "SHA256SUMS.txt")]
+            "--files", str(installer), *(str(folder / name) for name in patches),
+            str(folder / "SHA256SUMS.txt"), str(folder / "latest-gitee.json")]
 
 
-def download(folder: Path, tag: str, name: str) -> None:
+def download(folder: Path, tag: str, names: list[str]) -> None:
     """The published files, with gh when it is signed in, otherwise from the public download addresses."""
     gh = shutil.which("gh")
     if gh:
         try:
-            subprocess.run([gh, "release", "download", tag, "--repo", GITHUB_REPO, "--dir", str(folder), "--clobber"], check=True, timeout=1800)
+            patterns = [part for name in names for part in ("--pattern", name)]
+            subprocess.run([gh, "release", "download", tag, "--repo", GITHUB_REPO, "--dir", str(folder),
+                            "--clobber", *patterns], check=True, timeout=1800)
             return
         except subprocess.CalledProcessError:  # gh is installed but not signed in
             print("   gh did not download them; using the public addresses")
     base = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/"
-    for asset in ("latest.json", "SHA256SUMS.txt", name):
+    for asset in names:
         request = urllib.request.Request(base + asset, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(request, timeout=120) as answer, open(folder / asset, "wb") as out:
-            shutil.copyfileobj(answer, out)
+        with tempfile.TemporaryDirectory(dir=folder) as temporary:
+            path = Path(temporary) / asset
+            with urllib.request.urlopen(request, timeout=120) as answer, path.open("xb") as out:
+                shutil.copyfileobj(answer, out)
+            path.replace(folder / asset)
+
+
+def prepare_assets(folder: Path, version: str, refresh: bool) -> list[str]:
+    """Obtain only the files named by this release. A reused cache may predate the patches."""
+    tag = f"v{version}"
+    manifest = folder / "latest.json"
+    if refresh or not manifest.is_file():
+        download(folder, tag, ["latest.json"])
+    latest = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    assets = check_release.release_assets(latest, version)
+    missing = [name for name in ("SHA256SUMS.txt", *assets) if refresh or not (folder / name).is_file()]
+    if missing:
+        download(folder, tag, missing)
+    (folder / "latest-gitee.json").write_text(json.dumps(gitee_manifest(latest, tag), ensure_ascii=False, indent=2), encoding="utf-8")
+    # Preserve the old release archive. Reject stripped signatures on newer releases.
+    old_release = check_release.STABLE.fullmatch(version) and tuple(map(int, version.split("."))) < (0, 7, 4)
+    check_release.verify_artifacts(folder, version, require_signature=not old_release)
+    return [name for name in assets if name != installer_name(version)]
 
 
 def release_notes(folder: Path, tag: str) -> Path:
@@ -136,14 +163,25 @@ def release_notes(folder: Path, tag: str) -> Path:
 
 
 def mirror_matches(folder: Path, installer: Path) -> bool:
-    """Download the installer from the Gitee address in latest-gitee.json without a token; same digest or not."""
-    entry = json.loads((folder / "latest-gitee.json").read_text(encoding="utf-8-sig"))["platforms"][PLATFORM]
-    digest = hashlib.sha256()
-    request = urllib.request.Request(entry["url"], headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"})
-    with urllib.request.urlopen(request, timeout=600) as answer:
-        for block in iter(lambda: answer.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest() == str(entry["sha256"]).lower() == sha256_of(installer)
+    """A successful upload process can still mean a missing or stale public attachment."""
+    manifest = json.loads((folder / "latest-gitee.json").read_text(encoding="utf-8-sig"))
+    assets = check_release.release_assets(manifest, manifest["version"], check_release.GITEE_RELEASES)
+    base = assets[installer.name]["url"].rsplit("/", 1)[0]
+    for name in (*assets, "SHA256SUMS.txt", "latest-gitee.json"):
+        digest = hashlib.sha256()
+        request = urllib.request.Request(f"{base}/{name}", headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(request, timeout=600) as answer:
+            if name == "latest-gitee.json":
+                # Hand-uploaded JSON may have different whitespace or line endings.
+                if json.loads(answer.read(2 << 20).decode("utf-8-sig")) != manifest:
+                    return False
+                continue
+            for block in iter(lambda: answer.read(1 << 20), b""):
+                digest.update(block)
+        if digest.hexdigest() != sha256_of(folder / name):
+            print(f"   digest mismatch for {name}")
+            return False
+    return True
 
 
 def publish_page(page: Path, tag: str) -> str:
@@ -175,39 +213,31 @@ def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
 
     version = arguments.version.strip().lstrip("vV")
+    if not check_release.VERSION.fullmatch(version):
+        parser.error("Invalid version")
     tag = "v" + version
     folder = (arguments.folder or Path(tempfile.gettempdir()) / "hpm-mirror" / tag).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     installer = folder / installer_name(version)
 
     print(f"1. the published files of {tag}")
-    if arguments.redownload or not (installer.is_file() and (folder / "latest.json").is_file() and (folder / "SHA256SUMS.txt").is_file()):
-        try:
-            download(folder, tag, installer.name)
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"   could not download them from GitHub: {exc}")
-            return 1
-    else:
-        print(f"   using the files already in {folder}")
     try:
-        latest = json.loads((folder / "latest.json").read_text(encoding="utf-8-sig"))
-        (folder / "latest-gitee.json").write_text(json.dumps(gitee_manifest(latest, tag), ensure_ascii=False, indent=2), encoding="utf-8")
-        check_release.verify_artifacts(folder, version)
-    except (KeyError, ValueError, OSError) as exc:
-        print(f"   the downloaded files do not agree with each other: {exc}")
+        patches = prepare_assets(folder, version, arguments.redownload)
+    except (KeyError, TypeError, ValueError, OSError, ImportError, http.client.HTTPException, subprocess.SubprocessError) as exc:
+        print(f"   could not obtain or verify the published assets: {exc}")
         return 1
-    print(f"   installer, SHA256SUMS.txt and the two manifests agree: {installer.stat().st_size:,} bytes, {sha256_of(installer)}")
+    print(f"   installer and {len(patches)} patch(es) verified. Installer: {installer.stat().st_size:,} bytes, {sha256_of(installer)}")
 
     mirrored = True
     if not arguments.page_only:
-        print("2. uploading the installer and the two manifests to the Gitee release")
+        print("2. uploading the installer, patches, checksums and manifest to the Gitee release")
         token = os.environ.get("GITEE_TOKEN", "").strip() or stored_token(ROOT)
         if not token:
             print("   no Gitee login on this machine: sign in to gitee.com once with `git push`, or set GITEE_TOKEN")
             return 1
         try:
             # the upload script only warns when a file fails; the download in step 3 is what decides
-            subprocess.run(sync_arguments(installer, folder, tag, release_notes(folder, tag)), env={**os.environ, "GITEE_TOKEN": token},
+            subprocess.run(sync_arguments(installer, folder, tag, release_notes(folder, tag), patches), env={**os.environ, "GITEE_TOKEN": token},
                            check=True, timeout=3600)
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"   the upload did not run: {exc}")
@@ -219,7 +249,7 @@ def main() -> int:
     except (OSError, ValueError, http.client.HTTPException) as exc:  # a download cut half-way raises HTTPException
         print(f"   the Gitee download failed: {exc}")
         mirrored = False
-    print("   the installer on Gitee has the published digest" if mirrored else "   the installer on Gitee is missing or differs")
+    print("   all Gitee assets verified" if mirrored else "   Gitee assets are missing or differ")
 
     if arguments.skip_page:
         return 0 if mirrored else 1

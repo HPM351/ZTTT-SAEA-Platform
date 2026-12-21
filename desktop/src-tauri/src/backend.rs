@@ -198,6 +198,7 @@ impl BackendManager {
             .env("HPM_DATA_DIR", &self.config.data_dir)
             .env("HPM_SETTINGS_FILE", &self.config.settings_file)
             .env("HPM_BOOTSTRAP_FILE", &self.config.bootstrap_file)
+            .env("HPM_UPDATE_DIR", crate::update::download_dir())
             .env("HPM_SESSION_TOKEN", &self.config.session_token)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

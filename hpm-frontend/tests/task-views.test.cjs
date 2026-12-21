@@ -1989,20 +1989,24 @@ test("skipping CST applies an explicitly chosen database; reopening only for CST
   assert.equal(events.length, 2);
 });
 
-test("the desktop window only exits after the installer has launched", async () => {
-  let launched = false;
-  let exits = 0;
+test("settings allows the full installer after a patch failure and prevents a duplicate launch", async () => {
+  const requests = [], errors = [];
+  const info = { can_install: true, kind: "patch" };
   const page = loadHandlers("Settings", ["installAvailableUpdate"], {
-    desktopWindow: true, updateResult: ref({ download_url: "mock-installer" }), installingUpdate: ref(false),
-    message, window: { setTimeout: callback => callback() }, quitDesktopApp: () => { exits++; },
-    axios: { post: async () => ({ data: { status: "success", launched } }) },
+    desktopWindow: true, updateResult: ref(info), installingUpdate: ref(false),
+    message: { ...message, error: text => errors.push(text) },
+    installDesktopUpdate: async (update, kind = update.kind) => {
+      requests.push(kind);
+      if (kind === "patch") throw new Error("更新包校验失败");
+    },
   });
   await page.installAvailableUpdate();
-  assert.equal(exits, 0);
-  launched = true;
+  assert.deepEqual(errors, ["更新包校验失败"]);
+  assert.ok(!info.installerLaunched);
+  await page.installAvailableUpdate("full");
   await page.installAvailableUpdate();
-  await page.installAvailableUpdate();
-  assert.equal(exits, 1);
+  assert.equal(info.installerLaunched, true);
+  assert.deepEqual(requests, ["patch", "full"]);
 });
 
 test("the project copy setting offers three modes, warns about the source project when copying is off, and is saved with the other paths", async () => {

@@ -31,17 +31,14 @@ class UiContracts(unittest.TestCase):
         self.sessions = sessionmaker(bind=engine)
 
     def test_release_without_a_reference_hash_does_not_claim_verification_or_launch(self):
-        with patch.object(desktop_updater.tempfile, "gettempdir", return_value=str(self.folder)), \
-                patch("urllib.request.urlopen", return_value=io.BytesIO(b"fixture")):
-            result = desktop_updater.download_and_launch_installer(
-                "https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1/test.exe", launch=False)
-        self.assertFalse(result["launched"])
-        self.assertFalse(result["verified"])
-        self.assertNotIn("通过", result["message"])
+        with patch("urllib.request.urlopen") as fetch:
+            with self.assertRaisesRegex(ValueError, "SHA256"):
+                desktop_updater.download_update("0.7.4", desktop_updater.GITHUB_UPDATE_URL, "0.7.5", "full", "")
+        fetch.assert_not_called()
 
     def test_web_mode_install_rejects_before_downloading(self):
         with patch.object(api_settings, "is_desktop_mode", return_value=False), \
-                patch.object(desktop_updater, "download_and_launch_installer") as install:
+                patch.object(desktop_updater, "download_update") as install:
             response = asyncio.run(api_settings.api_desktop_install_update({"download_url": "test"}))
         self.assertEqual(response.status_code, 409)
         install.assert_not_called()

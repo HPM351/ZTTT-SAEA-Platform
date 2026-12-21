@@ -20,23 +20,21 @@ const ref = value => ({ value });
 const reply = data => ({ ok: true, json: async () => data });
 
 test("startup update keeps the reason for a refusal and prevents a second installer launch", async () => {
-  let reply = { status: "error", message: "任务仍在运行" };
-  let requests = 0;
-  let exits = 0;
+  const requests = [];
   const ctx = page("App", ["startAutoUpdateInstall"], {
-    pendingUpdate: ref({ download_url: "fixture" }), updateInstallError: ref(""),
+    pendingUpdate: ref({ can_install: true, kind: "patch" }), updateInstallError: ref(""),
     installingAutoUpdate: ref(false), installerLaunched: ref(false),
-    axios: { post: async () => { requests++; return { data: reply }; } },
-    window: { setTimeout: fn => fn() }, quitDesktopApp: () => { exits++; },
+    installDesktopUpdate: async (info, kind = info.kind) => {
+      requests.push(kind);
+      if (requests.length === 1) throw new Error("任务仍在运行");
+    },
   });
   await ctx.startAutoUpdateInstall();
   assert.equal(ctx.updateInstallError.value, "任务仍在运行");
-  assert.equal(exits, 0);
-  reply = { status: "success", launched: true };
+  assert.equal(ctx.installerLaunched.value, false);
+  await ctx.startAutoUpdateInstall("full");
   await ctx.startAutoUpdateInstall();
-  await ctx.startAutoUpdateInstall();
-  assert.equal(requests, 2);
-  assert.equal(exits, 1);
+  assert.deepEqual(requests, ["patch", "full"]);
   assert.equal(ctx.installerLaunched.value, true);
   assert.equal(ctx.installingAutoUpdate.value, false);
 });

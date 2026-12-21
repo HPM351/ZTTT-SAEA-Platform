@@ -22,6 +22,7 @@
     "allow-set-window-theme",
     "allow-set-app-zoom",
     "allow-quit-desktop-app",
+    "allow-launch-desktop-update",
     "allow-notify-user"
   ]
 }

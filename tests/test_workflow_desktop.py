@@ -38,11 +38,11 @@ class DesktopWorkflowTests(unittest.TestCase):
             "DB_PATH": str(self.root / "unused.db"),
         }))
         self.flags = stack.enter_context(patch.object(task_runtime, "task_status_flags", {}))
-        stack.enter_context(patch.object(task_runtime, "_installer_launched", Event()))
+        stack.enter_context(patch.object(task_runtime, "_installer_reservation", ""))
         stack.enter_context(patch.object(api_settings, "_REMOTE_MODELS_CACHE", {}))
         self.http = stack.enter_context(patch("urllib.request.urlopen", side_effect=AssertionError("unexpected HTTP")))
         self.feed = stack.enter_context(patch.object(desktop_updater, "_http_get_bytes"))
-        self.install = stack.enter_context(patch.object(desktop_updater, "download_and_launch_installer"))
+        self.install = stack.enter_context(patch.object(desktop_updater, "download_update"))
         self.detect = stack.enter_context(patch.object(api_settings, "detect_cst_installations"))
         self.verify = stack.enter_context(patch.object(api_settings, "verify_cst_path"))
         self.dialog = Mock()
@@ -64,7 +64,8 @@ class DesktopWorkflowTests(unittest.TestCase):
         return response.json()
 
     def test_write_routes_require_the_desktop_session_before_invoking_external_services(self):
-        for path in ("desktop/check_update", "desktop/install_update", "browse_file", "browse_dir",
+        for path in ("desktop/check_update", "desktop/install_update", "desktop/reserve_update",
+                     "desktop/cancel_update", "browse_file", "browse_dir",
                      "setup/detect_cst", "setup/verify_cst", "settings/test_llm", "settings/list_models"):
             with self.subTest(path=path):
                 response = self.client.post("/api/" + path, json={"path": str(self.root)})
@@ -72,7 +73,7 @@ class DesktopWorkflowTests(unittest.TestCase):
         for dependency in (self.feed, self.install, self.dialog, self.detect, self.verify, self.http):
             dependency.assert_not_called()
 
-    def test_update_manifest_flows_from_saved_source_to_installer_request(self):
+    def test_custom_source_can_report_an_update_but_cannot_launch_an_arbitrary_url(self):
         source = "https://offline.invalid/latest.json"
         self.post("settings", {"desktop": {"update_url": source}})
         win = {"url": self.installer_url, "sha256": "A" * 64, "size": 512}
@@ -82,11 +83,10 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertEqual((info["status"], info["has_update"], info["size"]), ("success", True, 512))
         self.assertFalse(info["fallback_used"])
         self.install.assert_not_called()
-        self.install.return_value = {"status": "success", "launched": True, "verified": True}
-        result = self.post("desktop/install_update", {"version": info["latest_version"],
-                           "download_url": info["download_url"], "sha256": info["sha256"]})
-        self.install.assert_called_once_with(self.installer_url, "999.0.1", "a" * 64, True)
-        self.assertTrue(result["launched"])
+        self.assertFalse(info["can_install"])
+        self.post("desktop/install_update", {"version": info["latest_version"],
+                  "download_url": info["download_url"], "sha256": info["sha256"]}, 400)
+        self.install.assert_not_called()
         self.http.assert_not_called()
 
     def test_update_feed_fallback_can_be_disabled_or_used_after_timeout(self):
@@ -102,21 +102,23 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertEqual((result["source_id"], result["fallback_used"], result["has_update"]), ("gitee", True, False))
         self.install.assert_not_called()
 
-    def test_installer_is_blocked_in_browser_during_active_task_or_without_url(self):
+    def test_installer_is_blocked_in_browser_during_active_task_or_with_explicit_url(self):
         payload = {"download_url": self.installer_url}
         with patch.dict(os.environ, {"HPM_DESKTOP_MODE": "0"}):
             self.assertEqual(self.post("desktop/install_update", payload, 409)["status"], "error")
-        self.post("desktop/install_update", {}, 400)
+            self.post("desktop/reserve_update", {}, 409)
+        self.post("desktop/install_update", payload, 400)
         for status in ("running", "stopping"):
             self.flags["sim_test"] = status
             self.assertIn("任务", self.post("desktop/install_update", payload, 409)["message"])
+            self.assertIn("任务", self.post("desktop/reserve_update", {}, 409)["message"])
         self.install.assert_not_called()
 
     def test_installer_reports_invalid_metadata_separately_from_download_failure(self):
         for error, code in ((ValueError("invalid checksum"), 400), (OSError("unavailable"), 502)):
             with self.subTest(code=code):
                 self.install.side_effect = error
-                result = self.post("desktop/install_update", {"download_url": self.installer_url}, code)
+                result = self.post("desktop/install_update", {"kind": "patch"}, code)
                 self.assertEqual(result["status"], "error")
                 self.assertIn(str(error), result["message"])
                 # A failed download releases admission; ordinary task validation runs again.
@@ -126,11 +128,11 @@ class DesktopWorkflowTests(unittest.TestCase):
         # Review 22. Hold the simulated download between admission and the launch decision.
         downloading, release = Event(), Event()
 
-        def delayed_installer(url, version, digest, launch):
+        def delayed_installer(current, source, version, kind, digest):
             downloading.set()
             if not release.wait(10):
                 raise TimeoutError("fixture was not released")
-            return {"status": "success", "launched": launch}
+            return {"status": "success", "update": {"kind": kind}}
 
         self.install.side_effect = delayed_installer
         engine = database._create_sqlite_engine(f"sqlite:///{self.root / 'tasks.db'}")
@@ -142,25 +144,38 @@ class DesktopWorkflowTests(unittest.TestCase):
         with patch.object(main, "SessionLocal", sessions), patch.object(main, "task_status_flags", self.flags), \
                 patch.object(main, "run_sweep_task", return_value=None) as worker, \
                 ThreadPoolExecutor(max_workers=1) as pool:
-            update = pool.submit(self.client.post, "/api/desktop/install_update",
-                                 json={"download_url": self.installer_url}, headers=self.headers)
+            choice = {"source_url": desktop_updater.GITHUB_UPDATE_URL, "kind": "patch",
+                      "version": "999.0.1", "sha256": "a" * 64}
+            update = pool.submit(self.client.post, "/api/desktop/install_update", json=choice, headers=self.headers)
             try:
                 self.assertTrue(downloading.wait(5))
                 start = self.client.post("/api/start_sweep", json=payload)
                 self.post("desktop/install_update", {"download_url": self.installer_url}, 409)
+                self.post("desktop/reserve_update", {}, 409)
             finally:
                 release.set()
             result = update.result(timeout=5)
             self.assertEqual(start.status_code, 409)
             self.assertEqual(result.status_code, 200)
-            self.assertTrue(result.json()["launched"])
-            self.install.assert_called_once()
-            # The frontend has a short delay between receiving the response and quitting.
+            self.assertEqual(result.json()["update"]["kind"], "patch")
+            self.install.assert_called_once_with(project_config.get_app_version(), choice["source_url"],
+                                                 "999.0.1", "patch", choice["sha256"])
+            # The shell rechecks admission after validation. A task could have started in between.
+            self.flags["sim_new"] = "running"
+            self.post("desktop/reserve_update", {}, 409)
+            self.flags.clear()
+            reservation = self.post("desktop/reserve_update")["reservation"]
+            self.post("desktop/reserve_update", {}, 409)
+            self.post("desktop/cancel_update", {"reservation": "wrong"}, 409)
             self.post("start_sweep", payload, 409)
             worker.assert_not_called()
             with sessions() as db:
                 self.assertEqual(db.query(database.Task).count(), 0)
             self.assertIsNone(task_runtime.get_running_task_id())
+            # A failed native launch can release admission with its one-time receipt.
+            self.post("desktop/cancel_update", {"reservation": reservation})
+            self.post("desktop/cancel_update", {"reservation": reservation}, 409)
+            self.post("start_sweep", {}, 422)
 
     def test_directory_file_and_legacy_cst_dialog_preserve_filters_and_cancel(self):
         options = {"title": "选择目录", "initial_dir": str(self.root)}

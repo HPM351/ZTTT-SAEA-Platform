@@ -1,7 +1,8 @@
+import secrets
 from contextlib import contextmanager
 from functools import wraps
 from inspect import iscoroutinefunction, signature
-from threading import Event, Lock
+from threading import Lock
 from typing import Dict, Optional
 
 from fastapi.responses import JSONResponse
@@ -13,7 +14,7 @@ task_status_flags: Dict[str, str] = {}
 ACTIVE_TASK_STATUSES = {"running", "stopping"}
 _waiting_tasks = set()
 _admission = Lock()
-_installer_launched = Event()
+_installer_reservation = ""
 
 
 def guard_task_start(fn):
@@ -24,7 +25,7 @@ def guard_task_start(fn):
     """
     def blocked():
         if _admission.acquire(blocking=False):
-            if not _installer_launched.is_set():
+            if not _installer_reservation:
                 return None
             _admission.release()
         return JSONResponse(status_code=409, content={
@@ -56,8 +57,21 @@ def guard_task_start(fn):
     return guarded
 
 
-def mark_installer_launched():
-    _installer_launched.set()
+def reserve_installer() -> str:
+    """Called under guard_task_start, after the shell has verified the update."""
+    global _installer_reservation
+    _installer_reservation = secrets.token_hex(32)
+    return _installer_reservation
+
+
+def cancel_installer(reservation: str) -> bool:
+    """Only the shell holding this reservation may release a failed launch."""
+    global _installer_reservation
+    with _admission:
+        if not reservation or not reservation.isascii() or not secrets.compare_digest(_installer_reservation, reservation):
+            return False
+        _installer_reservation = ""
+        return True
 
 
 @contextmanager

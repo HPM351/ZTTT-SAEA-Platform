@@ -22,6 +22,19 @@ def _manifest(url: str, **overrides) -> dict:
     return data
 
 
+def _patch_release(site: str):
+    url = f"{site}/download/v0.7.4/HPM-OPT-Lab_0.7.4_x64-setup.exe"
+    manifest = _manifest(url, version="0.7.4", release_page_url=f"{site}/tag/v0.7.4")
+    entry = manifest["platforms"][page.PLATFORM]
+    entry["signature"] = "installer-signature"
+    entry["patches"] = [
+        dict(from_version=base, sha256=digest * 32, size=size, signature=f"patch-signature-{base}",
+             url=f"{site}/download/v0.7.4/HPM-OPT-Lab_{base}_to_0.7.4_x64-patch.exe")
+        for base, digest, size in (("0.7.2", "12", 5_242_880), ("0.7.3", "13", 4_194_304))
+    ]
+    return manifest
+
+
 class DownloadPageTests(unittest.TestCase):
     def test_released_page_points_at_the_newest_installer(self):
         out = page.render_page(_manifest(GITHUB_URL), _manifest(GITEE_URL), gitee_ok=True)
@@ -110,3 +123,34 @@ class DownloadPageTests(unittest.TestCase):
         self.assertNotIn('id="verify-title"', out)
         self.assertNotIn('id="copy-cmd"', out)
         self.assertNotIn('id="copy-sha"', out)
+
+    def test_manual_patches_list_each_source_version_size_and_own_checksum(self):
+        latest, mirror = _patch_release(page.GITHUB_RELEASES), _patch_release(page.GITEE_RELEASES)
+        out = page.render_page(latest, mirror, True)
+        self.assertIn('class="patch-link" href="#patches"', out)
+        self.assertIn("升级到 v0.7.4", out)
+        self.assertLess(out.index("从 v0.7.3 升级"), out.index("从 v0.7.2 升级"))
+        for index, (base, size, digest) in enumerate((("0.7.3", "4.0 MB", "13"), ("0.7.2", "5.0 MB", "12"))):
+            name = f"HPM-OPT-Lab_{base}_to_0.7.4_x64-patch.exe"
+            for host in (page.GITHUB_DOWNLOADS, page.GITEE_DOWNLOADS):
+                self.assertIn(f'href="{host}v0.7.4/{name}"', out)
+            self.assertIn(size, out)
+            self.assertIn(f'<code id="sha-patch-{index}">{digest * 32}</code>', out)
+            self.assertIn(f'data-copy="verify-cmd-patch-{index}"', out)
+            self.assertIn(f"Get-FileHash -LiteralPath '.\\{name}'", out)
+        self.assertIn('id="nav-download" href="' + latest["platforms"][page.PLATFORM]["url"] + '"', out)
+        self.assertNotIn(page.GITEE_DOWNLOADS, page.render_page(latest, mirror, False))
+        self.assertNotIn('class="patch-link"', page.render_page(_manifest(GITHUB_URL), None))
+
+    def test_patch_link_must_match_release_and_mirror_must_match_its_signature(self):
+        latest, mirror = _patch_release(page.GITHUB_RELEASES), _patch_release(page.GITEE_RELEASES)
+        bad = mirror["platforms"][page.PLATFORM]["patches"][0]
+        bad["signature"] = "a-different-signature"
+        out = page.render_page(latest, mirror, True)
+        self.assertNotIn(bad["url"], out)
+        self.assertIn(mirror["platforms"][page.PLATFORM]["patches"][1]["url"], out)
+        latest["platforms"][page.PLATFORM]["patches"][0]["url"] = "https://example.com/patch.exe"
+        out = page.render_page(latest, mirror, True)
+        self.assertNotIn("example.com", out)
+        self.assertNotIn('class="patch-link"', out)
+        self.assertIn(latest["platforms"][page.PLATFORM]["url"], out)

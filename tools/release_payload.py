@@ -31,7 +31,7 @@ INDEX_FILES = ("data_level0.bin", "header.bin", "length.bin", "link_lists.bin", 
 PUBLIC = ("favicon.svg", "cst-logo.png", "datagrip-logo.png", "pycharm-logo.png")
 FRONTEND = ("index.html", "package.json", "package-lock.json", "vite.config.js")
 SHELL = re.compile(r"desktop/(?:splash/index\.html|src-tauri/(?:Cargo\.(?:toml|lock)|build\.rs|"
-                   r"tauri(?:\.release)?\.conf\.json|installer\.nsi|hpm-addons\.nsh|"
+                   r"tauri(?:\.release)?\.conf\.json|installer\.nsi|hpm-addons\.nsh|update-public-key\.txt|"
                    r"capabilities/[\w-]+\.json|icons/[\w@.-]+\.(?:ico|png)|src/[\w/]+\.rs))")
 ASSET = re.compile(r"assets/[\w.-]+-[a-zA-Z0-9_-]{8}\.(?:js|css|woff2?|ttf|svg|png)")
 PRIVATE_TABLES = {"law_usage", "law_bindings", "pair_proposals"}

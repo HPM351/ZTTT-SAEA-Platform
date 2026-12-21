@@ -27,7 +27,7 @@ from pydantic import BaseModel
 
 import database
 from engine import addon_installer, chat_docs, desktop_updater, job_files, lawlib, llm_store, task_bo, task_chat
-from engine.task_runtime import get_running_task_id, guard_task_start, mark_installer_launched
+from engine.task_runtime import cancel_installer, get_running_task_id, guard_task_start, reserve_installer
 from project_config import (
     APP_ROOT,
     cst_paths_same_library,
@@ -1957,37 +1957,57 @@ async def api_desktop_check_update(payload: Optional[Dict[str, Any]] = None):
     return result
 
 
-@settings_router.post("/desktop/install_update", dependencies=[Depends(require_settings_auth)])
-async def api_desktop_install_update(payload: Dict[str, Any]):
+def _update_conflict():
     if not is_desktop_mode():
         return JSONResponse(status_code=409, content={"status": "error", "message": "请在桌面应用中安装更新。"})
-    download_url = str(payload.get("download_url") or "").strip()
-    version = str(payload.get("version") or "").strip()
-    expected_sha256 = str(payload.get("sha256") or "").strip()
-    if not download_url:
+    if get_running_task_id():
         return JSONResponse(
-            status_code=400,
-            content={"status": "error", "message": "缺少安装包下载地址。"},
+            status_code=409,
+            content={"status": "error", "message": "当前仍有正在运行的仿真任务，请先停止或等待完成后再安装更新。"},
         )
+
+
+@settings_router.post("/desktop/install_update", dependencies=[Depends(require_settings_auth)])
+async def api_desktop_install_update(payload: Dict[str, Any]):
     # The worker owns the reservation even if the HTTP client disconnects mid-download.
     @guard_task_start
-    def install():
-        if get_running_task_id():
-            return JSONResponse(
-                status_code=409,
-                content={"status": "error", "message": "当前仍有正在运行的仿真任务，请先停止或等待完成后再安装更新。"},
-            )
-        result = desktop_updater.download_and_launch_installer(download_url, version, expected_sha256, True)
-        if result.get("launched"):
-            mark_installer_launched()
-        return result
+    def download():
+        conflict = _update_conflict()
+        if conflict:
+            return conflict
+        if "download_url" in payload:
+            raise ValueError("不接受指定文件地址，请重新检查更新。")
+        return desktop_updater.download_update(
+            get_app_version(),
+            str(payload.get("source_url") or ""),
+            str(payload.get("version") or ""),
+            str(payload.get("kind") or ""),
+            str(payload.get("sha256") or ""),
+        )
 
     try:
-        return await asyncio.to_thread(install)
+        return await asyncio.to_thread(download)
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"status": "error", "message": str(exc)})
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(
             status_code=502,
-            content={"status": "error", "message": f"下载或启动更新包失败：{exc}"},
+            content={"status": "error", "message": f"下载更新包失败：{exc}"},
         )
+
+
+@settings_router.post("/desktop/reserve_update", dependencies=[Depends(require_settings_auth)])
+@guard_task_start
+def api_desktop_reserve_update():
+    # Tauri calls this immediately before launch. A new task may have started after staging.
+    conflict = _update_conflict()
+    if conflict:
+        return conflict
+    return {"status": "success", "reservation": reserve_installer()}
+
+
+@settings_router.post("/desktop/cancel_update", dependencies=[Depends(require_settings_auth)])
+def api_desktop_cancel_update(payload: Dict[str, Any]):
+    if not is_desktop_mode() or not cancel_installer(str(payload.get("reservation") or "")):
+        return JSONResponse(status_code=409, content={"status": "error", "message": "更新保留凭证已失效。"})
+    return {"status": "success"}

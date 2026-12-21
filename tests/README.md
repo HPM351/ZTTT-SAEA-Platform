@@ -57,6 +57,9 @@
 
 ## Windows 发行验收
 
+- [补丁测试](test_build_patches.py)在 Windows 编译独立更新器，使用临时安装树和模拟注册信息验证文件替换、意外中断恢复、失败回滚、重复执行、原文件被修改和用户数据保留。签名与镜像测试需要安装开发依赖中的 `cryptography`。
+- [更新客户端测试](test_desktop_updater.py)覆盖匹配补丁、全量回退、官方地址、签名字段、下载体积和散列校验。Rust 另有签名、文件锁和更新任务预留测试。GitHub 发行验收使用 `--require-signature --install --base-dir` 逐个安装旧版、执行对应补丁、检查注册版本及数据，再测试后端和卸载。
+
 - [发布资源测试](test_release_payload.py)使用合成数据验证发布文件清单、规律库隐私检查、前端分块完整性、本机路径排除、内置运行时清理、更新退出权限和清单一致性。
 - [安装器测试](test_addon_installer.py)覆盖组件选择、取消、安装目录、模板保护、卸载提示与数据保留规则。[浏览器工作流](../hpm-frontend/e2e/workflows.test.mjs)还覆盖可选组件弹窗和依赖联动。
 - [下载页测试](test_download_page.py)覆盖主下载链接、镜像版本与校验码、缺少清单的页面、PowerShell 校验命令、安装与卸载说明。

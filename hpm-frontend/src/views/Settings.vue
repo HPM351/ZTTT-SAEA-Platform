@@ -938,7 +938,7 @@
               <div v-if="desktopWindow" class="toggle-item">
                 <div>
                   <div class="toggle-title">启动时自动检查更新</div>
-                  <div class="toggle-sub">启动后静默比对远端版本清单，发现新版时提示下载完整安装包覆盖更新（保留个人数据与配置）。</div>
+                  <div class="toggle-sub">发现新版时提示下载。优先提供适用于当前版本的补丁，没有匹配补丁时可下载完整安装包。</div>
                 </div>
                 <n-switch v-model:value="form.desktop.auto_check_update" />
               </div>
@@ -946,17 +946,19 @@
 
             <div v-if="desktopWindow" class="update-source-row">
               <div class="field-block" style="flex: 1">
-                <label class="field-label">安装包更新源</label>
+                <label class="field-label">更新源</label>
                 <div class="update-source-controls">
                   <n-select
                     v-model:value="form.desktop.update_url"
                     :options="updateSourceOptions"
+                    :disabled="installingUpdate"
                     placeholder="选择更新源"
                     style="flex: 1"
                   />
                   <n-button
                     secondary
                     :loading="checkingUpdate"
+                    :disabled="installingUpdate"
                     @click="checkForUpdates"
                   >
                     立即检查更新
@@ -978,15 +980,29 @@
                 </n-tag>
               </div>
               <pre v-if="updateResult.has_update && updateResult.notes" class="update-notes">{{ updateResult.notes }}</pre>
+              <div v-if="updateResult.has_update && !updateResult.installerLaunched" class="field-hint" role="status">
+                <template v-if="installingUpdate">正在下载并校验更新包，请稍候。</template>
+                <template v-else-if="updateResult.can_install">校验通过后将退出应用并安装更新。请先保存工作。</template>
+                <template v-else>此版本缺少可验证的官方更新包，请前往发布页下载。</template>
+              </div>
               <div v-if="updateResult.has_update" class="update-actions">
                 <n-button
-                  v-if="updateResult.download_url && !updateResult.installerLaunched"
+                  v-if="updateResult.can_install && !updateResult.installerLaunched"
                   type="primary"
                   size="small"
-                  :loading="installingUpdate"
-                  @click="installAvailableUpdate"
+                  :disabled="installingUpdate || checkingUpdate"
+                  @click="installAvailableUpdate()"
                 >
-                  下载并安装 v{{ updateResult.latest_version }}
+                  {{ updateDownloadLabel(updateResult) }}
+                </n-button>
+                <n-button
+                  v-if="updateResult.kind === 'patch' && updateResult.full_sha256 && !updateResult.installerLaunched"
+                  size="small"
+                  secondary
+                  :disabled="installingUpdate || checkingUpdate"
+                  @click="installAvailableUpdate('full')"
+                >
+                  {{ updateDownloadLabel(updateResult, "full") }}
                 </n-button>
                 <n-button
                   v-if="updateResult.release_page_url"
@@ -1031,7 +1047,8 @@ import {
   Trash2,
   Upload,
 } from "lucide-vue-next";
-import { browseDirectory, browseFile, isTauriDesktop, quitDesktopApp } from "../utils/desktopBridge";
+import { browseDirectory, browseFile, isTauriDesktop } from "../utils/desktopBridge";
+import { installDesktopUpdate, updateDownloadLabel } from "../utils/desktopUpdate";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
 
 const THEME_MODE_OPTIONS = [
@@ -1291,24 +1308,15 @@ const checkForUpdates = async () => {
   }
 };
 
-const installAvailableUpdate = async () => {
+const installAvailableUpdate = async (kind) => {
   const info = updateResult.value;
-  if (!desktopWindow || !info?.download_url || info.installerLaunched || installingUpdate.value) return;
+  if (!desktopWindow || !info?.can_install || info.installerLaunched || installingUpdate.value) return;
   installingUpdate.value = true;
   try {
-    const res = await axios.post("/api/desktop/install_update", {
-      download_url: info.download_url,
-      version: info.latest_version,
-      sha256: info.sha256 || "",
-    });
-    if (res.data.status !== "success" || !res.data.launched) {
-      message.warning(res.data.message || "安装程序未启动，请继续使用当前版本。");
-      return;
-    }
+    await installDesktopUpdate(info, kind);
     info.installerLaunched = true;
-    info.message = res.data.message || "安装程序已启动";
+    info.message = "更新程序已启动，正在退出应用。";
     message.success(info.message);
-    window.setTimeout(() => { quitDesktopApp(); }, 900);
   } catch (err) {
     message.error(err.response?.data?.message || err.message || "下载安装更新失败");
   } finally {
@@ -2813,6 +2821,7 @@ onBeforeUnmount(() => {
 
 .update-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-top: 10px;
