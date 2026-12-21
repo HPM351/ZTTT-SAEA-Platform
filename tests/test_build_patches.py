@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import uuid
 import zipfile
 
 from tools import build_patches as bp, update_signing as signing
@@ -65,6 +66,15 @@ class PatchEngine(unittest.TestCase):
             assert b"runtime/python.exe" in z.read("stable") and b"runtime/python.exe" not in z.read("manifest")
         cls.exe = cls.root / "test-engine.exe"
         bp.compile_patch(archive, cls.exe, test=True)
+        # Also compile the actual WinExe without PATCH_TEST. Only load it inside
+        # the HKCU-isolated test host, never launch it directly on this machine.
+        release = cls.root / "release-patch.exe"
+        bp.compile_patch(archive, release)
+        cls.release_digest = bp.digest(release)
+        cls.host = cls.root / "registry-host.exe"
+        csc = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        subprocess.run([csc, "/nologo", "/platform:x64", f"/out:{cls.host}",
+                        Path(__file__).with_name("IsolatedRegistryPatchHost.cs")], check=True, timeout=120)
 
     @staticmethod
     def write_files(root, data):
@@ -84,10 +94,80 @@ class PatchEngine(unittest.TestCase):
                                 env={**os.environ, "PATCH_FAIL": "", "PATCH_INTERRUPT": "", **options})
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
-    def check_files(self, data, version):
+    def run_native_patch(self, access, expected, before="0.7.3", after="0.7.3"):
+        import winreg
+
+        def remove_fixture(parent, name):
+            # A recursive writable open would fail on the intentionally restricted key.
+            # Delete only children of the test's own, verified volatile key.
+            with winreg.OpenKey(parent, name) as key:
+                if parent == winreg.HKEY_CURRENT_USER:
+                    self.assertEqual(winreg.QueryValueEx(key, "isolation")[0], token)
+                while winreg.QueryInfoKey(key)[0]:
+                    remove_fixture(key, winreg.EnumKey(key, 0))
+            winreg.DeleteKey(parent, name)
+
+        (self.install / "mock-registry").unlink(missing_ok=True)
+        token = uuid.uuid4().hex
+        name = "HPMOptPatchTest-" + token
+        with self.assertRaises(FileNotFoundError):
+            winreg.OpenKey(winreg.HKEY_CURRENT_USER, name)
+        try:
+            result = subprocess.run([self.host, self.install, token, self.release_digest, access, before, after],
+                                    timeout=30, capture_output=True)
+            self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        finally:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, name):
+                    pass
+            except FileNotFoundError:
+                pass
+            else:
+                remove_fixture(winreg.HKEY_CURRENT_USER, name)
+
+    def check_files(self, data, version=None):
+        mock = {"mock-registry": version} if version is not None else {}
         self.assertEqual({p.relative_to(self.install).as_posix(): p.read_bytes()
                           for p in self.install.rglob("*") if p.is_file()},
-                         {**data, **self.personal, "mock-registry": version})
+                         {**data, **self.personal, **mock})
+
+    def test_upgrade_with_only_value_write_access(self):
+        self.run_native_patch("limited", 0, after="0.7.4")
+        self.check_files(self.new)
+
+    def test_stale_display_version_does_not_override_verified_program_files(self):
+        # An earlier patch could not update the Windows label. Never select the
+        # base from that label alone or overwrite a later registration.
+        for value in ("0.7.5", "", "bad"):
+            with self.subTest(display=value):
+                self.run_native_patch("allow", 1, before=value, after=value)
+                self.check_files(self.old)
+        (self.install / "app/VERSION").write_bytes(b"0.7.2\n")
+        self.run_native_patch("allow", 1, before="0.7.2", after="0.7.2")
+        self.check_files({**self.old, "app/VERSION": b"0.7.2\n"})
+        (self.install / "app/VERSION").write_bytes(self.old["app/VERSION"])
+        self.run_native_patch("limited", 0, before="0.7.2", after="0.7.4")
+        self.check_files(self.new)
+
+    def test_read_only_registration_rollback_upgrade_and_retry(self):
+        # Hold VERSION readable but immovable, forcing a rollback late in replacement.
+        with (self.install / "app/VERSION").open("rb"):
+            self.run_native_patch("deny", 1)
+        self.check_files(self.old)
+        self.run_native_patch("deny", 3)
+        self.check_files(self.new)
+        # A retry must verify target hashes before writing the display version.
+        changed = self.install / "app/main.py"
+        changed.write_bytes(b"edited")
+        self.run_native_patch("allow", 1)
+        self.check_files({**self.new, "app/main.py": b"edited"})
+        changed.write_bytes(self.new["app/main.py"])
+        stamps = {p: (self.install / p).stat().st_mtime_ns for p in self.new}
+        with (self.install / bp.SHELL).open("rb"):
+            self.run_native_patch("deny", 3)
+            self.run_native_patch("allow", 0, after="0.7.4")
+        self.check_files(self.new)
+        self.assertEqual(stamps, {p: (self.install / p).stat().st_mtime_ns for p in self.new})
 
     def test_update_and_decline_a_second_application(self):
         self.run_patch()

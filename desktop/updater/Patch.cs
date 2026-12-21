@@ -6,6 +6,8 @@ using System.IO.Compression;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
+using System.Security;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -14,9 +16,11 @@ using Microsoft.Win32;
 
 internal static class Patch {
     const string Title = "HPM-OPT Lab 更新";
+    const string Product = @"Software\hpmopt\HPM-OPT Lab";
     const string Shell = "hpm-opt-desktop.exe";
     const string Uninstall = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\HPM-OPT Lab";
     static string root, source, target, work, marker;
+    static string step = "读取安装信息";
     static bool silent, automatic = false;
     static ZipArchive zip;
     static RegistryKey registration = null;
@@ -78,6 +82,10 @@ internal static class Patch {
         Application.DoEvents();
     }
 
+    static RegistryKey ReadKey(string name) {
+        return Registry.CurrentUser.OpenSubKey(name, RegistryKeyPermissionCheck.ReadSubTree,
+                                               RegistryRights.QueryValues);
+    }
     static string RegisteredVersion {
         get {
 #if PATCH_TEST
@@ -86,28 +94,49 @@ internal static class Patch {
             return (string)registration.GetValue("DisplayVersion");
 #endif
         }
-        set {
+    }
+    // A previous update may have finished while Windows denied writing DisplayVersion.
+    // The actual base is always checked against VERSION and the payload's file hashes.
+    static bool CanUpgradeFrom(string display) {
+        Version version;
+        return Version.TryParse(display, out version) && version.Build >= 0 &&
+               version.Revision == -1 && version <= new Version(source);
+    }
+    static bool SyncVersion(string value) {
+        if (RegisteredVersion == value) return true;
 #if PATCH_TEST
-            File.WriteAllText(Path.Combine(root, "mock-registry"), value);
+        File.WriteAllText(Path.Combine(root, "mock-registry"), value);
+        return true;
 #else
-            registration.SetValue("DisplayVersion", value, RegistryValueKind.String);
-            registration.Flush();
+        step = "同步 Windows 显示版本";
+        try {
+            using (var key = Registry.CurrentUser.OpenSubKey(Uninstall,
+                RegistryKeyPermissionCheck.ReadWriteSubTree, RegistryRights.QueryValues | RegistryRights.SetValue)) {
+                Check(key != null && (string)key.GetValue("MainBinaryName") == Shell &&
+                      string.Equals(root, ((string)key.GetValue("InstallLocation", "")).Trim('"'),
+                                    StringComparison.OrdinalIgnoreCase), "更新期间安装位置发生变化。");
+                key.SetValue("DisplayVersion", value, RegistryValueKind.String);
+                return (string)key.GetValue("DisplayVersion") == value;
+            }
+        } catch (UnauthorizedAccessException) { return false; }
+          catch (SecurityException) { return false; }
 #endif
-        }
     }
     static void Locate(string[] args) {
 #if PATCH_TEST
         root = Path.GetFullPath(args[0]);
         Check(File.Exists(Path.Combine(root, "mock-registry")), "No test registry");
 #else
-        registration = Registry.CurrentUser.OpenSubKey(Uninstall, true);
+        registration = ReadKey(Uninstall);
         Check(registration != null && (string)registration.GetValue("MainBinaryName") == Shell,
               "没有找到当前用户安装的 HPM-OPT Lab。");
         root = ((string)registration.GetValue("InstallLocation", "")).Trim('"');
-        Check(Path.IsPathRooted(root) && root.Length > 3 && !root.StartsWith(@"\\") &&
-              string.Equals(root, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase) &&
-              string.Equals(root, (string)Registry.GetValue(@"HKEY_CURRENT_USER\Software\hpmopt\HPM-OPT Lab", "", null),
-                  StringComparison.OrdinalIgnoreCase), "安装目录与注册信息不一致。");
+        using (var product = ReadKey(Product)) {
+            Check(product != null && Path.IsPathRooted(root) && root.Length > 3 && !root.StartsWith(@"\\") &&
+                  string.Equals(root, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase) &&
+                  string.Equals(root, (string)product.GetValue(""), StringComparison.OrdinalIgnoreCase),
+                  "安装目录与注册信息不一致。");
+        }
 #endif
         for (var p = new DirectoryInfo(root); p != null; p = p.Parent) NoLink(p.FullName);
         Check(File.Exists(Path.Combine(root, "uninstall.exe")), "缺少卸载程序，请使用完整安装包修复。");
@@ -215,7 +244,9 @@ internal static class Patch {
             Expect(shell.Backup, shell.Old);
             File.Move(shell.Backup, shell.Path);
         }
-        RegisteredVersion = source;
+        // Earlier patches wrote the version before the done marker.
+        if (RegisteredVersion == target)
+            Check(SyncVersion(source), "无法恢复原版本登记，请检查安装权限。");
         File.Delete(Path.Combine(work, "pending"));
     }
     static void Clean() {
@@ -233,11 +264,16 @@ internal static class Patch {
         bool done = HasMarker("done");
         if (!done && HasMarker("pending")) Rollback();
         Clean();
-        return done && RegisteredVersion == target;
+        return done;
+    }
+    static void VerifyFiles(bool updated) {
+        step = "核对 " + (updated ? target : source) + " 程序文件";
+        CheckStable();
+        foreach (var c in changes) Expect(c.Path, updated ? c.New : c.Old);
     }
     static void Apply() {
-        CheckStable();
-        foreach (var c in changes) Expect(c.Path, c.Old);
+        VerifyFiles(false);
+        step = "准备更新文件";
         Directory.CreateDirectory(work);
         NoLink(work);
         WriteMarker("owner");
@@ -253,6 +289,7 @@ internal static class Patch {
                 Expect(c.Stage, c.New);
             }
             WaitForExit();
+            step = "替换并校验程序文件";
             WriteMarker("pending");
             Progress("正在更新程序，请勿关闭计算机…");
             Change shell = changes[changes.Count - 1];
@@ -274,7 +311,6 @@ internal static class Patch {
                 Expect(c.Path, c.New);
             }
             Check(File.ReadAllText(Managed("app/VERSION")).Trim() == target, "版本校验失败。");
-            RegisteredVersion = target;
             WriteMarker("done");
         } catch {
             if (HasMarker("pending")) Rollback();
@@ -291,6 +327,7 @@ internal static class Patch {
 #else
         automatic = args.Length == 1 && args[0] == "--auto";
         silent = args.Length == 1 && args[0] == "--silent";
+        if (args.Length != 0 && !silent && !automatic) return 2;
         Application.EnableVisualStyles();
 #endif
         bool owner;
@@ -298,32 +335,57 @@ internal static class Patch {
             try {
                 Check(owner, "已有更新正在运行。");
                 Locate(args);
+                step = "核对补丁和安装版本";
+                bool syncOnly, synced;
                 using (var data = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload"))
                 using (zip = new ZipArchive(data, ZipArchiveMode.Read)) {
                     LoadPlan();
-                    Check(RegisteredVersion == source || (RegisteredVersion == target && Directory.Exists(work)),
-                          "此补丁仅适用于 " + source + "，当前为 " + RegisteredVersion + "。请在下载页选择对应版本。");
+                    bool recovering = Directory.Exists(work);
+                    string display = RegisteredVersion;
+                    Check(CanUpgradeFrom(display) || (recovering && display == target),
+                          "此补丁仅适用于 " + source + "，Windows 登记版本为 " + display + "。请在下载页选择对应版本。");
                     WaitForExit();
-                    if (!silent && !automatic && MessageBox.Show("即将从 " + source + " 更新到 " + target +
-                        "。\n\n安装位置：" + root + "\n请先备份工作区。更新会保留用户数据。\n\n现在开始更新吗？",
+                    // An interrupted replacement can temporarily leave VERSION absent.
+                    string installed = recovering ? null : File.ReadAllText(Managed("app/VERSION")).Trim();
+                    syncOnly = installed == target;
+                    Check(recovering || syncOnly || installed == source,
+                          "此补丁仅适用于 " + source + "，当前为 " + installed + "。请在下载页选择对应版本。");
+                    string prompt = syncOnly
+                        ? "程序已更新到 " + target + "。是否只重试同步 Windows 显示版本？\n\n安装位置：" + root
+                        : "即将从 " + source + " 更新到 " + target +
+                          "。\n\n安装位置：" + root + "\n请先备份工作区。更新会保留用户数据。\n\n现在开始更新吗？";
+                    if (!silent && !automatic && MessageBox.Show(prompt,
                         Title, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return 2;
-                    if (!Recover()) {
-                        Check(RegisteredVersion == source && File.ReadAllText(Managed("app/VERSION")).Trim() == source,
+                    if (syncOnly || Recover()) {
+                        VerifyFiles(true);
+                    } else {
+                        Check(CanUpgradeFrom(RegisteredVersion) && File.ReadAllText(Managed("app/VERSION")).Trim() == source,
                               "安装版本不匹配，未执行更新。");
                         Apply();
                     }
+                    // Only request write access after committing and verifying the program files.
+                    synced = SyncVersion(target);
                 }
                 if (window != null) window.Close();
-                if (!silent) {
+                if (!synced) {
+                    string warning = "程序文件已校验，当前版本为 " + target +
+                        "。Windows 未能同步显示版本，系统应用列表可能仍显示旧版本。\n可再次运行此补丁单独同步显示版本。";
+                    if (silent) Console.Error.WriteLine(warning);
+                    else MessageBox.Show(warning, Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                } else if (syncOnly && !silent) {
+                    MessageBox.Show("Windows 显示版本已同步至 " + target + "。", Title);
+                }
+                if (!silent && !syncOnly) {
                     try {
                         Process.Start(new ProcessStartInfo(Managed(Shell)) { WorkingDirectory = root, UseShellExecute = false });
                     } catch (Exception e) {
                         MessageBox.Show("已更新到 " + target + "，请手动启动软件。\n" + e.Message, Title);
                     }
                 }
-                return 0;
+                return synced ? 0 : 3;
             } catch (Exception ex) {
-                string error = ex.Message + "\n\n请彻底退出软件后重试，或从 https://zttt-lab.com/ 下载完整安装包覆盖安装。";
+                string error = step + "失败\n" + ex.Message +
+                    "\n\n请从托盘彻底退出软件后重试，或从 https://zttt-lab.com/ 下载完整安装包覆盖安装。";
                 if (silent) Console.Error.WriteLine(error);
                 else MessageBox.Show(error, Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return 1;
