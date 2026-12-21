@@ -60,6 +60,8 @@ class BoConfig(BaseModel):
     anchor: Optional[Dict[str, Any]] = None             # 锚定预测（默认关）：radius
     trust: Optional[Dict[str, Any]] = None              # 卡住后换中心（默认开）：challengers / margin（读数门槛，默认 0.2）/ steps（步数，默认 3）/ shrink（老的半径收缩规则，默认关）
     roles: Optional[Dict[str, Any]] = None              # 物理角色 → 参数名（cathode_radius、voltage、anode_inner_radius、magnetic_field…）
+    cavities: Optional[int] = Field(default=None, ge=2)   # 腔数：用户手填的，优先于管型描述读到的；不传就从管型描述读
+    customRoles: Optional[List[Dict[str, Any]]] = None    # 用户补充的角色 [{name, param, note}]：只进提示词，告诉大模型这个参数是什么
     precheckDecision: Optional[Literal["passed", "skipped"]] = None   # 这次启动之前做过开跑前体检、用户确认过角色对应表；值是对发现的选择
     precheckId: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     centeredSlot: bool = False

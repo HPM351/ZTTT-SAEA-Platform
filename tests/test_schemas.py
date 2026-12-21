@@ -25,6 +25,15 @@ class ConfigSchemaTests(unittest.TestCase):
         for key, value in dict(switches, physics={"workingRatio": {"low": 0.9}, "quota": {"count": 5, "every": 5}}).items():
             self.assertEqual(bo[key], value, key)
 
+    def test_dump_keeps_the_cavity_count_and_the_custom_roles(self):
+        switches = {"cavities": 12, "customRoles": [{"name": "端帽", "param": "Va", "note": "补充角色"}]}
+        bo = self.config(switches).model_dump()["algo"]["bo"]
+        for key, value in switches.items():
+            self.assertEqual(bo[key], value, key)                              # 12-21 加的两个键：不声明就会在入库前被丢掉
+        for bad in ({"cavities": 1}, {"cavities": 2.5}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.config(bad)                                               # 腔数小于 2 或不是整数：入口就拦住
+
     def test_defaults_survive_the_dump(self):
         bo = self.config({}).model_dump()["algo"]["bo"]
         self.assertEqual(BoConfig().model_dump(), bo)

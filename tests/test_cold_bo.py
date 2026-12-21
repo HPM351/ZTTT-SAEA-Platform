@@ -1345,6 +1345,55 @@ class FirewallTests(unittest.TestCase):
         self.assertEqual(calls, {"describe": 1, "section": 0})
         self.assertEqual(plain.band["cavities"], 12)
 
+    def test_prepare_warm_start_without_a_readable_structure_uses_roles_and_the_cavity_count(self):
+        """12-21：工程结构读不出来（只拷了 .cst 的工程没有工程文件夹）时，管子参数按“物理角色”和手填的腔数交给策略对象，
+        提示词里的管型节换成按它们算的要点（角色表、用户补充的角色、σ 范围、B-H 阈值）和工作比窗口。"""
+        from engine import task_bo, tube_describe, tube_archive
+        variables = [params("cav_r", 25.5, 29.3, 32.5), params("rc", 8, 11, 14), params("U", 390000, 450000, 610000),
+                     params("rin", 20, 21, 22), params("B", 0.5, 0.5, 0.5, False)]
+        cfg = config(parameters=variables, search=6, cavities=12, roles={
+            "cathode_radius": "rc", "voltage": "U", "anode_inner_radius": "rin", "magnetic_field": "B", "cavity_radius": "cav_r"},
+            customRoles=[{"name": "端帽", "param": "B", "note": "测试用的补充角色"}])
+        policy = ColdBO(cfg)
+        warm_cfg = {"structure": "geometry", "archive": False, "windowTubes": ["c10"]}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(tube_describe, "describe", side_effect=FileNotFoundError("没有建模历史树")))
+            stack.enter_context(patch.object(tube_describe, "tube_section", Mock(side_effect=AssertionError("读不出结构就不该拼管型节"))))
+            stack.enter_context(patch.object(tube_archive, "working_ratio_window_text", lambda *a, **k: "WINDOW"))
+            task_bo.prepare_warm_start(policy, "X.cst", warm_cfg, "t")
+        tube = warm_cfg["tube"]
+        for piece in ("管型要点", "腔数 N = 12（手填）", "阳极内半径 r_a：rin，优化变量 20–22，基准 21",
+                      "轴向磁场 B：B，固定 0.5", "Buneman-Hartree", "阴-阳极直径比", "N = 12",
+                      "- 阴极半径：rc（优化变量 8–14，基准 11）", "- 阳极内半径：rin（优化变量 20–22，基准 21）",
+                      "用户补充的角色", "- 端帽（B，固定 0.5）：测试用的补充角色", "WINDOW"):
+            self.assertIn(piece, tube, piece)
+        self.assertLess(tube.index("管型要点"), tube.index("WINDOW"))
+        self.assertEqual(policy.bh_inputs(), {"r_a": 21.0, "r_a_var": "rin", "r_c": None, "n": 12, "b": 0.5})
+        self.assertEqual((policy.band["cavities"], policy.idle_modules(), task_bo.startup_reminder(policy, None)), (12, [], None))
+        x = policy._snap(np.array([0.5, 0.5, 0.5, 0.0]))                      # rin 取下限 20：工作比按候选自己的阳极内半径算（U 在量程中点 500 kV）
+        self.assertAlmostEqual(policy.working_ratio_at(x), 500.0 / v_bh(5.8, 20, 11, 0.5, 6))
+
+    def test_prepare_warm_start_survives_an_unreadable_structure_with_nothing_to_fall_back_on(self):
+        from engine import task_bo, tube_describe
+        policy = ColdBO(config(parameters=[params("Va", 390000, 450000, 610000)], search=6))
+        warm_cfg = {"structure": "geometry"}
+        with patch.object(tube_describe, "describe", side_effect=OSError("没有建模历史树")):
+            task_bo.prepare_warm_start(policy, "X.cst", warm_cfg, "t")        # 不抛：任务不能死在第一次仿真之前
+        self.assertNotIn("tube", warm_cfg)
+        self.assertTrue(policy.needs_tube_parameters())
+
+    def test_the_role_table_and_custom_roles_also_ride_along_when_the_structure_is_read(self):
+        from engine import task_bo, tube_describe
+        policy = ColdBO(config(parameters=[params("cathode_r", 8, 11, 14), params("Va", 390000, 450000, 610000)],
+                               search=6, customRoles=[{"name": "端帽", "param": "cathode_r", "note": "补充角色"}]))
+        warm_cfg = {"structure": "geometry", "archive": False}
+        with patch.object(tube_describe, "tube_section", lambda work, p, **kw: "TUBE"), \
+                patch.object(tube_describe, "describe", lambda work, p: ("", None, {})):
+            task_bo.prepare_warm_start(policy, "X.cst", warm_cfg, "t")
+        self.assertTrue(warm_cfg["tube"].startswith("TUBE\n\n"))
+        self.assertIn("- 阴极半径：cathode_r（优化变量 8–14，基准 11）", warm_cfg["tube"])
+        self.assertIn("- 端帽（cathode_r，优化变量 8–14，基准 11）：补充角色", warm_cfg["tube"])
+
     def test_after_baseline_rebuilds_the_initial_design_with_llm_points(self):
         from engine import task_bo
         policy = self._policy()
@@ -2675,6 +2724,63 @@ class RoleSeamTests(unittest.TestCase):
             self.assertIsNone(policy._band_step(state))
             self.assertIsNotNone(policy._search(state))                      # 照常选点，不抛异常
 
+    def test_roles_and_a_typed_cavity_count_replace_the_tube_description(self):
+        """12-21：读不出工程结构（别的电脑上只拷了 .cst）时，角色表和手填的腔数就是管子参数的来源，
+        起振修复和工作比约束照常工作。"""
+        cfg = self.config_with_roles(cavities=12)
+        cfg["algo"]["bo"]["band"] = {"enabled": True}                              # 起振修复开着
+        policy = ColdBO(cfg)
+        self.assertEqual((policy.band["cavities"], policy.physics["workingRatio"]["n"]), (12, 12))   # 手填的腔数直接生效
+        self.assertTrue(policy.needs_tube_parameters())                             # 阳极内半径、磁场还没交给策略对象
+        policy.set_tube_parameters()                                                # 工程结构没读出来：什么都不给
+        self.assertEqual(policy.bh_inputs(), {"r_a": 22.0, "r_a_var": None, "r_c": None, "n": 12, "b": 0.5})
+        self.assertEqual(policy.tube_sources, {"cavities": "手填", "rA": "角色表", "b": "角色表"})
+        self.assertEqual((policy.idle_modules(), policy.needs_tube_parameters()), ([], False))
+        x = policy._snap(np.array([0.5, 0.5, 0.5, 0.5]))                       # U 在量程中点：500 kV
+        self.assertAlmostEqual(policy.working_ratio_at(x), 500.0 / v_bh(5.8, 22, 11, 0.5, 6))
+        # 后来读到了工程结构：手填的腔数和已经按角色表取到的数都不被覆盖
+        policy.set_tube_parameters(cavities=10, anode_inner_radius=21.5)
+        self.assertEqual((policy.band["cavities"], policy.bh_inputs()["r_a"]), (12, 22.0))
+        self.assertEqual(policy.tube_sources, {"cavities": "手填", "rA": "角色表", "b": "角色表"})
+        # 起振修复照常工作
+        dead = {**policy._point([0.5] * 4, "search", "t"), "index": 1, "status": "infeasible", "objective": 0.0, "feasible": False,
+                "constraints": {"Freq": 5.8}, "metrics": {"Eff": 0.0, "Freq": 5.8}}
+        step = policy._band_step({**policy.new_state(), "records": [dead]})
+        self.assertIsNotNone(step)
+        cathode = (0.85 - 3.83 / 12) * 22
+        self.assertAlmostEqual(policy.physical(step["x"])["rc"], cathode, delta=0.005)
+
+    def test_tube_description_wins_over_the_role_table_only_where_the_role_had_nothing(self):
+        """管型描述读到的数照旧交给策略对象；磁场是优化变量时取基准值（约束真正用的是候选自己的值）。"""
+        cfg = self.config_with_roles()
+        next(p for p in cfg["paramsList"] if p["name"] == "B").update(opt=True, min=0.4, max=0.6)
+        policy = ColdBO(cfg)
+        policy.set_tube_parameters(cavities=6, anode_inner_radius=22.0, cathode_radius=11.0, magnetic_field=0.55)
+        self.assertEqual(policy.bh_inputs(), {"r_a": 22.0, "r_a_var": None, "r_c": 11.0, "n": 6, "b": 0.55})
+        self.assertEqual(policy.tube_sources, {"cavities": "管型描述", "rA": "管型描述", "rC": "管型描述", "b": "管型描述"})
+        plain = ColdBO(cfg)
+        plain.set_tube_parameters()
+        self.assertEqual(plain.bh_inputs(), {"r_a": 22.0, "r_a_var": None, "r_c": None, "n": None, "b": 0.5})   # B 的基准值
+
+    def test_custom_roles_and_the_cavity_count_are_checked(self):
+        """补充角色只进提示词：名字和说明去首尾空白，参数表里没有的参数名不收（换了管子的旧配置）；不成形状的直接报错。"""
+        policy = ColdBO(self.config_with_roles(customRoles=[
+            {"name": " 端帽 ", "param": "rc", "note": " 阴极两端的圆盘，挡住电子从两端跑掉 "},
+            {"name": "没写参数", "param": "", "note": "x"},
+            {"name": "别的管子的参数", "param": "cathode_r", "note": "x"},      # 这根管子的阴极叫 rc：默认名 cathode_r 不收
+            {"name": "  ", "param": "Va", "note": "x"},
+            {"name": "没写说明", "param": "ang"}]))                            # 说明可以不写
+        self.assertEqual(policy.custom_roles, [("端帽", "rc", "阴极两端的圆盘，挡住电子从两端跑掉"), ("没写说明", "ang", "")])
+        self.assertEqual(ColdBO(self.config_with_roles()).custom_roles, [])
+        for bad in ({"name": "端帽"}, "端帽", [None], [{"name": 1, "param": "Va", "note": "x"}], [{"name": "端帽", "param": "Va", "note": 3}]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "补充角色"):
+                ColdBO(self.config_with_roles(customRoles=bad))
+        for bad in (11, 0, -2, 12.5):
+            with self.subTest(cavities=bad), self.assertRaisesRegex(ValueError, "偶数"):
+                ColdBO(self.config_with_roles(cavities=bad))
+        self.assertEqual(ColdBO(self.config_with_roles(cavities=8)).tube_sources, {"cavities": "手填"})
+        self.assertEqual(ColdBO(self.config_with_roles()).tube_sources, {})
+
 
 class IdleModuleNoticeTests(unittest.TestCase):
     """12-07：配置里开着、这次却不生效的功能，引擎要把它们说出来（开跑前和名额落空时的提醒）。只提醒，不改任何行为。"""
@@ -2711,12 +2817,30 @@ class IdleModuleNoticeTests(unittest.TestCase):
         cfg = config(parameters=self.variables(), search=6)
         cfg["algo"]["bo"]["band"] = {"enabled": True}
         policy = ColdBO(cfg)                                     # 任务刚启动，管型描述还没跑
+        # 12-21 起每一样带上原因：阳极内半径没对应到参数（默认名 anode_inner_r 不在这根管子的参数表里），
+        # 磁场对应到了 Bz、数值等交给策略对象时按角色表取，腔数没处取
         self.assertEqual(policy.idle_modules(), [
-            "起振修复（没认出阳极内半径或磁场；管型描述没读到腔数）", "工作比约束（没读到 阳极内半径、磁场、腔数）"])
-        policy.set_tube_parameters(cavities=12)                   # 只读到腔数：起振修复还差阳极内半径
-        self.assertEqual(policy.idle_modules(), ["起振修复（没认出阳极内半径或磁场）", "工作比约束（没读到 阳极内半径、磁场）"])
+            "起振修复（阳极内半径：没对应到参数；腔数：没填，管型描述也没读到）",
+            "工作比约束（阳极内半径：没对应到参数，管型描述也没读到；磁场：对应到了参数，数值还没取到；腔数：没填，管型描述也没读到）"])
+        policy.set_tube_parameters(cavities=12)                   # 只读到腔数：磁场按角色表（Bz 是固定参数）补上，还差阳极内半径
+        self.assertEqual(policy.idle_modules(), ["起振修复（阳极内半径：没对应到参数）", "工作比约束（阳极内半径：没对应到参数，管型描述也没读到）"])
         policy.set_tube_parameters(anode_inner_radius=22.0, anode_inner_radius_variable="anode_cavity_r", magnetic_field=0.5)
         self.assertEqual(policy.idle_modules(), [])
+
+    def test_cathode_and_cavity_count_are_reported_separately(self):
+        """阴极没对应到参数、腔数没填时各说各的；阴极对应到了参数（哪怕是固定参数）就不算缺。"""
+        cfg = config(parameters=[params("Va", 390000, 450000, 610000), params("rin", 21, 21, 21, False),
+                                 params("Bz", 0.54, 0.54, 0.54, False)], search=6, band={"enabled": True},
+                     roles={"anode_inner_radius": "rin"})
+        policy = ColdBO(cfg)
+        policy.set_tube_parameters()                             # 工程结构没读出来：阳极内半径和磁场按角色表取到了，腔数和阴极没有
+        self.assertEqual(policy.idle_modules(), [
+            "起振修复（阴极半径和电压要都是优化变量；腔数：没填，管型描述也没读到）",
+            "工作比约束（腔数：没填，管型描述也没读到；阴极半径：没对应到参数）"])
+        cfg["algo"]["bo"]["cavities"] = 10
+        policy = ColdBO(cfg)
+        policy.set_tube_parameters()
+        self.assertEqual(policy.idle_modules(), ["起振修复（阴极半径和电压要都是优化变量）", "工作比约束（阴极半径：没对应到参数）"])
 
     def test_voltage_role_missing_and_unconfigured_llm(self):
         policy = ColdBO(config(parameters=[params("x", 0, 0.5, 1)], search=6))

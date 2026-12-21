@@ -318,35 +318,50 @@ def prepare_warm_start(policy, work, warm_cfg, task_id):
         except Exception:  # noqa: BLE001 降级：读不到归档斜率不阻塞任务
             logger.exception("[%s] 归档轴向斜率读取失败，跳过", task_id)
     info = {}
+    described = None
     geometry = warm_cfg.get("structure") == "geometry"
     if geometry or policy.needs_tube_parameters():
         # 管型描述：LLM 开局要的管型节从这里出；不带 LLM 的任务也读一次，救活和工作比约束等着管子参数
         try:
             described = tube_describe.describe(work, policy)
             _text, _model, info = described
-            # 管子参数交给策略对象：救活要腔数，工作比约束要阳极内半径、磁场、腔数、阴极半径（配置里显式给了的不覆盖）。
-            # 磁场是固定参数时取配置里的值，是优化变量时取基准点的值（约束真正用的是候选自己的值）
-            field = policy.named("magnetic_field")
-            policy.set_tube_parameters(
-                cavities=info.get("n"), anode_inner_radius=info.get("r_tip"),
-                anode_inner_radius_variable=info.get("r_tip_expr"), cathode_radius=info.get("cathode_r"),
-                magnetic_field=policy.fixed.get(field) or policy.physical(policy.anchor).get(field) if field else None)
-            if geometry:
-                tube = tube_describe.tube_section(work, policy, described=described)
-                try:
-                    # 工作比窗口：按本管归档统计（不够 100 点给跨管统计）。三根管上都成立的规律，
-                    # 不再经过按变量名匹配的规律库（阴极固定的管子载入不了 L008）
-                    if archive_off and not warm_cfg.get("windowTubes"):
-                        window = None       # 先验来源 = 无、又没指定别的管子：不带
-                    else:
-                        window = tube_archive.working_ratio_window_text(policy, work, info, tubes=warm_cfg.get("windowTubes"))
-                except Exception:  # noqa: BLE001
-                    logger.exception("[%s] 工作比窗口生成失败，管型节不带它", task_id)
-                    window = None
-                warm_cfg["tube"] = tube + (f"\n\n{window}" if window else "")
-        except Exception:  # noqa: BLE001 读不了工程结构：提示词不带管型，起振修复和工作比约束拿不到管子参数，不能让任务死在第一次仿真之前
-            logger.exception("[%s] 管型描述生成失败：提示词不带管型，起振修复和工作比约束拿不到管子参数", task_id)
-            warm_cfg.pop("tube", None)
+            info = info or {}
+        except Exception:  # noqa: BLE001 读不了工程结构不能让任务死在第一次仿真之前：管子参数改按“物理角色”取，管型节换成要点
+            logger.exception("[%s] 管型描述没读出来：没有读工程结构，阳极内半径、阴极半径、磁场按“物理角色”对应的参数取，腔数用手填的", task_id)
+        # 管子参数交给策略对象：救活要腔数，工作比约束要阳极内半径、磁场、腔数、阴极半径。管型描述读到的优先，
+        # 配置里显式给了的不覆盖；没读到的按“物理角色”对应的参数取（固定参数取它的值，优化变量取基准值），腔数用手填的
+        policy.set_tube_parameters(
+            cavities=info.get("n"), anode_inner_radius=info.get("r_tip"),
+            anode_inner_radius_variable=info.get("r_tip_expr"), cathode_radius=info.get("cathode_r"))
+        if geometry:
+            try:
+                if described is not None:
+                    tube = tube_describe.tube_section(work, policy, described=described)
+                else:
+                    # 读不出工程结构：按“物理角色”和腔数给一段要点（缺数时是空的，那就还是不带）
+                    tube = tube_describe.tube_facts(policy)
+                    info = tube_describe.tube_info(policy) or info
+                notes = tube_describe.role_text(policy)          # “物理角色”一栏和用户补充的角色
+                if tube and notes:
+                    tube += "\n\n" + notes
+                window = None
+                if tube:
+                    try:
+                        # 工作比窗口：按本管归档统计（不够 100 点给跨管统计）。三根管上都成立的规律，
+                        # 不再经过按变量名匹配的规律库（阴极固定的管子载入不了 L008）
+                        if archive_off and not warm_cfg.get("windowTubes"):
+                            window = None       # 先验来源 = 无、又没指定别的管子：不带
+                        else:
+                            window = tube_archive.working_ratio_window_text(policy, work, info, tubes=warm_cfg.get("windowTubes"))
+                    except Exception:  # noqa: BLE001
+                        logger.exception("[%s] 工作比窗口生成失败，管型节不带它", task_id)
+                        window = None
+                    warm_cfg["tube"] = tube + (f"\n\n{window}" if window else "")
+                else:
+                    warm_cfg.pop("tube", None)
+            except Exception:  # noqa: BLE001
+                logger.exception("[%s] 管型节生成失败：提示词不带管型", task_id)
+                warm_cfg.pop("tube", None)
     if archived is not None:
         # 三件套之“耦合敏感度”进提示词：只给方向和实测范围
         try:

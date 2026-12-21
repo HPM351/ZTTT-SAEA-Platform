@@ -20,6 +20,11 @@ COLD_BO_TYPES = frozenset({"BO-COLD", "BO-ONLINE"})
 # 物理角色 → 12 腔这根管子的参数名。引擎里凡是按物理角色取参数的地方都从这里取；别的管子用配置 bo.roles 覆盖
 DEFAULT_ROLES = {"cathode_radius": "cathode_r", "voltage": "Va", "anode_inner_radius": "anode_inner_r",
                  "magnetic_field": "Bz", "cavity_radius": "anode_cavity_r", "slot_angle": "slot_angle"}
+# 物理角色的中文名（提示、体检、提示词里的角色表用）；顺序就是界面上的顺序
+ROLE_LABELS = {"cathode_radius": "阴极半径", "voltage": "电压", "anode_inner_radius": "阳极内半径",
+               "magnetic_field": "轴向磁场", "cavity_radius": "阳极腔半径", "slot_angle": "缝隙张角"}
+# 工作比约束要的管子参数（工作比约束里的键 → 物理角色）：管型描述没读到时，按角色对应的参数取（12-21）
+TUBE_VALUES = {"rA": ("阳极内半径", "anode_inner_radius"), "b": ("磁场", "magnetic_field"), "rC": ("阴极半径", "cathode_radius")}
 FREQUENCY_METHODS = frozenset({"freq_peak", "time_fft"})
 MIN_RADIUS = 0.035
 
@@ -169,6 +174,30 @@ class ColdBO:
         if roles is not None and not isinstance(roles, dict):
             raise ValueError("角色对应表 roles 须是一个对象")
         self.roles = {**DEFAULT_ROLES, **(roles or {})}
+        # 腔数（12-21）：用户在“物理角色”里手填的，起振修复和工作比约束都用它；管型描述读到的和按角色表补的都不覆盖它。
+        # 不填（None）就从管型描述读
+        cavities = number(options.get("cavities"))
+        if cavities is not None and (cavities != int(cavities) or cavities < 2 or cavities % 2):
+            raise ValueError("腔数须是不小于 2 的偶数")
+        self.cavities = int(cavities) if cavities is not None else None
+        # 用户补充的角色 [{name, param, note}]（12-21）：用户自己写的“这个参数是什么”，只进提示词，选点逻辑不读它。
+        # 参数表里没有的参数名不收（换了管子的旧配置里会带着别的管子的参数名）
+        custom = options.get("customRoles")
+        if custom is None:
+            custom = []
+        if not isinstance(custom, list) or any(not isinstance(item, dict) for item in custom):
+            raise ValueError("补充角色须是一个列表，每一项是 {name, param, note}")
+        self.custom_roles = []
+        for item in custom:
+            name, param, note = item.get("name"), item.get("param"), item.get("note") or ""
+            if not isinstance(name, str) or not isinstance(param, str) or not isinstance(note, str):
+                raise ValueError("补充角色的 name、param、note 须是文本")
+            if name.strip() and param.strip() and param.strip() in set(self.names) | set(self.fixed):
+                self.custom_roles.append((name.strip(), param.strip(), note.strip()))
+        # 管子参数各自是从哪来的（手填 / 管型描述 / 角色表 / 配置）：体检拿它告诉用户
+        self.tube_sources = {}
+        if self.cavities is not None:
+            self.tube_sources["cavities"] = "手填"
         self.hybrid_random = int(options.get("hybridRandom", 10))
         if self.hybrid_random < 1:
             raise ValueError("混合初始设计的铺开点数须为正")
@@ -252,8 +281,10 @@ class ColdBO:
         self.band = {"pullIn": module_on and bool(band.get("pullIn", True)),
                      "rescue": module_on and bool(band.get("rescue", True)),
                      "reach": required_number(band.get("reach", band_width or 0.05), "进带模块的离带距离"),
-                     "cavities": int(band["cavities"]) if band.get("cavities") is not None else None,
+                     "cavities": int(band["cavities"]) if band.get("cavities") is not None else self.cavities,
                      "ratio": required_number(band.get("ratio", 1.05), "起振修复的电压倍数"), "sigma": sigma}
+        if self.band["cavities"] is not None and band.get("cavities") is not None:
+            self.tube_sources.setdefault("cavities", "配置")     # 进带模块的选项里单独写了腔数
         if self.band["reach"] <= 0 or self.band["ratio"] <= 0:
             raise ValueError("进带模块的离带距离和电压倍数须为正")
         if self.band["cavities"] is not None and (self.band["cavities"] < 2 or self.band["cavities"] % 2):
@@ -312,6 +343,13 @@ class ColdBO:
             if not (0 < values["low"] < values["high"] and 0 < values["multiplier"] <= 1):
                 raise ValueError("工作比约束的窗口或乘子无效")
             values["n"] = None if values["n"] is None else int(values["n"])
+            for key in ("rA", "b", "rC"):
+                if values[key] is not None:
+                    self.tube_sources[key] = "配置"
+            if values["n"] is not None:
+                self.tube_sources.setdefault("cavities", "配置")
+            elif self.cavities is not None:
+                values["n"] = self.cavities                    # 手填的腔数
             if not ((values["rA"] is None or values["rA"] > 0) and (values["b"] is None or values["b"] > 0)
                     and (values["rC"] is None or values["rC"] > 0)
                     and (values["n"] is None or (values["n"] >= 2 and values["n"] % 2 == 0))):
@@ -342,26 +380,48 @@ class ColdBO:
         name = self.named(role)
         return name if name in self.names else None
 
+    def role_value(self, role):
+        """扮演这个物理角色的参数在这根管子上的数（物理单位）：固定参数取它的值，优化变量取基准值；没有这个参数返回 None。
+        管型描述没读到时，工作比约束的阳极内半径、磁场和阴极半径按它取（12-21）。"""
+        name = self.named(role)
+        if name is None:
+            return None
+        value = self.fixed.get(name)
+        if value is None:
+            value = self.physical(self.anchor).get(name)
+        return float(value) if value is not None else None
+
     def set_tube_parameters(self, cavities=None, anode_inner_radius=None, magnetic_field=None,
                             anode_inner_radius_variable=None, cathode_radius=None):
         """任务启动后由运行器调用：把管型描述里读到的腔数、阳极内半径、磁场、阴极半径交给要用的模块。
         救活用腔数算手册 σ；工作比约束用阳极内半径、磁场、腔数算阈值（阴极固定的管子上还要阴极半径）。
-        配置里显式给了的不覆盖。
+        配置里显式给了的不覆盖。管型描述哪一样没给（读不出工程结构时什么都不给）：阳极内半径和磁场按“物理角色”对应的参数取
+        （role_value：固定参数取它的值，优化变量取基准值），腔数用手填的；tube_sources 记下每个数是从哪来的（12-21）。
         anode_inner_radius_variable：阳极内半径是优化变量时它的参数名（管型描述从几何里读出来的），补进角色对应表。"""
         cavities = int(cavities) if cavities else None
+        wr = self.physics.get("workingRatio")
         if cavities is not None and cavities >= 2 and cavities % 2 == 0:
+            if self.band["cavities"] is None or (wr is not None and wr.get("n") is None):
+                self.tube_sources.setdefault("cavities", "管型描述")
             if self.band["cavities"] is None:
                 self.band["cavities"] = cavities
-            wr = self.physics.get("workingRatio")
             if wr is not None and wr.get("n") is None:
                 wr["n"] = cavities
         if isinstance(anode_inner_radius_variable, str) and anode_inner_radius_variable in self.names:
             self.roles["anode_inner_radius"] = anode_inner_radius_variable
-        wr = self.physics.get("workingRatio")
         if wr is not None:
             for key, value in (("rA", anode_inner_radius), ("b", magnetic_field), ("rC", cathode_radius)):
                 if wr.get(key) is None and value:
                     wr[key] = float(value)
+                    self.tube_sources[key] = "管型描述"
+            # 管型描述没给的阳极内半径、磁场按角色表补。阴极半径不补：角色对应到了参数，变量取候选自己的值、
+            # 固定参数取它的值，都用不着这个数；没对应到参数，角色表也帮不上
+            for key in ("rA", "b"):
+                if wr.get(key) is None:
+                    value = self.role_value(TUBE_VALUES[key][1])
+                    if value:
+                        wr[key] = value
+                        self.tube_sources[key] = "角色表"
 
     def needs_tube_parameters(self):
         """有模块在等管型描述里的管子参数：救活等腔数，工作比约束等阳极内半径、磁场、腔数（阴极固定时还要阴极半径）。"""
@@ -374,9 +434,28 @@ class ColdBO:
         return wr is not None and all(wr[k] is not None for k in ("rA", "b", "n")) and bool(
             self.named("cathode_radius") or wr["rC"] is not None)
 
+    def _tube_missing(self):
+        """工作比约束还缺的管子参数，每一样带上缺的原因（12-21：原来笼统写“没读到”，角色已经对应到参数时听着像没认出）。"""
+        wr = self.physics["workingRatio"]
+        missing = []
+        for key, label, role in (("rA", TUBE_VALUES["rA"][0], "anode_inner_radius"), ("b", TUBE_VALUES["b"][0], "magnetic_field"),
+                                 ("n", "腔数", None), ("rC", TUBE_VALUES["rC"][0], "cathode_radius")):
+            if wr.get(key) is not None:
+                continue
+            if key == "n":
+                missing.append("腔数：没填，管型描述也没读到")
+            elif key == "rC":
+                if self.named(role) is None:                    # 阴极对应到了参数就不用这个数：变量取候选自己的，固定参数取它的值
+                    missing.append("阴极半径：没对应到参数")
+            elif self.named(role) is None:
+                missing.append(f"{label}：没对应到参数，管型描述也没读到")
+            else:
+                missing.append(f"{label}：对应到了参数，数值还没取到")
+        return missing
+
     def idle_modules(self):
         """配置里开着、这次却用不上的功能和原因（12-07：任务启动时提醒用）。引擎里本来就是静默跳过，这里只把它们说出来，不改任何状态。
-        没有频率带时进带、锁频、锚定都不参与；没认出电压时工作比约束不建；管型描述读不到管子参数时救活、工作比约束不工作。"""
+        没有频率带时进带、锁频、锚定都不参与；没认出电压时工作比约束不建；管子参数凑不齐时救活、工作比约束不工作。"""
         def wanted(raw):
             return raw is not False and (not isinstance(raw, dict) or raw.get("enabled", True))
 
@@ -396,17 +475,14 @@ class ColdBO:
             missing = []
             if not all(self.variable(role) is not None for role in ("cathode_radius", "voltage")):
                 missing.append("阴极半径和电压要都是优化变量")
-            if not all(self.named(role) is not None for role in ("anode_inner_radius", "magnetic_field")):
-                missing.append("没认出阳极内半径或磁场")
+            missing += [f"{TUBE_VALUES[key][0]}：没对应到参数" for key in ("rA", "b")
+                        if self.named(TUBE_VALUES[key][1]) is None]
             if self.band["cavities"] is None:
-                missing.append("管型描述没读到腔数")
+                missing.append("腔数：没填，管型描述也没读到")
             notes.append("起振修复（" + "；".join(missing) + "）")
         wr = self.physics.get("workingRatio")
         if wr is not None and not self._tube_inputs_ready():
-            missing = [label for key, label in (("rA", "阳极内半径"), ("b", "磁场"), ("n", "腔数")) if wr.get(key) is None]
-            if not (self.named("cathode_radius") or wr.get("rC") is not None):
-                missing.append("阴极半径")
-            notes.append("工作比约束（没读到 " + "、".join(missing) + "）")
+            notes.append("工作比约束（" + "；".join(self._tube_missing()) + "）")
         return notes
 
     def bh_inputs(self):

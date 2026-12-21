@@ -262,7 +262,7 @@ class RunTests(Sandbox):
                 # 电压认不出来就不硬认；不硬认的后果由引擎自己说的那句交代
                 self.assertIn("没认出的物理角色：电压、阳极内半径、轴向磁场、阳极腔半径、缝隙张角", texts)
                 self.assertIn("这次不生效：工作比约束（没认出哪个变量是电压）", texts)
-                self.assertIn("这次不生效：起振修复（阴极半径和电压要都是优化变量；没认出阳极内半径或磁场）", texts)
+                self.assertIn("这次不生效：起振修复（阴极半径和电压要都是优化变量；阳极内半径：没对应到参数；磁场：没对应到参数）", texts)
                 self.assertTrue(any(t.startswith("开局的联合扰动只有 0 对，改成同时扰动前两个变量") for t in texts), texts)
                 self.assertEqual(report["roles"][1]["name"], None)
 
@@ -292,11 +292,47 @@ class RunTests(Sandbox):
             report = precheck.run(cfg, advisor=None, run_root=self.root)
         self.assertEqual(report["state"], "findings")
         self.assertTrue(report["notes"][0].startswith("管型描述没读出来"))
-        self.assertEqual(report["tube"], {})
-        # 管型描述读不到时，引擎里救活和工作比约束都不工作——体检照实说（磁场是参数表里的固定参数，读得到）
+        # 管型描述读不到：阳极内半径和磁场按“物理角色”对应的参数取到了（两个都是固定参数），腔数没处取。
+        # 12-21 以前这里笼统地写“没读到 阳极内半径、腔数”，角色明明对应到了参数，看着像没认出
+        self.assertEqual(report["tube"], {"cavities": None, "anode_inner_radius": 21.0, "sources": {"rA": "角色表", "b": "角色表"}})
         texts = [f["text"] for f in report["findings"]]
-        self.assertIn("这次不生效：起振修复（管型描述没读到腔数）", texts)
-        self.assertIn("这次不生效：工作比约束（没读到 阳极内半径、腔数）", texts)
+        self.assertIn("这次不生效：起振修复（腔数：没填，管型描述也没读到）", texts)
+        self.assertIn("这次不生效：工作比约束（腔数：没填，管型描述也没读到）", texts)
+        self.assertFalse(any("工作比窗口" in t for t in texts))                # 没有腔数，覆盖算不了
+        # 手填了腔数就齐了：没有不生效的模块，工作比的覆盖照常算
+        cfg["algo"]["bo"]["cavities"] = 12
+        with patch.object(tube_describe, "describe", side_effect=OSError("no such project")):
+            report = precheck.run(cfg, advisor=None, run_root=self.root)
+        self.assertEqual(report["tube"], {"cavities": 12, "anode_inner_radius": 21.0,
+                                          "sources": {"cavities": "手填", "rA": "角色表", "b": "角色表"}})
+        self.assertEqual([f["text"] for f in report["findings"] if f["kind"] == "idle"], [])
+        self.assertTrue(any("12 腔的 π 模算" in f["text"] for f in report["findings"]), report["findings"])
+        self.assertNotIn("没认出的物理角色", " ".join(f["text"] for f in report["findings"]))
+
+    def test_resolved_and_custom_roles_go_into_the_prompt_and_the_record(self):
+        """12-21：已经对应的角色和用户补充的角色写进体检那一次调用的提示词（规律绑定按它对应）；
+        确认启动后，腔数和阳极内半径用的是多少、从哪来的记进任务记录。"""
+        cfg = config(parameters=[params("cathode_r", 8, 10, 14), params("U0", 390000, 450000, 610000),
+                                 params("anode_in_r", 20, 21, 22, False), params("B0", 0.5, 0.54, 0.6)],
+                     cavities=12, roles={"voltage": "U0", "anode_inner_radius": "anode_in_r"},
+                     customRoles=[{"name": "端帽", "param": "B0", "note": "测试用"}])
+        advisor = FakeAdvisor({"roles": {"magnetic_field": {"name": "B0", "confidence": "high"}}})
+        with patch.object(tube_describe, "describe", side_effect=OSError("no such project")):
+            report = precheck.run(cfg, advisor=advisor, run_root=self.root)
+        system, prompt, _kwargs = advisor.calls[0]
+        self.assertNotIn("## 管型结构", prompt)
+        self.assertLess(prompt.index("## 参数表"), prompt.index("## 已确定的物理角色"))
+        for piece in ("## 已确定的物理角色", "- 阴极半径：cathode_r（优化变量 8–14，基准 10）", "- 电压：U0（优化变量 390000–610000，基准 450000）",
+                      "- 阳极内半径：anode_in_r（固定 21）", "用户补充的角色", "- 端帽（B0，优化变量 0.5–0.6，基准 0.54）：测试用"):
+            self.assertIn(piece, prompt, piece)
+        listed = prompt.split("## 已确定的物理角色")[1].split("## 一、认物理角色")[0]
+        self.assertNotIn("轴向磁场", listed)                                 # 还没认出的不写
+        self.assertEqual(report["tube"], {"cavities": 12, "anode_inner_radius": 21.0,
+                                          "sources": {"cavities": "手填", "rA": "角色表", "b": "角色表"}})
+        staged = json.loads((precheck.staging_folder(TUBE, self.root) / "last.json").read_text(encoding="utf-8"))
+        self.assertEqual(staged["tube"], report["tube"])
+        text = precheck.report_text(staged, "skipped")
+        self.assertIn("管子参数用的是：腔数 12（手填）；阳极内半径 21 mm（角色表）", text)
 
     def test_a_failed_call_falls_back_to_the_separate_binding_call(self):
         variables = [params("cathode_r", 8, 10, 14), params("U0", 390000, 450000, 610000), params("weird_length", 1, 2, 3)]

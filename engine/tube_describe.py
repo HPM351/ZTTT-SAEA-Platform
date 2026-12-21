@@ -15,9 +15,14 @@
     .venv/Scripts/python.exe tools/tube_describe.py [工程路径] [--no-policy]
 """
 import argparse
+import errno
 import json
+import mmap
 import math
+import os
 import re
+import struct
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,13 +30,60 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # ---------- 历史树读取与表达式 ----------
 
+# .cst 文件本身是个压缩包（12-21 在 CST 2024 写的三份工程上查实）：本地文件头和 zip 一样，只是签名里的 PK 换成了 DE、
+# 日期后面多 4 个字节。工程文件夹（.cst 旁边同名的那个）是 CST 打开工程时才生成的，只拷了 .cst 的机器上没有它，
+# 这时就从包里取。只按本地文件头逐个找，不靠包尾的目录（CST 把那里的签名也换了）
+PACKED_SIGNATURE = b"DE\x03\x04"
+PACKED_HEADER = struct.Struct("<HHHHHIIIIHH")     # 版本、标志、方法、时间、日期、多出的 4 字节、CRC、压缩后、原始大小、名长、扩展长
+PROJECT_FILES = ("Model/Parameters.json", "Model/3D/ModelHistory.json")
+
+
+def _packed_entries(path, wanted):
+    """从 .cst 包里取出 wanted 里的条目 {相对路径: 文本}。打不开、解不出都不抛，返回取到的那些。"""
+    out = {}
+    try:
+        with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            size, pos = len(data), data.find(PACKED_SIGNATURE)
+            while 0 <= pos <= size - 4 - PACKED_HEADER.size:
+                _ver, _flags, method, _mt, _md, _extra, _crc, csize, _usize, nlen, xlen = PACKED_HEADER.unpack(
+                    data[pos + 4:pos + 4 + PACKED_HEADER.size])
+                head = pos + 4 + PACKED_HEADER.size
+                name = data[head:head + nlen].decode("utf-8", "replace").replace("\\", "/")
+                start = head + nlen + xlen
+                if 0 < nlen < 512 and csize > 0 and start + csize <= size and name in wanted and name not in out:
+                    try:
+                        body = data[start:start + csize]
+                        out[name] = (zlib.decompress(body, -15) if method == 8 else body).decode("utf-8-sig")
+                    except (zlib.error, UnicodeDecodeError):
+                        pass
+                pos = data.find(PACKED_SIGNATURE, pos + 4)     # 不按压缩后的大小跳：压缩数据里碰巧出现的签名不该让后面错位
+    except (OSError, ValueError):
+        return out
+    return out
+
+
 def read_project(project_path):
+    """工程的参数表和建模历史树。先读工程文件夹（可能比 .cst 新），文件夹里没有的从 .cst 包里取；
+    两处都没有才报找不到（和原来一样是 FileNotFoundError）。"""
     folder = Path(project_path)
     if not (folder / "Model").is_dir():
         folder = folder.with_suffix("")
-    parameters = json.loads((folder / "Model" / "Parameters.json").read_text(encoding="utf-8"))["parameters"]
-    history = json.loads((folder / "Model" / "3D" / "ModelHistory.json").read_text(encoding="utf-8"))["history"]
-    return parameters, history
+    paths = {PROJECT_FILES[0]: folder / "Model" / "Parameters.json",
+             PROJECT_FILES[1]: folder / "Model" / "3D" / "ModelHistory.json"}
+    texts = {}
+    for name, path in paths.items():
+        try:
+            texts[name] = path.read_text(encoding="utf-8")
+        except OSError:
+            texts[name] = None
+    packed = _packed_entries(project_path, [name for name, text in texts.items() if text is None])
+    for name, text in texts.items():
+        if text is None:
+            if name not in packed:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(paths[name]))
+            texts[name] = packed[name]
+    return (json.loads(texts[PROJECT_FILES[0]])["parameters"],
+            json.loads(texts[PROJECT_FILES[1]])["history"])
 
 
 def parameter_values(parameters, policy):
@@ -719,21 +771,23 @@ def v_bh(f_ghz, r_a_mm, r_c_mm, b_t, n):
     return first - M0C2_KEV * (1 - math.sqrt(max(1 - x ** 2, 0.0)))
 
 
-def bh_derivation_text(info, f0, b_t, variable_b=False):
-    """本地推导段：由结构表得到的 r_a、r_c、腔数、磁场算基准几何下的阈值，并给出公式让 LLM 按预期频率重算。
-    info 是 describe() 返回的 params（r_tip、n、cathode_r），f0 是基准频率（GHz），b_t 是磁场（T）。
-    Bz 是优化变量时（variable_b）b_t 是它的基准值，文字里说明每个设计按自己的 Bz 代入。"""
+def bh_derivation_text(info, f0, b_t, variable_b=False, origin="由上面的结构表算出"):
+    """本地推导段：由 r_a、r_c、腔数、磁场算基准几何下的阈值，并给出公式让 LLM 按预期频率重算。
+    info 是 describe() 返回的 params（r_tip、n、cathode_r；cathode_r_expr、b_expr 有就按它写参数名），f0 是基准频率（GHz），
+    b_t 是磁场（T）。磁场是优化变量时（variable_b）b_t 是它的基准值，文字里说明每个设计按自己的磁场代入。
+    origin：这几个数的来路（读得出结构时是结构表；读不出时是“物理角色”一栏，见 tube_facts）。"""
     r_a, n = info["r_tip"], info["n"]
     r_c = info.get("cathode_r")
     if r_c is None:
         return ""
+    cathode, field = info.get("cathode_r_expr") or "cathode_r", info.get("b_expr") or "Bz"
     v_pi = v_bh(f0, r_a, r_c, b_t, n // 2)
     v_next = v_bh(f0, r_a, r_c, b_t, n // 2 - 1)
     r_a_note = (f"（参数 {info['r_tip_expr']} 的基准值，它是优化变量，每个设计按自己的值代入）"
                 if info.get("r_tip_variable") and re.fullmatch(r"[A-Za-z_]\w*", str(info.get("r_tip_expr") or "")) else "")
-    b_note = f"（Bz 的基准值；Bz 是优化变量，每个设计按它自己的 Bz 代入）" if variable_b else ""
+    b_note = f"（{field} 的基准值；{field} 是优化变量，每个设计按它自己的 {field} 代入）" if variable_b else ""
     return chr(10).join([
-        f"本地推导（由上面的结构表算出；r_a = {r_a:g} mm 是叶片顶端半径{r_a_note}，r_c = cathode_r（基准 {r_c:g} mm），N = {n}，"
+        f"本地推导（{origin}；r_a = {r_a:g} mm 是叶片顶端半径{r_a_note}，r_c = {cathode}（基准 {r_c:g} mm），N = {n}，"
         f"π 模 n = {n // 2}，相邻模式 n = {n // 2 - 1}，B = {b_t:g} T{b_note}，频率按 {f0:g} GHz）：",
         f"- 互作用间隙 r_a − r_c = {r_a - r_c:.2f} mm。",
         sigma_text(info),
@@ -742,7 +796,8 @@ def bh_derivation_text(info, f0, b_t, variable_b=False):
         f"π 模（n = {n // 2}）{v_pi:.0f} kV，相邻模式（n = {n // 2 - 1}）{v_next:.0f} kV（{v_next / v_pi:.2f} 倍）。",
         "- Hull 截止（相对论）：V = (m0 c^2/e)[sqrt(1 + (e B r_a/(m0 c))^2 (1 − r_c^2/r_a^2)^2) − 1] = "
         f"{M0C2_KEV * (math.sqrt(1 + (E_M / C * b_t * r_a * 1e-3) ** 2 * (1 - (r_c / r_a) ** 2) ** 2) - 1):.0f} kV。",
-        "这些量随 r_a、r_c" + ("、Bz" if variable_b else "") + " 变化，改 cathode_r、anode 内半径" + (" 或 Bz " if variable_b else " ") + "时请按上面的公式重算，不要凭印象报数。"])
+        "这些量随 r_a、r_c" + (f"、{field}" if variable_b else "") + " 变化，改 " + cathode + "、anode 内半径"
+        + (f" 或 {field} " if variable_b else " ") + "时请按上面的公式重算，不要凭印象报数。"])
 
 
 # 磁控管设计手册 第三章 表 3.2：阴-阳极直径比 σ = d_c/d_a 在实际磁控管里的范围（计算式 σ = 0.85 − 3.83/N）。
@@ -776,6 +831,78 @@ def sigma_text(info):
     return head + SIGMA_NOTE
 
 
+# ---------- “物理角色”一栏：角色表、用户补充的角色、读不出结构时的管型要点（12-21） ----------
+
+def _param_note(policy, name):
+    """这个参数在任务里的样子（物理单位）：固定参数给它的值，优化变量给范围和基准值。"""
+    if name in policy.fixed:
+        return f"固定 {fmt(policy.fixed[name])}"
+    index = policy.names.index(name)
+    return f"优化变量 {fmt(policy.low[index])}–{fmt(policy.high[index])}，基准 {fmt(policy.physical(policy.anchor)[name])}"
+
+
+def role_text(policy, roles=None):
+    """“物理角色”一栏的文字：六个角色各对应到了哪个参数（带范围或固定值），再列用户自己补充的角色和说明。
+    roles 给定时按它（体检里刚认出来的），不给时按策略对象的角色表。没有可说的返回空串。"""
+    from .bo_cold import ROLE_LABELS
+    roles = policy.roles if roles is None else roles
+    known = set(policy.names) | set(policy.fixed)
+    lines = []
+    for role, label in ROLE_LABELS.items():
+        name = roles.get(role)
+        if isinstance(name, str) and name in known:
+            lines.append(f"- {label}：{name}（{_param_note(policy, name)}）")
+    custom = getattr(policy, "custom_roles", None) or []
+    if custom:
+        lines.append("用户补充的角色（用户写的说明，告诉你这些参数是什么；只作参考，不是约束）：")
+        lines += [f"- {name}（{param}，{_param_note(policy, param)}）：{note}" for name, param, note in custom]
+    return "\n".join(lines)
+
+
+def tube_info(policy):
+    """按“物理角色”一栏和腔数拼出的一份管子参数，键名同 describe() 返回的 params（r_tip、n、cathode_r…），
+    给读不出工程结构时用（tube_facts 的话、归档统计的工作比都用它算）。缺数返回 None。配置里直接给的数优先于按角色表取的。"""
+    from .bo_cold import TUBE_VALUES
+    wr = policy.physics.get("workingRatio") or {}
+    n = policy.band["cavities"] if policy.band["cavities"] is not None else wr.get("n")
+    values = {key: wr.get(key) or policy.role_value(role) for key, (_label, role) in TUBE_VALUES.items()}
+    if not (n and all(values.values())):
+        return None
+    names = {key: policy.named(role) for key, (_label, role) in TUBE_VALUES.items()}
+    return {"r_tip": values["rA"], "r_tip_expr": names["rA"], "r_tip_variable": names["rA"] in policy.names, "n": n,
+            "cathode_r": values["rC"], "cathode_r_expr": names["rC"], "cathode_variable": names["rC"] in policy.names,
+            "b_expr": names["b"], "b": values["b"], "cathode_name": names["rC"], "field_name": names["b"],
+            "source": getattr(policy, "tube_sources", {}).get("cavities")}
+
+
+def tube_facts(policy):
+    """读不出工程结构时给大模型的“管型要点”：腔数和“物理角色”对应的阳极内半径、阴极半径、磁场，加上由它们算出的
+    互作用间隙、阴-阳极直径比范围和 Buneman-Hartree 阈值（和读得出结构时是同一段算法）。
+    写明哪些没读到，免得大模型把这段当成完整的结构描述。缺数（没有目标频率也算）返回空串：说不了就不硬说。"""
+    info = tube_info(policy)
+    f0 = policy.target_centers.get(policy.frequency)
+    if info is None or not f0:
+        return ""
+
+    def line(label, symbol, param, value):
+        if param:
+            return f"- {label} {symbol}：{param}，{_param_note(policy, param)}"
+        return f"- {label} {symbol}：{value:g}（配置里直接给的，没有对应到参数）"
+
+    lines = [
+        "管型要点（没有读出工程的结构；下面几个数来自配置页的“物理角色”一栏和腔数，长度 mm、电压 V、磁场 T）：",
+        f"- 腔数 N = {info['n']:g}" + (f"（{info['source']}）" if info.get("source") else ""),
+        line("阳极内半径", "r_a", info["r_tip_expr"], info["r_tip"]),
+        line("阴极半径", "r_c", info["cathode_r_expr"], info["cathode_r"]),
+        line("轴向磁场", "B", info["field_name"], info["b"]),
+        "- 没有读到的：腔的形状和尺寸、开口位置和输出形式、叶片和端帽的几何、波段估计。上面几个数就是全部的结构信息，"
+        "涉及没读到的那些时请明说不确定。",
+    ]
+    lines.append(bh_derivation_text(info, f0, info["b"], bool(info["field_name"] and info["field_name"] in policy.names),
+                                    origin="按上面这几个数算出"))
+    return "\n".join(lines)
+
+
 def tube_section(project_path, policy, f0=None, *, described=None):
     """开局提示词里的管型节：结构描述 + 部件作用 + 本地推导（B-H 阈值和阴-阳极直径比）。f0 缺省取频率目标的中心。
     described=(text, model, params) 给定时直接复用，不再重复解析工程建模历史树。"""
@@ -784,6 +911,8 @@ def tube_section(project_path, policy, f0=None, *, described=None):
     # 磁场是优化变量时（C_260515 这类）固定参数里没有它，用基准值做推导，文字里说明每个设计按自己的磁场代入
     b_name = policy.named("magnetic_field")
     variable_b = bool(b_name and b_name in policy.names)
+    if params and b_name:
+        params = {**params, "b_expr": b_name}          # 推导段里写磁场参数的本名（别的管子不一定叫 Bz）
     b_t = float((policy.fixed.get(b_name) or (policy.physical(policy.anchor).get(b_name) if variable_b else 0.0) or 0.0) if b_name else 0.0)
     if f0 is None:
         freq = next((t["name"] for t in policy.targets.values() if t.get("mode") == "target"), None)

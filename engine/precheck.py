@@ -20,13 +20,11 @@ from uuid import uuid4
 import numpy as np
 
 from . import lawlib, llm_store, tube_describe
-from .bo_cold import DEFAULT_ROLES, ColdBO
+from .bo_cold import DEFAULT_ROLES, ROLE_LABELS, ColdBO
 from .tube_describe import v_bh
 
 logger = logging.getLogger(__name__)
 
-ROLE_LABELS = {"cathode_radius": "阴极半径", "voltage": "电压", "anode_inner_radius": "阳极内半径",
-               "magnetic_field": "轴向磁场", "cavity_radius": "阳极腔半径", "slot_angle": "缝隙张角"}
 # 给大模型看的角色说明；量级同时用来核对它认得对不对
 ROLE_HINTS = {
     "cathode_radius": "发射面的半径，mm；明显小于阳极内半径",
@@ -166,8 +164,8 @@ def resolve_roles(policy, info, saved):
     return roles, sources
 
 
-def roles_prompt(policy, described, cst_path, asked, block):
-    """合并调用的提示词：管型节、参数表、要认的角色、规律绑定。"""
+def roles_prompt(policy, described, cst_path, asked, block, roles=None):
+    """合并调用的提示词：管型节、参数表、已确定的物理角色（含用户补充的角色）、要认的角色、规律绑定。"""
     parts = []
     if described is not None:
         try:
@@ -181,6 +179,10 @@ def roles_prompt(policy, described, cst_path, asked, block):
                 else f"固定 {_fmt(p['val'])}")
         rows.append(f"- {p['name']}：{span}")
     parts.append("## 参数表（单位按 CST 惯例 mm / V / deg / T）\n" + "\n".join(rows))
+    # 已经对应上的角色和用户自己补充的说明：规律里的变量按它对应，还没认出的角色也参考（12-21）
+    table = tube_describe.role_text(policy, roles)
+    if table:
+        parts.append("## 已确定的物理角色（引擎按角色认参数；规律里的变量按它对应，不用再认）\n" + table)
     if asked:
         parts.append("## 一、认物理角色\n引擎按物理角色找参数。把下面还没认出的角色对到参数名（优化变量、固定参数都可以）：\n"
                      + "\n".join(f"- {role}：{ROLE_LABELS[role]}——{ROLE_HINTS[role]}" for role in asked))
@@ -213,9 +215,9 @@ def _recognized(policy, asked, payload, info=None):
     return taken, rejected
 
 
-def recognize(policy, described, cst_path, asked, block, advisor):
+def recognize(policy, described, cst_path, asked, block, advisor, roles=None):
     """认角色和规律绑定合成的一次调用。返回 (回复里的 JSON 或 None, 这次调用的信息)；任何失败都是 (None, 信息)。"""
-    prompt = roles_prompt(policy, described, cst_path, asked, block)
+    prompt = roles_prompt(policy, described, cst_path, asked, block, roles)
     info = {"prompt": prompt}
     try:
         # 关着思考、要得快：用户正等着启动，不按任务里那套 600 秒超时
@@ -392,7 +394,8 @@ def run(config_dict, advisor=None, run_root=None):
         info = described[2] or {}
     except Exception as exc:  # noqa: BLE001
         info = {}
-        notes.append(f"管型描述没读出来（{type(exc).__name__}: {str(exc)[:60]}）：角色只能按名字认，工作比的覆盖算不了")
+        notes.append(f"管型描述没读出来（{type(exc).__name__}: {str(exc)[:60]}）：角色只能按名字认或用手动指定的；"
+                     "阳极内半径、磁场、阴极半径按“物理角色”对应的参数取，腔数用手填的")
 
     saved = saved_roles(cst_path, run_root)
     roles, sources = resolve_roles(policy, info, saved)
@@ -411,7 +414,7 @@ def run(config_dict, advisor=None, run_root=None):
         if advisor is None or not getattr(advisor, "available", False):
             notes.append("大模型不可用：没认出的角色可以在“物理角色”里手动指定，规律绑定留给任务启动时做")
         else:
-            payload, call = recognize(policy, described, cst_path, asked, block, advisor)
+            payload, call = recognize(policy, described, cst_path, asked, block, advisor, roles)
             prompt = call.get("prompt") or ""
             report["llm"] = {k: call.get(k) for k in ("model", "latency_s", "fell_back", "error")}
             if payload is None:
@@ -439,16 +442,15 @@ def run(config_dict, advisor=None, run_root=None):
                     {"roles_taken": taken, "roles_rejected": rejected, "note": call.get("note")})
 
     # 角色齐了再重算一遍物理约束（工作比约束要认出电压才建），然后把管子参数交给策略对象——
-    # 和任务启动时 prepare_warm_start 做的一样，下面判断哪些模块这次不生效要用
+    # 和任务启动时 prepare_warm_start 做的一样，下面判断哪些模块这次不生效要用。
+    # 管型描述读到的优先；没读到的按“物理角色”对应的参数取，腔数用手填的（见 set_tube_parameters）
     policy.roles.update(roles)
     options = policy.config["algo"].get("bo") or {}
     policy.physics = policy._physics_options(options.get("physics"))
     policy.quota = policy.physics.get("quota")
-    field = policy.named("magnetic_field")
     try:
-        policy.set_tube_parameters(
-            cavities=info.get("n"), anode_inner_radius=info.get("r_tip"), cathode_radius=info.get("cathode_r"),
-            magnetic_field=(policy.fixed.get(field) or policy.physical(policy.anchor).get(field)) if field else None)
+        policy.set_tube_parameters(cavities=info.get("n"), anode_inner_radius=info.get("r_tip"),
+                                   cathode_radius=info.get("cathode_r"))
     except Exception:  # noqa: BLE001
         logger.exception("体检：管子参数交给策略对象失败")
 
@@ -482,7 +484,10 @@ def run(config_dict, advisor=None, run_root=None):
 
     report["roles"] = [{"role": role, "label": ROLE_LABELS[role], "name": roles.get(role), "source": sources.get(role)}
                        for role in ROLE_LABELS]
-    report["tube"] = {"cavities": info.get("n"), "anode_inner_radius": info.get("r_tip")} if info else {}
+    # 腔数和阳极内半径最终用的是多少、从哪来的（手填 / 管型描述 / 角色表）：界面拿它告诉用户，免得看着像没认出
+    wr = policy.physics.get("workingRatio") or {}
+    report["tube"] = {"cavities": policy.band["cavities"] if policy.band["cavities"] is not None else wr.get("n"),
+                      "anode_inner_radius": wr.get("rA"), "sources": dict(policy.tube_sources)}
     report["state"] = "findings" if findings else "passed"
     report["seconds"] = round(time() - started, 1)
     try:
@@ -516,6 +521,7 @@ def _stage(cst_path, run_root, report, prompt="", config=None):
         "precheckId": key, "configHash": _config_hash(config, report) if config else None,
         "ts": time(), "cst_path": str(cst_path), "state": report.get("state"), "roles": report.get("roles") or [],
         "findings": report.get("findings") or [], "notes": report.get("notes") or [], "llm": report.get("llm"),
+        "tube": report.get("tube") or {},
         "prompt": prompt, "seconds": report.get("seconds"),
     }, ensure_ascii=False, indent=2)
     (folder / f"{key}.json").write_text(content, encoding="utf-8")
@@ -557,6 +563,13 @@ def report_text(staged, decision):
              "认出的角色：" + "；".join(
                  f"{r.get('label') or r.get('role')} = {r['name']}（{r.get('source')}）" if r.get("name")
                  else f"{r.get('label') or r.get('role')}：没认出" for r in staged.get("roles") or [])]
+    # 腔数和阳极内半径最终用的是多少、从哪来的（12-21）
+    tube, sources = staged.get("tube") or {}, (staged.get("tube") or {}).get("sources") or {}
+    used = [f"腔数 {tube['cavities']:g}（{sources.get('cavities', '配置')}）"] if tube.get("cavities") else []
+    if tube.get("anode_inner_radius"):
+        used.append(f"阳极内半径 {tube['anode_inner_radius']:g} mm（{sources.get('rA', '配置')}）")
+    if used:
+        lines.append("管子参数用的是：" + "；".join(used))
     findings = staged.get("findings") or []
     if findings:
         lines.append(f"发现 {len(findings)} 项：")

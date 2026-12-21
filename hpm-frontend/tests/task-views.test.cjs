@@ -243,7 +243,7 @@ test("the page sends the engine only the keys it reads", () => {
   const payload = page.buildConfigPayload();
   assert.equal("selectedHistoryPath" in payload, false);
   const bo = payload.algo.bo;
-  for (const key of ["perturbation", "confirmationCount", "pauseAfterSensitivity", "anchor", "roles", "discernible"]) {
+  for (const key of ["perturbation", "confirmationCount", "pauseAfterSensitivity", "anchor", "roles", "cavities", "customRoles", "discernible"]) {
     assert.equal(key in bo, false, key);
   }
   assert.deepEqual(snapshot(bo.band), { enabled: true, ratio: 1.05, sigma: [0.85, 3.83] });
@@ -296,9 +296,53 @@ test("the page sends the engine only the keys it reads", () => {
   const other = loadHandlers("CstOpt", ["defaultBo", "sanitizeBo", "buildConfigPayload"], { config, isColdBo: ref(false) });
   config.algo.bo = { ...other.defaultBo(), perturbation: 0.1 };
   const gaBo = other.buildConfigPayload().algo.bo;
-  for (const key of ["band", "lock", "trust", "anchor", "roles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "jointPerturbation", "perturbation"]) {
+  for (const key of ["band", "lock", "trust", "anchor", "roles", "cavities", "customRoles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "jointPerturbation", "perturbation"]) {
     assert.equal(key in gaBo, false, key);
   }
+});
+
+test("the cavity count and the custom roles load, are edited and go out the way the engine reads them", () => {
+  const config = { cstPath: "x", algo: { type: "BO-COLD", nGen: 24, bo: null },
+    paramsList: [{ name: "rc", opt: true }, { name: "endcap_r", opt: false }, { name: "old", opt: true }] };
+  const page = loadHandlers("CstOpt", ["defaultBo", "normalizeBo", "sanitizeBo", "buildConfigPayload",
+    "setBoCavities", "addBoCustomRole", "removeBoCustomRole"], { config, isColdBo: ref(true), llmOptions: ref(llmOptions) });
+  config.algo.bo = page.defaultBo();
+  // defaults: no cavity count (the engine reads it from the project) and no custom roles; neither key goes out
+  assert.equal(config.algo.bo.cavities, null);
+  assert.equal(config.algo.bo.customRoles.length, 0);
+  assert.equal("cavities" in page.buildConfigPayload().algo.bo, false);
+  assert.equal("customRoles" in page.buildConfigPayload().algo.bo, false);
+  // the cavity count box: an odd number snaps to the nearest even one, 0 or 1 becomes 2, cleared stays empty
+  for (const [typed, kept] of [[11, 12], [13, 14], [1, 2], [0, 2], [null, null], [10, 10]]) {
+    page.setBoCavities(typed);
+    assert.equal(config.algo.bo.cavities, kept, "typed " + typed);
+  }
+  // a custom role: a name, the parameter it describes and a sentence for the model; a row not filled in yet is not sent
+  page.addBoCustomRole();
+  Object.assign(config.algo.bo.customRoles[0], { name: " 端帽 ", param: "endcap_r", note: " 阴极两端的圆盘，挡住电子 " });
+  page.addBoCustomRole();
+  let sent = page.buildConfigPayload().algo.bo;
+  assert.equal(sent.cavities, 10);
+  assert.deepEqual(snapshot(sent.customRoles), [{ name: "端帽", param: "endcap_r", note: "阴极两端的圆盘，挡住电子" }]);
+  assert.equal("key" in sent.customRoles[0], false);             // the list key is for the page only
+  // a stored config comes back the same way; junk rows and counts that are not even do not
+  const stored = page.normalizeBo({ cavities: 12, customRoles: [{ name: "端帽", param: "old", note: "x" }, "junk", { name: 3, param: "rc" }] });
+  assert.equal(stored.cavities, 12);
+  assert.deepEqual(snapshot(stored.customRoles).map(({ name, param, note }) => [name, param, note]), [["端帽", "old", "x"], ["3", "rc", ""]]);
+  assert.equal(page.normalizeBo({ cavities: 11 }).cavities, null);
+  assert.equal(page.normalizeBo({ cavities: 2.5 }).cavities, null);
+  assert.deepEqual(snapshot(page.normalizeBo({}).customRoles), []);
+  // the project changed and "old" is gone: that row stays on the page but is not sent
+  config.paramsList.splice(2, 1);
+  config.algo.bo.customRoles[1] = { key: 0.5, name: "旧参数", param: "old", note: "换了工程" };
+  sent = page.buildConfigPayload().algo.bo;
+  assert.deepEqual(snapshot(sent.customRoles), [{ name: "端帽", param: "endcap_r", note: "阴极两端的圆盘，挡住电子" }]);
+  // rows are removed one at a time; with none left the key stays out
+  page.removeBoCustomRole(config.algo.bo.customRoles[0].key);
+  assert.deepEqual(snapshot(config.algo.bo.customRoles).map(r => r.name), ["旧参数"]);
+  page.removeBoCustomRole(config.algo.bo.customRoles[0].key);
+  assert.equal(config.algo.bo.customRoles.length, 0);
+  assert.equal("customRoles" in page.buildConfigPayload().algo.bo, false);
 });
 
 test("the optional BO settings are sent only when changed, in the engine's units", () => {

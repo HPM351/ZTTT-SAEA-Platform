@@ -44,6 +44,7 @@
 | `test_workflow_assistant.py` | 多任务和文档模式、流中断、模型回退、上下文、历史隔离、排序、Word 与 Markdown |
 | `test_workflow_nn.py` | 临时 TorchScript 模型、预测及梯度、三维扫描、离线演化、增量回放、在线训练、重新加载、写库失败 |
 | `test_workflow_desktop.py`、`test_workflow_desktop_entry.py` | 登录会话、引导、目录联动、探测、设置、更新与任务互斥，区分导入模块和脚本启动 |
+| `test_tube_describe.py`、`test_precheck.py`、`test_cold_bo.py` | 建模历史树从工程文件夹或 `.cst` 文件内部读取；工程结构读不出来时物理角色和手填腔数补齐管子参数；补充角色的校验与提示词；体检记下腔数和阳极内半径的来源，“这次不生效”写明缺的是哪一样 |
 | [Vue 边界回归](../hpm-frontend/tests/contract-regressions.test.cjs) | 使用 Vue 编译器读取视图中的实际函数，在受控环境模拟预检返回顺序、配置重载、手动映射、频谱坐标轴、零概率和跨模型历史 |
 | [浏览器工作流](../hpm-frontend/e2e/workflows.test.mjs) | 首页到指定任务、波形和导出，设置保存与重载，扫参和优化分别保存、启动、接收 WS 并回查每条记录，文档上传和流式回答、保存和移除，神经网络加载和预测显示，切换波形后核对图表实际绘制的时间和频率轴 |
 | `test_home_summary.py`、`test_rag_model_lifecycle.py` | 首页多单位纪录、104 项混合任务的查询数上限，检索状态、路径隔离与模型生命周期 |

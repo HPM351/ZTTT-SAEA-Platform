@@ -543,11 +543,13 @@
                     </div>
                   </div>
 
-                  <!-- 物理角色：进带、起振修复、工作比约束和开局设计都按角色认变量 -->
+                  <!-- 物理角色：进带、起振修复、工作比约束和开局设计都按角色认变量。
+                       腔数和自定义角色（12-21）：工程结构读不出来时，角色表加腔数就是管子参数的全部来源；
+                       自定义角色是用户写给大模型看的参数说明，只进提示词 -->
                   <div class="role-block">
                     <div class="block-head">
                       <b>物理角色<button type="button" class="switch-guide" @click="openGuide('opening')">图解</button></b>
-                      <span>引擎按角色认变量（哪个是阴极、哪个是电压）。换管子或改了变量名时核对一遍。</span>
+                      <span>引擎按角色认变量（哪个是阴极、哪个是电压）。换管子或改了变量名时核对一遍。角色对应的参数也是管子参数的来源：固定参数取它的值，优化变量取基准值。</span>
                     </div>
                     <n-grid :x-gap="16" :cols="2">
                       <n-gi v-for="role in PHYS_ROLES" :key="role.key">
@@ -556,7 +558,29 @@
                             @update:value="(v) => setBoRole(role.key, v)" />
                         </n-form-item>
                       </n-gi>
+                      <n-gi>
+                        <n-form-item label="腔数" label-placement="left" :label-width="92" :show-feedback="false" class="role-cavities">
+                          <n-input-number :value="config.algo.bo.cavities" :min="2" :step="2" :precision="0" clearable
+                            placeholder="自动从工程结构里读" @update:value="setBoCavities" />
+                        </n-form-item>
+                      </n-gi>
                     </n-grid>
+                    <div class="block-head role-custom-head">
+                      <b>自定义角色</b>
+                      <span>你自己写的参数说明，只给大模型看（开局设计、名额、体检里的规律绑定），选点逻辑不读它。</span>
+                    </div>
+                    <div v-for="item in config.algo.bo.customRoles" :key="item.key" class="role-custom-row">
+                      <n-input :value="item.name" maxlength="24" show-count placeholder="角色名" class="role-custom-name"
+                        @update:value="(v) => (item.name = v)" />
+                      <n-select :value="item.param" :options="roleOptions" clearable placeholder="对应哪个参数"
+                        class="role-custom-param" @update:value="(v) => (item.param = v)" />
+                      <n-input :value="item.note" maxlength="200" show-count
+                        placeholder="这个参数是什么（写给大模型看的一句话）" class="role-custom-note"
+                        @update:value="(v) => (item.note = v)" />
+                      <n-button quaternary size="small" @click="removeBoCustomRole(item.key)">删</n-button>
+                    </div>
+                    <n-button quaternary size="small" class="role-custom-add" :disabled="config.algo.bo.customRoles.length >= 12"
+                      @click="addBoCustomRole">添加角色</n-button>
                   </div>
                 </template>
 
@@ -2156,6 +2180,8 @@ const defaultBo = () => ({
   trust: { challengers: true, margin: null, steps: null },
   anchor: { radius: null }, // 留空 = 不做锚定预测
   roles: {}, // 只存改过的；没写的按 DEFAULT_ROLES
+  cavities: null, // 腔数：留空 = 从工程结构里读；填了以它为准（起振修复、工作比约束都用）
+  customRoles: [], // 自定义角色 [{ key, name, param, note }]：用户写给大模型看的参数说明，只进提示词
   physics: {
     workingRatio: { enabled: true, low: 0.9, high: 1.3, throughout: true },
     quota: { enabled: false, count: 5, every: 5 }, // 名额跟着 LLM 总开关显示
@@ -2202,6 +2228,8 @@ const normalizeBo = (saved) => {
   }
   bo.anchor.radius = asObject(stored.anchor)?.radius ?? null;
   Object.assign(bo.roles, asObject(stored.roles) || {});
+  bo.cavities = stored.cavities;                                 // 腔数、自定义角色的形状在 sanitizeBo 里统一
+  bo.customRoles = stored.customRoles;
   const physics = asObject(stored.physics) || {};
   const workingRatio = asObject(physics.workingRatio);
   if (workingRatio) Object.assign(bo.physics.workingRatio, workingRatio, { enabled: workingRatio.enabled ?? true });
@@ -2246,6 +2274,13 @@ const sanitizeBo = (bo) => {
   bo.trust.steps = positive(bo.trust.steps, null);
   bo.discernible = optionalNumber(bo.discernible);
   bo.anchor.radius = optionalNumber(bo.anchor.radius);
+  // 腔数：只收不小于 2 的偶数（引擎的要求），别的按留空（从工程结构里读）
+  bo.cavities = Number.isInteger(bo.cavities) && bo.cavities >= 2 && bo.cavities % 2 === 0 ? bo.cavities : null;
+  // 自定义角色：只收写得像一行的，最多 12 条；key 只给界面列表用，不发给后端
+  bo.customRoles = (Array.isArray(bo.customRoles) ? bo.customRoles : [])
+    .filter((item) => item && typeof item === "object").slice(0, 12)
+    .map((item) => ({ key: item.key ?? Math.random(), name: String(item.name ?? ""),
+      param: typeof item.param === "string" ? item.param : null, note: String(item.note ?? "") }));
   Object.assign(bo.physics.workingRatio, {
     low: num(bo.physics.workingRatio.low, base.physics.workingRatio.low),
     high: num(bo.physics.workingRatio.high, base.physics.workingRatio.high),
@@ -2282,7 +2317,7 @@ const buildConfigPayload = () => {
   const bo = payload.algo.bo;
   for (const key of ["perturbation", "confirmationCount", "pauseAfterSensitivity"]) delete bo[key];
   if (!isColdBo.value) {
-    for (const key of ["band", "lock", "trust", "anchor", "roles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "jointPerturbation"]) {
+    for (const key of ["band", "lock", "trust", "anchor", "roles", "cavities", "customRoles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "jointPerturbation"]) {
       delete bo[key];
     }
     return payload;
@@ -2346,6 +2381,16 @@ const buildConfigPayload = () => {
   }
   if (Object.keys(roles).length) bo.roles = roles;
   else delete bo.roles;
+  // 腔数：留空不带（后端从工程结构里读）
+  if (src.cavities == null) delete bo.cavities;
+  else bo.cavities = src.cavities;
+  // 自定义角色：只发写全的行（有名字、参数还在参数表里；换了工程后对不上的行不发）；界面用的 key 不发
+  const paramNames = new Set((config.paramsList || []).map((p) => p.name));
+  const customRoles = (src.customRoles || [])
+    .filter((item) => item.name.trim() && paramNames.has(item.param))
+    .map((item) => ({ name: item.name.trim(), param: item.param, note: item.note.trim() }));
+  if (customRoles.length) bo.customRoles = customRoles;
+  else delete bo.customRoles;
   // 明确关闭要保留 null，只有老配置缺少字段时才默认开启。
   bo.parameterDecimals = src.parameterDecimals === 2 ? 2 : null;
   return payload;
@@ -2505,6 +2550,21 @@ const boRoleValue = (role) => {
 const setBoRole = (role, name) => {
   if (name) config.algo.bo.roles[role] = name;
   else delete config.algo.bo.roles[role];
+};
+// 腔数框：敲进奇数取最近的偶数，敲了 0 或 1 就是 2，清空就是留空（引擎只收不小于 2 的偶数）
+const setBoCavities = (value) => {
+  const even = value == null ? null : Math.max(2, 2 * Math.round(value / 2));
+  config.algo.bo.cavities = Number.isInteger(even) && even >= 2 ? even : null;
+};
+const addBoCustomRole = () => {
+  if (config.algo.bo.customRoles.length < 12) {
+    config.algo.bo.customRoles.push({ key: Math.random(), name: "", param: null, note: "" });
+  }
+};
+const removeBoCustomRole = (key) => {
+  const list = config.algo.bo.customRoles;
+  const index = list.findIndex((item) => item.key === key);
+  if (index >= 0) list.splice(index, 1);
 };
 const roleOptions = computed(() => config.paramsList.map((p) => ({
   label: p.opt ? p.name : `${p.name}（未参与优化）`,
@@ -4979,6 +5039,15 @@ const askPrecheckDecision = (report) => new Promise((resolve) => {
     resolve(skipped);
   };
   const missing = report.roles.filter((r) => !r.name).length;
+  const tube = report.tube || {};
+  const sources = tube.sources || {};
+  const anode = report.roles.find((r) => r.role === "anode_inner_radius")?.name;
+  const tubeUsed = [
+    tube.cavities ? `腔数 ${tube.cavities}（${sources.cavities === "手填" ? "你手填的" : "从工程结构里读到的"}）` : "",
+    tube.anode_inner_radius ? `阳极内半径 ${tube.anode_inner_radius} mm（${
+      sources.rA === "管型描述" ? "从工程结构里读到的"
+        : sources.rA === "角色表" && anode ? `按“阳极内半径”对应的 ${anode} 取的` : "配置里写的"}）` : "",
+  ].filter(Boolean);
   dialog.warning({
     title: `开跑前体检：${report.findings.length} 项发现`,
     style: { width: "640px" },
@@ -4988,6 +5057,8 @@ const askPrecheckDecision = (report) => new Promise((resolve) => {
         h("span", { class: "precheck-role-key" }, r.label),
         h("span", { class: r.name ? "" : "is-missing" }, r.name ? `${r.name}（${r.source}）` : "没认出"),
       ])),
+      // 腔数和阳极内半径最终用的是多少、从哪来的（12-21）：角色对应上了却还提示“没读到”时，看这一行就知道数从哪来
+      tubeUsed.length ? h("p", { class: "precheck-note" }, `管子参数用的是：${tubeUsed.join("；")}。`) : null,
       report.llm?.note ? h("p", { class: "precheck-note" }, `大模型的备注：${report.llm.note}`) : null,
       h("div", { class: "precheck-heading" }, "发现"),
       ...report.findings.map((f) => h("div", { class: ["precheck-finding", f.severity === "warn" ? "is-warn" : ""] }, [
@@ -6844,6 +6915,36 @@ watch(isDarkMode, () => {
 .role-block :deep(.n-form-item-label) {
   padding: 0 10px 0 0;
   font-size: var(--fs-label);
+}
+
+/* 腔数的数字框和同一列的角色下拉一样宽；自定义角色（12-21）：角色名、参数、说明、删除排一行，窗口窄时说明独占一行 */
+.role-cavities :deep(.n-input-number) {
+  width: 100%;
+}
+
+.role-custom-head {
+  margin-top: 2px;
+}
+
+.role-custom-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 150px) minmax(150px, 220px) minmax(220px, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.role-custom-add {
+  align-self: flex-start;
+}
+
+@media (max-width: 1180px) {
+  .role-custom-row {
+    grid-template-columns: minmax(120px, 150px) minmax(150px, 220px) auto;
+  }
+
+  .role-custom-note {
+    grid-column: 1 / -1;
+  }
 }
 
 /* 高级设置里“两个数拼一行”的输入框 */
