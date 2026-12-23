@@ -15,7 +15,8 @@ export const coldBoObjective = (config) => {
   // Older records may not have saved paths for any output.
   const candidates = (measured.length ? measured : targets).filter((t) => ["maximize", "minimize"].includes(t?.mode));
   return candidates.find((t) => t.name === config?.algo?.bo?.objective)
-    || candidates.find((t) => /效率|efficien/i.test(t.name || ""))
+    || candidates.find((t) => t.quantity === "efficiency")
+    || candidates.find((t) => !t.quantity && /效率|efficien/i.test(t.name || ""))
     || candidates[0]
     || null;
 };

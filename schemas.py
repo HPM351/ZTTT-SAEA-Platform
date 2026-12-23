@@ -14,6 +14,9 @@ class ParamItem(BaseModel):
 class EnvConfig(BaseModel):
     stableTime: float
     useStableTime: bool = True
+    # 单次求解的等待上限和轮询间隔，单位为秒。沿用包装器的兼容默认值。
+    solverTimeout: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
+    pollInterval: float = Field(default=15.0, gt=0, allow_inf_nan=False)
 
 # --- 3. 各算法独立配置子模型 (完美适配前端嵌套结构) ---
 # （旧版固定目标门控模型 FreqTarget/PowerTarget/EffTarget/MainModeTarget/TargetsConfig
@@ -49,6 +52,8 @@ class BoConfig(BaseModel):
     kappa: float = 2.5
     xi: float = 0.01
     objective: Optional[str] = None
+    frequencyMetric: Optional[str] = None  # 多个定频目标时，供进带、锁频及物理模块使用
+    gpAlpha: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # 留空按指标估计
     perturbation: float = Field(default=0.10, gt=0, le=0.50)
     confirmationCount: int = Field(default=3, ge=0, le=3)
     hybridRandom: int = Field(default=10, ge=1)        # 混合开局里铺开点（含开局建议点）的个数
@@ -60,13 +65,15 @@ class BoConfig(BaseModel):
     anchor: Optional[Dict[str, Any]] = None             # 锚定预测（默认关）：radius
     trust: Optional[Dict[str, Any]] = None              # 卡住后换中心（默认开）：challengers / margin（读数门槛，默认 0.2）/ steps（步数，默认 3）/ shrink（老的半径收缩规则，默认关）
     roles: Optional[Dict[str, Any]] = None              # 物理角色 → 参数名（cathode_radius、voltage、anode_inner_radius、magnetic_field…）
+    roleMode: Optional[Literal["project"]] = None     # 只使用本工程的映射，未声明时兼容历史任务
     cavities: Optional[int] = Field(default=None, ge=2)   # 腔数：用户手填的，优先于管型描述读到的；不传就从管型描述读
     customRoles: Optional[List[Dict[str, Any]]] = None    # 用户补充的角色 [{name, param, note}]：只进提示词，告诉大模型这个参数是什么
     precheckDecision: Optional[Literal["passed", "skipped"]] = None   # 这次启动之前做过开跑前体检、用户确认过角色对应表；值是对发现的选择
     precheckId: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     centeredSlot: bool = False
+    slotParameters: Optional[Dict[str, str]] = None
     parameterDecimals: Optional[Literal[2]] = None
-    discernible: Optional[float] = None                 # “对频率有可辨影响”的门槛（GHz）；不传 = 带宽的 1/3
+    discernible: Optional[float] = None                 # 与频率目标同单位，默认带宽的 1/3
     seed: int = Field(default=7, ge=0, lt=2**32)
     llmAssist: Optional[LlmAssistConfig] = None
 
@@ -86,6 +93,7 @@ class AlgoConfig(BaseModel):
 class OptimizationConfig(BaseModel):
     selectedHistoryPath: Optional[str] = None
     cstPath: str
+    projectRevision: Optional[str] = None
     selectedHistoryTask: Optional[str] = None
     taskName: str
     env: EnvConfig

@@ -5,19 +5,19 @@
 
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from math import isfinite
+from math import isfinite, prod
 
 import numpy as np
 from scipy.special import log_ndtr, ndtr
 from scipy.stats import qmc
 from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import Matern
+from sklearn.gaussian_process.kernels import Matern, WhiteKernel
 
 
 # BO-ONLINE 是 11 月在线网络实验的类型名，网络已删；留作别名是因为任务库里有 10 个这种类型的历史任务，而后端按这个集合
 # 分流（读数据、算进度、恢复任务），拿掉它们就会被当成别的算法。在线网络没有了，这个类型现在和 BO-COLD 跑的是同一套
 COLD_BO_TYPES = frozenset({"BO-COLD", "BO-ONLINE"})
-# 物理角色 → 12 腔这根管子的参数名。引擎里凡是按物理角色取参数的地方都从这里取；别的管子用配置 bo.roles 覆盖
+# 仅兼容历史配置的默认名。新建工程由用户将物理角色对应到本工程变量。
 DEFAULT_ROLES = {"cathode_radius": "cathode_r", "voltage": "Va", "anode_inner_radius": "anode_inner_r",
                  "magnetic_field": "Bz", "cavity_radius": "anode_cavity_r", "slot_angle": "slot_angle"}
 # 物理角色的中文名（提示、体检、提示词里的角色表用）；顺序就是界面上的顺序
@@ -25,8 +25,108 @@ ROLE_LABELS = {"cathode_radius": "阴极半径", "voltage": "电压", "anode_inn
                "magnetic_field": "轴向磁场", "cavity_radius": "阳极腔半径", "slot_angle": "缝隙张角"}
 # 工作比约束要的管子参数（工作比约束里的键 → 物理角色）：管型描述没读到时，按角色对应的参数取（12-21）
 TUBE_VALUES = {"rA": ("阳极内半径", "anode_inner_radius"), "b": ("磁场", "magnetic_field"), "rC": ("阴极半径", "cathode_radius")}
+TUBE_CONFLICTS = {
+    "field_conflict": "工程建模历史与磁场角色冲突",
+    "radius_conflict": "工程建模历史与半径角色冲突",
+    "unit_conflict": "工程单位与物理角色冲突",
+    "voltage_conflict": "电压角色须为正的电压幅值（V），固定值或优化下限必须大于 0",
+}
 FREQUENCY_METHODS = frozenset({"freq_peak", "time_fft"})
+SOURCE_TO_GHZ = {"Hz": 1e-9, "kHz": 1e-6, "MHz": 1e-3, "GHz": 1.0, "THz": 1e3}
+UNIT_SCALES = {
+    "power": {"mW": 1e-3, "W": 1., "kW": 1e3, "MW": 1e6, "GW": 1e9, "TW": 1e12},
+    "efficiency": {"1": 1., "%": .01},
+    "frequency": SOURCE_TO_GHZ,
+}
 MIN_RADIUS = 0.035
+# 标准化后核对角为 1。此下限只为双精度分解保留数值余量，不代表仿真精度。
+GP_JITTER = float(np.sqrt(np.finfo(float).eps))
+NOISE_SOURCES = {"likelihood": "本指标边际似然估计", "replicates": "同点复测方差",
+                 "flat": "读数无变化，仅数值稳定", "sparse": "样本不足，仅数值稳定", "fixed": "手动指定"}
+DERIVED_SUFFIXES = {
+    "time_mean": ("_fluc_abs", "_fluc_rel"),
+    "freq_peak": ("_side_ratio",),
+    "time_fft": ("_side_ratio",),
+    "bandwidth": ("_start_freq", "_end_freq", "_center_freq"),
+    "freq_point": ("_actual_freq", "_extremum_val", "_extremum_freq", "_is_extremum"),
+}
+
+
+def ratio_conflict(policy, info=None):
+    """选点、体检、归档和提示词使用同一套物理冲突判据。"""
+    return any((info and info.get(key)) or getattr(policy, key, False) for key in TUBE_CONFLICTS)
+
+
+def default_objective(candidates):
+    """显式物理量优先，旧目标缺少声明时才从名称识别效率。"""
+    for target in candidates:
+        if target.get("quantity") == "efficiency":
+            return target["name"]
+    for target in candidates:
+        if not target.get("quantity") and ("效率" in target["name"] or "efficien" in target["name"].lower()):
+            return target["name"]
+    return candidates[0]["name"] if candidates else None
+
+
+def validate_target_names(targets):
+    """原始值、派生量、波形和审计字段共用结果字典，禁止相互覆盖。"""
+    names = [t.get("name") if isinstance(t, dict) else None for t in targets]
+    if (any(not isinstance(n, str) or not n.strip() for n in names)
+            or len({n.strip() for n in names}) != len(names)):
+        raise ValueError("目标名称必须非空且唯一")
+    reserved = {"error", "_bo", "axis", "__proto__", "constructor", "prototype"}
+    for target in targets:
+        if target.get("quantity") is not None:
+            _validate_quantity(target)
+        for suffix in DERIVED_SUFFIXES.get(target.get("extractMethod", "time_mean"), ()):
+            reserved.add(target["name"] + suffix)
+    for name in names:
+        if name.strip() in reserved or name.strip().endswith("_curve"):
+            raise ValueError(f"目标名称 {name} 与系统字段或派生指标冲突，请改名")
+
+
+def _validate_quantity(target):
+    """结构化目标中单位是倍率的依据。自定义旧目标仍按用户提供的提取规则运行。"""
+    quantity = target["quantity"]
+    units = UNIT_SCALES.get(quantity) if isinstance(quantity, str) else None
+    source, display = target.get("sourceUnit"), target.get("outputUnit")
+    name = target["name"]
+    if (not units or not isinstance(source, str) or not isinstance(display, str)
+            or source not in units or display not in units):
+        raise ValueError(f"{name} 的物理量与原始单位或结果单位不匹配")
+    method = target.get("extractMethod", "time_mean")
+    if quantity == "frequency":
+        if method not in FREQUENCY_METHODS or target.get("sourceFrequencyUnit") != source:
+            raise ValueError(f"{name} 的提取方式或原频谱横轴单位与频率定义不一致")
+    elif method not in ("time_mean", "0d_scalar"):
+        raise ValueError(f"{name} 的提取方式与物理量不匹配")
+    multiplier = required_number(target.get("multiplier", 1), name + "量纲系数")
+    if not np.isclose(multiplier, units[source] / units[display], rtol=1e-12, atol=0):
+        raise ValueError(f"{name} 的倍率与 {source} 到 {display} 的单位换算不一致")
+
+
+def validate_cst_targets(targets, *, require_paths=False):
+    """纯策略可接自定义观测，CST 路径只接受实际实现的提取规则。"""
+    validate_target_names(targets)
+    for t in targets:
+        method = t.get("extractMethod", "time_mean")
+        if method not in (*DERIVED_SUFFIXES, "0d_scalar"):
+            raise ValueError(f"{t['name']} 的指标提取规则无效")
+        if method in FREQUENCY_METHODS and t.get("sourceFrequencyUnit", "GHz") not in SOURCE_TO_GHZ:
+            raise ValueError(f"{t['name']} 的原频谱横轴单位无效")
+        # 旧优化配置允许无路径的占位项。扫参要求每个指标都有可提取的读数。
+        path = t.get("path")
+        if path is not None and not isinstance(path, str):
+            raise ValueError(f"{t['name']} 的 CST 结果树路径必须是文本")
+        if not (path or "").strip():
+            if require_paths:
+                raise ValueError(f"请填写 {t['name']} 的 CST 结果树路径")
+            continue
+        multiplier = required_number(t.get("multiplier", 1), t["name"] + "量纲系数")
+        if not multiplier:
+            raise ValueError(f"{t['name']} 的量纲系数不能为零")
+        if method in FREQUENCY_METHODS and multiplier < 0:
+            raise ValueError(f"{t['name']} 的频率量纲系数须为正数")
 
 
 def number(value):
@@ -61,19 +161,82 @@ class Limit:
         if isfinite(self.low) and isfinite(self.high) and self.high > self.low:
             return self.high - self.low
         finite_limits = [abs(v) for v in (self.low, self.high) if isfinite(v)]
-        return max(float(np.ptp(values)) if len(values) else 0.0, *finite_limits, 1e-9)
+        return max([float(np.ptp(values)) if len(values) else 0.0, *finite_limits]) or 1.0
 
 
-def gp(x, y):
-    """带 ARD 的 GP：Matern 5/2 核，每个变量的长度尺度自己学（初值 0.3），噪声下限取方差的 1%。"""
-    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
-    n_vars = x.shape[1] if x.ndim > 1 else 1
-    noise_floor = max(float(np.var(y)) * 0.01, 1e-4)
-    return GaussianProcessRegressor(
-        kernel=Matern(length_scale=np.full(n_vars, 0.3), length_scale_bounds=(1e-2, 1e2), nu=2.5),
-        normalize_y=True, alpha=noise_floor, optimizer="fmin_l_bfgs_b",
+def _standardize(values, flat_scale):
+    if values.ndim != 1 or not values.size or not np.isfinite(values).all():
+        raise ValueError("GP 必须使用一维、非空、有限的训练读数")
+    # 先缩放再求方差，降低单位换算的尾数对超参数优化的影响。
+    magnitude = float(np.max(np.abs(values))) or 1.0
+    ratios = values / magnitude
+    spread = float(np.std(ratios))
+    if spread > 0 and np.ptp(values) > 0:
+        centered = ratios - np.mean(ratios)
+        return np.round(centered / spread, 11), float(np.mean(ratios)) * magnitude, spread * magnitude
+    return np.zeros_like(values), float(values[0]), flat_scale or magnitude
+
+
+def _estimate_noise(x, y, kernel):
+    """仅使用本次入模的标准化读数。复测按组内方差，其余估计等效平滑强度。"""
+    if not np.ptp(y):
+        return GP_JITTER, "flat", None
+    locations, groups, counts = np.unique(x, axis=0, return_inverse=True, return_counts=True)
+    dof = len(y) - len(locations)
+    if dof:
+        groups = groups.ravel()
+        means = np.bincount(groups, weights=y) / counts
+        residual = y - means[groups]
+        return max(GP_JITTER, float(residual @ residual) / dof), "replicates", None
+
+    # 每个变化维度有一个长度尺度，另有噪声参数。样本数不超过参数数时不反推噪声。
+    if len(y) <= np.count_nonzero(np.ptp(x, axis=0)) + 1:
+        return GP_JITTER, "sparse", None
+    # 在精度下限和当前读数的总方差之间，以对数中点起步，联合优化噪声和长度尺度。
+    white = WhiteKernel(noise_level=np.sqrt(GP_JITTER), noise_level_bounds=(GP_JITTER, 1.0))
+    fitted = GaussianProcessRegressor(
+        kernel=kernel + white, normalize_y=False, alpha=0.0,
         n_restarts_optimizer=2, random_state=42,
     ).fit(x, y)
+    noise = float(fitted.kernel_.k2.noise_level)
+    return max(GP_JITTER, noise), "likelihood", fitted.kernel_.k1
+
+
+class _ScalarGP(GaussianProcessRegressor):
+    """预测潜在响应。均值、标准差和协方差按原指标单位返回。"""
+
+    def predict(self, X, return_std=False, return_cov=False):
+        out = super().predict(X, return_std=return_std, return_cov=return_cov)
+        if return_std or return_cov:
+            mean, uncertainty = out
+            factor = self.scale_ ** 2 if return_cov else self.scale_
+            return mean * self.scale_ + self.offset_, uncertainty * factor
+        return out * self.scale_ + self.offset_
+
+
+def gp(x, y, *, flat_scale=None, alpha=None):
+    """每个指标独立估计。alpha 显式传入时固定，供重采样和离线基线对照使用。"""
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    z, offset, scale = _standardize(y, flat_scale)
+    if x.ndim != 2 or len(x) != len(z) or not np.isfinite(x).all():
+        raise ValueError("GP 训练坐标和读数不匹配或包含非有限值")
+    kernel = Matern(length_scale=np.full(x.shape[1], 0.3), length_scale_bounds=(1e-2, 1e2), nu=2.5)
+    learned, source = None, "fixed"
+    if alpha is None:
+        alpha, source, learned = _estimate_noise(x, z, kernel)
+    elif number(alpha) is None or float(alpha) <= 0:
+        raise ValueError("GP 噪声方差比必须是正的有限数值")
+    else:
+        alpha = max(GP_JITTER, float(alpha))
+    # 白噪声只进入训练矩阵的对角线。采集函数需要潜在响应的不确定度，
+    # 不能把未来观测的白噪声再加一次。长度尺度已经联合拟合时仅重做一次分解。
+    model = _ScalarGP(
+        kernel=learned if learned is not None else kernel, normalize_y=False, alpha=alpha,
+        optimizer=None if learned is not None else "fmin_l_bfgs_b",
+        n_restarts_optimizer=2, random_state=42,
+    ).fit(x, z)
+    model.offset_, model.scale_, model.noise_source_ = offset, scale, source
+    return model
 
 
 def gradient(model, x, step=0.01):
@@ -100,11 +263,22 @@ class ColdBO:
     def __init__(self, config):
         self.config = config
         options = config["algo"].get("bo") or {}
+        self.gp_alpha = options.get("gpAlpha")
+        if self.gp_alpha is not None:
+            self.gp_alpha = required_number(self.gp_alpha, "GP 噪声方差比")
+            if self.gp_alpha < GP_JITTER:
+                raise ValueError(f"GP 噪声方差比不能小于数值稳定下限 {GP_JITTER:.4g}，留空为自动估计")
         self.seed = int(options.get("seed", 7))
         self.search_calls = int(config["algo"]["nGen"])
         self.confirm_calls = int(options.get("confirmationCount", 3))
         self.step = required_number(options.get("perturbation", 0.10), "扰动比例")
         self.centered_slot = bool(options.get("centeredSlot", False))
+        slot = (options.get("slotParameters") or {}) if self.centered_slot else {}
+        if not isinstance(slot, dict) or set(slot) - {"start", "end", "height"}:
+            raise ValueError("耦合缝参数映射只能指定 start、end、height")
+        self.slot_start = slot.get("start", "slot_z1")
+        self.slot_end = slot.get("end", "slot_z2")
+        self.slot_height = slot.get("height", "anode_h")
         self.parameter_decimals = options.get("parameterDecimals")
         self.grid_steps = None
         env = config.get("env", {})
@@ -117,7 +291,8 @@ class ColdBO:
 
         parameters = config["paramsList"]
         parameter_names = [p["name"] for p in parameters]
-        if len(set(parameter_names)) != len(parameter_names) or any(not n.strip() for n in parameter_names):
+        if (any(not isinstance(n, str) or not n.strip() for n in parameter_names)
+                or len({n.strip() for n in parameter_names}) != len(parameter_names)):
             raise ValueError("CST 参数名称必须非空且唯一")
         active = [p for p in parameters if p["opt"]]
         if not active:
@@ -136,14 +311,21 @@ class ColdBO:
         self.anchor = self._snap((baseline - self.low) / self.width)
         self.fixed = {p["name"]: required_number(p["val"], p["name"]) for p in parameters if not p["opt"]}
         if self.centered_slot:
+            if (any(not isinstance(n, str) or not n.strip() for n in slot.values())
+                    or len({self.slot_start, self.slot_end, self.slot_height}) != 3
+                    or ("height" in slot and self.slot_height not in parameter_names)):
+                raise ValueError("保持耦合缝中心的起点、终点、高度须对应不同的现有参数")
             self._setup_slot(baseline)
 
         targets = config.get("targetsList") or []
-        names = [t.get("name", "") for t in targets]
-        if any(not isinstance(n, str) or not n.strip() or n == "_bo" for n in names) or len(set(names)) != len(names):
-            raise ValueError("目标名称必须非空且唯一")
+        validate_target_names(targets)
         self.targets = {}
         for t in targets:
+            if t.get("mode", "maximize") not in {"maximize", "minimize", "display_only", "target"}:
+                raise ValueError(f"{t['name']} 的目标模式无效")
+            if (t.get("extractMethod") in FREQUENCY_METHODS
+                    and t.get("sourceFrequencyUnit", "GHz") not in SOURCE_TO_GHZ):
+                raise ValueError(f"{t['name']} 的原频谱横轴单位无效")
             path = t.get("path") or ""
             if not isinstance(path, str):
                 raise ValueError("CST 结果路径必须为文本")
@@ -153,30 +335,40 @@ class ColdBO:
                     raise ValueError(f"{t['name']} 量纲系数无效")
                 self.targets[t["name"]] = {**t, "path": path.strip(), "multiplier": multiplier}
         candidates = [t for t in self.targets.values() if t.get("mode") in {"maximize", "minimize"}]
-        primary = options.get("objective") or next(
-            (t["name"] for t in candidates if "效率" in t["name"] or "efficien" in t["name"].lower()),
-            candidates[0]["name"] if candidates else None,
-        )
+        primary = options.get("objective") or default_objective(candidates)
         if primary not in {t["name"] for t in candidates}:
             raise ValueError("请指定一个带结果路径、模式为最大化或最小化的 BO 主目标")
         self.objective = primary
         self.sign = 1 if self.targets[primary]["mode"] == "maximize" else -1
         self.limits = self._limits()
-        self.frequency = next((t["name"] for t in self.targets.values()
-                               if t.get("mode") == "target" and t.get("extractMethod") in FREQUENCY_METHODS), None)
+        self.frequencies = [t["name"] for t in self.targets.values()
+                            if t.get("mode") == "target" and t.get("extractMethod") in FREQUENCY_METHODS]
+        self.frequency = options.get("frequencyMetric") or next(iter(self.frequencies), None)
+        if self.frequency is not None and self.frequency not in self.frequencies:
+            raise ValueError("指定的频率指标须是有结果路径的定频频谱目标")
         # 所有"逼近定值"型目标及其中心：方向生成按 mode 驱动，与指标名、提取方法无关
         self.target_centers = {
             t["name"]: float(t["target_val"]) for t in self.targets.values()
             if t.get("mode") == "target" and t.get("target_val") is not None}
         # 物理角色 → 参数名：救活要改哪两个变量、工作比要用哪些参数、联合扰动配哪两对，都从这里取名字。
-        # 默认是 12 腔这根管子的；别的管子由体检认出来的角色对应表给（配置 bo.roles：{角色: 参数名}）
+        # project 模式只接受本工程确认过的角色，不从旧管型别名推断。
         roles = options.get("roles")
         if roles is not None and not isinstance(roles, dict):
             raise ValueError("角色对应表 roles 须是一个对象")
-        self.roles = {**DEFAULT_ROLES, **(roles or {})}
+        if any(v is not None and not isinstance(v, str) for v in (roles or {}).values()):
+            raise ValueError("物理角色须对应参数名")
+        self.explicit_roles = {k for k, v in (roles or {}).items()
+                               if k in DEFAULT_ROLES and v in parameter_names}
+        assigned = {roles[key] for key in self.explicit_roles}
+        if len(assigned) != len(self.explicit_roles):
+            raise ValueError("同一个参数不能同时用于多个物理角色，请核对物理角色对应表")
+        # 手动把 Bz 指给了别的角色时，旧模板不得再把它解释成磁场。
+        project_roles = options.get("roleMode") == "project"
+        self.roles = {**{k: None if project_roles or name in assigned else name for k, name in DEFAULT_ROLES.items()},
+                      **(roles or {})}
         # 腔数（12-21）：用户在“物理角色”里手填的，起振修复和工作比约束都用它；管型描述读到的和按角色表补的都不覆盖它。
         # 不填（None）就从管型描述读
-        cavities = number(options.get("cavities"))
+        cavities = required_number(options["cavities"], "腔数") if options.get("cavities") is not None else None
         if cavities is not None and (cavities != int(cavities) or cavities < 2 or cavities % 2):
             raise ValueError("腔数须是不小于 2 的偶数")
         self.cavities = int(cavities) if cavities is not None else None
@@ -220,6 +412,8 @@ class ColdBO:
         #                 只在首个可行点之前生效）。阳极内半径、磁场、腔数任务启动时从管型描述自动读
         #   quota         搜索阶段的名额 {count, every}：每 every 个搜索步留 1 个、共 count 个给 LLM 提议，
         #                 不经采集函数裁决、不计信赖域
+        self.unit_conflict = None
+        self._unit_check_project = None
         self.physics = self._physics_options(options.get("physics"))
         self.quota = self.physics.get("quota")
         # 信赖域（12-10 改）：主搜索的半径固定 RADIUS，成功、失败都不改它。连续 stall 个 GP 步没刷新最佳可行点算卡住，
@@ -239,9 +433,9 @@ class ColdBO:
         self.trust = {"challengers": bool(trust.get("challengers", True)), "shrink": bool(trust.get("shrink", False))}
         self.challenger = dict(self.CHALLENGER)
         if trust.get("margin") is not None:
-            self.challenger["margin"] = required_number(trust["margin"], "挑战者的功率门槛")
+            self.challenger["margin"] = required_number(trust["margin"], "挑战者的主目标改善门槛")
             if self.challenger["margin"] < 0:
-                raise ValueError("挑战者的功率门槛不能为负")
+                raise ValueError("挑战者的主目标改善门槛不能为负")
         if trust.get("steps") is not None:
             self.challenger["steps"] = int(trust["steps"])
             if self.challenger["steps"] < 1:
@@ -250,7 +444,7 @@ class ColdBO:
         band_limit = next((b for b in self.limits if b.metric == self.frequency), None) if self.frequency is not None else None
         band_width = (band_limit.high - band_limit.low) if band_limit is not None and (
             isfinite(band_limit.low) and isfinite(band_limit.high)) else None
-        # 一个变量走完全量程让频率变化不到这个数（GHz），就当它对频率没有可辨的影响。默认带宽的 1/3，bo.discernible 可以改；
+        # 一个变量走完全量程让频率变化不到这个数（目标单位），就认为它对频率没有可辨的影响。默认带宽的 1/3。
         # 拉进带选旋钮、锁频投影动哪些变量、给 LLM 的“频率怎么动”共用这一个数
         self.discernible = (band_width / 3 if band_width else 0.05) if options.get("discernible") is None else (
             required_number(options["discernible"], "可辨影响门槛"))
@@ -262,7 +456,7 @@ class ColdBO:
         #   rescue    死点起振修复（12-12 起界面上的叫法；代码注释和记录里的标签仍写“救活”）：峰在带内或离带不超过 reach 的死点，
         #             几何不动，阴极改成手册 σ = sigma[0] − sigma[1] / N 对应的
         #             半径、电压改成 π 模门槛的 ratio 倍（按新阴极算）。救活出来的点不再当救活的出发点
-        #   reach     峰离带多远还算近（GHz），默认一个带宽
+        #   reach     峰离带多远还算近（目标单位），默认一个带宽
         #   cavities  腔数；不填的话任务启动时从管型描述自动读，读不到就不救活
         #   sigma     手册 σ 公式的两个系数。只有手册出处，只在 12 腔上验证过，ACO 型的两根管子上对不上，换管子时要能改
         raw = options.get("band")
@@ -276,19 +470,20 @@ class ColdBO:
             sigma = tuple(float(c) for c in (band.get("sigma") or (0.85, 3.83)))
         except (TypeError, ValueError):
             sigma = ()
-        if len(sigma) != 2 or any(not (c > 0) for c in sigma):
+        if len(sigma) != 2 or any(not (isfinite(c) and c > 0) for c in sigma):
             raise ValueError("σ 公式须是两个正系数 [a, b]，σ = a − b / N")
         self.band = {"pullIn": module_on and bool(band.get("pullIn", True)),
                      "rescue": module_on and bool(band.get("rescue", True)),
                      "reach": required_number(band.get("reach", band_width or 0.05), "进带模块的离带距离"),
-                     "cavities": int(band["cavities"]) if band.get("cavities") is not None else self.cavities,
+                      "cavities": self._cavity_count(band.get("cavities"), "起振修复"),
                      "ratio": required_number(band.get("ratio", 1.05), "起振修复的电压倍数"), "sigma": sigma}
         if self.band["cavities"] is not None and band.get("cavities") is not None:
             self.tube_sources.setdefault("cavities", "配置")     # 进带模块的选项里单独写了腔数
         if self.band["reach"] <= 0 or self.band["ratio"] <= 0:
             raise ValueError("进带模块的离带距离和电压倍数须为正")
-        if self.band["cavities"] is not None and (self.band["cavities"] < 2 or self.band["cavities"] % 2):
-            raise ValueError("起振修复需要偶数腔数 cavities")
+        wr = self.physics.get("workingRatio")
+        if wr and wr.get("n") and self.band["cavities"] and wr["n"] != self.band["cavities"]:
+            raise ValueError("起振修复和工作比的腔数不一致，请核对配置")
         # 锚定预测（默认关，没上过机）：候选点离某个活着的、谱干净的已评估点（切比雪夫距离）不超过 radius 时，频率预测 =
         # 那个点的实测频率 + 重采样 GP 的“候选 − 锚点”差的中位数；没有锚点就退回 GP。只管频率
         anchor = options.get("anchor") or {}
@@ -302,7 +497,7 @@ class ColdBO:
         # 模块 2（锁频投影，默认开；真机接力 13 步里 12 步带内）：已有可行点后，预测频率落在 [下缘 + margin, 上缘 − margin]
         # 之外的候选点不参与选点，换成沿重采样频率梯度挪到预测带中心的像（一步最多挪 LOCK_REACH，挪完仍不在带内的不要）。
         # margin 默认带宽的 1/8，上限带宽的 1/4
-        #   soft         软限制，默认关（硬砍）。写 true 是半个带宽，写数就是那么多 GHz：预测只出砍线不超过 soft 的候选不砍
+        #   soft         软限制，默认关（硬砍）。true 是半个带宽，数值用目标单位。预测只出砍线不超过 soft 的候选不砍
         #                也不投影、照常打分，更远的才砍和投影。离线回放里每一档都不如硬砍（reports/LOCK_SOFT_REPLAY_20261207.md）
         #   restartFree  重启步不锁频，默认关（重启步照常锁频）。同一份回放里豁免看不出好处
         raw = options.get("lock")
@@ -325,11 +520,37 @@ class ColdBO:
         # 归档的轴向灵敏度（物理单位）：{指标: {变量: 斜率}}。混合开局里没有轴向扰动点，当前运行算不出敏感度时
         # _sensitivities 回退到它——方向候选、运行中的 LLM 提示词由此拿到敏感度。由任务运行器设置。
         self.archived_slopes = {}
+        self.archived_slope_source = None
+        self.field_conflict = False
+        self.radius_conflict = False
         self._initial = None   # 惰性求值：初始设计在首次访问时生成，
         self._max_calls = None  # 让任务启动时的 agent 语义绑定（规律里说的参数是哪一个）能赶上
 
+    def _cavity_count(self, value, label):
+        if value is None:
+            return self.cavities
+        count = required_number(value, label + "腔数")
+        if count < 2 or count % 2 or (self.cavities is not None and self.cavities != count):
+            raise ValueError(label + "需要不小于 2 的偶数腔数，且与手填腔数一致")
+        return int(count)
+
+    def frequency_to_ghz(self, value):
+        """先撤销读数量纲系数，再把原频谱或原时间轴的倒数单位换算为 GHz。"""
+        if self.frequency is None or value is None:
+            return None
+        target = self.targets[self.frequency]
+        return value / target["multiplier"] * SOURCE_TO_GHZ[target.get("sourceFrequencyUnit", "GHz")]
+
+    def frequency_from_ghz(self, value):
+        if self.frequency is None or value is None:
+            return None
+        target = self.targets[self.frequency]
+        return value / SOURCE_TO_GHZ[target.get("sourceFrequencyUnit", "GHz")] * target["multiplier"]
+
     def _physics_options(self, raw):
         """bo.physics 一节。旧任务配置里已删除的键（阴极下限、物理开局点、物理名额）会被忽略，老配置还能读。"""
+        if self.unit_conflict:
+            return {}
         raw = raw if isinstance(raw, dict) else {}
         opts = {}
         wr = raw.get("workingRatio")
@@ -342,21 +563,19 @@ class ColdBO:
                 values[key] = required_number(default if wr.get(key) is None else wr.get(key), "工作比约束的 " + key)
             if not (0 < values["low"] < values["high"] and 0 < values["multiplier"] <= 1):
                 raise ValueError("工作比约束的窗口或乘子无效")
-            values["n"] = None if values["n"] is None else int(values["n"])
+            values["n"] = self._cavity_count(wr.get("n"), "工作比约束")
             for key in ("rA", "b", "rC"):
                 if values[key] is not None:
                     self.tube_sources[key] = "配置"
             if values["n"] is not None:
                 self.tube_sources.setdefault("cavities", "配置")
-            elif self.cavities is not None:
-                values["n"] = self.cavities                    # 手填的腔数
             if not ((values["rA"] is None or values["rA"] > 0) and (values["b"] is None or values["b"] > 0)
                     and (values["rC"] is None or values["rC"] > 0)
                     and (values["n"] is None or (values["n"] >= 2 and values["n"] % 2 == 0))):
                 raise ValueError("工作比约束的阳极内半径、磁场、阴极半径或腔数无效")
             f0 = number(wr.get("f0"))
             if f0 is None:
-                f0 = self.target_centers.get(self.frequency)
+                f0 = self.frequency_to_ghz(self.target_centers.get(self.frequency))
             # 默认开。阴极是优化变量时用候选自己的半径；阴极固定的管子上用管型描述读到的半径（rC），两者都没有时不生效
             if f0 is not None and f0 > 0 and self.named("voltage") and wr.get("enabled", True):
                 opts["workingRatio"] = {**values, "f0": f0, "throughout": bool(wr.get("throughout", True))}
@@ -380,6 +599,15 @@ class ColdBO:
         name = self.named(role)
         return name if name in self.names else None
 
+    @property
+    def voltage_conflict(self):
+        """工作比和起振修复均以正的电压幅值为前提。跨零时不能仅给正半区打折，也不擅自取绝对值。"""
+        name = self.named("voltage")
+        if name is None:
+            return False
+        lower = self.fixed[name] if name in self.fixed else self.low[self.names.index(name)]
+        return bool(lower <= 0)
+
     def role_value(self, role):
         """扮演这个物理角色的参数在这根管子上的数（物理单位）：固定参数取它的值，优化变量取基准值；没有这个参数返回 None。
         管型描述没读到时，工作比约束的阳极内半径、磁场和阴极半径按它取（12-21）。"""
@@ -391,6 +619,25 @@ class ColdBO:
             value = self.physical(self.anchor).get(name)
         return float(value) if value is not None else None
 
+    def check_project_units(self, project_path):
+        """只在任务启动或预检时查一次。策略构造、历史斜率读取和普通数值计算均不访问工程。"""
+        from .tube_describe import read_unit_conflict
+        if not self.unit_conflict and project_path and self._unit_check_project != str(project_path):
+            self._unit_check_project = str(project_path)
+            conflict = read_unit_conflict(project_path, self.config.get("cstPath"),
+                                          active_roles={k: self.named(k) for k in ROLE_LABELS})
+            if conflict:
+                self.disable_tube_physics(conflict)
+        return self.unit_conflict
+
+    def disable_tube_physics(self, reason):
+        """只改变本次运行的物理模块。保留用户配置、通用选点、频率约束、拉进带与锁频。"""
+        self.unit_conflict = str(reason)
+        self.physics.pop("workingRatio", None)
+        self.physics.pop("quota", None)
+        self.quota = None
+        self.band["rescue"] = False
+
     def set_tube_parameters(self, cavities=None, anode_inner_radius=None, magnetic_field=None,
                             anode_inner_radius_variable=None, cathode_radius=None):
         """任务启动后由运行器调用：把管型描述里读到的腔数、阳极内半径、磁场、阴极半径交给要用的模块。
@@ -398,7 +645,10 @@ class ColdBO:
         配置里显式给了的不覆盖。管型描述哪一样没给（读不出工程结构时什么都不给）：阳极内半径和磁场按“物理角色”对应的参数取
         （role_value：固定参数取它的值，优化变量取基准值），腔数用手填的；tube_sources 记下每个数是从哪来的（12-21）。
         anode_inner_radius_variable：阳极内半径是优化变量时它的参数名（管型描述从几何里读出来的），补进角色对应表。"""
-        cavities = int(cavities) if cavities else None
+        if self.unit_conflict:
+            return
+        cavities = number(cavities)
+        cavities = int(cavities) if cavities is not None and cavities.is_integer() else None
         wr = self.physics.get("workingRatio")
         if cavities is not None and cavities >= 2 and cavities % 2 == 0:
             if self.band["cavities"] is None or (wr is not None and wr.get("n") is None):
@@ -407,7 +657,13 @@ class ColdBO:
                 self.band["cavities"] = cavities
             if wr is not None and wr.get("n") is None:
                 wr["n"] = cavities
-        if isinstance(anode_inner_radius_variable, str) and anode_inner_radius_variable in self.names:
+        if ("anode_inner_radius" not in self.explicit_roles
+                and isinstance(anode_inner_radius_variable, str) and anode_inner_radius_variable in self.names
+                and not any(self.named(role) == anode_inner_radius_variable for role in self.explicit_roles)):
+            # 工程几何识别高于旧模板默认名，低于用户指定角色。
+            for role in DEFAULT_ROLES:
+                if self.named(role) == anode_inner_radius_variable:
+                    self.roles[role] = None
             self.roles["anode_inner_radius"] = anode_inner_radius_variable
         if wr is not None:
             for key, value in (("rA", anode_inner_radius), ("b", magnetic_field), ("rC", cathode_radius)):
@@ -423,21 +679,27 @@ class ColdBO:
                         wr[key] = value
                         self.tube_sources[key] = "角色表"
 
+    def uses_tube_physics(self):
+        """即使参数全部由用户手填，启用这些模块时仍需核对工程几何和场定义。"""
+        return self.band["rescue"] or self.physics.get("workingRatio") is not None
+
     def needs_tube_parameters(self):
         """有模块在等管型描述里的管子参数：救活等腔数，工作比约束等阳极内半径、磁场、腔数（阴极固定时还要阴极半径）。"""
-        return (self.band["rescue"] and self.band["cavities"] is None) or (
-            self.physics.get("workingRatio") is not None and not self._tube_inputs_ready())
+        return not ratio_conflict(self) and ((self.band["rescue"] and self.band["cavities"] is None) or (
+            self.physics.get("workingRatio") is not None and not self._tube_inputs_ready()))
 
     def _tube_inputs_ready(self):
         """工作比约束要的管子参数（阳极内半径、磁场、腔数、阴极半径）都齐了。"""
         wr = self.physics.get("workingRatio")
-        return wr is not None and all(wr[k] is not None for k in ("rA", "b", "n")) and bool(
+        return wr is not None and not ratio_conflict(self) and self.named("voltage") is not None and all(wr[k] is not None for k in ("rA", "b", "n")) and bool(
             self.named("cathode_radius") or wr["rC"] is not None)
 
     def _tube_missing(self):
         """工作比约束还缺的管子参数，每一样带上缺的原因（12-21：原来笼统写“没读到”，角色已经对应到参数时听着像没认出）。"""
         wr = self.physics["workingRatio"]
         missing = []
+        if self.named("voltage") is None:
+            missing.append("电压：没对应到参数")
         for key, label, role in (("rA", TUBE_VALUES["rA"][0], "anode_inner_radius"), ("b", TUBE_VALUES["b"][0], "magnetic_field"),
                                  ("n", "腔数", None), ("rC", TUBE_VALUES["rC"][0], "cathode_radius")):
             if wr.get(key) is not None:
@@ -461,6 +723,8 @@ class ColdBO:
 
         options = self.config["algo"].get("bo") or {}
         notes = []
+        if len(self.frequencies) > 1 and not options.get("frequencyMetric"):
+            notes.append(f"存在多个定频目标，进带、锁频和工作比默认使用第一项「{self.frequency}」，其余仍参与约束")
         if self.frequency is None:
             names = [name for name, raw in (("模块 1", options.get("band")), ("模块 2", options.get("lock"))) if wanted(raw)]
             anchor = options.get("anchor")
@@ -469,8 +733,17 @@ class ColdBO:
             if names:
                 notes.append("、".join(names) + "（没有定值模式的频率目标）")
         wr_cfg = (options.get("physics") or {}).get("workingRatio")
+        if self.unit_conflict:
+            notes.append(f"工作比约束、起振修复和大模型物理建议（{self.unit_conflict}，保留通用 BO 选点与目标约束）")
+            return notes
         if wanted(wr_cfg) and self.physics.get("workingRatio") is None:
             notes.append("工作比约束（" + ("没有定值模式的频率目标" if self.frequency is None else "没认出哪个变量是电压") + "）")
+        if self.uses_tube_physics() and ratio_conflict(self):
+            reasons = "；".join(label for key, label in TUBE_CONFLICTS.items() if getattr(self, key, False))
+            modules = [name for name, active in (("起振修复", self.band["rescue"]),
+                                                 ("工作比约束", self.physics.get("workingRatio"))) if active]
+            notes.append("、".join(modules) + f"（{reasons}，保留通用 BO 选点与目标约束）")
+            return notes
         if self.band["rescue"] and (not self._rescue_ready() or self.band["cavities"] is None):
             missing = []
             if not all(self.variable(role) is not None for role in ("cathode_radius", "voltage")):
@@ -498,7 +771,7 @@ class ColdBO:
         工作比约束未启用或管子参数还没就绪时返回 None。"""
         if not self._tube_inputs_ready():
             return None
-        from .tube_describe import v_bh
+        from .tube_describe import valid_v_bh
         wr = self.physics["workingRatio"]
         physical = self.physical(x)
         anode, cathode, field = (self.roles["anode_inner_radius"], self.roles["cathode_radius"],
@@ -506,14 +779,16 @@ class ColdBO:
         r_a = physical.get(anode, wr["rA"])
         r_c = physical.get(cathode, wr["rC"])
         b = physical.get(field, wr["b"])
-        if not r_a or not r_c or not b:
+        voltage = physical[self.roles["voltage"]]
+        if not r_a or not r_c or not b or voltage <= 0:
             return None
-        return physical[self.roles["voltage"]] / 1e3 / v_bh(wr["f0"], r_a, r_c, b, wr["n"] // 2)
+        threshold = valid_v_bh(wr["f0"], r_a, r_c, b, wr["n"] // 2)
+        return voltage / 1e3 / threshold if threshold else None
 
     def _rescue_ready(self):
         """救活要改阴极半径和电压——这两个必须是优化变量（固定参数改不了）；还要用阳极内半径和磁场，优化变量或固定参数
         都行。这根管子上缺哪个就不救。角色对应表在任务启动时还会由管型描述补全，所以用到的时候再判，不在构造时判。"""
-        return all(self.variable(role) is not None for role in ("cathode_radius", "voltage")) and all(
+        return not ratio_conflict(self) and all(self.variable(role) is not None for role in ("cathode_radius", "voltage")) and all(
             self.named(role) is not None for role in ("anode_inner_radius", "magnetic_field"))
 
     @property
@@ -536,6 +811,15 @@ class ColdBO:
         before = len(self.initial)
         self._initial, self._max_calls = None, None
         return before, len(self.initial)
+
+    def validate_grid_budget(self):
+        """固定精度时，开局和搜索需要不同坐标。复核允许复算。"""
+        if self.grid_steps is not None:
+            capacity = prod(int(n) + 1 for n in self.grid_steps)
+            needed = len(self.initial) + self.search_calls
+            if capacity < needed:
+                raise ValueError(f"当前精度最多有 {capacity} 个不同参数组合，开局和搜索需要 {needed} 个。"
+                                 "请关闭固定小数精度、扩大范围或减少选点次数")
 
     def _parameter_grid(self, baseline):
         self.grid_scale = 10 ** self.parameter_decimals
@@ -566,20 +850,20 @@ class ColdBO:
         return tuple(np.rint(self.grid_steps * x))
 
     def _setup_slot(self, baseline):
-        if "slot_z2" not in self.names or "slot_z1" not in self.fixed:
-            raise ValueError("保持耦合缝中心时须优化 slot_z2，并将 slot_z1 设为固定参数")
-        index = self.names.index("slot_z2")
-        self.slot_sum = self.fixed["slot_z1"] + baseline[index]
+        if self.slot_end not in self.names or self.slot_start not in self.fixed:
+            raise ValueError(f"保持耦合缝中心时须优化 {self.slot_end}，并将 {self.slot_start} 设为固定参数")
+        index = self.names.index(self.slot_end)
+        self.slot_sum = self.fixed[self.slot_start] + baseline[index]
         if self.parameter_decimals is not None:
             self.slot_sum = round(float(self.slot_sum), self.parameter_decimals)
         lower, upper = self.low[index], self.high[index]
-        height = self.fixed.get("anode_h")
-        if "anode_h" in self.names:
-            height = self.low[self.names.index("anode_h")]
+        height = self.fixed.get(self.slot_height)
+        if self.slot_height in self.names:
+            height = self.low[self.names.index(self.slot_height)]
         if lower <= self.slot_sum / 2 or upper > self.slot_sum or (
             height is not None and upper > height
         ):
-            raise ValueError("slot_z2 范围须保证缝长为正、slot_z1 ≥ 0 且 slot_z2 不超过阳极高度")
+            raise ValueError(f"{self.slot_end} 范围须保证缝长为正、{self.slot_start} ≥ 0 且 {self.slot_end} 不超过阳极高度")
 
     def physical(self, x):
         values = self.low + self.width * x
@@ -587,10 +871,10 @@ class ColdBO:
             values = (self.grid_offset + np.rint(self.grid_steps * x)) / self.grid_scale
         parameters = {**self.fixed, **dict(zip(self.names, values.tolist()))}
         if self.centered_slot:
-            slot_start = self.slot_sum - parameters["slot_z2"]
+            slot_start = self.slot_sum - parameters[self.slot_end]
             if self.parameter_decimals is not None:
                 slot_start = round(float(slot_start), self.parameter_decimals)
-            parameters["slot_z1"] = slot_start
+            parameters[self.slot_start] = slot_start
         return parameters
 
     def _limits(self):
@@ -608,13 +892,19 @@ class ColdBO:
 
         for t in self.config.get("targetsList") or []:
             name = t["name"]
+            if t.get("mode") == "display_only":
+                continue
             bounds = t.get("constraints") or {}
+            if not isinstance(bounds, dict) or not isinstance(bounds.get("enable", False), bool):
+                raise ValueError(f"{name} 的约束配置无效")
             if name not in self.targets:
                 if t.get("mode") == "target" or bounds.get("enable"):
                     raise ValueError(f"约束指标 {name} 缺少 CST 结果路径")
                 continue
             if t.get("mode") == "target":
                 center = required_number(t.get("target_val"), name + "目标值")
+                if t.get("extractMethod") in FREQUENCY_METHODS and center <= 0:
+                    raise ValueError(f"{name} 的目标频率须大于零")
                 tol = required_number(t.get("tolerance"), name + "容差")
                 if tol <= 0:
                     raise ValueError(f"{name} 的 BO 目标容差须大于零")
@@ -631,6 +921,8 @@ class ColdBO:
                 if bounds.get("max_fluc") is not None:
                     if t.get("extractMethod", "time_mean") != "time_mean":
                         raise ValueError(f"{name} 的波动约束需要稳态均值提取规则")
+                    if bounds.get("fluc_type", "relative") not in {"absolute", "relative"}:
+                        raise ValueError(f"{name} 的波动类型无效")
                     absolute = bounds.get("fluc_type") == "absolute"
                     key = name + ("_fluc_abs" if absolute else "_fluc_rel")
                     maximum = required_number(bounds["max_fluc"], name + "波动上限")
@@ -710,7 +1002,9 @@ class ColdBO:
                 if (np.isclose(x[i], self.anchor[i], atol=1e-9, rtol=0)
                         or np.isclose(x[j], self.anchor[j], atol=1e-9, rtol=0)):
                     continue
-                joint.append(self._point(x, "sensitivity", f"联合扰动 {self.names[i]} / {self.names[j]}", pair=[i, j]))
+                if self._point_key(x) not in seen:
+                    seen.add(self._point_key(x))
+                    joint.append(self._point(x, "sensitivity", f"联合扰动 {self.names[i]} / {self.names[j]}", pair=[i, j]))
         # 建议点占哪几个铺开槽位：默认前几个，数量就是已有的建议点；排在最后时是最后 warm_reserve 个（到手之前先留位）
         offered = len(self.warm_points)
         if self.warm_last:
@@ -741,7 +1035,6 @@ class ColdBO:
         if not self.warm_last:
             return points + [p for k in range(self.hybrid_random) if (p := take(k)) is not None] + joint
         spread = [p for k in range(first_warm) if (p := take(k)) is not None]
-        seen.update(self._point_key(p["x"]) for p in joint)      # 建议点排在联合扰动点之后，不能和它们重复
         return points + spread + joint + [p for k in range(first_warm, self.hybrid_random) if (p := take(k)) is not None]
 
     def warm_pending(self, count):
@@ -758,7 +1051,7 @@ class ColdBO:
                 "sessions_failed": 0}
 
     def best(self, records):
-        return max((r for r in records if r["feasible"]),
+        return max((r for r in records if r["feasible"] and r.get("phase") != "confirmation"),
                    key=lambda r: self.sign * r["objective"], default=None)
 
     def _center(self, records):
@@ -794,7 +1087,7 @@ class ColdBO:
 
     def frequency_moves(self, records, x, step=0.01, at=None):
         """“频率怎么动”：用引擎选点时的频率 GP，对记录重采样 BOOTSTRAP 次各拟合一个，取中位数——在 x 处对各变量的斜率
-        （物理单位：每 mm / 度 / kV 多少 GHz）、沿每个坐标轴的频率变化曲线，以及 x 的频率不达标时，单独动某个方向稳定的
+        （每参数单位的频率读数变化，电压用 kV）、沿每个坐标轴的频率变化曲线，以及 x 的频率不达标时，单独动某个方向稳定的
         变量、改到哪里频率到带边 / 带中心。at 是 x 处的实测频率（不给就用 GP 的预测）。
         模块 1 的拉进带靠它决定改哪个旋钮、改到哪；只用本次运行的记录，幅度只是量级参考。
         没有频率带约束或有频率读数的点不足 6 个时返回 None。"""
@@ -812,18 +1105,15 @@ class ColdBO:
         for i in range(len(x)):
             axes[i * len(grid):(i + 1) * len(grid), i] = grid
         grads, curves = [], []
-        rng = np.random.default_rng(self.seed)
-        for _ in range(self.BOOTSTRAP):
-            pick = rng.integers(0, len(rows), len(rows))
-            if len(set(pick)) >= 6:
-                resampled = gp(X[pick], y[pick])
-                grads.append(gradient(resampled, x, step))
-                curves.append(np.asarray(resampled.predict(axes)).reshape(len(x), len(grid)) - float(resampled.predict(x[None, :])[0]))
-        full = gp(X, y)
+        full = gp(X, y, alpha=self.gp_alpha)
+        for resampled in self._resampled_frequency_models(rows, full):
+            grads.append(gradient(resampled, x, step))
+            curves.append(np.asarray(resampled.predict(axes)).reshape(len(x), len(grid)) - float(resampled.predict(x[None, :])[0]))
         grad = np.median(np.array(grads), axis=0) if grads else gradient(full, x, step)
         curve = (np.median(np.array(curves), axis=0) if curves
                  else np.asarray(full.predict(axes)).reshape(len(x), len(grid)) - float(full.predict(x[None, :])[0]))
-        stability = {n: float(np.mean(np.sign(np.array(grads)[:, i]) == np.sign(grad[i]))) for i, n in enumerate(self.names)}
+        stability = {n: (float(np.mean(np.sign(np.array(grads)[:, i]) == np.sign(grad[i]))) if grads else 0.0)
+                     for i, n in enumerate(self.names)}
         span = np.array([w / 1e3 if n == self.roles["voltage"] else w for n, w in zip(self.names, self.width)])
         predicted = float(full.predict(x[None, :])[0]) if at is None else float(at)
         side = -1 if predicted > band.high else (1 if predicted < band.low else 0)       # 要抬频 +1、降频 −1、已在带内 0
@@ -895,7 +1185,7 @@ class ColdBO:
                  | {r["band"]["from"] for r in records if r.get("band")}
                  | {idx for r in records for idx in (r.get("band_skipped") or [])})
         living = {id(r) for r in self._living(records)}
-        rescue = self.band["rescue"] and self._rescue_ready()
+        rescue = self.sign > 0 and self.band["rescue"] and self._rescue_ready()
         best = {"pullIn": None, "rescue": None}
         for r in records:
             f = (r.get("constraints") or {}).get(self.frequency)
@@ -940,37 +1230,50 @@ class ColdBO:
     def _rescue(self, target):
         """救活死在带内（或贴着带边）的点：几何不动，阴极改成手册 σ = a − b / N 对应的半径，
         电压改成按新阴极算的 π 模 Buneman-Hartree 阈值的 ratio 倍。两个数都来自手册和公式，不带这根管子的经验值。"""
-        from .tube_describe import v_bh
+        from .tube_describe import valid_v_bh
         cavities = self.band["cavities"]
-        if cavities is None:
-            return None, {}                # 腔数没读到（管型描述失败）：不知道 σ 该取多少，不救
+        if not self._rescue_ready() or cavities is None:
+            return None, {}
         inner, field = self.roles["anode_inner_radius"], self.roles["magnetic_field"]
         p = self.physical(target["x"])
         a, b = self.band["sigma"]
         cathode = (a - b / cavities) * p[inner]
-        voltage = self.band["ratio"] * v_bh(self.target_centers[self.frequency], p[inner], cathode, p[field], cavities // 2) * 1e3
         x = np.array(target["x"], dtype=float)
-        for role, value in (("cathode_radius", cathode), ("voltage", voltage)):
-            i = self.names.index(self.roles[role])
-            x[i] = (value - self.low[i]) / self.width[i]
+        if not 0 < cathode < p[inner]:
+            return None, {}
+        i = self.names.index(self.roles["cathode_radius"])
+        x[i] = (cathode - self.low[i]) / self.width[i]
+        x = self._snap(np.clip(x, 0.0, 1.0))
+        cathode = self.physical(x)[self.roles["cathode_radius"]]
+        threshold = valid_v_bh(self.frequency_to_ghz(self.target_centers[self.frequency]),
+                               p[inner], cathode, p[field], cavities // 2)
+        if threshold is None:
+            return None, {}
+        voltage = self.band["ratio"] * threshold * 1e3
+        i = self.names.index(self.roles["voltage"])
+        x[i] = (voltage - self.low[i]) / self.width[i]
         x = self._snap(np.clip(x, 0.0, 1.0))
         if self._point_key(x) == self._point_key(target["x"]):
             return None, {}
-        return x, {"cathode_radius": float(cathode), "voltage": float(voltage)}
+        return x, {"cathode_radius": float(cathode), "voltage": self.physical(x)[self.roles["voltage"]]}
 
-    def _resampled_frequency_models(self, records):
-        """对本次运行里有频率读数的点重采样 BOOTSTRAP 次，各拟合一个和 _search 同样的频率 GP。不足 6 个点时返回空表。"""
+    def _resampled_frequency_models(self, records, full=None):
+        """为拉进带、锁频和锚定频移重采样。不同坐标不足 6 个不估计局部斜率。"""
         rows = [r for r in records if r["constraints"][self.frequency] is not None]
         if len(rows) < 6:
             return []
         X = np.array([r["x"] for r in rows])
         y = np.array([r["constraints"][self.frequency] for r in rows])
+        # 重采样反复抽中同一条记录不代表真实复测。只用抽样前的频率数据估计一次。
+        if len(np.unique(X, axis=0)) < 6 or not self.BOOTSTRAP:
+            return []
+        alpha = (full if full is not None else gp(X, y, alpha=self.gp_alpha)).alpha
         rng = np.random.default_rng(self.seed)
         models = []
         for _ in range(self.BOOTSTRAP):
             pick = rng.integers(0, len(rows), len(rows))
-            if len(set(pick)) >= 6:
-                models.append(gp(X[pick], y[pick]))
+            if len({tuple(x) for x in X[pick]}) >= 6:
+                models.append(gp(X[pick], y[pick], alpha=alpha))
         return models
 
     def _slope_at(self, models, x):
@@ -983,7 +1286,11 @@ class ColdBO:
     def _living(self, records):
         """活着的记录：主目标读数不低于目前最大值的 ALIVE_SHARE（“活点”的约定定义，全引擎只有这一份）。
         一个有输出的点都没有时一个都不算。"""
+        # 损失等最小化目标和非正主目标不能用“输出越大越活跃”的判据。
+        # 缺乏正向输出量时仅依赖已通过准入的读数，不因目标小就触发起振修复。
         top = max((v for v in (self._value(r) for r in records) if v is not None), default=0.0)
+        if self.sign < 0 or any((self._value(r) or 0) < 0 for r in records):
+            return [r for r in records if r.get("objective") is not None and not r.get("error")]
         return [r for r in records if top > 0 and (v := self._value(r)) is not None and v >= self.ALIVE_SHARE * top]
 
     def is_alive(self, record, records):
@@ -993,8 +1300,8 @@ class ColdBO:
         """可以做锚的记录：活着、有频率读数、谱干净（杂模比在限内）。"""
         side = next((b for b in self.limits if b.metric == f"{self.frequency}_side_ratio"), None)
         return [r for r in self._living(records) if not r.get("error") and r["constraints"].get(self.frequency) is not None
-                and (side is None or r["constraints"].get(side.metric) is None
-                     or side.violation(r["constraints"][side.metric]) == 0)]
+                and (side is None or (r["constraints"].get(side.metric) is not None
+                                      and side.violation(r["constraints"][side.metric]) == 0))]
 
     def _anchored_frequency(self, records, points, fallback, models, mark=None):
         """锚定预测（只管频率）：points 里离某个锚（切比雪夫距离）不超过 anchor_radius 的，预测 = 锚点实测频率 +
@@ -1035,7 +1342,7 @@ class ColdBO:
             return pool, labels, resampled
         margin = min(self.lock_margin, (bound.high - bound.low) / 4)
         low, high = bound.low + margin, bound.high - margin
-        model = gp([r["x"] for r in rows], [r["constraints"][self.frequency] for r in rows])
+        model = gp([r["x"] for r in rows], [r["constraints"][self.frequency] for r in rows], alpha=self.gp_alpha)
         points = np.asarray(pool, dtype=float)
         mu = np.asarray(model.predict(points), dtype=float)
         soft = self.lock_soft or 0.0
@@ -1044,7 +1351,7 @@ class ColdBO:
             return pool, labels, resampled
         kept, keys = [], set()
         if not resampled:
-            resampled = self._resampled_frequency_models(records)
+            resampled = self._resampled_frequency_models(records, model)
         if resampled:
             at = self._center(records) if center is None else np.asarray(center, dtype=float)
             slope, relevant = self._slope_at(resampled, at)
@@ -1088,7 +1395,7 @@ class ColdBO:
         for r in records:
             value = self._value(r)
             if r.get("feasible") or r.get("error") or value is None or \
-                    self.sign * value < (1 + rule["margin"]) * self.sign * best["objective"]:
+                    self.sign * (value - best["objective"]) < rule["margin"] * abs(best["objective"]):
                 continue
             c = r.get("constraints") or {}
             blocked = [b for b in self.limits if c.get(b.metric) is None or b.violation(c[b.metric]) > 0]
@@ -1156,7 +1463,7 @@ class ColdBO:
         band = next((b for b in self.limits if b.metric == self.frequency), None) if self.frequency is not None else None
         frequency = (record.get("constraints") or {}).get(self.frequency)
         return bool(self.is_alive(record, records)
-                    and (band is None or frequency is None or band.violation(frequency) == 0))
+                    and (band is None or (frequency is not None and band.violation(frequency) == 0)))
 
     def _land(self, state, observation):
         """LLM 换片区的落点回来了：起振、在带内就以它为中心开会话，不然算一场没换成的。"""
@@ -1170,7 +1477,7 @@ class ColdBO:
         state.pop("challenger", None)
         best = self.best(state["records"])
         if best is None or not (session["best_before"] is None
-                                or self.sign * best["objective"] > self.sign * session["best_before"] + 1e-12):
+                                or self._improved(best["objective"], session["best_before"])):
             self._session_failed(state)
 
     def _nearest_constraints(self, records):
@@ -1182,7 +1489,7 @@ class ColdBO:
             b.violation(r["constraints"][b.metric]) / s for b, s in zip(self.limits, scales)
         ))
 
-    def _sensitivities(self, records, metric):
+    def _sensitivities(self, records, metric, *, origins=None):
         """敏感度（归一化坐标下每个变量走完全量程指标变多少）。记录里有带 axis 标记的轴向扰动点时按它算——现在的混合开局
         不产生这种点，走这条的是读归档的轴向实验、算归档斜率（archived_slopes.load_archived_slopes）；
         没有的变量用同一根管子归档的轴向斜率（policy.archived_slopes，换成当前的归一化坐标）。"""
@@ -1200,9 +1507,13 @@ class ColdBO:
             if len(pts) >= 2 and pts[-1][0] > pts[0][0]:
                 grads[i] = (pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0])
                 known.append(name)
+                if origins is not None:
+                    origins[name] = "本轮轴向差分"
             elif metric in self.archived_slopes and name in self.archived_slopes[metric]:
                 grads[i] = self.archived_slopes[metric][name] * self.width[i]
                 known.append(name)
+                if origins is not None:
+                    origins[name] = "归档轴向差分"
         return grads, known
 
     def sensitivity_report(self, records):
@@ -1211,6 +1522,25 @@ class ColdBO:
             grad, known = self._sensitivities(records, name)
             output[name] = {name_: float(grad[i]) for i, name_ in enumerate(self.names) if name_ in known}
         return output
+
+    def sensitivity_prompt_lines(self, records):
+        """和实际方向计算共用端点选择，逐项保留数据来源。"""
+        lines, used_history = [], False
+        for metric in self.targets:
+            origins = {}
+            grad, known = self._sensitivities(records, metric, origins=origins)
+            if not known:
+                continue
+            used_history |= "归档轴向差分" in origins.values()
+            items = [f"{name}={grad[i]:+.8g}（{origins[name]}）"
+                     for i, name in enumerate(self.names) if name in origins]
+            lines.append(f"  {metric}: " + ", ".join(items))
+        if used_history:
+            source = self.archived_slope_source or {}
+            lines.append("  归档任务 " + str(source.get("task") or "未记录") + "，仅供参考。")
+            if source.get("fixed_diff"):
+                lines.append(f"  归档与本轮固定参数差异（原值、当前值）{source['fixed_diff']}，需重新验证。")
+        return lines
 
     def _directions(self, records):
         """候选生成用的搜索方向（归一化到最大分量 1）。
@@ -1240,7 +1570,7 @@ class ColdBO:
                 signed = -fg                     # 已高于目标（过冲）：反向，朝目标带回退
             dirs.append(signed)
             tangent = grad - fg * np.dot(fg, grad) / np.dot(fg, fg)
-            if np.linalg.norm(tangent) > 1e-10 * max(1, np.linalg.norm(grad)):
+            if np.linalg.norm(tangent) > 1e-10 * np.linalg.norm(grad):
                 dirs.append(tangent)
         base = self.metric(records[0]["metrics"], self.objective) if records else None
         for r in records:
@@ -1299,12 +1629,14 @@ class ColdBO:
             ticks = np.rint(np.asarray(candidates) * self.grid_steps)
             candidates = np.clip(ticks, lower_ticks, upper_ticks) / self.grid_steps
         evaluated = {self._point_key(r["x"]) for r in records}
+        seen_keys = evaluated.copy()
         pool, labels = [], []
         for x, label in zip(candidates, sources):
             key = self._point_key(x)
-            if key not in evaluated:
+            if key not in seen_keys:
                 pool.append(x)
                 labels.append(label)
+                seen_keys.add(key)
         return pool, labels, evaluated
 
     def _search(self, state, extra_candidates=(), judge=None, extra_labels=None):
@@ -1323,7 +1655,7 @@ class ColdBO:
         pool, labels, seen = self._candidate_pool(state, center, radius)
         resampled = []                  # 重采样的频率 GP：锁频投影和锚定预测共用，用到才拟合
         # 重启步豁免（lock.restartFree）开着时，重启那一步的候选池是全域的，不砍也不投影
-        if self.lock_margin is not None and self.best(records) is not None \
+        if len(pool) and self.lock_margin is not None and self.best(records) is not None \
                 and not (self.lock_restart_free and state["restart"]):
             # 锁频投影只管引擎自己的候选池：名额点不投影，照原样交给采集函数
             pool, labels, resampled = self._lock_pool(state, pool, labels, seen, resampled, center=center)
@@ -1341,6 +1673,8 @@ class ColdBO:
                 extra_at.append(None)
         if not pool:
             if self.grid_steps is not None and not state["restart"]:
+                if session is not None:
+                    self._close_challenger(state, session)
                 state["restart"] = True
                 return self._search(state, extra_candidates, judge, extra_labels)
             raise RuntimeError("当前搜索域内没有可用的新候选点")
@@ -1351,33 +1685,41 @@ class ColdBO:
         frequency_sd = None
         anchored = None                # 用了锚定预测的候选点序号（开着才有），写进选点审计
         scoring_constraints = []
+        constraint_info = {}
         for b in self.limits:
             if seeking_band and b.metric == f"{self.frequency}_side_ratio":
                 # 全部已观测的载频都在带外时，杂模比里算进了载频本身：先不按它排，等有了带内的证据再说
                 continue
             scoring_constraints.append(b.metric)
             rows = [r for r in records if r["constraints"][b.metric] is not None]
+            constraint_info[b.metric] = {"count": len(rows), "alpha": None}
             if not rows:
                 log_probabilities += np.log(0.5)
                 continue
-            mu, sd = gp([r["x"] for r in rows], [r["constraints"][b.metric] for r in rows]).predict(pool, return_std=True)
+            values = [r["constraints"][b.metric] for r in rows]
+            scale = b.scale(values) if isfinite(b.low) and isfinite(b.high) else (
+                max(abs(values[0]), *(abs(v) for v in (b.low, b.high) if isfinite(v))) or 1.0)
+            model = gp([r["x"] for r in rows], values, flat_scale=scale, alpha=self.gp_alpha)
+            constraint_info[b.metric].update(alpha=model.alpha, noise_source=model.noise_source_)
+            mu, sd = model.predict(pool, return_std=True)
             if b.metric == self.frequency:
                 if self.anchor_radius is not None:
                     if not resampled:
-                        resampled = self._resampled_frequency_models(records)
+                        resampled = self._resampled_frequency_models(records, model)
                     mark = {}
                     mu = self._anchored_frequency(records, pool, mu, resampled, mark)
                     anchored = set(mark.get("near", []))
                 frequency_prediction, frequency_sd = mu, sd
-            log_probabilities += log_interval_probability(mu, np.maximum(sd, 1e-12), b.low, b.high)
+            log_probabilities += log_interval_probability(mu, np.maximum(sd, np.finfo(float).tiny), b.low, b.high)
         best = self.best(records)
         rows = [r for r in records if r["objective"] is not None]
-        mu = sd = None
+        mu = sd = objective_gp = None
         if rows:
-            mu, sd = gp([r["x"] for r in rows], [r["objective"] for r in rows]).predict(pool, return_std=True)
+            objective_gp = gp([r["x"] for r in rows], [r["objective"] for r in rows], alpha=self.gp_alpha)
+            mu, sd = objective_gp.predict(pool, return_std=True)
         distances = np.min(np.max(np.abs(pool[:, None, :] - np.array([r["x"] for r in records])[None, :, :]), axis=2), axis=1)
         if best and mu is not None:
-            sd = np.maximum(sd, 1e-12)
+            sd = np.maximum(sd, np.finfo(float).tiny)
             reference = best["objective"]
             if session is not None and self.sign * session["objective"] > self.sign * reference:
                 reference = session["objective"]         # 挑战者会话：目标是可行且主目标不低于被挡点
@@ -1394,6 +1736,15 @@ class ColdBO:
         ranking = np.lexsort((distances, log_probabilities, scores))
         index = int(ranking[-1])
         coverage_index = next((int(i) for i in ranking[::-1] if labels[i] == "覆盖"), None)
+
+        def gp_snapshot(i):
+            return {"objective": {"name": self.objective, "count": len(rows),
+                                  "alpha": objective_gp.alpha if rows else None,
+                                  "noise_source": objective_gp.noise_source_ if rows else None,
+                                  "sd": number(sd[i]) if sd is not None else None},
+                    "constraints": constraint_info, "frequency": self.frequency,
+                    "frequency_sd": number(frequency_sd[i]) if frequency_sd is not None else None}
+
         if judge is not None:
             # 名额点的裁判记录：它在当时 GP 眼里的样子。rank 是它在整个候选池里按采集值的名次
             rank_of = {int(i): k + 1 for k, i in enumerate(ranking[::-1])}
@@ -1403,13 +1754,14 @@ class ColdBO:
                     continue
                 i = int(pos)
                 judge.append({
+                    "gp": gp_snapshot(i),
                     "log_score": number(scores[i]), "log_feasible": number(log_probabilities[i]),
                     "feasible_prob": number(float(np.exp(log_probabilities[i]))),
                     "predicted_frequency": number(frequency_prediction[i]) if frequency_prediction is not None else None,
                     "frequency_sd": number(frequency_sd[i]) if frequency_sd is not None else None,
                     "predicted_objective": number(mu[i]) if mu is not None else None,
                     "objective_sd": number(sd[i]) if sd is not None else None,
-                    "ei": number(float(np.exp(scores[i] - log_probabilities[i] - adjustment[i]))),
+                    "ei": number(ei[i]) if strategy == "cEI" else None,
                     "rank": rank_of[i], "pool": len(pool), "strategy": strategy,
                     "selected_label": labels[index], "llm_selected": int(pos) == index,
                     "best_objective": number(best["objective"]) if best else None,
@@ -1427,6 +1779,7 @@ class ColdBO:
 
         coverage_count = labels.count("覆盖")
         audit = {
+            "gp": gp_snapshot(index),
             "coverage_count": coverage_count, "sensitivity_count": len(pool) - coverage_count - extra_added,
             "extra_candidates": extra_added,
             "selected_source": labels[index], "scoring_constraints": scoring_constraints,
@@ -1477,7 +1830,9 @@ class ColdBO:
         在候选池里的名次、GP 本来会选谁），事后用来区分是提议者错还是 GP 错。"""
         judge = []
         try:
-            self._search(state, [np.asarray(x, dtype=float)], judge, extra_labels=[label])
+            # 只问 GP 的意见。裁判试算不能消耗一次换中心机会或改写重启标记。
+            probe = {**state, "challengers_tried": list(state.get("challengers_tried") or [])}
+            self._search(probe, [np.asarray(x, dtype=float)], judge, extra_labels=[label])
         except RuntimeError:
             judge = []
         record = judge[0] if judge else None
@@ -1485,11 +1840,12 @@ class ColdBO:
         return self._point(x, "search", label, strategy="换片区" if (quota or {}).get("role") == "jump" else "名额",
                            model="GP" if scored else "—",
                            radius=state["radius"], restart=state["restart"],
-                           acquisition=float(np.exp(record["log_score"])) if scored else 0.0,
+                           acquisition=float(np.exp(record["log_score"])) if scored and record["log_score"] is not None else 0.0,
                            feasibility=record["feasible_prob"] if scored else 0.0,
                            prediction=record["predicted_objective"] if scored else None,
                            uncertainty=record["objective_sd"] if scored else None,
-                           quota=quota, selection_audit={"quota": quota, "gp_judge": record, "selected_source": label})
+                           quota=quota, selection_audit={"quota": quota, "gp_judge": record, "selected_source": label,
+                                                         **({"gp": record["gp"]} if scored else {})})
 
     def propose(self, state, forced=None):
         """forced 是 (x, 标签, 名额信息) 时，这一步直接返回名额点（见 forced_point）。
@@ -1536,9 +1892,10 @@ class ColdBO:
                                             if (value := number(v)) is not None}
         for name in self.targets:
             if self.metric(raw, name) is None:
-                for key in list(metrics):
-                    if key == name or (key.startswith(name + "_") and key not in self.targets):
-                        del metrics[key]
+                metrics.pop(name, None)
+                method = self.targets[name].get("extractMethod", "time_mean")
+                for suffix in DERIVED_SUFFIXES.get(method, ()):
+                    metrics.pop(name + suffix, None)
         observation = {
             **proposal, **self.assess(raw, status), "index": len(records) + 1, "seconds": seconds,
             "metrics": metrics,
@@ -1558,7 +1915,7 @@ class ColdBO:
                 return observation
             state["restart"] = False
             improved = observation["feasible"] and (before is None or
-                self.sign * (observation["objective"] - before["objective"]) > 1e-8 * max(1, abs(before["objective"])))
+                self._improved(observation["objective"], before["objective"]))
             if improved:
                 # 刷新了最佳可行点，谁刷的都算（GP、名额点、换片区的落点、会话里的点）：卡住的计数从头来
                 state["failures"] = state["sessions_failed"] = 0
@@ -1577,6 +1934,9 @@ class ColdBO:
             self._count(state, improved or (before is None and not observation["feasible"]
                                              and self._nearest_constraints(records) is observation))
         return observation
+
+    def _improved(self, current, previous):
+        return self.sign * (current - previous) > 1e-8 * abs(previous)
 
     def _count(self, state, hit):
         """常规搜索的一个 GP 步回来了。刷新了最佳可行点（还没有可行点时：更接近可行）就把卡住的计数清零，不然加一；

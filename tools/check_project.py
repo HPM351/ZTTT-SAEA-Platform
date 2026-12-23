@@ -17,7 +17,8 @@ UI = ROOT / "hpm-frontend"
 def stage(dst, rust=False):
     # Deliberately omit .env, user settings, databases, project configs and model weights.
     for pattern in ("*.py", "VERSION", "engine/*.py", "tools/*.py", "tools/download_page/*.html",
-                    "tests/*.py", "desktop/src-tauri/icons/128x128.png", "desktop/src-tauri/icons/icon.ico",
+                    "tests/*.py", "tests/IsolatedRegistryPatchHost.cs",
+                    "desktop/src-tauri/icons/128x128.png", "desktop/src-tauri/icons/icon.ico",
                     "desktop/updater/Patch.cs", "desktop/src-tauri/update-public-key.txt", "desktop/src-tauri/src/update.rs",
                     "desktop/src-tauri/tauri.conf.json", "desktop/src-tauri/tauri.release.conf.json",
                     "desktop/src-tauri/build.rs", "desktop/src-tauri/src/lib.rs", "desktop/src-tauri/capabilities/*.json",

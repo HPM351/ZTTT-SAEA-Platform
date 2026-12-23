@@ -47,7 +47,7 @@
               </div>
               <n-select
                 v-model:value="config.selectedHistoryTask"
-                :disabled="isRunning || isResuming"
+                :disabled="isRunning || isResuming || prechecking"
                 :options="historyTaskOptions"
                 placeholder="选择一个历史任务..."
                 clearable
@@ -64,6 +64,7 @@
                 <span class="field-label">CST 项目路径</span>
                 <n-select
                   v-model:value="config.selectedHistoryPath"
+                  :disabled="isRunning || isResuming || prechecking"
                   :options="historyPathOptions"
                   placeholder="从历史记录选择"
                   size="small"
@@ -74,20 +75,19 @@
               <n-input-group>
                 <n-input
                   v-model:value="config.cstPath"
+                  :disabled="isRunning || isResuming || prechecking"
                   placeholder="请输入完整 .cst 路径"
                   clearable
-                  @blur="
-                    () => {
-                      fetchModelPreview();
-                      tryLoadConfig(config.cstPath);
-                    }
-                  "
+                  @blur="syncPath(config.cstPath)"
                 />
-                <n-button type="primary" secondary @click="triggerFileInput">
+                <n-button type="primary" secondary :disabled="isRunning || isResuming || prechecking" @click="triggerFileInput">
                   <template #icon><n-icon><FolderOpen /></n-icon></template>
                   本地浏览
                 </n-button>
               </n-input-group>
+              <span class="field-hint" v-if="projectLoading">正在读取该工程的配置…</span>
+              <span class="field-hint" v-else-if="!config.paramsList.length">请从本工程导入变量，并核对基准值、目标路径和单位。</span>
+              <span class="field-hint" v-else-if="!isRunning">切换工程会载入对应配置，请先保存本次修改。</span>
             </div>
 
             <div class="field-group">
@@ -162,6 +162,7 @@
                     type="primary"
                     secondary
                     size="small"
+                    :disabled="configBusy"
                     @click="saveConfig"
                   >保存配置</n-button>
                 </div>
@@ -198,6 +199,7 @@
                   type="info"
                   secondary
                   size="small"
+                  :disabled="configBusy || isRunning"
                   @click="readFromCST"
                   >从CST导入</n-button
                 >
@@ -293,6 +295,10 @@
                     </n-button>
                   </n-gi>
                 </n-grid>
+                <n-input-number v-if="isColdBo && item.opt" v-model:value="item.val" size="small"
+                  :show-button="false" placeholder="当前工程中的基准值">
+                  <template #prefix>BO 基准值</template>
+                </n-input-number>
               </div>
             </transition-group>
           </n-card>
@@ -380,7 +386,7 @@
                     <span>真实 CST 仿真上限</span>
                     <b class="tabular-nums">{{ coldBoBudget }}</b>
                     <span>次</span>
-                    <span class="budget-breakdown">（开局 {{ coldBoInitialBudget }} · 逐点选点 {{ config.algo.nGen }} · 末尾复算 {{ BO_CONFIRM_COUNT }}）</span>
+                    <span class="budget-breakdown">（开局 {{ coldBoInitialBudget }} · 逐点选点 {{ config.algo.nGen }} · 末尾复算 {{ config.algo.bo.confirmationCount ?? BO_CONFIRM_COUNT }}）</span>
                   </template>
                   <template v-else>
                     <span>预计总共将调用 CST 仿真</span>
@@ -391,15 +397,28 @@
 
                 <template v-if="isColdBo">
                   <n-alert type="info" :bordered="false">
-                    先仿真基准点和开局设计，之后每一步在信赖域里选一个点仿真：还没有可行点时先找可行点，有可行点后按约束 EI 选；名额、进带、换片区的点不经采集函数。最后复算最佳候选。
-                    <div v-if="boParameterDecimals != null">优化参数按 {{ boParameterDecimals }} 位小数取值。</div>
+                    常规搜索先找可行点，有可行点后按约束 EI 优化主目标。名额、进带和换片区的点有各自的选点规则。
+                    <div v-if="boParameterDecimals != null">优化参数按 {{ boParameterDecimals }} 位小数取值。若需要更细的步长，可在高级设置中关闭取整。</div>
+                    <div v-if="boGridIssue(config)" class="text-rose-500">{{ boGridIssue(config) }}</div>
+                    <div v-if="boFrequencyTarget">进带、锁频与锚定使用「{{ boFrequencyTarget.name }}」。目标值、容差和频率阈值均按倍率换算后的单位填写。</div>
+                    <div v-if="config.algo.bo.centeredSlot">此配置启用了耦合缝居中。缝起点由终点和工程尺寸联动计算。</div>
+                    <div v-if="boOverrides.length">
+                      存档还指定了以下高级参数，请核对本管是否适用。{{ boOverrides.map(v => v.label).join("、") }}
+                      <n-button size="tiny" @click="clearBoOverrides">清除这些覆盖值</n-button>
+                    </div>
                   </n-alert>
 
                   <n-grid :x-gap="24" :cols="2">
                     <n-gi>
                       <n-form-item label="BO 主目标">
                         <n-select v-model:value="config.algo.bo.objective" :options="boObjectiveOptions"
-                          clearable placeholder="自动优先选择效率" />
+                          clearable :placeholder="boAutoObjectiveLabel" />
+                      </n-form-item>
+                    </n-gi>
+                    <n-gi v-if="boFrequencyOptions.length > 1 || config.algo.bo.frequencyMetric">
+                      <n-form-item label="进带与锁频使用的频率目标">
+                        <n-select v-model:value="config.algo.bo.frequencyMetric" :options="boFrequencyOptions"
+                          clearable :placeholder="boFrequencyOptions[0]?.label || '请指定频率目标'" />
                       </n-form-item>
                     </n-gi>
                   </n-grid>
@@ -474,11 +493,28 @@
                     <div class="switch-row">
                       <span class="switch-copy">
                         <b>模块 1 · 尽快进带<button type="button" class="switch-guide" @click="openGuide('band')">图解</button></b>
-                        <span>还没有可行点时，把离带近的活点往带里拉，起振修复离带近的死点</span>
+                        <span>还没有可行点时，按下面启用的方式尝试进带</span>
                         <span v-if="boIdleReasons.band" class="switch-note">{{ boIdleReasons.band }}</span>
                       </span>
                       <n-switch v-model:value="config.algo.bo.band.enabled" />
                     </div>
+                    <template v-if="config.algo.bo.band.enabled">
+                      <div class="switch-row is-sub">
+                        <span class="switch-copy">
+                          <b>拉进带</b>
+                          <span>从接近目标频带的点出发，沿估计的调频方向移动。</span>
+                        </span>
+                        <n-switch v-model:value="config.algo.bo.band.pullIn" />
+                      </div>
+                      <div class="switch-row is-sub">
+                        <span class="switch-copy">
+                          <b>起振修复</b>
+                          <span>仅适用于满足 π 模门槛假设的磁控管。请核对腔数、频谱单位和参数单位（mm、V、T）。</span>
+                          <span v-if="boRescueHint" class="switch-note">{{ boRescueHint }}</span>
+                        </span>
+                        <n-switch v-model:value="config.algo.bo.band.rescue" />
+                      </div>
+                    </template>
                     <div class="switch-row">
                       <span class="switch-copy">
                         <b>模块 2 · 进带后锁频<button type="button" class="switch-guide" @click="openGuide('lock')">图解</button></b>
@@ -497,7 +533,7 @@
                       </div>
                       <div v-if="config.algo.bo.lock.softOn" class="switch-row is-sub is-fields">
                         <span class="switch-copy">
-                          <b>出带多远以内不砍 (GHz)</b>
+                          <b>出带多远以内不砍（同频率目标单位）</b>
                           <span>{{ boSoftHint }}</span>
                         </span>
                         <n-input-number v-model:value="config.algo.bo.lock.soft" clearable :min="0" :step="0.01"
@@ -536,7 +572,7 @@
                     <div class="switch-row">
                       <span class="switch-copy">
                         <b>工作比约束<button type="button" class="switch-guide" @click="openGuide('workingRatio')">图解</button></b>
-                        <span>电压离 π 模门槛太远（工作比不在窗口内）的候选降分</span>
+                        <span>仅适用于满足 π 模门槛假设的磁控管。工作比超出窗口的候选降分。请核对频谱单位和参数单位（mm、V、T）。</span>
                         <span v-if="boIdleReasons.workingRatio" class="switch-note">{{ boIdleReasons.workingRatio }}</span>
                       </span>
                       <n-switch v-model:value="config.algo.bo.physics.workingRatio.enabled" />
@@ -549,14 +585,19 @@
                   <div class="role-block">
                     <div class="block-head">
                       <b>物理角色<button type="button" class="switch-guide" @click="openGuide('opening')">图解</button></b>
-                      <span>引擎按角色认变量（哪个是阴极、哪个是电压）。换管子或改了变量名时核对一遍。角色对应的参数也是管子参数的来源：固定参数取它的值，优化变量取基准值。</span>
+                      <span v-if="config.algo.bo.roleMode === 'project'">读取 CST 变量后，可在下拉列表中核对本工程的候选项。选中后才绑定，固定参数取当前值，优化变量取基准值。未声明单位时请先核对工程。</span>
+                      <span v-else>旧配置会按旧版默认名称匹配角色。换管或改名后请核对实际参数及单位。</span>
                     </div>
                     <n-grid :x-gap="16" :cols="2">
                       <n-gi v-for="role in PHYS_ROLES" :key="role.key">
                         <n-form-item :label="role.label" label-placement="left" :label-width="92" :show-feedback="false">
-                          <n-select :value="boRoleValue(role.key)" :options="roleOptions" clearable placeholder="未指定"
+                          <n-select :value="boRoleValue(role.key)" :options="roleOptionsFor(role.key)" clearable placeholder="未指定"
                             @update:value="(v) => setBoRole(role.key, v)" />
                         </n-form-item>
+                        <div v-if="roleAdvice(role.key)" class="role-advice">{{ roleAdvice(role.key) }}</div>
+                        <div v-if="role.key === 'voltage'" class="role-advice">
+                          工作比和起振修复要求电压幅值（V）始终大于 0。固定值或优化下限不大于 0 时跳过这两项，保留通用 BO 选点。
+                        </div>
                       </n-gi>
                       <n-gi>
                         <n-form-item label="腔数" label-placement="left" :label-width="92" :show-feedback="false" class="role-cavities">
@@ -598,9 +639,28 @@
                           <n-input-number v-model:value="config.algo.bo.seed" :min="0" :max="99999999" :precision="0" />
                         </n-form-item>
                       </n-gi>
+                      <n-gi :span="2">
+                        <n-form-item label="GP 标准化噪声方差比 α">
+                          <n-input-number v-model:value="config.algo.bo.gpAlpha" clearable :show-button="false"
+                            placeholder="自动 · 每个指标用自己的样本估计" />
+                        </n-form-item>
+                        <div class="switch-note">留空时优先使用同点复测，样本不足时仅做数值稳定处理。填写后，所有目标、约束与调频模型采用同一固定方差比。α 不代表预测误差百分比。</div>
+                      </n-gi>
                       <n-gi>
                         <n-form-item label="开局加联合扰动点">
                           <n-switch v-model:value="config.algo.bo.jointPerturbation" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi>
+                        <n-form-item label="开局扰动比例（留空为 0.10）">
+                          <n-input-number v-model:value="config.algo.bo.perturbation" clearable
+                            :min="0" :max="0.5" :step="0.01" placeholder="0.10" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi>
+                        <n-form-item label="末尾复算次数（0 关闭）">
+                          <n-input-number v-model:value="config.algo.bo.confirmationCount" clearable
+                            :min="0" :max="3" :precision="0" placeholder="3" />
                         </n-form-item>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.llmAssist.enabled">
@@ -627,29 +687,29 @@
                         </n-form-item>
                       </n-gi>
                       <n-gi>
-                        <n-form-item label="对频率的最小可辨影响 (GHz)，更小的当作无关">
+                        <n-form-item label="对频率的最小可辨影响（同频率目标单位）">
                           <n-input-number v-model:value="config.algo.bo.discernible" clearable :min="0" :step="0.01"
                             :placeholder="boDiscernibleText" />
                         </n-form-item>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.band.enabled">
-                        <n-form-item label="离带多远还算近 (GHz)">
+                        <n-form-item label="离带多远还算近（同频率目标单位）">
                           <n-input-number v-model:value="config.algo.bo.band.reach" clearable :min="0" :step="0.01"
                             :placeholder="boBandText" />
                         </n-form-item>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.lock.enabled">
-                        <n-form-item label="锁频余量 (GHz)">
+                        <n-form-item label="锁频余量（同频率目标单位）">
                           <n-input-number v-model:value="config.algo.bo.lock.margin" clearable :min="0" :step="0.01"
                             :placeholder="boLockText" />
                         </n-form-item>
                       </n-gi>
-                      <n-gi v-if="config.algo.bo.band.enabled">
+                      <n-gi v-if="config.algo.bo.band.enabled && config.algo.bo.band.rescue">
                         <n-form-item label="起振修复：门槛电压的倍数">
                           <n-input-number v-model:value="config.algo.bo.band.ratio" :min="1" :max="2" :step="0.05" />
                         </n-form-item>
                       </n-gi>
-                      <n-gi v-if="config.algo.bo.band.enabled">
+                      <n-gi v-if="config.algo.bo.band.enabled && config.algo.bo.band.rescue">
                         <n-form-item label="起振修复用的 σ：σ = a − b / 腔数">
                           <div class="inline-fields">
                             <n-input-number v-model:value="config.algo.bo.band.sigma[0]" :min="0" :step="0.01" :show-button="false" />
@@ -676,16 +736,23 @@
                         </n-form-item>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.llmAssist.enabled">
-                        <n-form-item label="对照试验（做方法对比时才开）">
+                        <n-form-item label="对照试验（不读本管归档）">
                           <n-switch v-model:value="config.algo.bo.llmAssist.warmStart.control" />
                         </n-form-item>
                       </n-gi>
                       <!-- 紧跟在对照试验开关的右边或正下方 -->
-                      <n-gi v-if="config.algo.bo.llmAssist.enabled && config.algo.bo.llmAssist.warmStart.control">
-                        <n-form-item label="对照时工作比窗口取哪几根管">
-                          <n-select v-model:value="config.algo.bo.llmAssist.warmStart.windowTubes" multiple filterable tag
-                            :options="TUBE_OPTIONS" placeholder="填库里有的管子编号" />
+                      <n-gi v-if="config.algo.bo.llmAssist.enabled && (config.algo.bo.llmAssist.warmStart.control || config.algo.bo.llmAssist.warmStart.windowTubes.length)">
+                        <n-form-item label="引用其他管的工作比窗口（可留空）"
+                          :feedback="windowTubeWarning" :validation-status="windowTubeWarning ? 'warning' : undefined">
+                          <n-select v-model:value="config.algo.bo.llmAssist.warmStart.windowTubes" multiple filterable clearable
+                            :options="llmOptions.windowTubes" :consistent-menu-width="false" :virtual-scroll="false"
+                            placeholder="选择跨管对照来源" />
                         </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.llmAssist.enabled && (config.algo.bo.llmAssist.warmStart.control || config.algo.bo.llmAssist.warmStart.laws)">
+                        开局提示使用 {{ config.algo.bo.llmAssist.warmStart.laws?.length ?? 0 }} 条指定规律，不自动引用规律库。
+                        <n-button v-if="config.algo.bo.llmAssist.warmStart.laws" size="small"
+                          @click="config.algo.bo.llmAssist.warmStart.laws = undefined">移除存档规律清单</n-button>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.physics.workingRatio.enabled">
                         <n-form-item label="工作比约束生效范围">
@@ -987,7 +1054,6 @@
           <n-collapse :default-expanded-names="['env', 'targets']">
             <n-collapse-item title="全局变量设置" name="env">
               <div class="inner-panel env-panel">
-                <!-- 只有一项设置：字段名放在左边，和输入框同一行 -->
                 <n-form-item
                   label-placement="left"
                   label-align="left"
@@ -995,12 +1061,12 @@
                   class="env-item"
                 >
                   <template #label>
-                    时域稳态起始时间 (ns)
+                    稳态起点（原时间轴单位）
                     <n-tooltip trigger="hover">
                       <template #trigger>
                         <n-icon size="14" class="help-tip-icon"><HelpCircle /></n-icon>
                       </template>
-                      非时域仿真(如频域天线)请关闭此项
+                      若时间轴以 ns 计，填 20 表示只用 20 ns 之后的数据。非时域仿真可关闭此项。
                     </n-tooltip>
                   </template>
                   <n-input-group class="env-control">
@@ -1024,6 +1090,22 @@
                     />
                   </n-input-group>
                 </n-form-item>
+                <n-form-item label-placement="left" label-align="left" :label-width="236" class="env-item">
+                  <template #label>
+                    单次求解超时（秒）
+                    <n-tooltip trigger="hover">
+                      <template #trigger>
+                        <n-icon size="14" class="help-tip-icon"><HelpCircle /></n-icon>
+                      </template>
+                      默认 1800 秒。超过上限仍在计算时会中止本次求解。长耗时工程请按实际需要调高。
+                    </n-tooltip>
+                  </template>
+                  <n-input-number v-model:value="config.env.solverTimeout" :min="1" :step="300" class="env-control" />
+                </n-form-item>
+                <n-form-item label="求解状态轮询间隔（秒）" label-placement="left"
+                  label-align="left" :label-width="236" class="env-item">
+                  <n-input-number v-model:value="config.env.pollInterval" :min="0.1" :step="1" class="env-control" />
+                </n-form-item>
               </div>
             </n-collapse-item>
 
@@ -1033,12 +1115,18 @@
                   type="primary"
                   size="small"
                   dashed
-                  @click.stop="addTarget"
+                  @click.stop="addTarget()"
                 >
-                  + 新增目标
+                  + 自定义目标
                 </n-button>
               </template>
 
+              <CstTargetBuilder
+                :key="JSON.stringify([config.cstPath, config.projectRevision])"
+                :targets="config.targetsList" :scored="!isColdBo"
+                :disabled="isRunning || configBusy || prechecking"
+                @add="addTarget"
+              />
               <transition-group
                 name="list-anim"
                 tag="div"
@@ -1051,7 +1139,8 @@
                 >
                   <div class="target-head">
                     <n-input
-                      v-model:value="target.name"
+                      :value="target.name"
+                      @update:value="value => renameTarget(target, value)"
                       placeholder="目标名称 (如 VSWR, 效率)"
                       class="target-name"
                     >
@@ -1107,15 +1196,9 @@
                     <n-gi>
                       <n-input-group>
                         <n-input-group-label>提取规则</n-input-group-label>
-                        <div
-                          v-if="target.mode === 'target'"
-                          class="fixed-extract-rule"
-                        >
-                          寻找最大主峰（默认）
-                        </div>
                         <n-select
-                          v-else
-                          v-model:value="target.extractMethod"
+                          :value="target.extractMethod"
+                          @update:value="method => setExtraction(target, method)"
                           :options="getTargetExtractOptions(target.mode)"
                         />
                       </n-input-group>
@@ -1125,19 +1208,45 @@
                       <n-input-group>
                         <n-input-group-label>量纲预处理</n-input-group-label>
                         <n-select
-                          v-model:value="target.multiplier"
+                          :value="target.multiplier"
+                          @update:value="value => editMeasurement(target, 'multiplier', value)"
                           filterable
                           tag
-                          :options="[
-                            { label: '保持原值 (× 1.0)', value: 1.0 },
-                            { label: 'W → MW (× 1e-6)', value: 1e-6 },
-                            { label: '小数 → % (× 100)', value: 100.0 },
-                          ]"
+                          :options="['freq_peak', 'time_fft', 'bandwidth'].includes(target.extractMethod)
+                            ? [
+                              { label: '保持原值 (× 1)', value: 1 },
+                              { label: '× 1000', value: 1000 },
+                              { label: '× 0.001', value: 0.001 },
+                              { label: '× 1e-6', value: 1e-6 },
+                              { label: '× 1e-9', value: 1e-9 },
+                            ] : [
+                              { label: '保持原值 (× 1.0)', value: 1.0 },
+                              { label: 'W → MW (× 1e-6)', value: 1e-6 },
+                              { label: 'W → GW (× 1e-9)', value: 1e-9 },
+                              { label: '小数 → % (× 100)', value: 100.0 },
+                            ]"
                           placeholder="仅限纯数字 (如: 0.5 或 1e-3)"
                         />
                       </n-input-group>
                     </n-gi>
+                    <n-gi v-if="isColdBo && ['freq_peak', 'time_fft'].includes(target.extractMethod)">
+                      <n-input-group>
+                        <n-input-group-label>{{ target.extractMethod === 'time_fft' ? '原始 FFT 频率' : '频谱原横轴' }}</n-input-group-label>
+                        <n-select :value="target.sourceFrequencyUnit"
+                          @update:value="value => editMeasurement(target, 'sourceFrequencyUnit', value)"
+                          :options="target.extractMethod === 'time_fft' ? fftFrequencyUnits : spectrumFrequencyUnits" />
+                      </n-input-group>
+                    </n-gi>
                   </n-grid>
+
+                  <div v-if="isColdBo && ['freq_peak', 'time_fft'].includes(target.extractMethod)" class="field-hint">
+                    原始频率单位用于物理计算换算为 GHz。目标值和容差仍按原值乘倍率填写。
+                  </div>
+                  <div class="field-hint">
+                    <span v-if="target.quantity">{{ quantities[target.quantity]?.label }} · {{ target.sourceUnit }} → {{ target.outputUnit }}。</span>
+                    倍率用于{{ ['freq_peak', 'time_fft', 'bandwidth'].includes(target.extractMethod) ? '频率横轴' : '结果值' }}。
+                    更改倍率后请核对名称中的单位、目标值和约束阈值，已填的数值不会自动换算。
+                  </div>
 
                   <!-- 基准尺和权重只有遗传算法、粒子群的打分读；混合 BO 不读，选它时不显示这一格 -->
                   <div
@@ -1240,7 +1349,7 @@
                         <n-input-number v-model:value="target.target_freq" :step="0.01">
                           <template #prefix
                             ><span class="text-sub" style="font-size: 14px"
-                              >目标频率 (GHz)</span
+                              >目标频率（CST 横轴原单位）</span
                             ></template
                           >
                         </n-input-number>
@@ -1258,7 +1367,7 @@
                       <n-gi>
                         <div style="display: flex; align-items: center; gap: 8px">
                           <n-switch v-model:value="target.require_extremum" size="small" />
-                          <span class="text-sub" style="font-size: 14px">要求该点为极值点</span>
+                          <span class="text-sub" style="font-size: 14px">要求最近采样点达到全频段极值（允许并列）</span>
                         </div>
                       </n-gi>
                       <n-gi v-if="target.require_extremum">
@@ -1276,14 +1385,14 @@
                     </n-grid>
                   </div>
 
-                  <div v-if="target.mode !== 'display_only'" class="target-box target-box-hard" :class="{ 'is-off': !target.constraints.enable }">
+                  <div v-if="target.mode !== 'display_only' || target.constraints.enable" class="target-box target-box-hard" :class="{ 'is-off': !target.constraints.enable }">
                     <div class="target-box-head">
                       <span class="target-box-title">刚性拦截</span>
                       <n-switch v-model:value="target.constraints.enable" />
                     </div>
 
                     <div v-if="target.constraints.enable" class="hard-constraint-grid">
-                      <template v-if="target.mode !== 'target'">
+                      <template v-if="target.mode !== 'target' || target.constraints.min != null || target.constraints.max != null">
                         <div class="hard-constraint-cell">
                           <n-input-number
                             v-model:value="target.constraints.min"
@@ -1311,7 +1420,7 @@
                           </n-input-number>
                         </div>
                       </template>
-                      <div v-else class="hard-constraint-cell">
+                      <div v-if="target.mode === 'target'" class="hard-constraint-cell">
                         <n-input-number
                           v-model:value="target.constraints.max_diff"
                           placeholder="无"
@@ -1355,7 +1464,7 @@
                         </n-input-number>
                       </div>
                       <div
-                        v-if="['freq_peak', 'time_fft'].includes(target.extractMethod)"
+                        v-if="target.mode === 'target' && ['freq_peak', 'time_fft'].includes(target.extractMethod)"
                         class="hard-constraint-cell"
                       >
                         <n-input-number
@@ -1393,6 +1502,7 @@
           class="start-btn"
           style="flex: 1"
           :loading="prechecking"
+          :disabled="configBusy"
           @click="startOptimization"
         >
           {{ prechecking ? "开跑前体检中" : "启动联合优化" }}
@@ -1476,7 +1586,7 @@
               class="status-value tabular-nums"
               :class="['status-accent-green', 'status-accent-orange', 'status-accent-blue', 'status-accent-white'][index % 4]"
             >
-              {{ bestMetrics[target.name] != null ? Number(bestMetrics[target.name]).toFixed(2) : "--" }}
+              {{ bestMetrics[target.name] != null ? formatParameter(bestMetrics[target.name]) : "--" }}
             </span>
           </div>
           <!-- 这个任务里大模型的每次调用（开局设计、体检、名额建议、复盘） -->
@@ -1976,12 +2086,15 @@ import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
 import { mergeMonitorPoints, mergeMonitorTrends } from "../utils/monitorSnapshot";
-import { rawScoreLabel } from "../utils/boScore";
+import { coldBoObjective, rawScoreLabel } from "../utils/boScore";
+import { waveformSeries } from "../utils/waveformSeries";
 import { controlFromSnapshot, controlLabels, setIslandControl } from "../utils/taskControl";
 import axios from "axios";
 import AIPanel from "@/components/AIPanel.vue";
-import { boLabelDisplay } from "@/utils/boPointAnalysis";
+import { boLabelDisplay, gpTrainingRows } from "@/utils/boPointAnalysis";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
+import CstTargetBuilder from "../components/CstTargetBuilder.vue";
+import { editMeasurement, quantities, unitOptions } from "../utils/cstTargets";
 
 const OPT_MODE_OPTIONS = [
   { label: "优化", value: true },
@@ -2127,12 +2240,12 @@ const openConfigWorkspace = (tab) => {
   configWorkspaceVisible.value = true;
 };
 // ====== BO 的默认配置 ======
-// 复核次数后端写死是 3；联合扰动的步长写死在后端，界面不提供。
+// 默认末尾复算 3 次，旧存档携带的非默认次数和扰动比例也要保留。
 // 挑战者的门槛和步数、名额的思考强度和模型、可辨影响门槛、锁频软限制和重启步豁免原来也写死在后端，12-07 起做成可选项：
 // 留空或不打开就是原来的数（见 defaultBo），只有改了才发给后端。
 // 清单里归“前端·基本”“前端·高级”的项都在 defaultBo 里；发往后端时只带后端读的键（见 buildConfigPayload）。
 const BO_CONFIRM_COUNT = 3;
-// 引擎按物理角色认变量：角色名，和它在这个项目里的默认变量名（同 engine/bo_cold.py 的 DEFAULT_ROLES）
+// 兼容未保存 roleMode 的老任务。新工程按当前角色表解释变量。
 const DEFAULT_ROLES = {
   cathode_radius: "cathode_r",
   voltage: "Va",
@@ -2143,47 +2256,40 @@ const DEFAULT_ROLES = {
 };
 const PHYS_ROLES = [
   { key: "cathode_radius", label: "阴极半径" },
-  { key: "voltage", label: "电压" },
+  { key: "voltage", label: "电压幅值 (V)" },
   { key: "anode_inner_radius", label: "阳极内半径" },
   { key: "magnetic_field", label: "轴向磁场" },
   { key: "cavity_radius", label: "阳极腔半径" },
   { key: "slot_angle", label: "缝隙张角" },
 ];
-// 对照试验：只给大模型这三条手册规律，不读规律库、不看本管归档（和三臂对照试验的配置一致）
-const CONTROL_LAWS = [
-  ["H1", "耦合缝纵向长度增加 → 谐振频率下降【磁控管设计手册 p455】。幅度随腔体尺寸和工作点变，只能用方向，不能搬别处的幅度。"],
-  ["H2", "阳极谐振腔尺寸加大（腔容增大）→ 谐振频率下降【磁控管设计手册 p.88】。小腔的每毫米斜率大、大腔的小，只能用方向。"],
-  ["H3", "耦合缝几何决定隙缝模位置与模式间隔【磁控管设计手册第十二章 p455/p487】：缝参数不当引发模式竞争/边带；频谱 side_ratio 可作观测量。没有定量验证。"],
-];
-const TUBE_OPTIONS = [
-  { label: "c10（10 腔 C 波段）", value: "c10" },
-  { label: "aco_fr（ACO 型）", value: "aco_fr" },
-];
 const defaultBo = () => ({
+  roleMode: "project",
   acqFunc: "EI", // 采集函数
   useAutoAcq: true,
   kappa: 2.5, // 探索系数 (LCB)
   xi: 0.01, // 期望提升阈值 (EI)
   objective: null,
+  frequencyMetric: null,
   centeredSlot: false,
   // 前端·高级
   hybridRandom: 10,
   seed: 7,
-  parameterDecimals: 2,
+  gpAlpha: null,
+  parameterDecimals: null,
   discernible: null, // 留空 = 带宽的 1/3
   jointPerturbation: true, // 开局带不带基准点附近的联合扰动点；关了是纯铺开（基准 + 铺开点）
   // 前端·基本：模块开关（默认值按清洗清单）
-  band: { enabled: true, reach: null, ratio: 1.05, sigma: [0.85, 3.83] }, // reach 留空 = 按带宽
+  band: { enabled: true, pullIn: true, rescue: false, reach: null, ratio: 1.05, sigma: [0.85, 3.83] }, // reach 留空 = 按带宽
   // margin 留空 = 带宽的 1/8；softOn 关 = 硬砍，开着时 soft 留空 = 半个带宽；restartFree 关 = 重启步照常锁频
   lock: { enabled: true, margin: null, softOn: false, soft: null, restartFree: false },
   // margin 在界面上是百分数（20 = 高 20%），留空 = 20%；steps 留空 = 3 步
   trust: { challengers: true, margin: null, steps: null },
   anchor: { radius: null }, // 留空 = 不做锚定预测
-  roles: {}, // 只存改过的；没写的按 DEFAULT_ROLES
+  roles: {},
   cavities: null, // 腔数：留空 = 从工程结构里读；填了以它为准（起振修复、工作比约束都用）
   customRoles: [], // 自定义角色 [{ key, name, param, note }]：用户写给大模型看的参数说明，只进提示词
   physics: {
-    workingRatio: { enabled: true, low: 0.9, high: 1.3, throughout: true },
+    workingRatio: { enabled: false, low: 0.9, high: 1.3, throughout: true },
     quota: { enabled: false, count: 5, every: 5 }, // 名额跟着 LLM 总开关显示
   },
   llmAssist: {
@@ -2191,22 +2297,31 @@ const defaultBo = () => ({
     precheck: true,
     report: true,
     quota: { effort: null, model: null }, // 名额那一次调用的思考强度和模型；留空 = 高、后端配置的默认模型
-    warmStart: { count: 4, structure: "geometry", control: false, afterSpread: false, windowTubes: ["c10", "aco_fr"], sensitivitiesFrom: null },
+    warmStart: { count: 4, structure: "geometry", control: false, afterSpread: false, windowTubes: [], sensitivitiesFrom: null },
   },
  });
 
 // 存档里的 bo 合并到默认值上：新加的几节逐项合并，旧存档没有的用默认值。
 // 旧存档里这些开关可能写成 true / false / 对象三种样子，这里统一成界面用的形状。
-const normalizeBo = (saved) => {
+const normalizeBo = (saved, legacy = saved != null) => {
   // 遗传算法、粒子群这类任务的存档里 bo 一节是空的（null）
   const stored = saved ?? {};
   const bo = defaultBo();
-  for (const key of ["acqFunc", "useAutoAcq", "kappa", "xi", "objective", "modeMetric", "centeredSlot", "hybridRandom", "seed"]) {
+  if (legacy && stored.roleMode !== "project") delete bo.roleMode;
+  // 旧混合 BO 任务缺省时后端会启用这两个物理先验。新任务需要明确选择。
+  if (legacy) {
+    bo.band.rescue = true;
+    bo.physics.workingRatio.enabled = true;
+  }
+  for (const key of ["acqFunc", "useAutoAcq", "kappa", "xi", "objective", "frequencyMetric", "centeredSlot", "slotParameters", "hybridRandom", "seed"]) {
     if (stored[key] !== undefined && stored[key] !== null) bo[key] = stored[key];
   }
-  // 存档里没写小数位按清单的默认值（2 位）；写了 null 是那次运行确实没取值
-  bo.parameterDecimals = "parameterDecimals" in stored ? (stored.parameterDecimals === 2 ? 2 : null) : 2;
+  if (stored.perturbation != null && stored.perturbation !== 0.10) bo.perturbation = stored.perturbation;
+  if (stored.confirmationCount != null && stored.confirmationCount !== 3) bo.confirmationCount = stored.confirmationCount;
+  // 只有明确指定为 2 时才取整，缺省值跟随后端保留工程精度。
+  bo.parameterDecimals = stored.parameterDecimals === 2 ? 2 : null;
   if (Number.isFinite(stored.discernible)) bo.discernible = stored.discernible;
+  if (Number.isFinite(stored.gpAlpha)) bo.gpAlpha = stored.gpAlpha;
   // 旧存档里没有这一项 = 带联合扰动点（引擎的默认值）
   if (typeof stored.jointPerturbation === "boolean") bo.jointPerturbation = stored.jointPerturbation;
   const asObject = (value) => (typeof value === "object" && value !== null ? value : null);
@@ -2215,7 +2330,7 @@ const normalizeBo = (saved) => {
   else if (stored.band === false) bo.band.enabled = false;
   const lock = asObject(stored.lock);
   if (lock) {
-    // 后端的 soft 写法是 true（半个带宽）或一个数（GHz）；界面上拆成开关和数
+    // 后端的 soft 写法是 true（半个带宽）或一个数（频率目标输出单位）；界面上拆成开关和数
     const { soft, ...rest } = lock;
     Object.assign(bo.lock, rest, { enabled: lock.enabled ?? true, softOn: soft === true || Number.isFinite(soft) });
     bo.lock.soft = Number.isFinite(soft) ? soft : null;
@@ -2224,7 +2339,7 @@ const normalizeBo = (saved) => {
   if (trust) {
     Object.assign(bo.trust, trust, { challengers: trust.challengers ?? true });
     // 引擎存的是小数（0.2），界面上是百分数
-    bo.trust.margin = Number.isFinite(trust.margin) ? Math.round(trust.margin * 1000) / 10 : null;
+    bo.trust.margin = Number.isFinite(trust.margin) ? trust.margin * 100 : null;
   }
   bo.anchor.radius = asObject(stored.anchor)?.radius ?? null;
   Object.assign(bo.roles, asObject(stored.roles) || {});
@@ -2244,11 +2359,12 @@ const normalizeBo = (saved) => {
     const warm = asObject(llm.warmStart) || {};
     Object.assign(bo.llmAssist.warmStart, {
       count: warm.count ?? 4,
-      // 存档里关了归档或给了规律清单，就是按对照试验跑的
-      control: warm.archive === false || Array.isArray(warm.laws),
+      // 旧档显式提供的资料按原样回填，不再向其他工程注入固定的规律或管型。
+      control: warm.archive === false,
+      ...(Array.isArray(warm.laws) ? { laws: warm.laws } : {}),
       // 开局设计排在铺开点和联合扰动点之后：存档里写了 true 才是开
       afterSpread: warm.afterSpread === true,
-      windowTubes: Array.isArray(warm.windowTubes) && warm.windowTubes.length ? [...warm.windowTubes] : ["c10", "aco_fr"],
+      windowTubes: Array.isArray(warm.windowTubes) ? [...warm.windowTubes] : [],
       sensitivitiesFrom: warm.sensitivitiesFrom ?? null,
     });
     const call = asObject(llm.quota);
@@ -2268,9 +2384,10 @@ const sanitizeBo = (bo) => {
   bo.band.ratio = num(bo.band.ratio, base.band.ratio);
   bo.band.sigma = [num(bo.band.sigma?.[0], base.band.sigma[0]), num(bo.band.sigma?.[1], base.band.sigma[1])];
   bo.band.reach = optionalNumber(bo.band.reach);
-  bo.lock.margin = optionalNumber(bo.lock.margin);
-  bo.lock.soft = optionalNumber(bo.lock.soft);
-  bo.trust.margin = optionalNumber(bo.trust.margin);
+  // 0 表示不留余量，空值才会按带宽或默认百分比计算。
+  bo.lock.margin = num(bo.lock.margin, null);
+  bo.lock.soft = num(bo.lock.soft, null);
+  bo.trust.margin = num(bo.trust.margin, null);
   bo.trust.steps = positive(bo.trust.steps, null);
   bo.discernible = optionalNumber(bo.discernible);
   bo.anchor.radius = optionalNumber(bo.anchor.radius);
@@ -2304,7 +2421,7 @@ const applySavedAlgo = (saved) => {
   if (type) config.algo.type = type === "BO-ONLINE" ? "BO-COLD" : type;
   if (ga) Object.assign(config.algo.ga, ga);
   if (pso) Object.assign(config.algo.pso, pso);
-  config.algo.bo = normalizeBo(savedBo);
+  config.algo.bo = normalizeBo(savedBo, type === "BO-COLD" || type === "BO-ONLINE" || (!type && savedBo != null));
 };
 
 // 发给后端（启动、保存配置）用的配置：去掉界面自己用的键和后端已经不读的键；
@@ -2312,11 +2429,18 @@ const applySavedAlgo = (saved) => {
 const buildConfigPayload = () => {
   if (isColdBo.value) sanitizeBo(config.algo.bo);
   const payload = JSON.parse(JSON.stringify(config));
+  delete payload.roleHints;
   delete payload.selectedHistoryTask;
   delete payload.selectedHistoryPath;
   const bo = payload.algo.bo;
-  for (const key of ["perturbation", "confirmationCount", "pauseAfterSensitivity"]) delete bo[key];
+  if (!isColdBo.value || bo.gpAlpha == null) delete bo.gpAlpha;
+  delete bo.pauseAfterSensitivity;
+  if (!isColdBo.value || !bo.frequencyMetric) delete bo.frequencyMetric;
+  if (!isColdBo.value || !bo.centeredSlot) delete bo.slotParameters;
+  if (!isColdBo.value || bo.perturbation == null || bo.perturbation === 0.10) delete bo.perturbation;
+  if (!isColdBo.value || bo.confirmationCount == null || bo.confirmationCount === 3) delete bo.confirmationCount;
   if (!isColdBo.value) {
+    delete bo.roleMode;
     for (const key of ["band", "lock", "trust", "anchor", "roles", "cavities", "customRoles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "jointPerturbation"]) {
       delete bo[key];
     }
@@ -2327,6 +2451,9 @@ const buildConfigPayload = () => {
   bo.physics = {};
   if (workingRatio.enabled) {
     bo.physics.workingRatio = { enabled: true, low: workingRatio.low, high: workingRatio.high, throughout: workingRatio.throughout };
+    for (const key of ["rA", "b", "n", "rC", "multiplier", "f0"]) {
+      if (workingRatio[key] != null) bo.physics.workingRatio[key] = workingRatio[key];
+    }
   } else {
     bo.physics.workingRatio = false;
   }
@@ -2338,9 +2465,9 @@ const buildConfigPayload = () => {
     const warmPayload = { count: warm.count, structure: "geometry" };
     if (warm.sensitivitiesFrom) warmPayload.sensitivitiesFrom = warm.sensitivitiesFrom;
     if (warm.afterSpread) warmPayload.afterSpread = true;   // 开局设计排到铺开点之后：开了才带，不带就是老顺序
-    if (warm.control) {
-      Object.assign(warmPayload, { archive: false, laws: CONTROL_LAWS, windowTubes: [...warm.windowTubes] });
-    }
+    if (warm.control) warmPayload.archive = false;
+    if (warm.control || warm.laws) warmPayload.laws = warm.laws ?? [];
+    if (warm.control || warm.windowTubes.length) warmPayload.windowTubes = [...warm.windowTubes];
     bo.llmAssist = { enabled: true, precheck: llm.precheck, report: llm.report, warmStart: warmPayload };
     if (quota.enabled) {
       bo.physics.quota = { count: quota.count, every: quota.every };
@@ -2354,15 +2481,16 @@ const buildConfigPayload = () => {
   }
   // 模块：关了只带 enabled:false；开着的留空项（按带宽给的那种）不带
   bo.band = src.band.enabled
-    ? { enabled: true, ratio: src.band.ratio, sigma: [...src.band.sigma], ...optional("reach", src.band.reach) }
-    : { enabled: false };
+    ? { enabled: true, ratio: src.band.ratio, sigma: [...src.band.sigma], ...optional("reach", src.band.reach),
+        ...optional("pullIn", src.band.pullIn), ...optional("rescue", src.band.rescue), ...optional("cavities", src.band.cavities) }
+    : { enabled: false, ...optional("pullIn", src.band.pullIn), ...optional("rescue", src.band.rescue) };
   // 软限制：开着时留空就是 true（后端按半个带宽给），写了数就发数
   bo.lock = src.lock.enabled
     ? { enabled: true, ...optional("margin", src.lock.margin),
         ...(src.lock.softOn ? { soft: src.lock.soft ?? true } : {}),
         ...(src.lock.restartFree ? { restartFree: true } : {}) }
     : { enabled: false };
-  bo.trust = { challengers: src.trust.challengers };
+  bo.trust = { challengers: src.trust.challengers, ...optional("shrink", src.trust.shrink) };
   if (src.trust.challengers) {
     // 界面上的百分数换成小数发给引擎
     Object.assign(bo.trust, optional("margin", src.trust.margin == null ? null : src.trust.margin / 100),
@@ -2391,7 +2519,7 @@ const buildConfigPayload = () => {
     .map((item) => ({ name: item.name.trim(), param: item.param, note: item.note.trim() }));
   if (customRoles.length) bo.customRoles = customRoles;
   else delete bo.customRoles;
-  // 明确关闭要保留 null，只有老配置缺少字段时才默认开启。
+  // 缺省关闭，显式 2 位网格沿用。
   bo.parameterDecimals = src.parameterDecimals === 2 ? 2 : null;
   return payload;
 };
@@ -2399,108 +2527,21 @@ const buildConfigPayload = () => {
 const historyPathOptions = ref([]);
 const historyTasks = ref([]);
 const historyTaskOptions = ref([]);
-const config = reactive({
+const blankOptimization = () => ({
   configType: "optimization",
+  projectRevision: null,
   selectedHistoryPath: null,
   cstPath: "",
   selectedHistoryTask: null,
   taskName: "Run_001",
-  paramsList: [
-    {
-      id: generateId(),
-      name: "cathode_r",
-      min: 6.0,
-      max: 10.0,
-      val: 10.0,
-      opt: true,
-    },
-    {
-      id: generateId(),
-      name: "Va",
-      min: 150000,
-      max: 250000,
-      val: 200000,
-      opt: true,
-    },
-    {
-      id: generateId(),
-      name: "anode_r",
-      min: 20.0,
-      max: 30.0,
-      val: 25.0,
-      opt: true,
-    },
-    {
-      id: generateId(),
-      name: "cavity_d",
-      min: 2.0,
-      max: 5.0,
-      val: 3.5,
-      opt: true,
-    },
-  ],
-  targetsList: [
-    {
-      id: generateId(),
-      name: "效率",
-      path: "Tables\\1D Results\\EFF",
-      mode: "maximize",
-      extractMethod: "time_mean",
-      multiplier: 100.0,
-      reference_scale: 100.0,
-      weight: 5.0,
-      target_val: 0.0,
-      tolerance: 0.0,
-      // 带宽计算参数
-      bw_threshold: -10.0,
-      bw_compare: "less",
-      bw_freq_range: null,
-      // 指定频率读取参数
-      target_freq: 2.45,
-      freq_interp: true,
-      require_extremum: false,
-      extremum_type: "min",
-      constraints: {
-        enable: true,
-        min: 15.0,
-        max: null,
-        max_diff: null,
-        max_fluc: 5.0,
-        max_side_ratio: null,
-      },
-    },
-    {
-      id: generateId(),
-      name: "频率",
-      path: "Tables\\1D Results\\FFT",
-      mode: "target",
-      extractMethod: "freq_peak",
-      multiplier: 1.0,
-      reference_scale: 2.45,
-      weight: 10.0,
-      target_val: 2.45,
-      tolerance: 0.02,
-      // 带宽计算参数
-      bw_threshold: -10.0,
-      bw_compare: "less",
-      bw_freq_range: null,
-      // 指定频率读取参数
-      target_freq: 2.45,
-      freq_interp: true,
-      require_extremum: false,
-      extremum_type: "min",
-      constraints: {
-        enable: true,
-        min: null,
-        max: null,
-        max_diff: 0.5,
-        max_side_ratio: 10.0,
-      },
-    },
-  ],
+  // 新工程没有任何预设的 CST 变量、结果树路径或目标频段。
+  paramsList: [],
+  targetsList: [],
   env: {
     useStableTime: true,
     stableTime: 20.0,
+    solverTimeout: 1800,
+    pollInterval: 15,
   },
   algo: {
     type: "SAEA-GA", 
@@ -2529,22 +2570,40 @@ const config = reactive({
     bo: defaultBo(),
   },
 });
-const activeWaveTab = ref(
-  config.targetsList.length > 0 ? config.targetsList[0].name : "mainMode",
-);
+const config = reactive(blankOptimization());
+const activeWaveTab = ref("");
 const coldBoTypes = ["BO-COLD", "BO-ONLINE"];
 const isColdBo = computed(() => coldBoTypes.includes(config.algo.type));
+const boOverrides = computed(() => {
+  const { physics, band, trust } = config.algo.bo;
+  const rows = [];
+  const add = (source, labels) => {
+    for (const [key, label] of Object.entries(labels)) {
+      if (source[key] != null) rows.push({ source, key, label: label + "=" + source[key] });
+    }
+  };
+  add(physics.workingRatio, { rA: "阳极内半径", b: "磁场", n: "工作比腔数", rC: "阴极半径",
+    multiplier: "工作比降分系数", f0: "工作比频率 (GHz)" });
+  add(band, { cavities: "修复腔数" });
+  add(trust, { shrink: "信赖域收缩" });
+  return rows;
+});
+const clearBoOverrides = () => {
+  for (const { source, key } of boOverrides.value) delete source[key];
+};
 const boParameterDecimals = computed(() => isColdBo.value ? config.algo.bo?.parameterDecimals : null);
 const formatParameter = (value) => {
   if (!Number.isFinite(value) || Number.isInteger(value)) return value;
-  return boParameterDecimals.value == null ? value.toFixed(3) : Number(value.toFixed(boParameterDecimals.value));
+  return Number(value.toPrecision(12));
 };
 const runtimeTotal = ref(0);
 // 某个角色现在对应的变量：用户改过就用改的，不然用默认名（默认名不在变量表里就算没指定）
 const boRoleValue = (role) => {
   const chosen = config.algo.bo.roles[role];
-  if (chosen) return chosen;
+  if (chosen) return config.paramsList.some(p => p.name === chosen) ? chosen : null;
+  if (config.algo.bo.roleMode === "project") return null;
   const fallback = DEFAULT_ROLES[role];
+  if (Object.values(config.algo.bo.roles).includes(fallback)) return null;
   return config.paramsList.some((p) => p.name === fallback) ? fallback : null;
 };
 const setBoRole = (role, name) => {
@@ -2570,50 +2629,104 @@ const roleOptions = computed(() => config.paramsList.map((p) => ({
   label: p.opt ? p.name : `${p.name}（未参与优化）`,
   value: p.name,
 })));
-// 频率带有多宽：取目标里第一个频率目标的两倍容差（约束里开了“最大偏离”就取两者较小的）
+const currentRoleHint = (role) => (config.roleHints || []).find(h => h.role === role);
+const roleOptionsFor = (role) => {
+  const hint = currentRoleHint(role);
+  if (!hint) return roleOptions.value;
+  const suggested = new Map(hint.candidates.map(c => [c.name, c]));
+  return roleOptions.value.map(option => {
+    const item = suggested.get(option.value);
+    if (!item) return option;
+    const suffix = item.compatible === false ? " · 单位冲突" : "";
+    return { ...option, disabled: item.compatible === false,
+      label: `${option.label} · ${item.source} · ${item.unit || "单位待核对"}${suffix}` };
+  }).sort((a, b) => Number(suggested.has(b.value)) - Number(suggested.has(a.value)));
+};
+const roleAdvice = (role) => {
+  const hint = currentRoleHint(role);
+  const chosen = boRoleValue(role);
+  if (!hint) return "";
+  const available = hint.candidates.filter(c => config.paramsList.some(p => p.name === c.name));
+  const items = chosen ? available.filter(c => c.name === chosen) : available;
+  if (!items.length) return "";
+  const details = items.map(c => c.name + (c.compatible === false
+    ? `（${c.unit} 与 ${hint.unit} 冲突）` : c.unit ? `（${c.unit}）` : `（请核对 ${hint.unit}）`));
+  if (chosen) return items[0].compatible === true ? "" : details[0];
+  return (hint.ambiguous ? "请辨别候选 " : "候选 ") + details.join("、");
+};
+// 选择用于进带、锁频和工作比的频率。未指定时与引擎一致，使用第一条有路径的频谱定值目标。
 const isBoFrequencyTarget = (t) => (t.path ?? "").trim()
   && t.mode === "target" && ["freq_peak", "time_fft"].includes(t.extractMethod);
+const boFrequencyOptions = computed(() => config.targetsList.filter(isBoFrequencyTarget)
+  .map((t) => ({ label: t.name, value: t.name })));
+const boFrequencyTarget = computed(() => config.targetsList.find((t) =>
+  isBoFrequencyTarget(t) && (!config.algo.bo.frequencyMetric || t.name === config.algo.bo.frequencyMetric)));
 const boBandWidth = computed(() => {
-  const target = config.targetsList.find(
-    (t) => isBoFrequencyTarget(t) && Number.isFinite(Number(t.tolerance)),
-  );
-  if (!target) return null;
+  const target = boFrequencyTarget.value;
+  if (target?.tolerance == null || !Number.isFinite(Number(target.tolerance))) return null;
   let tolerance = Number(target.tolerance);
   if (target.constraints?.enable && target.constraints.max_diff != null) {
     tolerance = Math.min(tolerance, Number(target.constraints.max_diff));
   }
-  return 2 * tolerance;
+  if (!(tolerance > 0)) return null;
+  const bounds = target.constraints;
+  if (!bounds?.enable || (bounds.min == null && bounds.max == null)) return 2 * tolerance;
+  const width = Math.min(target.target_val + tolerance, bounds.max ?? Infinity)
+    - Math.max(target.target_val - tolerance, bounds.min ?? -Infinity);
+  return width > 0 ? width : null;
 });
-const ghz = (value) => (value == null ? "" : Number(value.toFixed(3)).toString());
+const frequencyText = (value) => (value == null ? "" : Number(value.toPrecision(6)).toString());
 // 开关开着、引擎这次却用不上的原因（空串 = 没有问题）。
 // 进带、锁频、锚定都要有频率带，工作比约束的目标频率也从它取：没有“定值模式、频谱提取、带结果路径”的目标时都不生效
 // （同 engine/bo_cold.py 的 frequency、band_width、f0）；工作比约束还要认得出哪个变量是电压。
 // 开关照常能开：想先把配置填好、目标以后再补
+const boVoltageWarning = computed(() => {
+  const voltage = config.paramsList.find((p) => p.name === boRoleValue("voltage"));
+  const lower = voltage?.opt ? voltage.min : voltage?.val;
+  return lower != null && lower !== "" && Number(lower) <= 0
+    ? "电压幅值（V）的固定值或优化下限须大于 0，本次不生效" : "";
+});
 const boIdleReasons = computed(() => {
   const bo = config.algo.bo;
-  const noBand = config.targetsList.some(isBoFrequencyTarget) ? "" : "没有定值模式的频率目标，本次不生效";
+  const noBand = boFrequencyTarget.value ? "" : bo.frequencyMetric
+    ? "所选频率目标已失效，请重新选择" : "没有定值模式的频率目标，本次不生效";
   return {
-    band: bo.band.enabled ? noBand : "",
+    band: bo.band.enabled ? (noBand || (!bo.band.pullIn && !bo.band.rescue ? "未选择进带方式，本次不生效" : "")) : "",
     lock: bo.lock.enabled ? noBand : "",
     anchor: bo.anchor.radius == null ? "" : noBand,
     workingRatio: !bo.physics.workingRatio.enabled ? "" : (
-      noBand || (boRoleValue("voltage") ? "" : "电压角色没有对应到参数，本次不生效")),
+      (bo.physics.workingRatio.f0 > 0 ? "" : noBand) || (boRoleValue("voltage") ? boVoltageWarning.value : "电压角色没有对应到参数，本次不生效")),
   };
 });
+const boRescueHint = computed(() => {
+  if (!config.algo.bo.band.rescue) return "";
+  if (boVoltageWarning.value) return boVoltageWarning.value;
+  const optimized = role => config.paramsList.some(p => p.opt && p.name === boRoleValue(role));
+  return optimized("cathode_radius") && optimized("voltage")
+    ? "还需要阳极内半径、磁场和腔数。请核对角色映射与工程参数。"
+    : "阴极半径、电压都必须是优化变量，本次不生效。";
+});
 const boBandText = computed(() => (boBandWidth.value == null
-  ? "先配置频率目标" : `按带宽 ${ghz(boBandWidth.value)}`));
+  ? "先配置频率目标" : `按带宽 ${frequencyText(boBandWidth.value)}`));
 const boLockText = computed(() => (boBandWidth.value == null
-  ? "先配置频率目标" : `带宽的 1/8，即 ${ghz(boBandWidth.value / 8)}`));
+  ? "先配置频率目标" : `带宽的 1/8，即 ${frequencyText(boBandWidth.value / 8)}`));
 const boSoftText = "半个带宽";   // 框只有 110 像素宽，带宽数字写在下面那行说明里
 const boSoftHint = computed(() => (boBandWidth.value == null
-  ? "留空按半个带宽（先配置频率目标）" : `留空按半个带宽（${ghz(boBandWidth.value / 2)} GHz）`));
+  ? "留空按半个带宽（先配置频率目标）" : `留空按半个带宽（${frequencyText(boBandWidth.value / 2)}）`));
 const boDiscernibleText = computed(() => (boBandWidth.value == null
-  ? "先配置频率目标" : `带宽的 1/3，即 ${ghz(boBandWidth.value / 3)}`));
+  ? "先配置频率目标" : `带宽的 1/3，即 ${frequencyText(boBandWidth.value / 3)}`));
 // 名额的思考强度和模型下拉框的选项：后端配置的模型名字、接口认的档位（/api/llm/options，不带密钥）。
 // 没取到时档位按 z.ai 文档的三档（GLM-5.4、GLM-5.3 系列只支持 low / high / max），模型只剩“默认”。
 // loaded：后端答过一次。没答过（后端没开）时分不清“没配置大模型”和“连不上”，不提示
 const QUOTA_EFFORT_LABELS = { low: "低", medium: "中", high: "高", max: "最大" };
-const llmOptions = ref({ available: false, loaded: false, model: null, fallback: [], efforts: ["low", "high", "max"] });
+const llmOptions = ref({ available: false, loaded: false, model: null, fallback: [], efforts: ["low", "high", "max"], windowTubes: [] });
+const windowTubeWarning = computed(() => {
+  const options = llmOptions.value.windowTubes;
+  if (!options.length) return "未取得跨管对照列表，已有选择会保留，请检查后端连接或版本。";
+  const selected = config.algo.bo.llmAssist.warmStart.windowTubes;
+  const unknown = selected.filter((key) => !options.some((option) => option.value === key));
+  return unknown.length ? `当前版本无法引用 ${unknown.join("、")}，请移除或重新选择。` : "";
+});
 const fetchLlmOptions = async () => {
   try {
     const { data } = await axios.get(`${API_BASE}/llm/options`);
@@ -2624,6 +2737,8 @@ const fetchLlmOptions = async () => {
         model: typeof data.model === "string" ? data.model : null,
         fallback: Array.isArray(data.fallback) ? data.fallback.filter((m) => typeof m === "string") : [],
         efforts: data.efforts,
+        windowTubes: Array.isArray(data.windowTubes) ? data.windowTubes.filter(
+          (o) => typeof o?.value === "string" && typeof o.label === "string") : [],
       };
     }
   } catch (err) {
@@ -2639,17 +2754,15 @@ const quotaModelOptions = computed(() => [
   { value: "", label: llmOptions.value.model ? `默认模型（${llmOptions.value.model}）` : "默认模型" },
   ...llmOptions.value.fallback.map((value) => ({ value, label: value })),
 ]);
-// 敏感度来源的下拉：从历史任务里选一个做过轴向扰动实验的（任务名里通常带“敏感度”）。同一个工程的排前面（按工程文件名比：
-// 早先的敏感度任务有的是用工程副本建的，完整路径和源工程不一样），同类里名字带“敏感度”的排前面。
-// 选错了引擎读不到方向表，启动时会在日志里提醒，照常按没有它来跑
+// 同名 CST 文件可能是另一根管。同路径才标为本工程，副本可按完整路径自行选择。
 const sensitivitySourceOptions = computed(() => {
-  const projectOf = (path) => (path || "").split(/[\\/]/).pop();
+  const projectOf = projectPathKey;
   const rank = (t) => [Number(Boolean(projectOf(t.cst_path)) && projectOf(t.cst_path) === projectOf(config.cstPath)),
     Number((t.name || "").includes("敏感度"))];
   return [...historyTasks.value]
     .filter((t) => t.status !== "running")
     .sort((a, b) => rank(b)[0] - rank(a)[0] || rank(b)[1] - rank(a)[1])
-    .map((t) => ({ value: t.id, label: `${rank(t)[0] ? "本工程 · " : "别的工程 · "}${t.name || t.id}（${t.id}）` }));
+    .map((t) => ({ value: t.id, label: `${rank(t)[0] ? "本工程 · " : "别的工程 · "}${t.name || t.id}（${t.id}）${rank(t)[0] || !t.cst_path ? "" : " " + t.cst_path}` }));
 });
 // 联合扰动的一个点引擎留不留：往 step 的方向挪，哪个变量挪不动（基准值就贴着那一侧的上下限）这个点就跳过
 // （同 engine/bo_cold.py 的 _initial_points）。按 2 位小数取值时，引擎先把上下限和基准值收到网格上再比
@@ -2662,7 +2775,7 @@ const boJointKept = (first, second, direction) => [first, second].every((p) => {
   const scaled = (value) => Math.round(value * 100 * 1e6) / 1e6;   // 去掉二进制小数的尾数（0.07 × 100 = 7.000000000000001）
   const low = Math.ceil(scaled(p.min)) / 100;
   const high = Math.floor(scaled(p.max)) / 100;
-  const val = Math.round(scaled(p.val)) / 100;
+  const val = Math.sign(p.val) * Math.round(Math.abs(scaled(p.val))) / 100;
   return direction > 0 ? val < high : val > low;
 });
 // 开局要仿真的点数，和引擎一致：基准 1 个 + 铺开点 + 联合扰动（每对 2 个）。
@@ -2681,7 +2794,7 @@ const coldBoInitialBudget = computed(() => {
   return 1 + (config.algo.bo?.hybridRandom ?? 10) + joint;
 });
 const coldBoBudget = computed(() => coldBoInitialBudget.value +
-  (config.algo.nGen || 0) + BO_CONFIRM_COUNT);
+  (config.algo.nGen || 0) + (config.algo.bo?.confirmationCount ?? BO_CONFIRM_COUNT));
 const totalGen = computed(() => isColdBo.value ? (runtimeTotal.value || coldBoBudget.value) : config.algo.nGen);
 // 状态条上显示的步数。接力任务的点号接着上一次往下编（例如 31 到 43），而总预算是本次的步数，
 // 直接拿点号去除会显示成 43 / 13，所以按“本次走了几步”算；普通任务等于点号本身。
@@ -2694,6 +2807,10 @@ const boMetricOptions = computed(() => config.targetsList.filter((t) => t.path?.
 const boObjectiveOptions = computed(() => boMetricOptions.value.filter((option) => config.targetsList.some(
   (t) => t.name === option.value && ["maximize", "minimize"].includes(t.mode),
 )));
+const boAutoObjectiveLabel = computed(() => {
+  const target = coldBoObjective({ targetsList: config.targetsList.filter((t) => t.path?.trim()) });
+  return target ? "自动选择 " + target.name : "请先配置最大化或最小化目标";
+});
 const chooseOptimizer = (type) => {
   // BO-ONLINE 是清洗前的名字，现在和 BO-COLD 是同一套引擎
   if (type === "BO-ONLINE") type = "BO-COLD";
@@ -2702,6 +2819,8 @@ const chooseOptimizer = (type) => {
   config.algo.type = type;
 };
 
+const spectrumFrequencyUnits = unitOptions("frequency");
+const fftFrequencyUnits = unitOptions("frequency", true);
 const EXTRACT_OPTIONS_MAX_MIN = [
   { label: "稳态后求均值", value: "time_mean" },
   { label: "读取单值标量", value: "0d_scalar" },
@@ -2709,29 +2828,49 @@ const EXTRACT_OPTIONS_MAX_MIN = [
 const EXTRACT_OPTIONS_DISPLAY = [
   { label: "稳态后求均值", value: "time_mean" },
   { label: "寻找最大主峰", value: "freq_peak" },
-  { label: "稳态端口 FFT (时间 ns / 频率 GHz)", value: "time_fft" },
+  { label: "稳态端口 FFT", value: "time_fft" },
   { label: "读取单值标量", value: "0d_scalar" },
   { label: "带宽计算", value: "bandwidth" },
   { label: "指定频率读取", value: "freq_point" },
 ];
 const getTargetExtractOptions = (mode) => {
+  if (isColdBo.value) return EXTRACT_OPTIONS_DISPLAY;
   if (mode === "maximize" || mode === "minimize") return EXTRACT_OPTIONS_MAX_MIN;
-  if (mode === "target") return [{ label: "寻找最大主峰", value: "freq_peak" }];
+  if (mode === "target") return EXTRACT_OPTIONS_DISPLAY.filter(t => ["freq_peak", "time_fft"].includes(t.value));
   return EXTRACT_OPTIONS_DISPLAY;
+};
+const setExtraction = (target, method) => {
+  editMeasurement(target, "extractMethod", method);
+  if (["freq_peak", "time_fft"].includes(method)) target.sourceFrequencyUnit ??= "GHz";
+  else delete target.sourceFrequencyUnit;
+  const c = target.constraints;
+  if (method !== "time_mean") c.max_fluc = null;
+  if (target.mode !== "target" || !["freq_peak", "time_fft"].includes(method)) {
+    c.max_side_ratio = null;
+    if (config.algo.bo.frequencyMetric === target.name) config.algo.bo.frequencyMetric = null;
+  }
 };
 const handleTargetModeChange = (target, mode) => {
   target.mode = mode;
-  if (mode === "target") {
-    target.extractMethod = "freq_peak";
-  } else if (
-    (mode === "maximize" || mode === "minimize") &&
-    !["time_mean", "0d_scalar"].includes(target.extractMethod)
-  ) {
-    target.extractMethod = "time_mean";
-  }
+  const options = getTargetExtractOptions(mode);
+  const defaultFrequency = mode === "target" && !["freq_peak", "time_fft"].includes(target.extractMethod);
+  setExtraction(target, defaultFrequency ? "freq_peak"
+    : options.some(o => o.value === target.extractMethod) ? target.extractMethod : options[0].value);
+  if (mode === "display_only") target.constraints.enable = false;
+  if (mode === "target") target.constraints.min = target.constraints.max = null;
+  else target.constraints.max_diff = null;
+  const bo = config.algo.bo;
+  if (bo.objective === target.name && !["maximize", "minimize"].includes(mode)) bo.objective = null;
+  if (bo.frequencyMetric === target.name && mode !== "target") bo.frequencyMetric = null;
+};
+const renameTarget = (target, value) => {
+  const bo = config.algo.bo;
+  if (bo.objective != null && bo.objective === target.name) bo.objective = value;
+  if (bo.frequencyMetric != null && bo.frequencyMetric === target.name) bo.frequencyMetric = value;
+  target.name = value;
 };
 
-const addTarget = () => {
+const addTarget = (fields = {}) => {
   config.targetsList.push({
     id: generateId(),
     name: "新目标",
@@ -2748,7 +2887,7 @@ const addTarget = () => {
     bw_compare: "less",
     bw_freq_range: null,
     // 指定频率读取参数
-    target_freq: 2.45,
+    target_freq: null,
     freq_interp: true,
     require_extremum: false,
     extremum_type: "min",
@@ -2761,19 +2900,24 @@ const addTarget = () => {
       max_fluc: null,
       max_side_ratio: null,
     },
+    ...fields,
   });
 };
 
 const removeTarget = (id) => {
   const idx = config.targetsList.findIndex((t) => t.id === id);
-  if (idx !== -1) config.targetsList.splice(idx, 1);
+  if (idx !== -1) {
+    const [removed] = config.targetsList.splice(idx, 1);
+    if (config.algo.bo.objective === removed.name) config.algo.bo.objective = null;
+    if (config.algo.bo.frequencyMetric === removed.name) config.algo.bo.frequencyMetric = null;
+  }
 };
 
 const generateInjectTemplate = () => {
   const template = {};
   config.paramsList.forEach((p) => {
     if (p.opt) {
-      template[p.name] = Number(p.val.toFixed(2));
+      template[p.name] = p.val;
     }
   });
   // 格式化为 JSON 字符串并写入输入框
@@ -2781,82 +2925,136 @@ const generateInjectTemplate = () => {
   message.success("变量模板已生成，请在此基础上修改数值");
 };
 
+// 只有当前工程的最后一次请求可以回填。历史任务与运行中接管也走同一套映射。
 let configRequest = 0;
-const tryLoadConfig = async (path) => {
-  const request = ++configRequest;
-  if (!path) return;
-  try {
-    const res = await axios.post(`${API_BASE}/load_config`, {
-      cstPath: path,
-      configType: "optimization",
-    });
-    if (request !== configRequest || config.cstPath !== path || isPageUnmounting) return;
-    if (res.data.status === "error") {
-      message.error(res.data.message || "读取工程配置失败");
-      return;
-    }
-    if (res.data.status === "success") {
-      const saved = res.data.config;
+let variableRequest = 0;
+let boundProject = "";
+const projectLoading = ref(false);
+const variablesLoading = ref(false);
+const configBusy = computed(() => projectLoading.value || variablesLoading.value || isLoadingHistory.value || isResuming.value);
+const projectPathKey = (path) => {
+  const value = String(path || "").trim().replace(/\\/g, "/");
+  return /^(?:[a-z]:|\/\/)/i.test(value) ? value.toLowerCase() : value;
+};
 
-      if (saved.taskName) config.taskName = saved.taskName;
-      if (saved.paramsList && Array.isArray(saved.paramsList)) {
-        config.paramsList = saved.paramsList.map((p) => ({
-          ...p,
-          id: p.id || generateId(),
-        }));
-      }
+const invalidateProjectRequests = () => {
+  ++configRequest;
+  ++variableRequest;
+  projectLoading.value = variablesLoading.value = false;
+};
+const applyProjectConfig = (saved, path, keepBo = false) => {
+  const blank = blankOptimization();
+  boundProject = projectPathKey(path);
+  config.cstPath = path || "";
+  config.projectRevision = saved.projectRevision || null;
+  config.roleHints = [];
+  config.selectedHistoryPath = path || null;
+  config.taskName = saved.taskName || blank.taskName;
+  config.env = { ...blank.env, ...saved.env };
+  config.algo = blank.algo;
+  applySavedAlgo(saved.algo);
+  if (keepBo) chooseOptimizer("BO-COLD");
+  // 条目 ID 只用作界面键。旧记录可能没有 ID 或 ID 重复，不能按缺失的 ID 删除别的目标。
+  config.paramsList = (Array.isArray(saved.paramsList) ? saved.paramsList : [])
+    .map((p) => ({ ...p, id: generateId() }));
+  config.targetsList = (Array.isArray(saved.targetsList) ? saved.targetsList : [])
+    .map((t) => ({
+      ...t, id: generateId(), multiplier: t.multiplier ?? 1,
+      ...(["freq_peak", "time_fft"].includes(t.extractMethod) ? { sourceFrequencyUnit: t.sourceFrequencyUnit ?? "GHz" } : {}),
+      bw_threshold: t.bw_threshold ?? -10, bw_compare: t.bw_compare || "less",
+      bw_freq_range: t.bw_freq_range ?? null, target_freq: t.target_freq ?? null,
+      freq_interp: t.freq_interp ?? true, require_extremum: t.require_extremum ?? false,
+      extremum_type: t.extremum_type || "min",
+      constraints: { enable: false, fluc_type: "relative", min: null, max: null,
+        max_diff: null, max_fluc: null, max_side_ratio: null, ...t.constraints },
+    }));
+  activeWaveTab.value = config.targetsList[0]?.name || "";
+};
 
-      if (saved.env) {
-        config.env = {
-          ...config.env,
-          ...saved.env,
-        };
-      }
-
-      if (saved.targetsList && Array.isArray(saved.targetsList)) {
-        config.targetsList = saved.targetsList.map((t) => ({
-          ...t,
-          // 确保新参数有默认值
-          bw_threshold: t.bw_threshold ?? -10.0,
-          bw_compare: t.bw_compare || "less",
-          bw_freq_range: t.bw_freq_range || null,
-          target_freq: t.target_freq ?? 2.45,
-          freq_interp: t.freq_interp !== undefined ? t.freq_interp : true,
-          require_extremum: t.require_extremum !== undefined ? t.require_extremum : false,
-          extremum_type: t.extremum_type || "min",
-          constraints: t.constraints || {
-            enable: false,
-            min: null,
-            max: null,
-            max_diff: null,
-            max_fluc: null,
-            max_side_ratio: null,
-          },
-        }));
-      }
-
-      if (saved.algo) {
-        // 从“BO”入口进来的页面，读完专属配置后仍留在 BO 上
-        const keepBo = route.query.bo === "online" && !isRunning.value && isColdBo.value;
-        applySavedAlgo(saved.algo);
-        if (keepBo) chooseOptimizer("BO-COLD");
-      }
-
-      message.success(`已自动加载专属配置`);
-      sortVariables();
-    }
-  } catch (err) {
-    console.error("加载配置请求失败", err);
+const clearProjectResults = () => {
+  displayedTaskId.value = "";
+  logs.value = [];
+  currentGen.value = runtimeTotal.value = 0;
+  ++inspectorRequestToken;
+  for (const obj of [bestMetrics, trendSeriesData, allDataPool, telemetryData]) {
+    for (const key of Object.keys(obj)) delete obj[key];
+  }
+  trendAxisData.length = scatterDataArrayRaw.length = 0;
+  scatterFilterScore.value = null;
+  Object.assign(scatterConfig, { xAxis: "", yAxis: "", color: "score" });
+  for (const chart of [inspectorChart, scatterChart, trendChart]) {
+    chart?.hideLoading();
+    chart?.clear();
   }
 };
 
-// ====== 修改：触发路径变化时，调用加载函数 ======
-const syncPath = (val) => {
-  if (val) {
-    config.cstPath = val;
-    tryLoadConfig(val); 
-    fetchModelPreview();
+const tryLoadConfig = async (path) => {
+  const request = ++configRequest;
+  if (!path) return;
+  projectLoading.value = true;
+  const stale = () => request !== configRequest || config.cstPath !== path || isPageUnmounting || isRunning.value;
+  try {
+    const { data } = await axios.post(`${API_BASE}/load_config`, {
+      cstPath: path, configType: "optimization",
+    });
+    if (stale()) return;
+    const revisionChanged = config.projectRevision && data.projectRevision && config.projectRevision !== data.projectRevision;
+    if (data.status === "project_changed" || (revisionChanged && data.status === "not_found")) {
+      const previousType = config.algo.type;
+      applyProjectConfig({}, path);
+      chooseOptimizer(previousType);
+      clearProjectResults();
+      config.projectRevision = data.projectRevision || null;
+      message.warning(data.status === "project_changed" ? data.message : "工程内容已更换，请重新读取变量并核对目标。");
+      return;
+    }
+    if (data.status === "not_found") {
+      config.projectRevision = data.projectRevision || null;
+      message.info("该工程没有已保存的优化配置，请核对变量和目标。");
+      return;
+    }
+    if (data.status !== "success" || !data.config) {
+      message.error(data.message || "读取工程配置失败");
+      return;
+    }
+    const saved = data.config;
+    if ((saved.configType && saved.configType !== "optimization") ||
+        (saved.cstPath && projectPathKey(saved.cstPath) !== projectPathKey(path))) {
+      message.warning("存档的用途或工程路径与当前选择不同，已跳过自动载入。");
+      return;
+    }
+    applyProjectConfig(saved, path, route.query.bo === "online" && isColdBo.value);
+    config.projectRevision = data.projectRevision || saved.projectRevision || null;
+    sortVariables();
+    if (data.legacyConfig) message.warning("旧配置只记录了工程路径，请核对是否仍为同一份工程。");
+    else message.success("已自动加载专属配置");
+  } catch (err) {
+    if (!stale()) message.error("读取工程配置失败，请确认路径后重试。");
+  } finally {
+    if (request === configRequest) projectLoading.value = false;
   }
+};
+
+const syncPath = (value) => {
+  if (isRunning.value || isResuming.value || prechecking.value) return;
+  const path = String(value || "").trim();
+  const key = projectPathKey(path);
+  config.cstPath = path;
+  if (boundProject === key && !projectLoading.value && !isLoadingHistory.value) return;
+  ++historyRequest;
+  isLoadingHistory.value = false;
+  invalidateProjectRequests();
+  if (boundProject && boundProject !== key) {
+    // 同名变量也不能沿用另一根管子的基准值、范围、角色与腔数。
+    const previousType = config.algo.type;
+    applyProjectConfig({}, path);
+    chooseOptimizer(previousType);
+    clearProjectResults();
+  }
+  boundProject = key;
+  config.selectedHistoryTask = null;
+  tryLoadConfig(path);
+  fetchModelPreview();
 };
 const addVariable = () => {
   config.paramsList.push({
@@ -2917,12 +3115,28 @@ const guessRange = (value) => {
 const readFromCST = async () => {
   const path = config.cstPath;
   if (!path) return message.warning("请先填写 CST 项目路径！");
+  if (configBusy.value || isRunning.value) return;
+  const request = ++variableRequest;
+  variablesLoading.value = true;
   message.loading("正在扫描 CST 变量...");
   try {
     const res = await axios.post(`${API_BASE}/parse_cst_params`, { cstPath: path });
-    if (config.cstPath !== path) return;
+    if (variableRequest !== request || isPageUnmounting || config.cstPath !== path || isRunning.value) return;
     if (res.data.status === "success") {
       const params = Object.entries(res.data.params);
+      if (!params.length || params.some(([, value]) => !Number.isFinite(value))) {
+        message.warning("没有读到可用的完整数值变量表，保留当前配置。");
+        return;
+      }
+      if (config.projectRevision && res.data.projectRevision && config.projectRevision !== res.data.projectRevision) {
+        const previousType = config.algo.type;
+        applyProjectConfig({}, path);
+        chooseOptimizer(previousType);
+        clearProjectResults();
+        message.warning("工程文件已变化，已清除旧配置。请核对新变量的范围和结果路径。");
+      }
+      config.projectRevision = res.data.projectRevision || null;
+      config.roleHints = Array.isArray(res.data.roleHints) ? res.data.roleHints : [];
       const names = new Set(params.map(([name]) => name));
       // 原有的按原顺序排在前面，新导入的在后面
       const kept = config.paramsList.filter((p) => names.has(p.name));
@@ -2935,8 +3149,7 @@ const readFromCST = async () => {
         added.push({
           id: generateId(),
           name,
-          min: Number(min.toFixed(2)),
-          max: Number(max.toFixed(2)),
+          min, max,
           val: value,
           opt: false, // 默认不优化，由用户手动勾选
         });
@@ -2950,9 +3163,11 @@ const readFromCST = async () => {
       message.warning(res.data.message);
     }
   } catch (err) {
-    if (config.cstPath === path) {
+    if (variableRequest === request && !isPageUnmounting && config.cstPath === path) {
       message.error(err.response?.data?.message || "变量读取失败，请检查后端连接");
     }
+  } finally {
+    if (variableRequest === request) variablesLoading.value = false;
   }
 };
 
@@ -2963,8 +3178,11 @@ const saveConfig = async () => {
     return;
   }
   try {
+    const path = config.cstPath;
     const res = await axios.post(`${API_BASE}/save_config`, buildConfigPayload());
+    if (config.cstPath !== path) return;
     if (res.data.status === "success") {
+      if (res.data.projectRevision) config.projectRevision = res.data.projectRevision;
       message.success("该配置已保存！");
     }
   } catch (err) {
@@ -2983,11 +3201,7 @@ const triggerFileInput = async () => {
       : (await axios.get(`${API_BASE}/browse_cst`)).data;
 
     if (payload.status === "success") {
-      config.cstPath = payload.path;
-
-      // 触发后续联动（尝试加载该路径的历史配置，并刷新模型图）
-      tryLoadConfig(config.cstPath);
-      fetchModelPreview();
+      syncPath(payload.path);
       message.success("已成功获取路径！");
     } else if (payload.status === "cancelled") {
       message.info("已取消选择");
@@ -3034,7 +3248,7 @@ const boPhaseDetail = computed(() => {
     // 选点步一共有几个：跑完的任务直接数记录（接力任务的配置里写的是原任务的步数，对不上）；
     // 还在跑的按配置算，已经跑过的步数比它多时以记录为准
     const done = countPhaseUpTo("search", Infinity);
-    const planned = Math.max(config.algo.nGen || 0, runtimeTotal.value - initial - BO_CONFIRM_COUNT);
+    const planned = Math.max(config.algo.nGen || 0, runtimeTotal.value - initial - (config.algo.bo?.confirmationCount ?? BO_CONFIRM_COUNT));
     const total = historyTasks.value.find((t) => t.id === displayedTaskId.value)?.status === "completed"
       ? done
       : Math.max(done, planned);
@@ -3404,7 +3618,7 @@ const initCharts = () => {
           name: isColdBo.value ? "点" : "Gen",
           nameGap: 28,
         },
-        yAxis: yAxisArr,
+        yAxis: yAxisArr.length ? yAxisArr : [{ type: "value", show: false }],
         series: seriesArr,
       },
       true,
@@ -3424,8 +3638,9 @@ const refreshScatterFilter = () => {
   const getVal = (d, key) => {
     if (key === "score") return d.score;
     if (key === BO_ATTEMPT_AXIS || key === GEN_AXIS) return d.gen;
-    if (d.metrics && d.metrics[key] !== undefined) return d.metrics[key];
-    if (d.params && d.params[key] !== undefined) return d.params[key];
+    // 工程参数名可能恰好与目标、得分或图表保留键同名。
+    if (key.startsWith("metric:")) return d.metrics?.[key.slice(7)];
+    if (key.startsWith("param:")) return d.params?.[key.slice(6)];
     return null;
   };
   const coordinate = (d, key) => {
@@ -3598,7 +3813,7 @@ const updateInspectorChart = async () => {
 
   if (data) {
     if (!config.targetsList.some((target) => target.name === activeWaveTab.value)) {
-      activeWaveTab.value = config.targetsList[0]?.name || "mainMode";
+      activeWaveTab.value = config.targetsList[0]?.name || "";
     }
     const currentTab = activeWaveTab.value;
 
@@ -3613,14 +3828,8 @@ const updateInspectorChart = async () => {
 
     if (curveData && curveData.x && curveData.y) {
       const isFft = targetCfg && ["freq_peak", "time_fft"].includes(targetCfg.extractMethod);
-      const isFreqDomain = targetCfg && ["freq_peak", "time_fft", "bandwidth", "freq_point"].includes(targetCfg.extractMethod);
-      const multiplier = targetCfg ? Number(targetCfg.multiplier) : 1.0;
-
-      let plotData = curveData.x.map((xVal, idx) => [
-        xVal,
-        curveData.y[idx] * multiplier,
-      ]);
-
+      const wave = waveformSeries(curveData, targetCfg, currentTab);
+      const plotData = wave.x.map((xVal, idx) => [xVal, wave.y[idx]]);
       // 自动分配颜色：主模/仅展示用紫色，频域红色，其余绿色
       const themeColor = isDisplayOnly
         ? "#8b5cf6"
@@ -3628,15 +3837,15 @@ const updateInspectorChart = async () => {
           ? "#ef4444"
           : "#22a87a";
 
-      option.xAxis.name = isFreqDomain ? "Freq (GHz)" : "Time (ns)";
-      option.yAxis.name = currentTab;
+      option.xAxis.name = wave.xName;
+      option.yAxis.name = wave.yName;
       option.yAxis.nameTextStyle = { color: themeColor };
 
       option.series = [
         {
           name: currentTab,
           type: "line",
-          smooth: !isFreqDomain,
+          smooth: false,
           showSymbol: false,
           itemStyle: { color: themeColor },
           lineStyle: { color: themeColor, width: 3 },
@@ -3734,9 +3943,8 @@ onMounted(async () => {
   document.addEventListener("fullscreenchange", handleFullscreenChange);
   window.addEventListener("resize", handleResize);
   unsubscribeCstDrop = onCstFileDropped((droppedPath) => {
-    config.cstPath = droppedPath;
-    tryLoadConfig(config.cstPath);
-    fetchModelPreview();
+    if (isRunning.value || isResuming.value || prechecking.value) return;
+    syncPath(droppedPath);
     message.success("已载入拖入的 CST 工程路径");
   });
 
@@ -3871,13 +4079,12 @@ const setDefaultScatterAxes = () => {
   const unset = !scatterConfig.xAxis || !scatterConfig.yAxis;
   const follows = scatterConfig.xAxis === BO_ATTEMPT_AXIS || scatterConfig.xAxis === GEN_AXIS;
   if (!unset && !follows) return;
-  const objective = config.targetsList.find((target) => target.name === config.algo.bo?.objective)
+  const objective = (isColdBo.value && coldBoObjective(config))
     || config.targetsList.find((target) => ["maximize", "minimize"].includes(target.mode))
     || config.targetsList[0];
   scatterConfig.xAxis = isColdBo.value ? BO_ATTEMPT_AXIS : GEN_AXIS;
-  scatterConfig.yAxis = objective
-    ? objective.name
-    : (config.paramsList.find((p) => p.opt)?.name || "");
+  const param = config.paramsList.find((p) => p.opt);
+  scatterConfig.yAxis = objective ? `metric:${objective.name}` : (param ? `param:${param.name}` : "");
 };
 
 // 横轴、纵轴能选的：步数、优化变量、目标指标。得分只做颜色，不当轴：遗传算法的得分里有负一千万的
@@ -3888,11 +4095,11 @@ const axisOptions = computed(() => {
   else options.push({ label: "代数", value: GEN_AXIS });
   // 仅提取勾选了 opt 的优化变量，过滤掉无关紧要的固定参数
   config.paramsList.forEach((p) => {
-    if (p.opt) options.push({ label: `[参数] ${p.name}`, value: p.name });
+    if (p.opt) options.push({ label: `[参数] ${p.name}`, value: `param:${p.name}` });
   });
   // 提取所有的目标指标
   config.targetsList.forEach((t) => {
-    options.push({ label: `[指标] ${t.name}`, value: t.name });
+    options.push({ label: `[指标] ${t.name}`, value: `metric:${t.name}` });
   });
   return options;
 });
@@ -3905,7 +4112,7 @@ const axisNumber = (value) => {
   const num = Number(value);
   const abs = Math.abs(num);
   if (!Number.isFinite(num)) return String(value);
-  if (abs >= 1e6) return num.toExponential(1);
+  if (abs >= 1e6 || (abs > 0 && abs < 1e-3)) return num.toExponential(1);
   if (abs >= 1000) return num.toLocaleString("en-US", { maximumFractionDigits: 0 });
   if (abs >= 100) return num.toLocaleString("en-US", { maximumFractionDigits: 1 });
   if (abs >= 10) return String(Number(num.toFixed(1)));
@@ -3979,7 +4186,7 @@ const fetchHistoryTasks = async () => {
       return { value: t.id, label: parts.filter(Boolean).join(" · ") };
     });
     historyPathOptions.value = [...new Set(historyTasks.value.map((t) => t.cst_path).filter(Boolean))]
-      .map((p) => ({ value: p, label: p.split(/[\\/]/).pop() || p }));
+      .map((p) => ({ value: p, label: p }));
   } catch (err) {
     console.error("获取历史任务失败", err);
   }
@@ -3988,13 +4195,15 @@ const fetchHistoryTasks = async () => {
 let historyRequest = 0;
 const historyInspectionPoint = (rows) => {
   const waves = rows.filter((item) => item.has_waveform !== false && (isColdBo.value || item.is_valid !== false));
-  const best = waves.filter((item) => item.score != null && Number.isFinite(Number(item.score)))
+  const best = waves.filter((item) => item.score != null && Number.isFinite(Number(item.score))
+    && item.is_valid !== false && item.metrics?._bo?.phase !== "confirmation")
     .reduce((top, item) => !top || Number(item.score) > Number(top.score) ? item : top, null);
   return best || (isColdBo.value ? latestByAttempt(waves) : waves[0]);
 };
 
 const loadHistoricalTask = async (taskId) => {
   const request = ++historyRequest;
+  if (taskId) invalidateProjectRequests();
   if (!taskId) {
     isLoadingHistory.value = false;
     return;
@@ -4009,55 +4218,13 @@ const loadHistoricalTask = async (taskId) => {
     if (request !== historyRequest || isRunning.value || config.selectedHistoryTask !== taskId || isPageUnmounting) return;
     if (resData.data.status === "success") {
       const d = resData.data;
+      const saved = d.config_json || {};
+      clearProjectResults();
       displayedTaskId.value = taskId;
       runtimeTotal.value = d.total_gen || 0;
-
-      // 与上面保持完全一致的配置恢复逻辑
-      if (d.config_json) {
-        const saved = d.config_json;
-        if (saved.taskName) config.taskName = saved.taskName;
-        if (saved.paramsList && Array.isArray(saved.paramsList)) {
-          config.paramsList = saved.paramsList.map((p) => ({
-            ...p,
-            id: p.id || generateId(),
-          }));
-        }
-        if (saved.env) {
-          config.env = {
-            ...config.env,
-            ...saved.env,
-          };
-        }
-        applySavedAlgo(saved.algo);
-        if (saved.cstPath) config.cstPath = saved.cstPath;
-        if (saved.targetsList && Array.isArray(saved.targetsList)) {
-          config.targetsList = saved.targetsList.map((t) => ({
-            ...t,
-            // 确保新参数有默认值
-            bw_threshold: t.bw_threshold ?? -10.0,
-            bw_compare: t.bw_compare || "less",
-            bw_freq_range: t.bw_freq_range || null,
-            target_freq: t.target_freq ?? 2.45,
-            freq_interp: t.freq_interp !== undefined ? t.freq_interp : true,
-            require_extremum: t.require_extremum !== undefined ? t.require_extremum : false,
-            extremum_type: t.extremum_type || "min",
-            constraints: t.constraints || {
-              enable: false,
-              min: null,
-              max: null,
-              max_diff: null,
-            },
-          }));
-          const targetExists = config.targetsList.some(
-            (target) => target.name === activeWaveTab.value,
-          );
-          if (!targetExists && config.targetsList.length > 0) {
-            activeWaveTab.value = config.targetsList[0].name;
-          }
-        }
-      } else {
-        config.algo.nGen = d.total_gen || 50;
-      }
+      const historyPath = historyTasks.value.find((t) => t.id === taskId)?.cst_path;
+      applyProjectConfig(saved, saved.cstPath || historyPath || "");
+      if (!saved.algo) config.algo.nGen = d.total_gen || 50;
 
       initCharts();
 
@@ -4394,6 +4561,9 @@ const pointDetailModel = (bo, index, paramNames) => {
       audit.anchored_candidates != null && ["候选池里有锚的候选数", audit.anchored_candidates],
     ]);
   }
+  if (audit.gp) {
+    model["GP 训练数据（选点时）"] = section(gpTrainingRows(audit.gp).map(({ label, value }) => [label, value]));
+  }
   if (judge) {
     // 名额点：GP 当时对它的裁判记录（它不经 GP 裁决，这份记录留作事后对照）
     model["GP 对这个名额点的看法"] = judge.duplicate
@@ -4570,14 +4740,9 @@ const handleFullscreenChange = () => {
         axisLabel: { fontSize: axisFontSize, color: tc },
         splitLine: dashStyle,
       },
-      yAxis: [
-        {
-          axisLabel: { fontSize: axisFontSize, color: tc },
-          splitLine: dashStyle,
-        },
-        { axisLabel: { fontSize: axisFontSize, color: tc } },
-        { axisLabel: { fontSize: axisFontSize, color: tc } },
-      ],
+      yAxis: (trendChart.getOption()?.yAxis || []).map((_, i) => ({
+        axisLabel: { fontSize: axisFontSize, color: tc }, ...(i === 0 ? { splitLine: dashStyle } : {}),
+      })),
     });
   }
 
@@ -4675,53 +4840,15 @@ const restoreMonitorSnapshot = async (taskId, socket, attaching) => {
       const d = resData.data;
       runtimeTotal.value = d.total_gen || 0;
 
-      // 优先全量恢复配置面板，如果没有老配置，再退化回只改总代数
-      if (attaching && d.config_json) {
-        const saved = d.config_json;
-        if (saved.taskName) config.taskName = saved.taskName;
-        if (saved.paramsList && Array.isArray(saved.paramsList)) {
-          config.paramsList = saved.paramsList.map((p) => ({
-            ...p,
-            id: p.id || generateId(),
-          }));
-        }
-        if (saved.env) {
-          config.env = {
-            ...config.env,
-            ...saved.env,
-            mainMode: {
-              ...config.env.mainMode,
-              ...(saved.env.mainMode || {}),
-            },
-          };
-        }
-        applySavedAlgo(saved.algo);
-        if (saved.targetsList && Array.isArray(saved.targetsList)) {
-          config.targetsList = saved.targetsList.map((t) => ({
-            ...t,
-            // 确保新参数有默认值
-            bw_threshold: t.bw_threshold ?? -10.0,
-            bw_compare: t.bw_compare || "less",
-            bw_freq_range: t.bw_freq_range || null,
-            target_freq: t.target_freq ?? 2.45,
-            freq_interp: t.freq_interp !== undefined ? t.freq_interp : true,
-            require_extremum: t.require_extremum !== undefined ? t.require_extremum : false,
-            extremum_type: t.extremum_type || "min",
-            constraints: t.constraints || {
-              enable: false,
-              min: null,
-              max: null,
-              max_diff: null,
-              max_fluc: null,
-              max_side_ratio: null,
-            },
-          }));
-        }
-        if (saved.cstPath) config.cstPath = saved.cstPath;
-      } else if (attaching) {
-        config.algo.nGen = d.total_gen || 50;
+      if (attaching) {
+        invalidateProjectRequests();
+        const saved = d.config_json || {};
+        const historyPath = historyTasks.value.find((t) => t.id === taskId)?.cst_path;
+        applyProjectConfig(saved, saved.cstPath || historyPath || "");
+        if (!saved.algo) config.algo.nGen = d.total_gen || 50;
+        for (const key of Object.keys(bestMetrics)) delete bestMetrics[key];
+        currentGen.value = 0;
       }
-
       if (attaching) initCharts();
       indexArchivedIndividuals(d.scatter_data, !attaching);
       scatterDataArrayRaw.splice(
@@ -4818,10 +4945,10 @@ const connectWebSocket = (taskId, attaching = false) => {
     if (ws !== socket || currentTaskId.value !== taskId || isPageUnmounting) return;
     const data = JSON.parse(event.data);
     if (data.type === "individual_progress") {
-      // 1. 打印终端日志 (动态读取第一个目标)
-      const firstName = config.targetsList[0]?.name || "Value";
+      // 混合 BO 按实际主目标读，不把配置顺序中的第一项当作主目标。
+      const firstName = (isColdBo.value && coldBoObjective(config)?.name) || config.targetsList[0]?.name || "Value";
       const firstVal = data.metrics?.[firstName];
-      const valueLabel = firstVal != null && Number.isFinite(Number(firstVal)) ? Number(firstVal).toFixed(2) : "—";
+      const valueLabel = firstVal != null && Number.isFinite(Number(firstVal)) ? Number(firstVal).toPrecision(6) : "—";
       logs.value.push(
         `[SYSTEM] 正在计算 Gen ${data.gen} ... [${data.ind}/${data.total_ind}] ${data.is_valid === false ? "样本无效" : "完成"} | ${firstName}: ${valueLabel}`,
       );
@@ -5022,10 +5149,12 @@ const errorText = (error, fallback) => {
 // 用户选“回去修改”时 decision 是 "back"，启动流程就停在那里，保留已经回填的角色。
 const prechecking = ref(false);
 
-// 体检认出来的角色填进“物理角色”一栏：和引擎默认名一样的不用填，别的填上，下次启动时随配置发给后端
+// 新工程需要保留所有经体检确认的映射，包括碰巧和历史默认名一致的项。
 const applyPrecheckRoles = (roles) => {
   for (const { role, name } of roles || []) {
-    if (name && name !== DEFAULT_ROLES[role]) config.algo.bo.roles[role] = name;
+    if (name && (config.algo.bo.roleMode === "project" || name !== DEFAULT_ROLES[role])) {
+      config.algo.bo.roles[role] = name;
+    }
   }
 };
 
@@ -5114,11 +5243,80 @@ const precheckBeforeStart = async () => {
   }
 };
 
+const boGridIssue = ({ paramsList, algo }) => {
+  if (algo.bo.parameterDecimals !== 2) return "";
+  // 用十进制字符串平移小数点，避免 0.29 * 100 的二进制尾差吞掉一个网格点。
+  const ticks = value => {
+    const [digits, exponent] = String(value).split("e");
+    return Number(digits + "e" + (Number(exponent ?? 0) + 2));
+  };
+  const narrow = paramsList.filter(p => p.opt && Number.isFinite(p.min) && Number.isFinite(p.max) &&
+    Math.ceil(ticks(p.min)) >= Math.floor(ticks(p.max)));
+  return narrow.length ? `「${narrow.map(p => p.name).join("、")}」按 2 位小数取值后不足两个网格点。请关闭两位小数取值或扩大范围。` : "";
+};
+
+// 在体检发起外部调用前检查输入。后端仍负责验证整个任务。
+const boConfigurationIssue = ({ paramsList, targetsList, algo }) => {
+  const bo = algo.bo;
+  if (bo.gpAlpha != null && (!Number.isFinite(bo.gpAlpha) || bo.gpAlpha < Math.sqrt(Number.EPSILON))) {
+    return "GP 噪声方差比须不小于数值稳定下限（约 1.49×10⁻⁸），留空为自动估计。";
+  }
+  const params = new Set(paramsList.map(p => p.name));
+  const explicit = new Set();
+  for (const [role, name] of Object.entries(bo.roles)) {
+    if (!name) continue;
+    if (!params.has(name)) return `物理角色 ${role} 对应的参数「${name}」已不存在，请重新选择或清空。`;
+    if (explicit.has(name)) return `参数「${name}」对应多个物理角色，请核对。`;
+    explicit.add(name);
+  }
+  const gridIssue = boGridIssue({ paramsList, algo });
+  if (gridIssue) return gridIssue;
+  if (bo.perturbation != null && !(bo.perturbation > 0 && bo.perturbation <= 0.5)) return "开局扰动比例应大于 0 且不超过 0.5。";
+  const names = new Set();
+  const reserved = new Set(["error", "_bo", "axis", "__proto__", "constructor", "prototype"]);
+  const suffixes = {
+    time_mean: ["_fluc_abs", "_fluc_rel"], freq_peak: ["_side_ratio"], time_fft: ["_side_ratio"],
+    bandwidth: ["_start_freq", "_end_freq", "_center_freq"],
+    freq_point: ["_actual_freq", "_extremum_val", "_extremum_freq", "_is_extremum"],
+  };
+  for (const t of targetsList) {
+    const name = t.name?.trim();
+    if (!name || names.has(name)) return "目标名称必须非空且各不相同，请核对。";
+    names.add(name);
+    for (const suffix of suffixes[t.extractMethod || "time_mean"] || []) reserved.add(name + suffix);
+    const multiplier = Number(t.multiplier ?? 1);
+    if (!Number.isFinite(multiplier) || !multiplier ||
+      (["freq_peak", "time_fft"].includes(t.extractMethod) && multiplier < 0)) {
+      return `请为「${name}」填写有效的非零倍率，频率倍率须大于 0。`;
+    }
+    if (t.extractMethod === "freq_point" && t.path?.trim() && !Number.isFinite(t.target_freq)) {
+      return `请为「${name}」填写查询频率，使用 CST 横轴原单位。`;
+    }
+    if (t.mode === "target" && !(t.tolerance > 0)) return `请为「${name}」填写大于 0 的容差。`;
+  }
+  for (const name of names) {
+    if (reserved.has(name) || name.endsWith("_curve")) return `「${name}」与系统或派生字段同名，请修改目标名称。`;
+  }
+  if (!targetsList.some(t => t.path?.trim() && ["maximize", "minimize"].includes(t.mode)
+    && (!bo.objective || t.name === bo.objective))) return "请指定有结果路径的最大化或最小化目标作为 BO 主目标。";
+  if (bo.frequencyMetric && !targetsList.some(t => t.name === bo.frequencyMetric && isBoFrequencyTarget(t))) {
+    return "所选频率目标已失效，请重新选择带结果路径的频谱定值目标，或清空频率选择。";
+  }
+  return "";
+};
+
 const startOptimization = async () => {
   if (isRunning.value || prechecking.value || isResuming.value) return;
   // 1. 基础校验 (防呆设计)
   if (!config.cstPath) {
     message.error("请先选择或填写 CST 项目路径！");
+    return;
+  }
+  if (configBusy.value) return;
+  const timing = config.env || {};
+  if (["solverTimeout", "pollInterval"].some(key =>
+    key in timing && (!Number.isFinite(timing[key]) || timing[key] <= 0))) {
+    message.warning("单次求解超时和轮询间隔都必须大于零");
     return;
   }
   const optVars = config.paramsList.filter((p) => p.opt);
@@ -5129,6 +5327,11 @@ const startOptimization = async () => {
   if (!config.targetsList.length) {
     message.warning("请至少配置一个优化目标！");
     return;
+  }
+
+  if (isColdBo.value) {
+    const issue = boConfigurationIssue(config);
+    if (issue) return message.warning(issue);
   }
 
   // 开跑前体检：在清图表、锁界面之前做。有发现就弹窗等用户选；选“回去修改”就停在这里，并保留回填的角色
@@ -5248,11 +5451,9 @@ watch(isDarkMode, () => {
     trendChart.setOption({
       tooltip,
       xAxis: { axisLabel: { color: tc }, splitLine: dashStyle },
-      yAxis: [
-        { axisLabel: { color: tc }, splitLine: dashStyle },
-        { axisLabel: { color: tc } },
-        { axisLabel: { color: tc } },
-      ],
+      yAxis: (trendChart.getOption()?.yAxis || []).map((_, i) => ({
+        axisLabel: { color: tc }, ...(i === 0 ? { splitLine: dashStyle } : {}),
+      })),
     });
   }
 });
@@ -6904,6 +7105,12 @@ watch(isDarkMode, () => {
   color: var(--text-secondary);
 }
 
+.role-advice {
+  margin: 4px 0 6px 92px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
 .role-block :deep(.n-grid) {
   row-gap: 10px !important;
 }

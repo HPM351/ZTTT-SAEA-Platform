@@ -119,6 +119,7 @@ test("a rejected submission preserves the task currently on screen", async () =>
   const errors = [];
   const ctx = page("views/CstOpt", ["errorText", "startOptimization"], {
     isRunning: ref(false), prechecking: ref(false), isResuming: ref(false), isPageUnmounting: false,
+    configBusy: ref(false), isColdBo: ref(false),
     config: { cstPath: "example", paramsList: [{ opt: true }], targetsList: [{}] },
     logs: ref([]), pauseState: ref("none"), scatterDataArrayRaw: [{ id: 9 }],
     precheckBeforeStart: async () => ({ decision: null }), scrollToBottom() {}, buildConfigPayload: () => ({}),

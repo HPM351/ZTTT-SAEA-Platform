@@ -11,9 +11,9 @@ from time import monotonic, sleep
 
 from database import Checkpoint, Generation, Individual, SessionLocal, Task, Waveform
 from . import llm_hooks, llm_store, lawlib, precheck, tube_describe
-from .bo_cold import ColdBO, number
+from .bo_cold import ColdBO, NOISE_SOURCES, number
 from .cst_wrapper import run_single_simulation
-from .job_files import remove_working_project, working_project
+from .job_files import remove_working_project, working_project, remember_work_revision
 from .llm_advisor import LLMAdvisor
 from .task_runtime import waiting_at_pause
 
@@ -33,6 +33,73 @@ STATUSES = {"feasible": "达标", "infeasible": "未达标", "unavailable": "指
             "solve_error": "求解失败", "interrupted": "中断"}
 
 
+def _bo_binding(policy):
+    """坐标和观测值需要与创建它们的工程及量纲、约束定义对应。"""
+    cfg = policy.config
+    options = cfg["algo"].get("bo") or {}
+    return {"source": cfg["cstPath"], "parameters": cfg["paramsList"],
+            **({"projectRevision": cfg["projectRevision"]} if cfg.get("projectRevision") else {}),
+            **({"roleMode": options["roleMode"]} if options.get("roleMode") else {}),
+            **({"gpAlpha": policy.gp_alpha} if policy.gp_alpha is not None else {}),
+            "targets": cfg["targetsList"], "env": cfg.get("env"),
+            "objective": policy.objective, "frequency": policy.frequency,
+            "search_calls": policy.search_calls,
+            "options": {k: options.get(k) for k in (
+                "parameterDecimals", "centeredSlot", "slotParameters", "roles", "cavities", "physics",
+                "confirmationCount", "hybridRandom", "jointPerturbation", "seed", "band", "lock", "trust",
+                "anchor", "perturbation", "discernible")}}
+
+
+def validate_resume(policy, envelope):
+    """新断点核对工程定义，旧断点至少检查结构、约束名和坐标。只读，出错前不改变任务状态。"""
+    state = envelope.get("bo_state")
+    if (envelope.get("algo_type") != policy.config["algo"]["type"] or not isinstance(state, dict)
+            or ("bo_binding" in envelope and envelope["bo_binding"] != _bo_binding(policy))):
+        raise ValueError("BO 断点与工程、参数或目标配置不一致，已保留历史记录")
+    rows = state.get("records")
+    if (not isinstance(rows, list) or envelope.get("gen") != len(rows)
+            or not {"pending", "radius", "restart", "failures", "successes"}.issubset(state)
+            or not 0 < (number(state.get("radius")) or 0) <= 1):
+        raise ValueError("BO 断点的进度或搜索状态无效")
+
+    def check_x(x):
+        if (not isinstance(x, list) or len(x) != len(policy.names)
+                or any(not isinstance(v, (int, float)) or number(v) is None or not 0 <= v <= 1 for v in x)):
+            raise ValueError("BO 断点中的参数坐标与当前变量范围不一致")
+
+    def check_point(point):
+        if not isinstance(point, dict) or point.get("phase") not in PHASES:
+            raise ValueError("BO 断点中的阶段记录无效")
+        check_x(point.get("x"))
+
+    expected = {b.metric for b in policy.limits}
+    for i, row in enumerate(rows, 1):
+        check_point(row)
+        values = row.get("constraints")
+        if (row.get("index") != i or not isinstance(values, dict) or set(values) != expected
+                or not isinstance(row.get("feasible"), bool) or "objective" not in row
+                or any(v is not None and number(v) is None for v in values.values())
+                or ((row["objective"] is not None or row["feasible"]) and number(row["objective"]) is None)):
+            raise ValueError(f"BO 断点第 {i} 次的约束或目标记录不一致")
+    if state["pending"] is not None:
+        check_point(state["pending"])
+    session = state.get("challenger")
+    if session is not None and (not isinstance(session, dict)
+            or session.get("index") not in range(1, len(rows) + 1)
+            or number(session.get("objective")) is None):
+        raise ValueError("BO 断点中的挑战者与已算记录不符")
+    plan = state.get("opening_plan")
+    if plan is not None:
+        if (not isinstance(plan, dict) or not isinstance(plan.get("points"), list)
+                or not plan["points"] or not {"warm_last", "warm_reserve"}.issubset(plan)):
+            raise ValueError("BO 断点的开局点表不完整")
+        for point in plan["points"]:
+            check_point(point)
+    for x in state.get("warm_points") or []:
+        check_x(x)
+    return state
+
+
 def _write_checkpoint(db, task_id, policy, state):
     step = len(state["records"])
     # 开局表是惰性生成的。首次提案前不提前生成，取得建议并重建表后和游标、待完成点一起提交。
@@ -46,14 +113,15 @@ def _write_checkpoint(db, task_id, policy, state):
         db.add(row)
     row.gen = step
     # The shared resume route reads the same envelope for the other optimizers.
-    row.state_json = {"algo_type": kind, "gen": step, "Chrom": [], "FitnV": [], "cache": [], "bo_state": state}
+    row.state_json = {"algo_type": kind, "gen": step, "Chrom": [], "FitnV": [], "cache": [],
+                      "bo_binding": _bo_binding(policy), "bo_state": state}
 
 
 def _load_state(task_id, policy):
     with SessionLocal() as db:
         row = db.get(Checkpoint, task_id)
         if row is not None:
-            return row.state_json["bo_state"]
+            return validate_resume(policy, row.state_json)
         state = policy.new_state()
         _write_checkpoint(db, task_id, policy, state)
         db.commit()
@@ -128,6 +196,18 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
                     else f"阴极 {step['cathode_radius']:g} mm、电压 {step['voltage'] / 1e3:g} kV")
             telemetry["进带"] = f"从 #{step['from']} 出发，{what}"
         audit = observed.get("selection_audit") or {}
+        gp_info = audit.get("gp") or {}
+        if gp_info:
+            objective = gp_info["objective"]
+            count = objective["count"]
+            telemetry["主目标 GP"] = (f"{objective['name']} · 入模 {count}/{index - 1} 点"
+                                     + (f" · 标准化 α={objective['alpha']:g}" if count else " · 未拟合"))
+            if objective.get("noise_source") in NOISE_SOURCES:
+                telemetry["主目标 GP"] += " · " + NOISE_SOURCES[objective["noise_source"]]
+            telemetry["约束 GP 入模点数"] = "，".join(
+                f"{name} {item['count']}" for name, item in gp_info["constraints"].items()) or "无"
+            if count <= len(policy.names):
+                telemetry["模型提示"] = f"{len(policy.names)} 个变量，主目标样本较少，预测可能接近均值"
         if "anchored_candidates" in audit:
             used = (audit.get("selected_choice") or {}).get("anchored")
             telemetry["锚定预测"] = (f"池内 {audit['anchored_candidates']} 个候选有锚；"
@@ -304,14 +384,19 @@ def prepare_warm_start(policy, work, warm_cfg, task_id):
     基准点实测固定取本次运行的第 1 个点（基准点仿真之后再问 LLM），不查归档，也不用配置里手写的。
     """
     from . import archived_slopes, tube_archive
+    if policy.check_project_units(work):
+        warm_cfg.pop("tube", None)
+        warm_cfg.pop("directions", None)
+        return None
     archive_off = warm_cfg.get("archive", True) is False
     archived = None
-    if warm_cfg.get("sensitivitiesFrom"):
+    if not archive_off and warm_cfg.get("sensitivitiesFrom"):
         # 三件套之“耦合敏感度”：混合开局没有轴向扰动点，把同一根管子先前任务的轴向斜率交给策略对象，
         # 方向候选、运行中的 LLM 提示词由此拿到敏感度（读不到就按没有处理）
         try:
             archived = archived_slopes.load_archived_slopes(warm_cfg["sensitivitiesFrom"], policy)
             policy.archived_slopes = archived["slopes"]
+            policy.archived_slope_source = {"task": archived["task"], "fixed_diff": archived.get("fixed_diff")}
             logger.info("[%s] 归档轴向斜率来自 %s：%s%s", task_id, archived["task"],
                         {m: len(t) for m, t in archived["slopes"].items()},
                         f"（固定参数不同 {archived['fixed_diff']}）" if archived.get("fixed_diff") else "")
@@ -320,12 +405,20 @@ def prepare_warm_start(policy, work, warm_cfg, task_id):
     info = {}
     described = None
     geometry = warm_cfg.get("structure") == "geometry"
-    if geometry or policy.needs_tube_parameters():
-        # 管型描述：LLM 开局要的管型节从这里出；不带 LLM 的任务也读一次，救活和工作比约束等着管子参数
+    if geometry or policy.uses_tube_physics():
+        # 不带 LLM、物理参数已填齐时也要核对工程建模历史中的场定义和半径。
         try:
             described = tube_describe.describe(work, policy)
             _text, _model, info = described
             info = info or {}
+            # 几何说明、归档表和后续逐点提示须共同尊重已识别的冲突。
+            policy.field_conflict = bool(info.get("field_conflict"))
+            policy.radius_conflict = bool(info.get("radius_conflict"))
+        except tube_describe.IncompatibleTubeUnits as exc:
+            policy.disable_tube_physics(exc)
+            warm_cfg.pop("tube", None)
+            warm_cfg.pop("directions", None)
+            return None
         except Exception:  # noqa: BLE001 读不了工程结构不能让任务死在第一次仿真之前：管子参数改按“物理角色”取，管型节换成要点
             logger.exception("[%s] 管型描述没读出来：没有读工程结构，阳极内半径、阴极半径、磁场按“物理角色”对应的参数取，腔数用手填的", task_id)
         # 管子参数交给策略对象：救活要腔数，工作比约束要阳极内半径、磁场、腔数、阴极半径。管型描述读到的优先，
@@ -341,14 +434,15 @@ def prepare_warm_start(policy, work, warm_cfg, task_id):
                     # 读不出工程结构：按“物理角色”和腔数给一段要点（缺数时是空的，那就还是不带）
                     tube = tube_describe.tube_facts(policy)
                     info = tube_describe.tube_info(policy) or info
-                notes = tube_describe.role_text(policy)          # “物理角色”一栏和用户补充的角色
-                if tube and notes:
-                    tube += "\n\n" + notes
+                # 工程几何不可读时，只传已确认角色及用户说明，避免把旧模板的同名推断当作本管事实。
+                confirmed = {role: policy.named(role) for role in policy.explicit_roles}
+                notes = tube_describe.role_text(policy) if tube else tube_describe.role_text(policy, confirmed)
+                if notes:
+                    tube = "\n\n".join(part for part in (tube, notes) if part)
                 window = None
                 if tube:
                     try:
-                        # 工作比窗口：按本管归档统计（不够 100 点给跨管统计）。三根管上都成立的规律，
-                        # 不再经过按变量名匹配的规律库（阴极固定的管子载入不了 L008）
+                        # 工作比窗口仅使用本管归档，显式指定 windowTubes 才参考其他管。
                         if archive_off and not warm_cfg.get("windowTubes"):
                             window = None       # 先验来源 = 无、又没指定别的管子：不带
                         else:
@@ -381,6 +475,31 @@ def prepare_warm_start(policy, work, warm_cfg, task_id):
     return archived
 
 
+def _skip_incompatible_warm_points(policy, state):
+    """仅在单位明确冲突时撤回尚未提交的物理建议。已提交的 pending 仍由执行循环按中断记账。"""
+    state["warm_done"] = True
+    if not state.get("warm_points") and policy._initial is None:
+        policy.warm_last, policy.warm_reserve = False, 0
+        return
+    points = policy.initial
+    consumed = len(state["records"]) + int(state.get("pending") is not None)
+    replace = {i for i, p in enumerate(points) if i >= consumed and p.get("label") == "开局建议"}
+    policy.warm_points = []
+    state["warm_points"] = []
+    if not replace:
+        return
+    # 同一 seed 下重新生成没有建议的铺开点。只替换未提交建议，其余开局点保持原顺序。
+    seen = {policy._point_key(p["x"]) for i, p in enumerate(points) if i not in replace}
+    seen.update(policy._point_key(r["x"]) for r in state["records"])
+    if state.get("pending") is not None:
+        seen.add(policy._point_key(state["pending"]["x"]))
+    spread = (p for p in policy._initial_points()
+              if p.get("label") == "铺开" and policy._point_key(p["x"]) not in seen)
+    # 离散网格已经耗尽时不重复仿真。
+    policy._initial = [point for i, p in enumerate(points)
+                       if (point := next(spread, None) if i in replace else p) is not None]
+
+
 def startup_reminder(policy, advisor, warm_cfg=None):
     """开跑前的提醒（只提醒，不改任何行为，12-07）：配置里开着、这次却不生效的功能，和大模型没配置。没有可说的返回 None。
     引擎里本来就是静默跳过；难做稳的功能不硬做，把话说清楚，由用户自己判断要不要停下来改配置。
@@ -390,7 +509,7 @@ def startup_reminder(policy, advisor, warm_cfg=None):
         # 体检不在这里说：它在建任务之前跑（见 main.py 的 precheck_config），没有大模型时脚本核查那部分照跑
         reminders.append("大模型（后端没有配置：开局设计、名额、复盘都会跳过）")
     source = (warm_cfg or {}).get("sensitivitiesFrom")
-    if source and not policy.archived_slopes:
+    if source and warm_cfg.get("archive", True) is not False and not policy.archived_slopes:
         reminders.append(f"敏感度来源 {source}（读不进它的轴向实验记录，方向表不带）")
     if not reminders:
         return None
@@ -421,7 +540,7 @@ def run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit):
     else:
         record = next((r for r in records if r.get("label") == "基准"), records[0])
         cfg["context"] = llm_hooks.baseline_context_text(policy, record)
-        cfg["contextTitle"] = "基准点实测（本次优化的第 1 次仿真，计在本臂预算里）"
+        cfg["contextTitle"] = "基准点仿真读数（本次优化的第 1 次仿真，计在本臂预算里）"
     try:
         on_wait = _llm_wait_report("给开局设计", emit, len(records), policy.max_calls)
         warm_points = llm_hooks.run_warm_start(policy, advisor, cfg, info, on_wait=on_wait)
@@ -600,6 +719,7 @@ def _write_summary(folder, policy, state, status):
     parameters = {str(r["index"]): policy.physical(r["x"]) for r in records}
     _write_json(folder / "summary.json", {
         "status": status, "source": policy.config["cstPath"], "kind": policy.config["algo"]["type"],
+        "projectRevision": policy.config.get("projectRevision"),
         "completed": len(records), "budget": policy.max_calls, "objective": policy.objective,
         "constraints": [{"metric": b.metric, "min": b.low if b.low != -float("inf") else None,
                          "max": b.high if b.high != float("inf") else None} for b in policy.limits],
@@ -611,7 +731,7 @@ def _write_summary(folder, policy, state, status):
     })
 
 
-def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
+def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags, *, resume_revision=None):
     def emit(payload):
         asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(json.dumps(payload, ensure_ascii=False), task_id), loop)
 
@@ -663,7 +783,8 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             folder.mkdir(parents=True, exist_ok=True)
             # 这个任务打开的 .cst：设置页“工程副本”选了复制，就是副本目录里的那一份（默认在本任务的归档目录，
             # 填了副本目录就在那里），续跑时沿用；选了不复制就是源工程本身。见 engine/job_files.py
-            work = Path(working_project(task_id, source, ARCHIVE_ROOT))
+            work = Path(working_project(task_id, source, ARCHIVE_ROOT,
+                                        expected_revision=resume_revision or config_dict.get("projectRevision")))
 
             env = DesignEnvironment.new()
             env.set_quiet_mode(True)
@@ -675,7 +796,7 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             holder["env"], holder["project"] = env, project
             cfg = {**config_dict["env"], "task_id": task_id, "jobName": task_id, "requireFreshResults": True}
             if policy.parameter_decimals is not None:
-                names = [*policy.names, "slot_z1"] if policy.centered_slot else policy.names
+                names = [*policy.names, policy.slot_start] if policy.centered_slot else policy.names
                 cfg["parameterPrecision"] = dict.fromkeys(names, policy.parameter_decimals)
 
             def evaluate(parameters):
@@ -711,11 +832,15 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                     pass
                 holder["project"] = new_env.open_project(str(work))
 
-            if advisor is not None and advisor.available and not warm_cfg.get("laws") and not decision:
+            # 腔数、半径和磁场都手填时不需要几何描述，仍须检查实际打开工程声明的单位。
+            if policy.check_project_units(work):
+                advisor = None
+            if advisor is not None and advisor.available and warm_cfg.get("laws") is None and not decision:
                 # agent 语义绑定（规律里说的参数是哪一个，缓存在规律库；初始设计惰性求值会读到）。
                 # 规律由配置显式给出的试验不做绑定：那些规律不来自库，也不让库的 agent 改写它们。
                 # 这次启动之前做过开跑前体检的，绑定已经在体检里做完，不再调一次
-                lawlib.agent_bind(policy.names, advisor, values=policy.physical(policy.anchor))
+                lawlib.agent_bind(policy.names, advisor, values=policy.physical(policy.anchor),
+                                  scope=config_dict)
             # 续跑：开局建议点随检查点保存，直接沿用。不沿用时 initial 列表里 LLM 的位置会变成铺开点，
             # 还没仿真的建议点被静默顶掉（propose 按记录数取 initial[count]）。
             policy.warm_points = [list(x) for x in (state.get("warm_points") or [])]
@@ -730,8 +855,12 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
                 state["warm_done"] = True
             needs_warm = wants_warm and not state.get("warm_done")
             needs_inrun = llm_designs and warm_cfg.get("structure") == "geometry" and not warm_cfg.get("tube")
-            if needs_warm or needs_inrun or policy.needs_tube_parameters():
+            if needs_warm or needs_inrun or policy.uses_tube_physics():
                 prepare_warm_start(policy, work, warm_cfg, task_id)
+            if policy.unit_conflict:
+                advisor, needs_warm, llm_designs = None, False, False
+                _skip_incompatible_warm_points(policy, state)
+                logger.warning("[%s] %s，跳过起振修复、工作比及大模型建议", task_id, policy.unit_conflict)
             reminder = startup_reminder(policy, advisor, warm_cfg)
             if reminder:
                 emit({"type": "progress", "gen": 0, "total_gen": policy.max_calls, "best_metrics": {},
@@ -785,6 +914,8 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
             db.query(Task).filter(Task.id == task_id).update({"status": status})
             if status == "completed":
                 db.query(Checkpoint).filter(Checkpoint.task_id == task_id).delete()
+            elif state is not None:
+                remember_work_revision(db.get(Checkpoint, task_id), work)
         task_status_flags[task_id] = status
         payload = {"type": "finish" if status == "completed" else status, "message": message}
         if status == "completed":
@@ -804,10 +935,10 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags):
 
 REVIEW_REQUEST = (
     "优化任务已完成。先用工具查最终任务状态和灵敏度数据（每个工具一次调用就返回全部内容），"
-    "然后生成一份复盘报告，重点从物理机制上解释："
-    "(1)优化是否成功，在哪些参数方向上成功 "
-    "(2)为什么这些参数变化带来了指标提升（谐振/场分布/电子群聚/模式竞争角度）"
-    "(3)失败模式与下一轮建议。解释机制时查询知识库，用手册公式支撑你的解释。"
+    "然后复盘可行性、指标与参数变化，分别列出搜索结果和最优点同参数复算结果。未复算或结果不一致要说明。"
+    "缺少可比的可行基准时不得宣称提升。区分仿真错误和不满足约束，提出下一轮建议。"
+    "解释机制时查询知识库，只引用有出处且条件相符的材料。机制假设标注推断和验证办法，"
+    "无诊断证据时不能声称观察到模式竞争、电子群聚或场分布改变。资料不足就明确说明。"
     "这次运行已经结束，只写报告：不要提议或执行调整信赖域这类操作。"
 )
 
@@ -833,7 +964,7 @@ def release_rag_model():
 def _closing_review(task_id, policy, state, advisor, llm_cfg, folder, emit):
     """收尾复盘：任务终态后运行，产物落归档目录，不阻塞任务状态。
     优先走带工具的 agent（查得到这次运行的状态、灵敏度和知识库）；它不可用、出错、或者没写出回复时，
-    走不带工具的复盘（llm_hooks.run_review：手册检索片段进提示词、深思考出 JSON）。两条都不出报告时什么都不写。"""
+    走不带工具的复盘（llm_hooks.run_review，使用同一资料审查规则）。两条都不出报告时什么都不写。"""
     if not (advisor is not None and advisor.available and policy is not None and state is not None
             and llm_cfg.get("report", True) and policy.best(state["records"]) is not None
             and len(state["records"]) > len(policy.initial)):

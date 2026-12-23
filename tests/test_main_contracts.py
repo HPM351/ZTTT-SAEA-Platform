@@ -107,9 +107,20 @@ class MainContractTests(unittest.IsolatedAsyncioTestCase):
 
         for kind, unit in (("BO-COLD", "点"), ("SAEA-GA", "代")):
             task.status = "stopped"
+            task.config_json = {
+                "algo": {"type": kind, "nGen": 15, "bo": {"hybridRandom": 11}}, "cstPath": "x.cst",
+                "paramsList": [{"name": "x", "min": 0, "max": 1, "opt": True, "val": .5}],
+                "targetsList": [{"name": "y", "mode": "maximize", "path": "y"}]}
+            ckpt = {"algo_type": kind, "gen": 12}
+            if kind == "BO-COLD":
+                policy = main.ColdBO(task.config_json)
+                state = policy.new_state()
+                for point in policy.initial:
+                    policy.observe(state, point, {"y": 3.0}, 1.)
+                ckpt["bo_state"] = state
             with patch.dict(task_status_flags, {}, clear=True), \
                     patch.object(main, "get_running_task_id", lambda **kwargs: None), \
-                    patch.object(main, "load_checkpoint", lambda task_id: {"algo_type": kind, "gen": 12}), \
+                    patch.object(main, "load_checkpoint", lambda task_id: ckpt), \
                     patch.object(main, "SessionLocal", Session):
                 response = await main.resume_optimization("sim_half", SimpleNamespace(add_task=lambda *a, **k: None))
             self.assertEqual(response["message"], f"任务 [half] 已从第 13 {unit}恢复运行")

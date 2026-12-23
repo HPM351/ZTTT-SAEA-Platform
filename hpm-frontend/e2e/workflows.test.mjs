@@ -183,7 +183,7 @@ flow('07 数据库波形按元数据切换时间与频率坐标轴', async page 
     window.lastWaveAxis = null;
     const draw = CanvasRenderingContext2D.prototype.fillText;
     CanvasRenderingContext2D.prototype.fillText = function(label, ...args) {
-      if (this.canvas.closest('.waveform-chart-box') && ['Time (ns)', 'Frequency (GHz)'].includes(label))
+      if (this.canvas.closest('.waveform-chart-box') && ['时间 (CST 原单位)', '频率 (CST 原单位)', '频率 (GHz)'].includes(label))
         window.lastWaveAxis = label;
       return draw.call(this, label, ...args);
     };
@@ -191,12 +191,12 @@ flow('07 数据库波形按元数据切换时间与频率坐标轴', async page 
   await taskPage(page);
   await button(page, /详情.*波形/).click();
   const drawn = label => page.waitForFunction(expected => window.lastWaveAxis === expected, label);
-  await drawn('Time (ns)');
-  for (const key of ['频率 (GHz)_curve', 'mainmode']) {
+  await drawn('时间 (CST 原单位)');
+  for (const [key, axis] of [['频率 (GHz)_curve', '频率 (CST 原单位)'], ['mainmode', '频率 (GHz)']]) {
     await text(page, key).first().click();
-    await drawn('Frequency (GHz)');
+    await drawn(axis);
     await text(page, 'value_curve').first().click();
-    await drawn('Time (ns)');
+    await drawn('时间 (CST 原单位)');
   }
 });
 

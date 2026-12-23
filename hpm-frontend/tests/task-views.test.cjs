@@ -55,8 +55,11 @@ for (const view of ["CstSweep", "CstOpt"]) {
 }
 
 test("starting a new sweep replaces the previous sweep's samples", async () => {
-  const page = loadHandlers("CstSweep", ["clearSweepResults", "startSweep"], {
-    config: { cstPath: "fixture", paramsList: [{ isSweep: true }], targetsList: [{}] },
+  const page = loadHandlers("CstSweep", ["clearSweepResults", "resetSweepAxes", "sweepPayload", "startSweep"], {
+    config: { cstPath: "fixture", env: { useStableTime: false }, paramsList: [{ name: "x", isSweep: true, min: 0 }],
+      targetsList: [{ name: "P", path: "synthetic" }] },
+    sweepInputError: (await import("../src/utils/cstTargets.js")).sweepInputError,
+    activeWaveTab: ref(""), scatterConfig: {}, sweepLoading: ref(false),
     allDataPool: { 1: {}, 2: {}, 3: {} }, currentSweepIdx: ref(3), inspectIdx: ref(3),
     currentTaskId: ref(null), isRunning: ref(false), islandState: null, logs: ref([]),
     inspectorChart: null, scatterChart: null, sweepInspectorRequestToken: 0, message,
@@ -67,6 +70,77 @@ test("starting a new sweep replaces the previous sweep's samples", async () => {
   assert.deepEqual(Object.keys(page.allDataPool), []);
   assert.equal(page.currentSweepIdx.value, 0);
   assert.equal(page.currentTaskId.value, "sweep_new");
+  assert.equal(page.scatterConfig.xAxis, "metric:P");
+  assert.equal(page.activeWaveTab.value, "P");
+});
+
+function sweepPage(post) {
+  const warnings = [];
+  const page = loadHandlers("CstSweep", ["blankSweep", "sweepPathKey", "resetSweepAxes", "applySweepConfig",
+    "syncSweepPath", "clearSweepResults", "sortParamsList", "sweepPayload", "saveConfig", "readFromCST"], {
+    config: {}, sweepRequest: 0, boundSweepPath: "", sweepLoading: ref(false), isPageUnmounting: false,
+    isRunning: ref(false), activeWaveTab: ref(""), scatterConfig: {}, logs: ref([]),
+    allDataPool: {}, currentSweepIdx: ref(0), inspectIdx: ref(1), sweepInspectorRequestToken: 0,
+    inspectorChart: null, scatterChart: null, fetchModelPreview() {},
+    axios: { post }, message: { ...message, info() {}, warning: note => warnings.push(note) }, warnings,
+  });
+  page.applySweepConfig({}, "");
+  return page;
+}
+
+test("fresh sweeps have no tube defaults and changing projects removes explicit settings from the previous one", async () => {
+  const page = sweepPage(async () => ({ data: { status: "not_found", projectRevision: "fresh" } }));
+  assert.deepEqual(snapshot(page.config.targetsList), []);
+  assert.deepEqual(snapshot(page.config.env), { useStableTime: true, stableTime: 20 });
+  const env = { useStableTime: false, stableTime: 0.0002, pollInterval: 1 };
+  page.applySweepConfig({ paramsList: [{ name: "v" }], targetsList: [{ name: "custom" }],
+    projectRevision: "original", env }, "D:/old/tube.cst", "sweep_previous");
+  page.allDataPool[8] = { metrics: { custom: 5 } };
+  assert.deepEqual(snapshot(page.sweepPayload().env), env);
+  assert.equal(page.sweepPayload().projectRevision, "original");
+  assert.equal("selectedHistoryTask" in page.sweepPayload(), false);
+  await page.syncSweepPath("D:/new/tube.cst");
+  assert.deepEqual(snapshot([page.config.paramsList, page.config.targetsList, page.allDataPool]), [[], [], {}]);
+  assert.equal(page.sweepPayload().projectRevision, "fresh");
+  assert.equal(page.config.env.useStableTime, true);
+  assert.equal(page.activeWaveTab.value, "");
+  page.axios.post = async (_url, saved) => {
+    assert.equal(saved.projectRevision, "fresh");
+    return { data: { status: "success", projectRevision: "saved" } };
+  };
+  await page.saveConfig();
+  assert.equal(page.sweepPayload().projectRevision, "saved");
+});
+
+test("sweep loader rejects stale A-B-A variable replies and mismatched project revisions", async () => {
+  let old;
+  const page = sweepPage(async (url, { cstPath }) => {
+    if (url.endsWith("/parse_cst_params")) return new Promise(resolve => { old = resolve; });
+    return { data: { status: "success", projectRevision: "latest", config: {
+      cstPath, configType: "sweep", targetsList: [{ name: "f" }], paramsList: [{ name: "actual" }],
+      env: { useStableTime: true, stableTime: 0.125 },
+    } } };
+  });
+  await page.syncSweepPath("A.cst");
+  const pending = page.readFromCST();
+  await page.syncSweepPath("B.cst");
+  await page.syncSweepPath("A.cst");
+  old({ data: { status: "success", params: { stale: 99 }, projectRevision: "old" } });
+  await pending;
+  assert.equal(page.config.paramsList[0].name, "actual");
+  assert.equal(page.sweepPayload().env.stableTime, 0.125);
+  assert.equal(page.sweepPayload().projectRevision, "latest");
+  page.axios.post = async () => ({ data: { status: "success", params: { tiny: 0.000003 }, projectRevision: "new" } });
+  await page.readFromCST();
+  assert.equal(page.config.paramsList[0].val, 0.000003);
+  assert.equal(page.config.targetsList.length, 0);
+  assert.equal(page.config.projectRevision, "new");
+  assert.match(page.warnings[0], /工程文件已变化/);
+  page.axios.post = async () => ({ data: { status: "project_changed", message: "replaced", projectRevision: "replaced" } });
+  await page.syncSweepPath("A.cst", true);
+  assert.equal(page.config.paramsList.length, 0);
+  assert.equal(page.config.projectRevision, "replaced");
+  assert.equal(page.warnings[1], "replaced");
 });
 
 test("a workspace switch drops the archive selection and does not open a matching id from the old URL", async () => {
@@ -178,7 +252,9 @@ test("stored BO switches load into the page's shape whatever their age", () => {
   const page = loadHandlers("CstOpt", ["defaultBo", "normalizeBo", "sanitizeBo"], {});
   const fresh = page.defaultBo();
   assert.equal(fresh.band.enabled && fresh.lock.enabled && fresh.trust.challengers, true);
-  assert.equal(fresh.physics.workingRatio.enabled, true);
+  assert.deepEqual([fresh.band.pullIn, fresh.band.rescue, fresh.physics.workingRatio.enabled], [true, false, false]);
+  const legacy = page.normalizeBo({});
+  assert.deepEqual([legacy.band.pullIn, legacy.band.rescue, legacy.physics.workingRatio.enabled], [true, true, true]);
   assert.equal(fresh.llmAssist.enabled, false);
   // 纯铺开的开关默认开着（引擎的默认值）；敏感度来源默认不带
   assert.equal(fresh.jointPerturbation, true);
@@ -205,8 +281,8 @@ test("stored BO switches load into the page's shape whatever their age", () => {
     physics: { workingRatio: false }, llmAssist: { enabled: false } });
   assert.equal(plain.band.enabled || plain.lock.enabled || plain.trust.challengers, false);
   assert.equal(plain.physics.workingRatio.enabled || plain.physics.quota.enabled, false);
-  // decimals: absent means the list's default (2); an explicit null is a run that really did not snap
-  assert.equal(plain.parameterDecimals, 2);
+  // Only an explicitly selected two-decimal grid may round optimization variables.
+  assert.equal(plain.parameterDecimals, null);
   assert.equal(page.normalizeBo({ parameterDecimals: null }).parameterDecimals, null);
   assert.equal(page.normalizeBo({ parameterDecimals: 2 }).parameterDecimals, 2);
   // an older stored config has no joint-probe switch: that is "on"; a spread-only run keeps its "off"
@@ -236,22 +312,23 @@ test("loading another optimiser's stored config leaves the BO section at its def
 
 test("the page sends the engine only the keys it reads", () => {
   const config = { cstPath: "x", selectedHistoryPath: "p", algo: { type: "BO-COLD", nGen: 24, bo: null } };
-  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "CONTROL_LAWS", "defaultBo", "sanitizeBo", "buildConfigPayload"], {
+  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "defaultBo", "sanitizeBo", "buildConfigPayload"], {
     config, isColdBo: ref(true), llmOptions: ref(llmOptions),
   });
   config.algo.bo = { ...page.defaultBo(), perturbation: 0.1, confirmationCount: 2 };
   const payload = page.buildConfigPayload();
   assert.equal("selectedHistoryPath" in payload, false);
   const bo = payload.algo.bo;
-  for (const key of ["perturbation", "confirmationCount", "pauseAfterSensitivity", "anchor", "roles", "cavities", "customRoles", "discernible"]) {
+  assert.equal(bo.confirmationCount, 2);
+  for (const key of ["perturbation", "pauseAfterSensitivity", "anchor", "roles", "cavities", "customRoles", "discernible"]) {
     assert.equal(key in bo, false, key);
   }
-  assert.deepEqual(snapshot(bo.band), { enabled: true, ratio: 1.05, sigma: [0.85, 3.83] });
+  assert.deepEqual(snapshot(bo.band), { enabled: true, pullIn: true, rescue: false, ratio: 1.05, sigma: [0.85, 3.83] });
   assert.deepEqual(snapshot(bo.lock), { enabled: true });
   assert.deepEqual(snapshot(bo.trust), { challengers: true });
-  assert.deepEqual(snapshot(bo.physics), { workingRatio: { enabled: true, low: 0.9, high: 1.3, throughout: true } });
+  assert.deepEqual(snapshot(bo.physics), { workingRatio: false });
   assert.deepEqual(snapshot(bo.llmAssist), { enabled: false });
-  assert.equal(bo.parameterDecimals, 2);
+  assert.equal(bo.parameterDecimals, null);
   assert.equal("jointPerturbation" in bo, false);   // joint probes on = the engine's default: not sent
   // LLM on with quota and the control-trial firewall; two modules off; a variable renamed on another tube
   Object.assign(config.algo.bo, { band: { enabled: false }, lock: { enabled: false }, anchor: { radius: null } });
@@ -267,7 +344,7 @@ test("the page sends the engine only the keys it reads", () => {
   assert.deepEqual(snapshot(sent.physics.quota), { count: 5, every: 5 });
   assert.equal("quota" in sent.llmAssist, false);   // the quota call's effort and model are still the defaults
   assert.deepEqual(snapshot(sent.llmAssist.warmStart), { count: 4, structure: "geometry", archive: false,
-    laws: snapshot(page.CONTROL_LAWS), windowTubes: ["c10", "aco_fr"] });
+    laws: [], windowTubes: [] });
   // a sensitivity source picked from the earlier tasks goes out; none picked, the key stays out
   config.algo.bo.llmAssist.warmStart.sensitivitiesFrom = "sim_ax";
   assert.equal(page.buildConfigPayload().algo.bo.llmAssist.warmStart.sensitivitiesFrom, "sim_ax");
@@ -347,7 +424,7 @@ test("the cavity count and the custom roles load, are edited and go out the way 
 
 test("the optional BO settings are sent only when changed, in the engine's units", () => {
   const config = { cstPath: "x", algo: { type: "BO-COLD", nGen: 24, bo: null } };
-  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "CONTROL_LAWS", "defaultBo", "normalizeBo", "sanitizeBo", "buildConfigPayload"], {
+  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "defaultBo", "normalizeBo", "sanitizeBo", "buildConfigPayload"], {
     config, isColdBo: ref(true), llmOptions: ref(llmOptions),
   });
   config.algo.bo = page.defaultBo();
@@ -409,8 +486,12 @@ test("cleared optional boxes go back to the engine's defaults instead of being s
   loaded.discernible = -1;
   config.algo.bo = loaded;
   const sent = page.buildConfigPayload().algo.bo;
-  assert.deepEqual(snapshot(sent.lock), { enabled: true, margin: 0.02, soft: true });   // soft on, box cleared: half the band width
-  assert.deepEqual(snapshot(sent.trust), { challengers: true });
+  assert.deepEqual(snapshot(sent.lock), { enabled: true, margin: 0.02, soft: 0 });
+  assert.deepEqual(snapshot(sent.trust), { challengers: true, margin: 0 });
+  loaded.lock.soft = loaded.trust.margin = null;
+  const reset = page.buildConfigPayload().algo.bo;
+  assert.deepEqual(snapshot(reset.lock), { enabled: true, margin: 0.02, soft: true });
+  assert.deepEqual(snapshot(reset.trust), { challengers: true });
   assert.equal("discernible" in sent, false);
 });
 
@@ -445,6 +526,31 @@ test("the quota effort and model lists come from the backend and survive it bein
   assert.equal(page.llmOptions.value.fallback.length, 1);
 });
 
+test("cross-tube references use the server catalog and flag unsupported saved keys without dropping them", async () => {
+  const config = { algo: { bo: null } };
+  const options = [{ value: "ref_1", label: "对照管（6 腔）" }];
+  const page = loadHandlers("CstOpt",
+    ["defaultBo", "sanitizeBo", "normalizeBo", "llmOptions", "fetchLlmOptions", "windowTubeWarning", "buildConfigPayload"], {
+      config, computed: computedLike, ref, isColdBo: ref(true),
+      axios: { get: async () => ({ data: { efforts: ["high"], windowTubes: [...options, null] } }) },
+    });
+  const saved = ["old_id", "ref_1"];
+  config.algo.bo = page.normalizeBo({ llmAssist: { enabled: true, warmStart: { archive: false, windowTubes: saved } } });
+  assert.match(page.windowTubeWarning.value, /未取得/);
+  await page.fetchLlmOptions();
+  assert.deepEqual(snapshot(page.llmOptions.value.windowTubes), options);
+  assert.match(page.windowTubeWarning.value, /old_id/);
+  assert.doesNotMatch(page.windowTubeWarning.value, /ref_1/);
+  assert.deepEqual(snapshot(page.buildConfigPayload().algo.bo.llmAssist.warmStart.windowTubes), saved);
+  config.algo.bo.llmAssist.warmStart.windowTubes = ["ref_1"];
+  assert.equal(page.windowTubeWarning.value, "");
+  assert.deepEqual(snapshot(page.buildConfigPayload().algo.bo.llmAssist.warmStart.windowTubes), ["ref_1"]);
+  const source = fs.readFileSync(path.join(__dirname, "../src/views/CstOpt.vue"), "utf8");
+  const select = source.match(/<n-select\b[^>]*warmStart\.windowTubes"[^>]*>/)?.[0];
+  assert.match(select, /:options="llmOptions\.windowTubes"/);
+  assert.doesNotMatch(select, /\btag\b/);
+});
+
 test("the simulation budget shown on the page follows the engine's opening layout", () => {
   const config = { paramsList: [], algo: { nGen: 24, bo: null } };
   const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "BO_CONFIRM_COUNT", "defaultBo", "boRoleValue", "boJointKept", "coldBoInitialBudget", "coldBoBudget"], {
@@ -454,6 +560,10 @@ test("the simulation budget shown on the page follows the engine's opening layou
   const variable = name => ({ name, opt: true });
   // the 12-cavity tube: both role pairs present, so 1 baseline + 10 spread + 2 pairs x 2
   config.paramsList = ["anode_cavity_r", "slot_angle", "cathode_r", "Va", "slot_z2", "plug_angle", "anode_cavity_angle"].map(variable);
+  assert.equal(page.boRoleValue("voltage"), null);
+  assert.equal(page.coldBoInitialBudget.value, 13);
+  // A saved task predating per-project role mapping still uses its original layout.
+  delete config.algo.bo.roleMode;
   assert.deepEqual(snapshot([page.coldBoInitialBudget.value, page.coldBoBudget.value]), [15, 42]);
   // joint probes switched off: a spread-only opening, baseline + spread points, and the budget follows
   config.algo.bo.jointPerturbation = false;
@@ -477,6 +587,7 @@ test("the simulation budget shown on the page follows the engine's opening layou
   config.paramsList = [{ name: "cathode_r", opt: true, min: 8, max: 14, val: 14 }, { name: "Va", opt: true, min: 390000, max: 610000, val: 500000 }];
   assert.equal(page.coldBoInitialBudget.value, 12);
   // rounding to 2 decimals puts a baseline just inside the limit onto it; without the rounding it stays inside
+  config.algo.bo.parameterDecimals = 2;
   config.paramsList[0].val = 13.999;
   assert.equal(page.coldBoInitialBudget.value, 12);
   config.algo.bo.parameterDecimals = null;
@@ -501,13 +612,12 @@ test("the sensitivity source list offers earlier tasks with this project's first
     { id: "sim_mine", name: "本管的普通运行", status: "completed", cst_path: "p/tube.cst" },
     { id: "sim_busy", name: "在跑的任务", status: "running", cst_path: "p/tube.cst" },
   ]);
-  const page = loadHandlers("CstOpt", ["sensitivitySourceOptions"], { config, historyTasks, computed: computedLike });
-  // a running task is no source; the same project is told by its file name (an early sensitivity run was made on a copy
-  // of the project), comes first and says so; among them the sensitivity runs come before an ordinary run
+  const page = loadHandlers("CstOpt", ["projectPathKey", "sensitivitySourceOptions"], { config, historyTasks, computed: computedLike });
+  // Same basename is not proof that a different project is compatible.
   assert.deepEqual(snapshot(page.sensitivitySourceOptions.value), [
-    { value: "sim_copy", label: "本工程 · 本管 敏感度（粗网格）（sim_copy）" },
     { value: "sim_mine", label: "本工程 · 本管的普通运行（sim_mine）" },
-    { value: "sim_other", label: "别的工程 · 别的管 敏感度（sim_other）" }]);
+    { value: "sim_other", label: "别的工程 · 别的管 敏感度（sim_other） p/other.cst" },
+    { value: "sim_copy", label: "别的工程 · 本管 敏感度（粗网格）（sim_copy） q/backups/tube.cst" }]);
   config.cstPath = "";
   assert.equal(page.sensitivitySourceOptions.value.every(o => o.label.startsWith("别的工程")), true);
 });
@@ -526,6 +636,7 @@ test("the phase label counts recorded points, so relay runs that keep numbering 
     historyTasks, displayedTaskId: ref("sim_relay"),
   });
   config.algo.bo = page.defaultBo();
+  delete config.algo.bo.roleMode;  // replaying a legacy relay task
   assert.equal(page.boPhaseLabel.value, "逐点选点");
   assert.equal(page.boPhaseDetail.value, "第 3/3 步");
   // a relay run keeps the source task's step count in its config: a finished run goes by its own records
@@ -559,12 +670,13 @@ test("cleared number boxes fall back to the defaults instead of being sent as bl
   bo.lock.margin = undefined;
   bo.hybridRandom = null;
   bo.seed = -1;
+  bo.physics.workingRatio.enabled = true;
   bo.physics.workingRatio.low = null;
   bo.llmAssist.enabled = true;
   bo.llmAssist.warmStart.count = null;
   config.algo.bo = bo;
   const sent = page.buildConfigPayload().algo.bo;
-  assert.deepEqual(snapshot(sent.band), { enabled: true, ratio: 1.05, sigma: [0.85, 3.83] });
+  assert.deepEqual(snapshot(sent.band), { enabled: true, pullIn: true, rescue: false, ratio: 1.05, sigma: [0.85, 3.83] });
   assert.deepEqual(snapshot(sent.lock), { enabled: true });
   assert.deepEqual([sent.hybridRandom, sent.seed, sent.llmAssist.warmStart.count], [10, 7, 4]);
   assert.deepEqual(snapshot(sent.physics.workingRatio), { enabled: true, low: 0.9, high: 1.3, throughout: true });
@@ -577,6 +689,7 @@ test("importing variables from CST keeps what was filled in for the ones it alre
     { id: "2", name: "gone", min: 0, max: 1, val: 0.5, opt: false },
   ] };
   const page = loadHandlers("CstOpt", ["guessRange", "readFromCST"], {
+    configBusy: ref(false), isRunning: ref(false), isPageUnmounting: false, variablesLoading: ref(false), variableRequest: 0,
     config, generateId: () => "new",
     message: { ...message, success: text => notes.push(text) },
     axios: { post: async () => ({ data: { status: "success", params: { cathode_r: 11, slot_z2: 32, zero: 0 } } }) },
@@ -676,10 +789,11 @@ test("resuming a stopped task from its checkpoint attaches the page to the runni
 
 test("a switch the engine cannot use this time says so", () => {
   const config = { paramsList: [{ name: "Va", opt: true }, { name: "cathode_r", opt: true }], targetsList: [], algo: { type: "BO-COLD", bo: null } };
-  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "defaultBo", "boRoleValue", "isBoFrequencyTarget", "boBandWidth", "boIdleReasons"], {
+  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "defaultBo", "boRoleValue", "isBoFrequencyTarget", "boFrequencyTarget", "boBandWidth", "boVoltageWarning", "boIdleReasons", "boRescueHint"], {
     config, computed: computedLike,
   });
   config.algo.bo = page.defaultBo();
+  config.algo.bo.physics.workingRatio.enabled = true;
   const noBand = "没有定值模式的频率目标，本次不生效";
   const frequency = { name: "频率", path: "FFT", mode: "target", extractMethod: "freq_peak", target_val: 5.8, tolerance: 0.08 };
   // no frequency target: the band, the lock and the working-ratio constraint all rest on it
@@ -691,7 +805,18 @@ test("a switch the engine cannot use this time says so", () => {
   config.targetsList = [{ ...frequency, mode: "maximize" }];
   assert.equal(page.boIdleReasons.value.lock, noBand);
   config.targetsList = [frequency];
+  assert.match(page.boIdleReasons.value.workingRatio, /电压角色/);
+  config.algo.bo.roles.voltage = "Va";
   assert.deepEqual(snapshot(page.boIdleReasons.value), { band: "", lock: "", anchor: "", workingRatio: "" });
+  config.algo.bo.band.rescue = true;
+  for (const settings of [{ opt: true, min: -1, max: 10 }, { opt: true, min: 0, max: 10 }, { opt: false, val: -5 }]) {
+    Object.assign(config.paramsList[0], settings);
+    assert.match(page.boIdleReasons.value.workingRatio, /电压幅值（V）.*大于 0/);
+    assert.equal(page.boRescueHint.value, page.boIdleReasons.value.workingRatio);
+    assert.equal(page.boIdleReasons.value.lock, "");
+  }
+  Object.assign(config.paramsList[0], { opt: false, val: 500000 });
+  assert.equal(page.boIdleReasons.value.workingRatio, "");
   // the working-ratio constraint also has to know which variable is the voltage
   config.paramsList = [{ name: "U", opt: true }];
   assert.deepEqual(snapshot(page.boIdleReasons.value), { band: "", lock: "", anchor: "", workingRatio: "电压角色没有对应到参数，本次不生效" });
@@ -896,7 +1021,7 @@ test("the precheck runs before the start only when the engine will use it", asyn
   assert.equal("precheckDecision" in sent[0][1].algo.bo, false);
   assert.equal(result.decision, "passed");
   assert.ok(result.note.includes("没有发现问题") && result.note.includes("glm-5.4") && result.note.includes("认出 2 / 3"), result.note);
-  assert.deepEqual(snapshot(config.algo.bo.roles), { voltage: "U0" });            // the default name for the cathode is not stored
+  assert.deepEqual(snapshot(config.algo.bo.roles), { voltage: "U0", cathode_radius: "cathode_r" });
   // findings: the page asks; skipping carries on and remembers the choice for the backend
   reply = { data: { status: "success", precheck: precheckReport() } };
   result = await page.precheckBeforeStart();
@@ -1361,7 +1486,7 @@ test("the guide explains the modules in plain words and no longer claims that pu
 
 test("the real-run strip reads each point's source from what the task record stores", () => {
   const page = loadHandlers("BoStrategyGuide", ["RUN_KINDS", "tasksToOptions", "runPointsFrom", "summarizeRun"], guideBindings(), "components");
-  const targets = [{ name: "频率 (GHz)", mode: "target", target_val: 5.8, tolerance: 0.08 }];
+  const targets = [{ name: "频率 (GHz)", path: "spectrum", extractMethod: "freq_peak", mode: "target", target_val: 5.8, tolerance: 0.08 }];
   const row = (gen, info, freq) => ({ gen, metrics: { _bo: info, "频率 (GHz)": freq } });
   const points = page.runPointsFrom([
     { gen: 1, metrics: {} },                                                                  // not a BO run: nothing was recorded
@@ -1376,6 +1501,10 @@ test("the real-run strip reads each point's source from what the task record sto
   assert.deepEqual(snapshot(points.map((point) => point.kind)), ["plain", "initial", "restart", "band", "lock", "quota", "challenger", "confirm"]);
   assert.deepEqual(snapshot(points.map((point) => point.inBand)), [null, true, false, true, false, true, null, true]);
   const summary = snapshot(page.summarizeRun(points));
+  const other = { name: "输出 (MHz)", path: "trace", extractMethod: "time_fft", mode: "target",
+    target_val: 8300, tolerance: 40, constraints: { enable: true, max_diff: 20 } };
+  const [selected] = page.runPointsFrom([{ gen: 1, metrics: { "输出 (MHz)": 8330 } }], [...targets, other], other.name);
+  assert.deepEqual([selected.freq, selected.inBand, selected.frequencyName], [8330, false, other.name]);
   assert.deepEqual([summary.total, summary.plain, summary.feasible, summary.inBand, summary.outBand], [8, 1, 5, 4, 2]);
   // without a fixed-value frequency target nothing is called in or out of band
   assert.ok(page.runPointsFrom([{ gen: 1, metrics: { f: 5.8 } }], []).every((point) => point.inBand === null));
@@ -1497,24 +1626,24 @@ test("the score is only offered as a colour, named after what it is for this alg
   const config = { paramsList: [{ name: "cathode_r", opt: true }, { name: "Bz", opt: false }],
     targetsList: [{ name: "效率", mode: "maximize" }, { name: "功率", mode: "maximize" }, { name: "频率", mode: "target" }],
     algo: { type: "BO-COLD", bo: { objective: "功率" } } };
-  let page = loadHandlers("CstOpt", AXES, scatterBindings({ config, isColdBo: ref(true), rawScoreLabel }));
+  let page = loadHandlers("CstOpt", AXES, scatterBindings({ config, isColdBo: ref(true), rawScoreLabel, coldBoObjective: (await boScore()).coldBoObjective }));
   page.setDefaultScatterAxes();
-  assert.deepEqual([page.scatterConfig.xAxis, page.scatterConfig.yAxis, page.scatterConfig.color], [page.BO_ATTEMPT_AXIS, "功率", "score"]);
+  assert.deepEqual([page.scatterConfig.xAxis, page.scatterConfig.yAxis, page.scatterConfig.color], [page.BO_ATTEMPT_AXIS, "metric:功率", "score"]);
   assert.deepEqual(snapshot(page.axisOptions.value), [
-    { label: "仿真点序号", value: page.BO_ATTEMPT_AXIS }, { label: "[参数] cathode_r", value: "cathode_r" },
-    { label: "[指标] 效率", value: "效率" }, { label: "[指标] 功率", value: "功率" }, { label: "[指标] 频率", value: "频率" }]);
+    { label: "仿真点序号", value: page.BO_ATTEMPT_AXIS }, { label: "[参数] cathode_r", value: "param:cathode_r" },
+    { label: "[指标] 效率", value: "metric:效率" }, { label: "[指标] 功率", value: "metric:功率" }, { label: "[指标] 频率", value: "metric:频率" }]);
   assert.deepEqual(snapshot(page.colorOptions.value).slice(0, 2),
     [{ label: "可行点的功率", value: "score" }, { label: "仿真点序号", value: page.BO_ATTEMPT_AXIS }]);
   // the horizontal axis was changed by hand: the defaults leave it alone
-  page.scatterConfig.xAxis = "cathode_r";
+  page.scatterConfig.xAxis = "param:cathode_r";
   config.algo.bo.objective = "效率";
   page.setDefaultScatterAxes();
-  assert.equal(page.scatterConfig.xAxis, "cathode_r");
+  assert.equal(page.scatterConfig.xAxis, "param:cathode_r");
   assert.equal(page.colorOptions.value[0].label, "可行点的效率");                // follows the chosen objective
   // a genetic-algorithm run: the horizontal axis is the generation number, not the score; the score is the composite one
   page = loadHandlers("CstOpt", AXES, scatterBindings({ config: { ...config, algo: { type: "SAEA-GA" } }, isColdBo: ref(false), rawScoreLabel }));
   page.setDefaultScatterAxes();
-  assert.deepEqual([page.scatterConfig.xAxis, page.scatterConfig.yAxis], [page.GEN_AXIS, "效率"]);
+  assert.deepEqual([page.scatterConfig.xAxis, page.scatterConfig.yAxis], [page.GEN_AXIS, "metric:效率"]);
   assert.equal(page.axisOptions.value[0].label, "代数");
   assert.equal(JSON.stringify(snapshot(page.axisOptions.value)).includes("score"), false);
   assert.equal(page.colorOptions.value[0].label, "综合得分 (Score)");
@@ -1551,6 +1680,20 @@ test("the hover box flips and stays inside the browser window whatever the chart
   assert.deepEqual(place(at(300, 20), [400, 480], [300, 600]), [414, -12]);  // taller than the room below: lifted to the window's top edge
 });
 
+test("scatter distinguishes a metric and a parameter named score from the ranking column", async () => {
+  const setOption = [];
+  const config = { paramsList: [{ name: "score", opt: true }], targetsList: [{ name: "score", mode: "maximize" }], algo: {} };
+  const page = loadHandlers("CstOpt", [...AXES, "refreshScatterFilter", "axisNumber", "niceAxis",
+    "scatterFilterScore", "getThemeColor"], scatterBindings({
+    scatterDataArrayRaw: [{ gen: 1, score: 11, metrics: { score: 22 }, params: { score: 33 } }],
+    isColdBo: ref(true), isDarkMode: ref(false), ...await boScore(), config,
+    scatterChart: { setOption: (option) => setOption.push(option) } }));
+  page.setDefaultScatterAxes();
+  page.scatterConfig.xAxis = "param:score";
+  page.refreshScatterFilter();
+  assert.deepEqual(snapshot(setOption[0].series[0].data[0].slice(0, 3)), [33, 22, 11]);
+});
+
 test("a blank filter shows every point and the slider bounds leave a blank filter alone", async () => {
   const { rawScoreLabel } = await boScore();                                  // the axis names are looked up among the colour options
   const scatterDataArrayRaw = [{ gen: 1, score: 300 }, { gen: 2, score: 20 }, { gen: 3, score: -253434 }, { gen: 4, score: null }]
@@ -1558,7 +1701,7 @@ test("a blank filter shows every point and the slider bounds leave a blank filte
   const setOption = [];
   const page = loadHandlers("CstOpt", [...AXES, "updateScatterBounds", "refreshScatterFilter", "axisNumber", "niceAxis",
     "scatterFilterScore", "scatterSliderMin", "scatterSliderMax", "getThemeColor"], scatterBindings({
-    scatterDataArrayRaw, isColdBo: ref(true), isDarkMode: ref(false), rawScoreLabel,
+    scatterDataArrayRaw, isColdBo: ref(true), isDarkMode: ref(false), rawScoreLabel, coldBoObjective: (await boScore()).coldBoObjective,
     config: { paramsList: [], targetsList: [{ name: "效率", mode: "maximize" }], algo: {} },
     scatterChart: { setOption: (option) => setOption.push(option) } }));
   page.refreshScatterFilter();

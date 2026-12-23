@@ -1,11 +1,13 @@
 import time
 import gc
-from math import isclose
+from math import isclose, isfinite
 from pathlib import Path
 import sys
 import os
 import json
 import traceback
+
+import numpy as np
 
 from project_config import ensure_cst_on_sys_path, get_error_packages_dir
 
@@ -13,66 +15,86 @@ ensure_cst_on_sys_path()
 
 # 从同级目录导入 evaluator
 from .evaluator import (analyze_spectrum, analyze_time_spectrum, extract_bandwidth,
-                        extract_freq_extremum, extract_freq_point, get_time_domain_metric)
+                        extract_freq_point, get_time_domain_metric)
 from .error_packager import ErrorPackager
 from .task_runtime import task_status_flags
 
-def parse_cst_parameters(cst_path):
-    """
-    扫描 CST 项目目录,提取数值型变量
-    """
+
+def _numeric_parameters(rows):
+    """Only import literal numbers. Replacing a formula with its latest value breaks its dependencies."""
     params = {}
-    cst_dir = os.path.splitext(cst_path)[0]
-
-    if not os.path.exists(cst_dir):
-        return params
-
-    # 策略 A: 读取 Parameters.json
-    json_path = os.path.join(cst_dir, "Model", "Parameters.json")
-    if os.path.exists(json_path):
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name, expr = row.get("name"), row.get("expr")
+        if not isinstance(name, str) or not name.strip() or isinstance(expr, bool):
+            continue
         try:
-            with open(json_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            if "parameters" in data:
-                for item in data["parameters"]:
-                    name = item.get("name")
-                    expr_str = item.get("expr")
-                    if name and expr_str:
-                        try:
-                            params[name] = float(expr_str)
-                        except ValueError:
-                            pass
-                if params: return params
-        except Exception:
-            pass
-
-    # 策略 B: 搜索 Model.par
-    par_file_path = None
-    for root, dirs, files in os.walk(cst_dir):
-        if "Model.par" in files:
-            par_file_path = os.path.join(root, "Model.par")
-            break
-
-    if par_file_path:
-        content = []
-        for enc in ['utf-8', 'gbk', 'latin-1']:
-            try:
-                with open(par_file_path, 'r', encoding=enc) as f:
-                    content = f.readlines()
-                break
-            except:
-                continue
-
-        for line in content:
-            if "=" in line:
-                try:
-                    parts = line.split("=", 1)
-                    key = parts[0].strip()
-                    val_str = parts[1].strip().replace('"', '').replace(';', '')
-                    params[key] = float(val_str)
-                except:
-                    pass
+            value = float(expr)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if isfinite(value):
+            params[name] = value
     return params
+
+
+def parse_cst_parameters(cst_path):
+    """副本优先使用 .cst 内的参数，直接运行时优先读取工程目录中的可编辑参数。"""
+    if not cst_path or not str(cst_path).strip() or not Path(cst_path).name:
+        return {}
+    project = Path(cst_path)
+    folder = project.with_suffix("")
+    table = folder / "Model" / "Parameters.json"
+    from_package = False
+    try:
+        from .job_files import prefer_packed_model
+        from .tube_describe import _packed_entries, PROJECT_FILES
+        key = "Model/Parameters.json"
+        text = None
+        if prefer_packed_model(project):
+            packed = _packed_entries(project, PROJECT_FILES)
+            from_package = bool(packed)
+            text = packed.get(key)
+            if from_package and not text:
+                return {}  # 包内存在建模历史，禁止拼入同名旧目录中的参数。
+        elif not table.is_file():
+            text = _packed_entries(project, (key,)).get(key)
+        if text is None and table.is_file():
+            text = table.read_text(encoding="utf-8-sig")
+        if text:
+            data = json.loads(text)
+            if isinstance(data, dict) and isinstance(data.get("parameters"), list):
+                # Don't recover formulas as constants from an older Model.par.
+                if data["parameters"]:
+                    return _numeric_parameters(data["parameters"])
+    except (OSError, ValueError):
+        pass
+
+    if from_package:
+        return {}
+    legacy = folder / "Model" / "Model.par"
+    if not legacy.is_file():
+        candidates = list(folder.rglob("Model.par"))
+        if len(candidates) != 1:
+            return {}
+        legacy = candidates[0]
+    for encoding in ("utf-8-sig", "gbk", "latin-1"):
+        try:
+            lines = legacy.read_text(encoding=encoding).splitlines()
+        except UnicodeDecodeError:
+            continue
+        except OSError:
+            return {}
+        rows = []
+        for line in lines:
+            key, sep, field = line.partition("=")
+            if sep:
+                value = field.strip().removesuffix(";").strip()
+                if value.startswith('"') and value.endswith('"'):
+                    value = value[1:-1]
+                rows.append({"name": key.strip(), "expr": value})
+        return _numeric_parameters(rows)
+    return {}
 
 
 def _log(message):
@@ -151,9 +173,15 @@ def _run_completed(result_dir, previous_writes):
         if "solver finished successfully" not in log or "*** error ***" in log:
             return False
 
-        # CST appends a separate JSON document for each saved parametric run.
+        # On abort, a fresh log accompanied by a previous run's exit code
+        # cannot confirm that the current point completed normally.
+        name = "simulation_overview.json"
+        before = previous_writes.get(name)
+        after = _file_timestamp(result_dir / name)
+        if before is not None and (after is None or after <= before):
+            return False
         decoder = json.JSONDecoder()
-        remaining = (result_dir / "simulation_overview.json").read_text(encoding="utf-8-sig").lstrip()
+        remaining = (result_dir / name).read_text(encoding="utf-8-sig").lstrip()
         overview = {}
         while remaining:
             overview, end = decoder.raw_decode(remaining)
@@ -161,6 +189,80 @@ def _run_completed(result_dir, previous_writes):
         return overview["solver_runs_and_tasks"]["solver_run"]["return_code"] == 1
     except (OSError, ValueError, TypeError, KeyError):
         return None
+
+
+def _scaled(value, multiplier):
+    """Transform one scalar and never pass non-finite values into storage."""
+    if value is None:
+        return None
+    result = float(value) * multiplier
+    return result if isfinite(result) else None
+
+
+def _extract_target(res, cfg, stable_time):
+    """One target, one result-tree read. Missing measurements stay missing."""
+    name, path = cfg["name"], cfg["path"].strip()
+    method = cfg.get("extractMethod", "time_mean")
+    multiplier = float(cfg.get("multiplier", 1.0))
+    if not isfinite(multiplier) or not multiplier:
+        raise ValueError("量纲系数须为非零有限数")
+    curve = name + "_curve"
+    if method in ("freq_peak", "time_fft"):
+        if multiplier < 0:
+            raise ValueError("频率量纲系数须为正数")
+        target = cfg.get("target_val") if cfg.get("mode") == "target" else None
+        limits = cfg.get("constraints") or {}
+        gap = limits.get("max_diff")
+        if gap is None and limits.get("enable") and limits.get("max_side_ratio") is not None:
+            gap = cfg.get("tolerance")
+        # Both limits are specified in the unit of the returned frequency.
+        # The spectrum itself stays in original CST units for plotting.
+        target = float(target) / multiplier if target is not None else None
+        gap = float(gap) / multiplier if gap is not None else None
+        if method == "time_fft":
+            frequency, ratio, spectrum = analyze_time_spectrum(res, path, stable_time, target, gap)
+        else:
+            frequency, ratio, spectrum = analyze_spectrum(res, path, target, gap)
+        metrics = {name: _scaled(frequency, multiplier) if frequency != -1 else -1, curve: spectrum}
+        if ratio is not None:
+            metrics[name + "_side_ratio"] = ratio
+        return metrics
+
+    if method == "0d_scalar":
+        raw = np.asarray(res.get_3d().get_result_item(path).get_ydata())
+        if raw.size != 1 or not np.isreal(raw).all():
+            raise ValueError("单值提取规则需要一个实数读数")
+        return {name: _scaled(np.real(raw).item(), multiplier)}
+
+    if method == "bandwidth":
+        data = extract_bandwidth(res, path, cfg.get("bw_threshold", -10.0),
+                                 cfg.get("bw_compare", "less"), cfg.get("bw_freq_range"))
+        metrics = {name: _scaled(data["value"], multiplier) if data["valid"] else None,
+                   curve: data["curve"]}
+        for field in ("start_freq", "end_freq", "center_freq"):
+            metrics[f"{name}_{field}"] = data[field] if data["valid"] else None
+        return metrics
+
+    if method == "freq_point":
+        required = cfg.get("require_extremum", False)
+        extremum_type = cfg.get("extremum_type", "min") if required else None
+        data = extract_freq_point(res, path, cfg.get("target_freq"), cfg.get("freq_interp", True), extremum_type)
+        metrics = {name: _scaled(data["value"], multiplier) if data["valid"] else None,
+                   name + "_actual_freq": data["actual_freq"] if data["valid"] else None,
+                   curve: data["curve"]}
+        if required:
+            metrics[name + "_extremum_val"] = _scaled(data.get("extremum_val"), multiplier)
+            metrics[name + "_extremum_freq"] = data.get("extremum_freq")
+            metrics[name + "_is_extremum"] = float(data["is_extremum"]) if "is_extremum" in data else None
+        return metrics
+
+    if method == "time_mean":
+        data = get_time_domain_metric(res, path, stable_time)
+        return {name: _scaled(data["mean"], multiplier) if data["valid"] else None,
+                curve: data["curve"], name + "_fluc_rel": data.get("fluc_rel"),
+                name + "_fluc_abs": _scaled(data.get("fluc_abs"), abs(multiplier))}
+
+    raise ValueError(f"无法识别的提取规则 {method}")
 
 
 def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, cst_env=None):
@@ -174,9 +276,14 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
     fresh = env_cfg.get("requireFreshResults", False)
 
     use_stable_time = env_cfg.get('useStableTime', True)
-    stable_time = env_cfg.get('stableTime', 20.0) if use_stable_time else 0.0
-
     try:
+        stable_time = float(env_cfg.get('stableTime', 20.0)) if use_stable_time else None
+        if stable_time is not None and not isfinite(stable_time):
+            raise ValueError("稳态起点须为有限数")
+        poll_interval = float(env_cfg.get('pollInterval', 15.0))
+        solver_timeout = float(env_cfg.get('solverTimeout', 1800.0))
+        if not all(isfinite(v) and v > 0 for v in (poll_interval, solver_timeout)):
+            raise ValueError("轮询间隔和看门狗时限须为正的有限数")
         # 1. 写入参数
         modeler = project.model3d
         # 第一层预防: 写前确认 + 沉降等待
@@ -220,7 +327,7 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                         literal = literal.rstrip("0").rstrip(".")
                     if modeler.GetParameterSValue(index) != literal:
                         changes[name] = literal
-                elif not isclose(modeler.GetParameterNValue(index), value, rel_tol=1e-12, abs_tol=1e-12):
+                elif not isclose(modeler.GetParameterNValue(index), value, rel_tol=1e-12):
                     changes[name] = value
             for name, value in changes.items():
                 failed_param = f"{name}={value}"
@@ -246,17 +353,14 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                     time.sleep(5.0)
 
         # 2. 非阻塞启动求解器 + 轮询 + 中间态结果刷新
-        poll_interval = float(env_cfg.get('pollInterval', 15.0))
-        # 看门狗: 求解器最大墙钟时间。CST 参数报错常导致求解器挂死, is_solver_running 永远为 True, 没有上限会无限等下去
-        solver_timeout = float(env_cfg.get('solverTimeout', 1800.0))
         _log(f"  [CST] 启动求解器(非阻塞)... 轮询间隔 {poll_interval}s, 看门狗上限 {solver_timeout:.0f}s")
         native_dir = None
         previous_writes = {}
-        target_paths = [target["path"] for target in targets_list if target.get("path")]
+        target_paths = [target["path"].strip() for target in targets_list if (target.get("path") or "").strip()]
         if fresh and target_paths and modeler.get_active_solver_name() == "PT PIC":
             native_dir = Path(cst_path).with_suffix("") / "Result"
             names = ["Model.log", "simulation_overview.json"]
-            if any(path.startswith("Tables\\") for path in target_paths):
+            if any(path.replace("/", "\\").casefold().startswith("tables\\") for path in target_paths):
                 names.append("Postprocessing.log")
             previous_writes = {name: _file_timestamp(native_dir / name) for name in names}
         # 参数化重建后给前端一点沉降时间: 历史列表长的工程重建慢, 紧接着启动会报 "Simulation could not be started",
@@ -319,12 +423,9 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                     modeler.abort_solver()
                 except Exception as abort_e:  # noqa: BLE001
                     _log(f"  [CST] abort_solver() 失败(仅记录): {abort_e}")
-            time.sleep(poll_interval)
-            elapsed += poll_interval
-            # Keep legacy live updates. Cold BO reads results after post-processing.
-            if not fresh:
-                modeler.add_to_history('ResultTree', 'ResultTree.UpdateTree()')
-            if elapsed > solver_timeout:
+            # Recheck the running state at the deadline before aborting. A short
+            # final poll can still contain a perfectly successful completion.
+            if elapsed >= solver_timeout:
                 # 疑似卡死: 中止求解器, 转成可捕获异常(自动触发报错打包+判死区)
                 timed_out = True
                 _log(f"  [CST] ⚠️ 求解器运行 {elapsed:.0f}s 仍未结束, 判定疑似卡死, 中止求解器")
@@ -333,6 +434,12 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 except Exception as abort_e:  # noqa: BLE001
                     _log(f"  [CST] abort_solver() 失败(仅记录): {abort_e}")
                 break
+            wait = min(poll_interval, solver_timeout - elapsed)
+            time.sleep(wait)
+            elapsed += wait
+            # Keep legacy live updates. Cold BO reads results after post-processing.
+            if not fresh:
+                modeler.add_to_history('ResultTree', 'ResultTree.UpdateTree()')
 
         if timed_out:
             if stopping:
@@ -355,7 +462,7 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
         verify_pic = (native_dir is not None and solver_state == "ERROR"
                       and solver_message.strip() == "Terminated on unknown error")
         failed = solver_state in {"ERROR", "FAILED", "ABORTED", "CANCELLED"} and not verify_pic
-        if stopping and (failed or (native_dir is not None and _run_completed(native_dir, previous_writes) is False)):
+        if stopping and (failed or (native_dir is not None and _run_completed(native_dir, previous_writes) is not True)):
             # 中止生效了（接口报的是中止，或者 CST 自己的记录里没有这一轮算完的痕迹）：这一点算中断
             raise InterruptedError("User stopped the task manually.")
         if failed:
@@ -404,7 +511,7 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             for run_id in checked_runs:
                 current = tree.get_parameter_combination(run_id)
                 mismatched = [name for name, value in param_dict.items()
-                              if name not in current or not isclose(current[name], value, rel_tol=1e-10, abs_tol=1e-9)]
+                              if name not in current or not isclose(current[name], value, rel_tol=1e-10)]
                 if mismatched:
                     label = "当前 Run" if run_id == 0 else f"Run ID {run_id}"
                     raise RuntimeError(f"CST {label} 的参数与本次提交不一致：{', '.join(mismatched)}")
@@ -414,107 +521,22 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                         raise RuntimeError(f"CST Run ID {verified_run_id} 缺少本轮结果路径 {path}")
                 _log(f"  [CST] 接口报告通用错误，已核对本轮 PIC 完成记录、Run ID {verified_run_id} 和输出路径")
 
-        # 6.核心:遍历前端传来的动态目标列表进行数据抓取
-        for t_cfg in targets_list:
-            t_name = t_cfg.get('name', 'Unknown')
-            t_path = t_cfg.get('path', '')
-            t_mode = t_cfg.get('mode', 'maximize')
-            extract_method = t_cfg.get('extractMethod', 'time_mean')
-            multiplier = float(t_cfg.get('multiplier', 1.0))
-
-            if not t_path:
+        # 6. 每个结果路径独立处理，不用占位零冒充本轮实测。
+        for cfg in targets_list:
+            name = cfg.get("name")
+            if not name or not (cfg.get("path") or "").strip():
                 continue
-
             try:
-                # 规则 A:频域找主峰
-                if extract_method in {'freq_peak', 'time_fft'}:
-                    target_val = t_cfg.get('target_val') if t_mode == 'target' else None
-                    blind_gap = (t_cfg.get('constraints') or {}).get('max_diff')
-                    if fresh or extract_method == 'time_fft':
-                        target_val = float(target_val) / multiplier if target_val is not None else None
-                        blind_gap = float(blind_gap) / multiplier if blind_gap is not None else None
-                    if extract_method == 'time_fft':
-                        f_val, side_ratio, fft_curve = analyze_time_spectrum(res, t_path, stable_time, target_val, blind_gap)
-                    else:
-                        f_val, side_ratio, fft_curve = analyze_spectrum(res, t_path, target_val, blind_gap)
-
-                    metrics[t_name] = f_val * multiplier if f_val != -1 else f_val
-                    metrics[f'{t_name}_curve'] = fft_curve
-
-                    if side_ratio is not None:
-                        metrics[f'{t_name}_side_ratio'] = side_ratio
-
-                # 规则 B:直接读取单值标量 (例如驻波比、损耗等 0D 结果)
-                elif extract_method == '0d_scalar':
-                    item = res.get_3d().get_result_item(t_path)
-                    values = item.get_ydata()
-                    try:
-                        val = float(values)
-                    except (TypeError, ValueError):
-                        val = float(values[0])
-                    metrics[t_name] = val * multiplier
-
-                # 规则 C:带宽提取
-                elif extract_method == 'bandwidth':
-                    threshold = t_cfg.get('bw_threshold', -10.0)
-                    compare = t_cfg.get('bw_compare', 'less')
-                    freq_range = t_cfg.get('bw_freq_range', None)
-                    data = extract_bandwidth(res, t_path, threshold, compare, freq_range)
-                    val = data.get('value', 0.0) if not fresh or data['valid'] else None
-                    metrics[t_name] = val * multiplier if val is not None else None
-                    metrics[f'{t_name}_start_freq'] = data.get('start_freq', 0.0)
-                    metrics[f'{t_name}_end_freq'] = data.get('end_freq', 0.0)
-                    metrics[f'{t_name}_center_freq'] = data.get('center_freq', 0.0)
-                    metrics[f'{t_name}_curve'] = data.get('curve')
-
-                # 规则 D:指定频率点读取
-                elif extract_method == 'freq_point':
-                    target_freq = t_cfg.get('target_freq', 0.0)
-                    use_interp = t_cfg.get('freq_interp', True)
-                    require_extremum = t_cfg.get('require_extremum', False)
-                    extremum_type = t_cfg.get('extremum_type', 'min')
-
-                    data = extract_freq_point(res, t_path, target_freq, use_interp)
-                    val = data.get('value') if data.get('valid', False) else None
-                    metrics[t_name] = val * multiplier if val is not None else None
-                    metrics[f'{t_name}_actual_freq'] = data.get('actual_freq', 0.0)
-                    metrics[f'{t_name}_curve'] = data.get('curve')
-
-                    # 如果要求该点为极值点,额外提取极值信息用于约束检查
-                    if require_extremum:
-                        extremum_data = extract_freq_extremum(res, t_path, extremum_type)
-                        extremum_val = extremum_data.get('value', 0.0)
-                        extremum_freq = extremum_data.get('freq', 0.0)
-                        metrics[f'{t_name}_extremum_val'] = extremum_val * multiplier
-                        metrics[f'{t_name}_extremum_freq'] = extremum_freq
-                        # 检查指定频率点是否是极值点(允许0.1GHz的容差)
-                        if extremum_data.get('valid', False):
-                            is_extremum = abs(target_freq - extremum_freq) < 0.1
-                            metrics[f'{t_name}_is_extremum'] = 1.0 if is_extremum else 0.0
-                        else:
-                            metrics[f'{t_name}_is_extremum'] = None
-
-                # 规则 E:时域稳态求平均 (默认兜底)
-                else:
-                    data = get_time_domain_metric(res, t_path, stable_time)
-                    val = data.get('mean') if data.get('valid', False) else None
-                    metrics[t_name] = val * multiplier if val is not None else None
-                    metrics[f'{t_name}_curve'] = data.get('curve')
-                    # 提取双轨波动率,且绝对波动必须同频乘以用户的量纲!
-                    metrics[f'{t_name}_fluc_rel'] = data.get('fluc_rel', 0.0)
-                    metrics[f'{t_name}_fluc_abs'] = data.get('fluc_abs', 0.0) * (abs(multiplier) if fresh else multiplier)
-
-            except Exception as inner_e:
-                # 容错拦截：如果这个特定的指标没提出来（比如路径错了，或者 CST 没出这个图）
-                # 记录警告，并给予默认的死区数值，但绝不中断整个个体的打分！
-                _log(f"⚠️ 指标 [{t_name}] 提取失败，记录为缺失。原因: {inner_e}")
-
-                # 给一个兜底的数值,防止后续计分器因为找不到 Key 报错
-                metrics[t_name] = None
-
-                # 如果这个指标前端需要画曲线,塞一个空的曲线数据进去,防止前端 ECharts 渲染崩溃
-                if extract_method in ['freq_peak', 'time_mean', 'bandwidth', 'freq_point', '0d_scalar']:
-                    metrics[f'{t_name}_curve'] = {'x': [], 'y': []}
+                extracted = _extract_target(res, cfg, stable_time)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                _log(f"⚠️ 指标 [{name}] 提取失败，记录为缺失。原因: {exc}")
+                metrics[name] = None
+                continue
+            if extracted.get(name) is None:
+                _log(f"⚠️ 指标 [{name}] 无有效读数，请检查路径、提取规则及测量范围。")
+            metrics.update(extracted)
 
     except InterruptedError:
         # 急停指令：直接穿透，交由任务层做 stopped 收尾，不判死区、不打包报错

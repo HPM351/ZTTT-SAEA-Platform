@@ -63,6 +63,26 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, status, response.text)
         return response.json()
 
+    def test_model_preview_serves_png_for_the_selected_project(self):
+        from PIL import Image
+
+        project = self.root / "样本 1.cst"
+        project.touch()
+        params = {"cst_path": str(project)}
+        path = "/api/get_model_image"
+        self.assertEqual(self.client.get(path, params=params, headers=self.headers).status_code, 404)
+        preview = project.with_suffix("") / "Model" / "3D" / "Model.dib"
+        preview.parent.mkdir(parents=True)
+        Image.new("RGB", (3, 2), "white").save(preview, format="DIB")
+
+        result = self.client.get(path, params=params, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.headers["content-type"], "image/png")
+        with Image.open(io.BytesIO(result.content)) as converted:
+            self.assertEqual((converted.format, converted.size), ("PNG", (3, 2)))
+            self.assertEqual(converted.getpixel((0, 0)), (255, 255, 255))
+        preview.unlink()
+
     def test_write_routes_require_the_desktop_session_before_invoking_external_services(self):
         for path in ("desktop/check_update", "desktop/install_update", "desktop/reserve_update",
                      "desktop/cancel_update", "browse_file", "browse_dir",

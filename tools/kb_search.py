@@ -16,7 +16,6 @@ import sys
 import io
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 import json
-import sys
 import time
 from pathlib import Path
 
@@ -24,9 +23,9 @@ import chromadb
 from sentence_transformers import SentenceTransformer
 
 ROOT = Path(__file__).resolve().parents[1]
-KB_DIR = ROOT / "knowledge" / "kb_data"
-MODEL_NAME = str(ROOT / "models" / "embedding" / "Qwen3-Embedding-0.6B")  # 2026-12-04 本地正本（原 HF repo ID 依赖 ~/.cache，缓存曾被误删）
-COLLECTION = "magnetron_handbook"
+sys.path.insert(0, str(ROOT))
+from engine.kb_evidence import chapter_label
+from engine.rag_local import KB_DIR, MODEL as MODEL_NAME, active_collection, format_evidence
 
 
 def load_model():
@@ -37,10 +36,10 @@ def load_model():
     return model
 
 
-def search(query: str, top_k: int = 5, output_json: bool = False):
+def search(query: str, top_k: int = 5, output_json: bool = False, evidence: bool = False):
     model = load_model()
     client = chromadb.PersistentClient(path=str(KB_DIR))
-    col = client.get_collection(COLLECTION)
+    col = client.get_collection(active_collection(KB_DIR))
 
     t0 = time.time()
     q_emb = model.encode([query], prompt_name="query", normalize_embeddings=True).tolist()
@@ -52,6 +51,9 @@ def search(query: str, top_k: int = 5, output_json: bool = False):
     dists = results["distances"][0]
     ids = results["ids"][0]
 
+    if evidence:
+        print(format_evidence(metas, query) or "无可核对的资料。")
+        return
     if output_json:
         out = []
         for i in range(len(docs)):
@@ -59,7 +61,7 @@ def search(query: str, top_k: int = 5, output_json: bool = False):
                 "id": ids[i],
                 "score": round(1 - dists[i], 4),
                 "source": metas[i].get("source", ""),
-                "chapter": metas[i].get("chapter", ""),
+                "chapter": chapter_label(metas[i]),
                 "page": metas[i].get("page", ""),
                 "content": docs[i],
             })
@@ -67,6 +69,7 @@ def search(query: str, top_k: int = 5, output_json: bool = False):
         return
 
     print(f"\n查询: {query}")
+    print("以下为检索原文，可能存在转录错误和断行公式。分数仅供排序。--evidence 显示模型可见的资料。")
     print(f"检索耗时: {elapsed*1000:.0f}ms | 返回 {len(docs)} 条\n")
     print("=" * 60)
 
@@ -74,13 +77,13 @@ def search(query: str, top_k: int = 5, output_json: bool = False):
         score = 1 - dists[i]
         meta = metas[i]
         src = meta.get("source", "未知来源")
-        ch = meta.get("chapter", "")
+        ch = chapter_label(meta)
         pg = meta.get("page", "")
         header = f"[{i+1}] {src}"
         if ch and ch != "未知章节":
             header += f" | {ch}"
         if pg:
-            header += f" | p.{pg}"
+            header += f" | PDF {pg}"
         header += f"  (score={score:.4f})"
         print(header)
         print("-" * 60)
@@ -92,6 +95,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="本地 RAG 知识库查询")
     parser.add_argument("query", help="查询内容")
     parser.add_argument("--top", type=int, default=5, help="返回条数 (default 5)")
-    parser.add_argument("--json", action="store_true", help="JSON 格式输出")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--json", action="store_true", help="原始片段 JSON 格式输出")
+    mode.add_argument("--evidence", action="store_true", help="按复盘提示的资料范围输出")
     args = parser.parse_args()
-    search(args.query, args.top, args.json)
+    search(args.query, args.top, args.json, args.evidence)

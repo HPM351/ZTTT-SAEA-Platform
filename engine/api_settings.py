@@ -89,6 +89,14 @@ def get_session_token() -> str:
     return _SESSION_TOKEN
 
 
+def _switch_wechat_workspace():
+    from contextlib import nullcontext
+    if not is_desktop_mode():
+        return nullcontext()
+    from engine.api_wechat import assistant
+    return assistant.changing_workspace()
+
+
 def is_trusted_origin(origin: Optional[str]) -> bool:
     if not origin:
         return True
@@ -829,7 +837,7 @@ async def api_complete_cst_setup(req: CompleteCstSetupRequest):
                 "status": "error", "message": "当前有运行中的任务，请先停止任务再切换工作区。",
             })
         try:
-            with task_chat.switching_workspace():
+            with task_chat.switching_workspace(), _switch_wechat_workspace():
                 database.rebind_database(rebind_db_to)
                 chat_docs.clear_workspace()
         except Exception as exc:
@@ -1023,7 +1031,7 @@ async def api_import_workspace(req: ImportWorkspaceRequest):
     def _install_import(lawlib_snapshot: Optional[Path] = None) -> Dict[str, Any]:
         state["step"] = "backup_target"
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        with task_chat.switching_workspace():
+        with task_chat.switching_workspace(), _switch_wechat_workspace():
             _replace_database(ts)
         write_settings({
             "db_mode": "new",

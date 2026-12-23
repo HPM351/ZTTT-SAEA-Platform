@@ -14,6 +14,7 @@ from sqlalchemy import and_, case, or_, select, text
 from database import SessionLocal, Task, Individual, Generation, Waveform, NnOnlineLog, Checkpoint, LlmCall, TaskChatMessage
 
 from . import task_chat
+from .bo_cold import NOISE_SOURCES
 from .home_summary import bo_objective
 from .task_runtime import ACTIVE_TASK_STATUSES, displayed_task_status, task_status_flags
 
@@ -184,6 +185,20 @@ def export_to_excel(task_id: str, db: Session = Depends(get_db)):
                 row.update({"阶段": audit.get("phase"), "试算标签": audit.get("label"), "结果状态": audit.get("status"),
                             "求解错误": audit.get("error"), "仿真耗时(s)": audit.get("seconds"), "选点模型": audit.get("model"),
                             "预测可行概率": audit.get("feasibility"), "目标预测": audit.get("prediction")})
+                selection = audit.get("selection_audit") or {}
+                gp = selection.get("gp") or {}
+                if gp:
+                    objective = gp.get("objective") or {}
+                    chosen = selection.get("selected_choice") or selection.get("gp_judge") or {}
+                    row.update({"主目标名": objective.get("name"), "主目标入模点数": objective.get("count"),
+                                "主目标标准化噪声方差比": objective.get("alpha"), "目标预测标准差": objective.get("sd"),
+                                "主目标噪声来源": NOISE_SOURCES.get(objective.get("noise_source")),
+                                "频率指标名": gp.get("frequency"), "频率预测": chosen.get("predicted_frequency"),
+                                "频率GP标准差": gp.get("frequency_sd")})
+                    for name, info in gp.get("constraints", {}).items():
+                        row[f"约束入模点数_{name}"] = info.get("count")
+                        row[f"约束标准化噪声方差比_{name}"] = info.get("alpha")
+                        row[f"约束噪声来源_{name}"] = NOISE_SOURCES.get(info.get("noise_source"))
             else:
                 row[f"指标_{k}"] = v
 

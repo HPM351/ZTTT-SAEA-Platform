@@ -66,6 +66,32 @@ class SemanticBindingTests(unittest.TestCase):
         self.assertIn("LX", ids)
         self.assertNotIn("LW", ids)     # weird_len 无对应任务变量
 
+    def test_no_prefix_matches_or_ambiguous_aliases(self):
+        self.assertEqual(lawlib.load_laws(["vacuum", "cathode_rod"]), [])
+        self.assertEqual(lawlib.load_laws(["Va", "cathode-radius", "cathode_radius"]), [])
+        hit = lawlib.load_laws(["Va", "cathode_radius", "cathode_r"])
+        self.assertEqual(hit[0]["mapping"]["cathode_r"], "cathode_r")
+
+    def test_explicit_exclusion_replaces_only_this_projects_cached_semantics(self):
+        names = ["Va", "w"]
+        work, _ = lawlib.binding_block(names)
+        one, two = "first/tube.cst", "second/tube.cst"
+        item = {"law_id": "LW", "mapping": {"Va": "Va", "weird_x": "w"}, "confidence": "high"}
+        self.assertEqual(lawlib.store_binding(names, work, {"bindings": [item]}, scope=one), 1)
+        self.assertEqual(lawlib.load_laws(names, scope=one)[0]["law_id"], "LW")
+        self.assertEqual(lawlib.load_laws(names, scope=two), [])
+        self.assertEqual(lawlib.load_laws(names), [])
+        item["mapping"]["weird_x"] = None
+        self.assertEqual(lawlib.store_binding(names, work, {"bindings": [item]}, scope=one), 0)
+        self.assertEqual(lawlib.load_laws(names, scope=one), [])
+
+    def test_dormant_laws_are_absent_from_both_binding_and_prompt(self):
+        with self._db() as db:
+            db.execute("UPDATE laws SET status = 'dormant' WHERE law_id='LX'")
+        names = ["Va", "cathode_r"]
+        self.assertEqual(lawlib.load_laws(names), [])
+        self.assertNotIn("LX", lawlib.binding_block(names)[1])
+
     def test_agent_binding_via_cache(self):
         task_vars = ["cathode_radius", "anode_voltage", "weird_length"]
         advisor = type("A", (), {})()
@@ -77,7 +103,9 @@ class SemanticBindingTests(unittest.TestCase):
         laws = lawlib.load_laws(task_vars)
         lw = next(l for l in laws if l["law_id"] == "LW")
         self.assertTrue(lw["bound"])
-        self.assertIn("已适配", lw["statement"])
+        self.assertEqual(lw["statement"], "异名律")
+        self.assertEqual(lw["mapping"]["weird_x"], "weird_length")
+        self.assertFalse(lw["reviewed"])
 
     def _db(self):
         db = sqlite3.connect(str(self.db_path))

@@ -379,8 +379,8 @@ class CalcScoreTests(unittest.TestCase):
             "reference_scale": 10.0,
             "constraints": {"enable": True, "min": 10.0},
         }
-        base = 9.0 / (10.0 + 1e-9)
-        depth = (10.0 - 9.0) / (10.0 + 1e-6)
+        base = 9.0 / 10.0
+        depth = (10.0 - 9.0) / 10.0
         expected = (base - 500.0 * depth) * 100.0
         self.assertAlmostEqual(calc_score({"x": 9.0}, [target], "BO"), expected, places=6)
 

@@ -1,8 +1,10 @@
 """Keep each job's writable project separate from the selected source file."""
+import hashlib
 import logging
 import os
 import shutil
 import stat
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Optional
@@ -28,6 +30,59 @@ def copies_enabled() -> bool:
     return get_project_copy_mode() != "none"
 
 
+@lru_cache(maxsize=32)
+def _file_revision(path, stamp):
+    # 文件时间和标识只用来避免重复读大工程，保存或比较时仅使用内容摘要。
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def project_revision(path):
+    """区分同一路径上先后放置的不同 CST 工程。副本目录、结果和日志不参与计算。"""
+    if not path or not isinstance(path, (str, Path)):
+        return None
+    source = Path(path)
+    if source.suffix.lower() != ".cst" or not source.is_file():
+        return None
+
+    def stamp():
+        info = source.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    before = stamp()
+    revision = _file_revision(str(source.absolute()), before)
+    if stamp() != before:
+        raise ValueError("读取期间 CST 工程发生变化，请保存工程后重新读取")
+    return revision
+
+
+def project_identity(scope):
+    """在任务运行期间固定使用启动时的工程版本。原路径可能已被另一份文件占用。"""
+    if isinstance(scope, dict):
+        path, revision = scope.get("cstPath"), scope.get("projectRevision")
+    else:
+        path, revision = scope, None
+    return os.path.normcase(os.path.abspath(str(path))), revision or project_revision(path)
+
+
+def check_project_revision(config):
+    """对照上次读取的工程。老配置缺少摘要，保留兼容读法。"""
+    expected = config.get("projectRevision")
+    actual = project_revision(config.get("cstPath"))
+    if expected and expected != actual:
+        raise ValueError("工程文件已更换或修改，请重新读取 CST 变量并核对目标和参数范围")
+    return actual
+
+
+def prefer_packed_model(path):
+    """副本模式只会复制 .cst，不能让旁边同名旧目录覆盖随包的模型定义。"""
+    source = Path(path)
+    return source.is_file() and source.suffix.lower() == ".cst" and copies_enabled()
+
+
 def _valid(task_id: str) -> bool:
     return bool(task_id) and Path(task_id).name == task_id and task_id not in {".", ".."}
 
@@ -39,13 +94,53 @@ def copy_location(task_id: str, source_path, default_root: Optional[Path] = None
     return root / task_id / Path(source_path).name
 
 
-def working_project(task_id: str, source_path, default_root: Optional[Path] = None) -> str:
+def remember_work_revision(checkpoint, work):
+    """停止后保存实际工作文件的版本。原地运行时，CST 本身也可能已修改了源文件。"""
+    if checkpoint is None or work is None:
+        return
+    try:
+        revision = project_revision(work)
+        if revision:
+            checkpoint.state_json = {**checkpoint.state_json, "work_revision": revision}
+    except (ValueError, OSError):
+        logger.warning("未能读取停止时的 CST 工程版本", exc_info=True)
+
+
+def check_resume_project(config, checkpoint, task_id, default_root=None):
+    """优先核对实际将要打开的工作文件。副本丢失时只能从匹配的源工程重建。"""
+    original = config.get("projectRevision")
+    saved = checkpoint.get("work_revision")
+    if not original and not saved:
+        return
+    source = Path(config["cstPath"])
+    use_copy = copies_enabled()
+    work = copy_location(task_id, source, default_root) if use_copy else source
+    if use_copy and work.is_file():
+        actual = project_revision(work)
+        if actual != (saved or original):
+            raise ValueError("任务的 CST 工作副本已被替换或修改，已保留断点，请核对文件")
+        return actual
+    # 用户可能在停止后切换了副本模式。原工程或停机时由求解器保存的版本均可作为恢复来源。
+    actual = project_revision(source)
+    if not actual or actual not in (original, saved):
+        raise ValueError("当前 CST 工程与断点不匹配，已保留历史记录，请核对源工程或恢复工作副本")
+    return actual
+
+
+def working_project(task_id: str, source_path, default_root: Optional[Path] = None, *,
+                    expected_revision=None) -> str:
     """这个任务要打开的 .cst。复制并保留、复制后删除时是副本目录里的那一份（没有就复制一份，续跑沿用）；
     不复制时就是源工程本身。"""
     if not _valid(task_id):
         raise ValueError("无效的任务标识")
+
+    def verify(path):
+        if expected_revision and project_revision(path) != expected_revision:
+            raise ValueError("准备任务期间 CST 文件发生变化，请核对工程后重试")
+
     source = Path(source_path).resolve()
     if not copies_enabled():
+        verify(source)
         return str(source)
     folder = copy_location(task_id, source, default_root).parent
     folder.mkdir(parents=True, exist_ok=True)
@@ -53,10 +148,12 @@ def working_project(task_id: str, source_path, default_root: Optional[Path] = No
     if work.is_file():
         if source.exists() and work.samefile(source):
             raise ValueError("任务副本与输入工程指向同一文件")
+        verify(work)
         return str(work)
     with TemporaryDirectory(dir=folder) as staging:
         temporary = Path(staging) / source.name
         shutil.copyfile(source, temporary)
+        verify(temporary)
         try:
             # Publish only once. A concurrent opener may already be editing its copy.
             if os.name == "nt":
@@ -66,6 +163,7 @@ def working_project(task_id: str, source_path, default_root: Optional[Path] = No
         except FileExistsError:
             if not work.is_file() or (source.exists() and work.samefile(source)):
                 raise
+            verify(work)
     return str(work)
 
 

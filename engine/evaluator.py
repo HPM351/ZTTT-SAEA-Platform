@@ -22,82 +22,110 @@ def _apply_relative_penalty(score, penalty_ratio):
 
 
 # ==========================================
-# 基础提取工具 (保留原样，作为纯粹的工具函数)
+# CST 提取。横轴、波形保持原始数值，指标的量纲换算由 cst_wrapper 统一处理。
 # ==========================================
-def get_time_domain_metric(results_obj, result_path, stable_start):
-    """时域曲线稳态提取"""
-    res = {'mean': 0.0, 'fluc': 0.0, 'valid': False, 'curve': None}
+def _read_curve(results_obj, path):
+    """Accept real 1-D samples only. The caller decides which statistic to extract."""
     try:
-        item = results_obj.get_3d().get_result_item(result_path)
-        if item is None: return res
-        y, x = np.array(item.get_ydata()), np.array(item.get_xdata())
+        item = results_obj.get_3d().get_result_item(path)
+        if item is None:
+            return None
+        x, y = np.asarray(item.get_xdata()), np.asarray(item.get_ydata())
+        if x.ndim != 1 or x.shape != y.shape or not x.size:
+            return None
+        # A complex scattering parameter has no unique scalar interpretation
+        # (real part, magnitude, dB and phase are different measurements).
+        if not np.isreal(x).all() or not np.isreal(y).all():
+            return None
+        x, y = np.real(x).astype(float, copy=False), np.real(y).astype(float, copy=False)
+        if not np.isfinite(x).all() or not np.isfinite(y).all():
+            return None
+        if x.size > 1:
+            if np.all(x[1:] < x[:-1]):
+                return x[::-1], y[::-1]
+            if not np.all(x[1:] > x[:-1]):
+                return None
+        return x, y
+    except InterruptedError:
+        raise
+    except Exception:
+        # Live CST result access can fail independently for each requested curve.
+        return None
 
-        target_points = 2000
-        if len(x) > target_points:
-            indices = np.linspace(0, len(x) - 1, target_points).astype(int)
-            res['curve'] = {'x': x[indices].tolist(), 'y': y[indices].tolist()}
-        else:
-            res['curve'] = {'x': x.tolist(), 'y': y.tolist()}
 
-        mask = x > stable_start
-        stable_y = y[mask]
-        if len(stable_y) > 10:
-            p_mean = np.mean(stable_y)
-            res['mean'] = p_mean
+def _preview(x, y, limit=4000):
+    """Downsample only after measurement. Include the actual extrema in the plot."""
+    if len(x) > limit:
+        indices = np.linspace(0, len(x) - 1, limit - 2, dtype=int)
+        indices = np.unique(np.r_[indices, np.argmin(y), np.argmax(y)])
+        x, y = x[indices], y[indices]
+    return {"x": x.tolist(), "y": y.tolist()}
 
-            max_dev = np.max(np.abs(stable_y - p_mean))
-            # 同时提取相对值与绝对值
-            res['fluc_rel'] = max_dev / abs(p_mean) if abs(p_mean) > 1e-9 else 0.0
-            res['fluc_abs'] = max_dev
-            res['valid'] = True
-    except:
-        pass
+
+def get_time_domain_metric(results_obj, result_path, stable_start):
+    """稳态样本的平均值、峰值绝对偏差及相对偏差。关闭稳态截取时使用完整曲线。"""
+    res = {"mean": 0.0, "valid": False, "curve": None}
+    samples = _read_curve(results_obj, result_path)
+    if samples is None:
+        return res
+    x, y = samples
+    res["curve"] = _preview(x, y, 2000)
+    stable_y = y if stable_start is None else y[x > stable_start]
+    if len(stable_y) <= 10:
+        return res
+    with np.errstate(over="ignore", invalid="ignore"):
+        mean = float(np.mean(stable_y))
+        deviation = float(np.max(np.abs(stable_y - mean)))
+    if not np.isfinite(mean) or not np.isfinite(deviation):
+        return res
+    # A zero mean makes relative deviation undefined. Absolute deviation is
+    # still measurable. A small nonzero mean must not switch this check off.
+    relative = _finite_float(deviation / abs(mean)) if mean else None
+    res.update(mean=mean, fluc_rel=relative, fluc_abs=deviation, valid=True)
     return res
 
 
+def _side_ratio(frequencies, peaks, main_height, target, gap):
+    """Use every positive peak outside the user's closed frequency interval."""
+    if target is None or gap is None:
+        return None
+    target, gap = _finite_float(target), _finite_float(gap)
+    if target is None or gap is None or gap < 0:
+        return None
+    # Avoid classifying an exact edge as outside after changing units.
+    rounding = 8 * np.finfo(float).eps * max(abs(target), gap)
+    outside = np.abs(frequencies - target) > gap + rounding
+    return float(np.max(peaks[outside]) / main_height) if outside.any() else 0.0
+
+
 def analyze_spectrum(results_obj, fft_path, target_freq=None, gap_blind=None):
-    """频域提取与杂波比计算"""
-    res_data = {'main': -1, 'ratio': None, 'curve': None}
-    try:
-        spec_item = results_obj.get_3d().get_result_item(fft_path)
-        if not spec_item: return -1, None, None
-        y, x = np.array(spec_item.get_ydata()), np.array(spec_item.get_xdata())
-
-        target_pts = 4000
-        if len(x) > target_pts:
-            indices = np.linspace(0, len(x) - 1, target_pts).astype(int)
-            res_data['curve'] = {'x': x[indices].tolist(), 'y': y[indices].tolist()}
-        else:
-            res_data['curve'] = {'x': x.tolist(), 'y': y.tolist()}
-
-        max_val = np.max(y)
-        if max_val < 1e-9: return -1, None, res_data['curve']
-
-        peaks, _ = find_peaks(y, height=max_val * 0.05)
-        if len(peaks) == 0: return -1, None, res_data['curve']
-
-        peak_ys, peak_xs = y[peaks], x[peaks]
-        main_freq = peak_xs[np.argmax(peak_ys)]
-
-        if target_freq is None or gap_blind is None:
-            return main_freq, None, res_data['curve']
-
-        lower_bound, upper_bound = target_freq - gap_blind, target_freq + gap_blind
-        max_side = max([py for px, py in zip(peak_xs, peak_ys) if px < lower_bound or px > upper_bound], default=0.0)
-
-        return main_freq, max_side / max_val, res_data['curve']
-    except:
+    """Read a linear amplitude spectrum in the original CST frequency units."""
+    samples = _read_curve(results_obj, fft_path)
+    if samples is None:
         return -1, None, None
+    x, y = samples
+    curve = _preview(x, y)
+    peaks, _ = find_peaks(y)
+    # The carrier is a positive-frequency local peak, not DC. Include weak
+    # peaks as a user may explicitly require a side ratio below 5%.
+    peaks = peaks[(x[peaks] > 0) & (y[peaks] > 0)]
+    if not len(peaks):
+        return -1, None, curve
+    main = peaks[np.argmax(y[peaks])]
+    ratio = _side_ratio(x[peaks], y[peaks], y[main], target_freq, gap_blind)
+    return float(x[main]), ratio, curve
 
 
 def analyze_time_spectrum(results_obj, signal_path, stable_start, target_freq=None, gap_blind=None):
-    """Get the dominant frequency from a sampled CST port signal (time in ns)."""
-    item = results_obj.get_3d().get_result_item(signal_path)
-    t = np.asarray(item.get_xdata(), dtype=float)
-    signal = np.asarray(item.get_ydata())
-    stable = t > stable_start
-    t, signal = t[stable], signal[stable]
-    if len(t) < 32 or np.iscomplexobj(signal) or not np.isfinite(signal).all():
+    """Sampled CST port signal in ns, returned frequencies in GHz (1/ns)."""
+    samples = _read_curve(results_obj, signal_path)
+    if samples is None:
+        return -1, None, None
+    t, signal = samples
+    if stable_start is not None:
+        stable = t > stable_start
+        t, signal = t[stable], signal[stable]
+    if len(t) < 32 or np.all(signal == signal[0]):
         return -1, None, None
     intervals = np.diff(t)
     step = np.median(intervals)
@@ -106,8 +134,10 @@ def analyze_time_spectrum(results_obj, signal_path, stable_start, target_freq=No
     window = np.hanning(len(t))
     amplitude = 2 * np.abs(np.fft.rfft((signal - np.mean(signal)) * window)) / window.sum()
     frequencies = np.fft.rfftfreq(len(t), step)
+    if not np.isfinite(amplitude).all() or not np.isfinite(frequencies).all():
+        return -1, None, None
     peaks, _ = find_peaks(amplitude)
-    if not len(peaks) or amplitude[peaks].max() <= np.finfo(float).eps:
+    if not len(peaks) or amplitude[peaks].max() <= 0:
         return -1, None, None
     main = peaks[np.argmax(amplitude[peaks])]
     # Interpolate between the three bins around the main peak.
@@ -115,177 +145,88 @@ def analyze_time_spectrum(results_obj, signal_path, stable_start, target_freq=No
     curvature = left - 2 * middle + right
     offset = 0.5 * (left - right) / curvature if curvature < 0 else 0.0
     frequency = frequencies[main] + offset * (frequencies[1] - frequencies[0])
-    side_ratio = None
-    if target_freq is not None and gap_blind is not None:
-        peak_frequencies = np.where(peaks == main, frequency, frequencies[peaks])
-        outside = peaks[np.abs(peak_frequencies - target_freq) > gap_blind]
-        side_ratio = float(amplitude[outside].max() / middle) if len(outside) else 0.0
-    indices = np.linspace(0, len(frequencies) - 1, min(len(frequencies), 4000), dtype=int)
-    return float(frequency), side_ratio, {"x": frequencies[indices].tolist(), "y": amplitude[indices].tolist()}
+    peak_frequencies = np.where(peaks == main, frequency, frequencies[peaks])
+    ratio = _side_ratio(peak_frequencies, amplitude[peaks], middle, target_freq, gap_blind)
+    return float(frequency), ratio, _preview(frequencies, amplitude)
+
+
+def _extremum_index(y, extremum_type):
+    if extremum_type == "min":
+        return np.argmin(y)
+    if extremum_type == "max":
+        return np.argmax(y)
+    return None
 
 
 def extract_freq_extremum(results_obj, result_path, extremum_type='min'):
-    """
-    全频带极值提取：找曲线的最大值或最小值点
-    适用于：S11谐振点（最小值）、S21最大传输点等
-    返回: dict with 'value', 'freq', 'curve'
-    """
-    res = {'value': 0.0, 'freq': 0.0, 'valid': False, 'curve': None}
-    try:
-        item = results_obj.get_3d().get_result_item(result_path)
-        if item is None:
-            return res
-        y, x = np.array(item.get_ydata()), np.array(item.get_xdata())
-
-        # 曲线降采样用于前端展示
-        target_pts = 4000
-        if len(x) > target_pts:
-            indices = np.linspace(0, len(x) - 1, target_pts).astype(int)
-            res['curve'] = {'x': x[indices].tolist(), 'y': y[indices].tolist()}
-        else:
-            res['curve'] = {'x': x.tolist(), 'y': y.tolist()}
-
-        if len(y) == 0:
-            return res
-
-        # 根据类型找极值
-        if extremum_type == 'min':
-            idx = np.argmin(y)
-        else:  # 'max'
-            idx = np.argmax(y)
-
-        res['value'] = float(y[idx])
-        res['freq'] = float(x[idx])
-        res['valid'] = True
-    except:
-        pass
-    return res
+    """全频带极值及对应频率。"""
+    samples = _read_curve(results_obj, result_path)
+    if samples is not None:
+        x, y = samples
+        index = _extremum_index(y, extremum_type)
+        if index is not None:
+            return dict(value=float(y[index]), freq=float(x[index]), valid=True, curve=_preview(x, y))
+    return dict(value=0.0, freq=0.0, valid=False, curve=None)
 
 
 def extract_bandwidth(results_obj, result_path, threshold, compare='less', freq_range=None):
-    """
-    带宽提取：计算曲线在阈值以上/以下的频率范围宽度
-    适用于：S11 < -10dB 带宽、S21 > -3dB 带宽等
-    参数:
-        threshold: 阈值 (dB)
-        compare: 'less' (小于阈值) 或 'greater' (大于阈值)
-        freq_range: [min_freq, max_freq] 可选，限制计算范围
-    返回: dict with 'value', 'start_freq', 'end_freq', 'center_freq', 'curve'
-    """
-    res = {'value': 0.0, 'start_freq': 0.0, 'end_freq': 0.0, 'center_freq': 0.0, 'valid': False, 'curve': None}
-    try:
-        item = results_obj.get_3d().get_result_item(result_path)
-        if item is None:
+    """Return the widest contiguous measured band between qualifying samples."""
+    res = dict(value=0.0, start_freq=0.0, end_freq=0.0, center_freq=0.0, valid=False, curve=None)
+    samples = _read_curve(results_obj, result_path)
+    threshold = _finite_float(threshold)
+    if samples is None or compare not in ("less", "greater") or threshold is None:
+        return res
+    x, y = samples
+    res["curve"] = _preview(x, y)
+    if freq_range is not None:
+        if not isinstance(freq_range, (tuple, list, np.ndarray)) or np.shape(freq_range) != (2,):
             return res
-        y, x = np.array(item.get_ydata()), np.array(item.get_xdata())
-
-        # 曲线降采样用于前端展示
-        target_pts = 4000
-        if len(x) > target_pts:
-            indices = np.linspace(0, len(x) - 1, target_pts).astype(int)
-            res['curve'] = {'x': x[indices].tolist(), 'y': y[indices].tolist()}
-        else:
-            res['curve'] = {'x': x.tolist(), 'y': y.tolist()}
-
-        if len(y) == 0:
+        lo, hi = map(_finite_float, freq_range)
+        if lo is None or hi is None or lo > hi:
             return res
-
-        # 可选：限制频率范围
-        if freq_range is not None:
-            mask = (x >= freq_range[0]) & (x <= freq_range[1])
-            x = x[mask]
-            y = y[mask]
-            if len(y) == 0:
-                return res
-
-        # 找满足条件的频段
-        if compare == 'less':
-            mask = y < threshold
-        else:  # 'greater'
-            mask = y > threshold
-
-        # 找最长连续频段
-        bandwidths = []
-        in_band = False
-        start_idx = 0
-
-        for i in range(len(mask)):
-            if mask[i] and not in_band:
-                start_idx = i
-                in_band = True
-            elif not mask[i] and in_band:
-                bw = x[i - 1] - x[start_idx]
-                bandwidths.append({
-                    'start': float(x[start_idx]),
-                    'end': float(x[i - 1]),
-                    'bw': float(bw),
-                    'center': float((x[start_idx] + x[i - 1]) / 2)
-                })
-                in_band = False
-
-        # 处理末尾
-        if in_band:
-            bw = x[-1] - x[start_idx]
-            bandwidths.append({
-                'start': float(x[start_idx]),
-                'end': float(x[-1]),
-                'bw': float(bw),
-                'center': float((x[start_idx] + x[-1]) / 2)
-            })
-
-        # 返回最大带宽
-        if bandwidths:
-            best = max(bandwidths, key=lambda b: b['bw'])
-            res['value'] = best['bw']
-            res['start_freq'] = best['start']
-            res['end_freq'] = best['end']
-            res['center_freq'] = best['center']
-            res['valid'] = True
-    except:
-        pass
+        inside = (x >= lo) & (x <= hi)
+        x, y = x[inside], y[inside]
+    mask = y < threshold if compare == 'less' else y > threshold
+    if not mask.any():
+        return res
+    # Measure widths on the actual grid, including nonuniform frequency steps.
+    edges = np.diff(np.r_[0, mask, 0])
+    starts = x[np.flatnonzero(edges == 1)]
+    ends = x[np.flatnonzero(edges == -1) - 1]
+    best = np.argmax(ends - starts)
+    start, end = float(starts[best]), float(ends[best])
+    res.update(value=end - start, start_freq=start, end_freq=end,
+               center_freq=(start + end) / 2, valid=True)
     return res
 
 
-def extract_freq_point(results_obj, result_path, target_freq, interp=True):
-    """
-    指定频率点读取：提取特定频率点的值
-    适用于：读取 2.45GHz 处的 S11 值等
-    参数:
-        target_freq: 目标频率
-        interp: 是否插值
-    返回: dict with 'value', 'actual_freq', 'curve'
-    """
-    res = {'value': 0.0, 'actual_freq': 0.0, 'valid': False, 'curve': None}
-    try:
-        item = results_obj.get_3d().get_result_item(result_path)
-        if item is None:
+def extract_freq_point(results_obj, result_path, target_freq, interp=True, extremum_type=None):
+    """Read a frequency point without extrapolation. Test extrema on the original samples."""
+    res = dict(value=0.0, actual_freq=0.0, valid=False, curve=None)
+    samples = _read_curve(results_obj, result_path)
+    target_freq = _finite_float(target_freq)
+    if samples is None or target_freq is None:
+        return res
+    x, y = samples
+    res["curve"] = _preview(x, y)
+    if not x[0] <= target_freq <= x[-1]:
+        return res
+    idx = np.argmin(np.abs(x - target_freq))
+    if interp:
+        res["value"] = float(np.interp(target_freq, x, y))
+        res["actual_freq"] = target_freq
+    else:
+        res["value"] = float(y[idx])
+        res["actual_freq"] = float(x[idx])
+    if extremum_type is not None:
+        best = _extremum_index(y, extremum_type)
+        if best is None:
             return res
-        y, x = np.array(item.get_ydata()), np.array(item.get_xdata())
-
-        # 曲线降采样用于前端展示
-        target_pts = 4000
-        if len(x) > target_pts:
-            indices = np.linspace(0, len(x) - 1, target_pts).astype(int)
-            res['curve'] = {'x': x[indices].tolist(), 'y': y[indices].tolist()}
-        else:
-            res['curve'] = {'x': x.tolist(), 'y': y.tolist()}
-
-        if len(y) == 0:
-            return res
-
-        if interp:
-            # 线性插值获取精确值
-            res['value'] = float(np.interp(target_freq, x, y))
-            res['actual_freq'] = float(target_freq)
-        else:
-            # 找最近的点
-            idx = np.argmin(np.abs(x - target_freq))
-            res['value'] = float(y[idx])
-            res['actual_freq'] = float(x[idx])
-
-        res['valid'] = True
-    except:
-        pass
+        # Evaluate the closest measured sample, even for interpolated readings.
+        # Tied extrema are equally valid. Never compare to a fixed GHz distance.
+        hit = bool(y[idx] == y[best])
+        res.update(extremum_val=float(y[best]), extremum_freq=float(x[idx if hit else best]), is_extremum=hit)
+    res["valid"] = True
     return res
 
 
@@ -343,7 +284,7 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
         # [Level 0.5] 检测提取失败的哨兵值 (-1)
         # freq_peak 找不到峰值时返回 -1，这种情况应该直接判为死区
         extract_method = t_cfg.get('extractMethod', 'time_mean')
-        if extract_method in {'freq_peak', 'time_fft'} and val == -1:
+        if extract_method in {'freq_peak', 'time_fft'} and val <= 0:
             any_dead = True
             depth = 1.0  # 直接判为深度死区
             if algo_type == "BO":
@@ -372,9 +313,9 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
         # Level 1: 计算无视死区的基础得分
         # ==========================================
         if mode == 'maximize':
-            base_score = (val / (scale + 1e-9)) * weight
+            base_score = (val / scale) * weight
         elif mode == 'minimize':
-            base_score = (1.0 - (val / (scale + 1e-9))) * weight
+            base_score = (1.0 - val / scale) * weight
         elif mode == 'target':
             target_val = _finite_float(t_cfg.get('target_val', 0.0))
             tol = _finite_float(t_cfg.get('tolerance', 0.0))
@@ -384,7 +325,7 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
             if diff <= tol:
                 base_score = 1.0 * weight
             else:
-                base_score = (1.0 - (diff - tol) / (scale + 1e-9)) * weight
+                base_score = (1.0 - (diff - tol) / scale) * weight
 
         # ==========================================
         # Level 1.5: 时域波动率软/硬惩罚
@@ -399,11 +340,11 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
 
             # 智能分发判定基准
             if fluc_type == 'relative':
-                actual_fluc = _finite_float(metrics.get(f"{t_name}_fluc_rel", 0.0))
+                actual_fluc = _finite_float(metrics.get(f"{t_name}_fluc_rel"))
                 fluc_A = max_fluc_input / 100.0
                 fluc_B = fluc_A * 3.0
             else:
-                actual_fluc = _finite_float(metrics.get(f"{t_name}_fluc_abs", 0.0))
+                actual_fluc = _finite_float(metrics.get(f"{t_name}_fluc_abs"))
                 fluc_A = max_fluc_input
                 fluc_B = fluc_A * 3.0
 
@@ -414,19 +355,22 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
                 if actual_fluc <= fluc_B:
                     # 加重惩罚梯度！最高削减 95% 基础分，让震荡波形彻底失去竞争力
                     denom = fluc_B - fluc_A
-                    if denom < 1e-9:
+                    if denom <= 0:
                         penalty_ratio = 0.95  # max_fluc=0 时直接给最大惩罚
                     else:
                         penalty_ratio = 0.95 * ((actual_fluc - fluc_A) / denom)
                     base_score = _apply_relative_penalty(base_score, penalty_ratio)
                 else:
                     is_dead = True
-                    depth += (actual_fluc - fluc_B) / (fluc_B + 1e-6)
+                    depth += (actual_fluc - fluc_B) / (fluc_B or (scale if fluc_type == 'absolute' else 1.0))
 
         # ==========================================
         # Level 1.6: 频域杂模抑制软/硬惩罚
         # ==========================================
         side_ratio_key = f"{t_name}_side_ratio"
+        if (constraints_enabled and extract_method in {'freq_peak', 'time_fft'}
+                and constraints.get('max_side_ratio') is not None and side_ratio_key not in metrics):
+            return failed
         if side_ratio_key in metrics and constraints_enabled:
             # 前端如果没传，默认 A 为 10%，B 为 30%
             ratio_A_input = constraints.get('max_side_ratio')
@@ -456,7 +400,7 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
                 if actual_ratio <= ratio_B:
                     # 缓坡惩罚
                     denom = ratio_B - ratio_A
-                    if denom < 1e-9:
+                    if denom <= 0:
                         p_ratio = 0.5  # max_side_ratio=0 时直接给最大惩罚
                     else:
                         p_ratio = 0.5 * ((actual_ratio - ratio_A) / denom)
@@ -464,12 +408,14 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
                 else:
                     # 杂模超过 B：频域崩溃，触发死区
                     is_dead = True
-                    depth += (actual_ratio - ratio_B) / (ratio_B + 1e-6)
+                    depth += (actual_ratio - ratio_B) / (ratio_B or 1.0)
 
         # ==========================================
         # Level 1.7: 指定频率点极值约束
         # ==========================================
         is_extremum_key = f"{t_name}_is_extremum"
+        if constraints_enabled and t_cfg.get('require_extremum') and is_extremum_key not in metrics:
+            return failed
         if is_extremum_key in metrics and constraints_enabled:
             require_extremum = t_cfg.get('require_extremum', False)
             if require_extremum:
@@ -495,7 +441,7 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
                         return failed
                     if abs(val - target_val) > max_diff:
                         is_dead = True
-                        depth += (abs(val - target_val) - max_diff) / (max_diff + 1e-6)
+                        depth += (abs(val - target_val) - max_diff) / (max_diff or scale)
             else:
                 min_val = constraints.get('min')
                 max_val = constraints.get('max')
@@ -513,11 +459,11 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
 
                 if min_val is not None and val < min_val:
                     is_dead = True
-                    depth += (min_val - val) / (abs(min_val) + 1e-6)
+                    depth += (min_val - val) / (abs(min_val) or scale)
                 if max_val is not None:
                     if val > max_val:
                         is_dead = True
-                        depth += (val - max_val) / (abs(max_val) + 1e-6)
+                        depth += (val - max_val) / (abs(max_val) or scale)
 
         # ==========================================
         # Level 3: 策略结算与惩罚融合

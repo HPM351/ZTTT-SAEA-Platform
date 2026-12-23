@@ -810,6 +810,8 @@ Section Uninstall
     ; looked up here and stays.
     Push "$LOCALAPPDATA\HPM_Opt"
     Call un.HpmRemoveTree
+    Push "$LOCALAPPDATA\HPM-OPT-Lab-WeChat"
+    Call un.HpmRemoveTree
     Push "$INSTDIR\data"
     Call un.HpmRemoveTree
     ; With the data gone the install folder itself may be empty now

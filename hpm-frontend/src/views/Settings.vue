@@ -24,7 +24,7 @@
             </n-tag>
           </div>
           <p class="page-subtitle">
-            统一管理仿真软件安装路径、数据库与工作目录、大模型凭据、可选扩展组件及桌面更新偏好。
+            统一管理仿真软件安装路径、数据库与工作目录、大模型凭据、可选扩展组件{{ desktopWindow ? "、微信助手及桌面更新偏好" : "及界面外观" }}。
           </p>
         </div>
 
@@ -890,6 +890,16 @@
             </div>
           </section>
 
+          <section v-if="desktopWindow" id="sec-wechat" class="settings-card">
+            <div>
+              <h2 class="card-title">微信只读助手</h2>
+              <p class="card-desc">
+                在微信里向 ClawBot 询问任务进度。仅回复绑定本人的私聊，不主动推送，不调用大模型，也不能控制任务。
+              </p>
+            </div>
+            <WechatAssistant />
+          </section>
+
           <!-- ==================== 5. 桌面行为与更新推送 ==================== -->
           <section id="sec-desktop" class="settings-card">
             <div class="card-head">
@@ -1037,6 +1047,7 @@ import {
   FolderOpen,
   HardDrive,
   Layers,
+  MessageCircle,
   MessageSquare,
   Monitor,
   Plus,
@@ -1050,6 +1061,7 @@ import {
 import { browseDirectory, browseFile, isTauriDesktop } from "../utils/desktopBridge";
 import { installDesktopUpdate, updateDownloadLabel } from "../utils/desktopUpdate";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
+import WechatAssistant from "../components/WechatAssistant.vue";
 
 const THEME_MODE_OPTIONS = [
   { label: "浅色模式", value: false },
@@ -1113,6 +1125,7 @@ const sections = [
   { id: "sec-chat-llm", label: "前端 AI 助手", icon: MessageSquare },
   { id: "sec-llm-accounts", label: "多厂商模型库", icon: Layers },
   { id: "sec-addons", label: "可选功能组件", icon: Puzzle },
+  ...(desktopWindow ? [{ id: "sec-wechat", label: "微信只读助手", icon: MessageCircle }] : []),
   { id: "sec-desktop", label: desktopWindow ? "外观与桌面更新" : "界面外观", icon: Monitor },
 ];
 const activeSection = ref("sec-sim");

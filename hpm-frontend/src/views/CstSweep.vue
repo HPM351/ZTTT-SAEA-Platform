@@ -48,24 +48,24 @@
                   v-model:value="config.cstPath"
                   placeholder="请输入完整 .cst 路径"
                   clearable
-                  @blur="
-                    () => {
-                      fetchModelPreview();
-                      tryLoadConfig(config.cstPath);
-                    }
-                  "
+                  :disabled="isRunning"
+                  @blur="syncSweepPath(config.cstPath)"
                 />
-                <n-button type="primary" secondary @click="triggerFileInput">
+                <n-button type="primary" secondary :disabled="isRunning" @click="triggerFileInput">
                   <template #icon><n-icon><FolderOpen /></n-icon></template>
                   本地浏览
                 </n-button>
               </n-input-group>
+              <span v-if="sweepLoading" class="text-sub">正在读取工程数据…</span>
+              <span v-else-if="!config.targetsList.length" class="text-sub">请导入本工程变量，并添加监控目标和结果路径。</span>
+              <span v-else-if="!isRunning" class="text-sub">切换工程会重载配置，请先保存当前修改。</span>
             </div>
 
             <div class="field-group">
               <span class="field-label">当前扫描任务名称</span>
               <n-input
                 v-model:value="config.taskName"
+                :disabled="isRunning || sweepLoading"
                 placeholder="例如: Sweep_Plan_A"
                 clearable
               />
@@ -76,6 +76,7 @@
             <button
               type="button"
               class="config-launch-card"
+              :disabled="isRunning || sweepLoading"
               @click="openConfigWorkspace('variables')"
             >
               <span class="config-launch-index">01</span>
@@ -92,6 +93,7 @@
             <button
               type="button"
               class="config-launch-card target-launch-card"
+              :disabled="isRunning || sweepLoading"
               @click="openConfigWorkspace('targets')"
             >
               <span class="config-launch-index">02</span>
@@ -121,6 +123,7 @@
                     type="primary"
                     secondary
                     size="small"
+                    :disabled="isRunning || sweepLoading"
                     @click="saveConfig"
                   >保存配置</n-button>
                 </div>
@@ -157,6 +160,7 @@
                   type="info"
                   secondary
                   size="small"
+                  :disabled="isRunning || sweepLoading"
                   @click="readFromCST"
                   >从CST导入</n-button
                 >
@@ -285,7 +289,18 @@
 <!-- ================= 模块 3: 动态目标与指标路径注册 ================= -->
           <n-collapse :default-expanded-names="['paths']">
             <n-collapse-item title="CST 动态监控目标配置" name="paths">
-              <n-button dashed block @click="addTarget" style="margin-bottom: 12px;">+ 新增监控目标</n-button>
+              <div class="inner-panel">
+                <n-space align="center">
+                  <n-switch v-model:value="config.env.useStableTime" />
+                  <span>截取稳态区间</span>
+                  <n-input-number v-if="config.env.useStableTime" v-model:value="config.env.stableTime"
+                    size="small" placeholder="起始时间" :show-button="false" />
+                  <span class="text-sub">起始时间按 CST 时间轴原单位填写。关闭时使用整段时域数据。</span>
+                </n-space>
+              </div>
+              <CstTargetBuilder sweep :key="JSON.stringify([config.cstPath, config.projectRevision])"
+                :targets="config.targetsList" :disabled="isRunning || sweepLoading" @add="addTarget" />
+              <n-button dashed block @click="addTarget()" style="margin-bottom: 12px;">+ 自定义监控目标</n-button>
               <div v-for="(t, idx) in config.targetsList" :key="idx" class="inner-panel">
                 <n-grid :cols="24" :x-gap="12">
                   <n-gi :span="6"><n-input v-model:value="t.name" size="small" placeholder="变量名(英文)" /></n-gi>
@@ -299,12 +314,21 @@
                 </n-grid>
                 <n-grid :cols="2" :x-gap="12">
                   <n-gi>
-                    <n-select size="small" v-model:value="t.extractMethod" :options="[{label:'时域均值', value:'time_mean'}, {label:'频域主峰', value:'freq_peak'}, {label:'零维标量', value:'0d_scalar'}]" />
+                    <n-select size="small" :value="t.extractMethod" @update:value="value => setSweepExtraction(t, value)"
+                      :options="[{label:'时域均值', value:'time_mean'}, {label:'频域主峰', value:'freq_peak'}, {label:'时域信号 FFT', value:'time_fft'}, {label:'零维标量', value:'0d_scalar'}]" />
                   </n-gi>
                   <n-gi>
-                    <n-input-number size="small" v-model:value="t.multiplier" placeholder="量纲倍率 (如 1e-6)" />
+                    <n-input-number size="small" :value="t.multiplier"
+                      @update:value="value => editMeasurement(t, 'multiplier', value)" placeholder="量纲倍率 (如 1e-6)" />
                   </n-gi>
                 </n-grid>
+                <n-select v-if="['freq_peak', 'time_fft'].includes(t.extractMethod)" size="small"
+                  :value="t.sourceFrequencyUnit"
+                  :placeholder="t.extractMethod === 'time_fft' ? '原时间轴 → FFT 频率' : '原频谱横轴'"
+                  :options="unitOptions('frequency', t.extractMethod === 'time_fft')"
+                  @update:value="value => editMeasurement(t, 'sourceFrequencyUnit', value)" />
+                <span v-if="t.quantity" class="text-sub">{{ quantities[t.quantity]?.label }} · {{ t.sourceUnit }} → {{ t.outputUnit }}</span>
+                <span v-else class="text-sub">修改倍率或原单位后，请核对显示名称和单位。</span>
               </div>
             </n-collapse-item>
           </n-collapse>
@@ -322,6 +346,7 @@
           type="primary"
           size="large"
           class="start-btn"
+          :disabled="sweepLoading"
           @click="startSweep"
           >启动网格扫参</n-button
         >
@@ -602,6 +627,7 @@
 </template>
 
 <script setup>
+import { waveformSeries } from "../utils/waveformSeries";
 import {
   ref,
   reactive,
@@ -623,6 +649,8 @@ import {
   onCstFileDropped,
 } from "../utils/desktopBridge";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
+import CstTargetBuilder from "../components/CstTargetBuilder.vue";
+import { editMeasurement, quantities, sweepInputError, sweepPointCount, unitOptions } from "../utils/cstTargets";
 
 const SWEEP_MODE_OPTIONS = [
   { label: "扫参", value: true },
@@ -669,13 +697,16 @@ const fetchHistoryTasks = async () => {
 
 // 2. 点击历史任务后，恢复界面和数据
 const loadHistoricalTask = async (taskId) => {
-  if (!taskId) return;
+  if (!taskId || isRunning.value) return;
+  const request = ++sweepRequest;
+  sweepLoading.value = true;
+  const current = () => request === sweepRequest && !isRunning.value && !isPageUnmounting && config.selectedHistoryTask === taskId;
   message.loading(`正在还原任务 [${taskId}] ...`);
   try {
     const resData = await axios.get(`${API_BASE}/get_task_data/${taskId}`, {
       params: { include_waveforms: false },
     });
-    if (isRunning.value || config.selectedHistoryTask !== taskId || isPageUnmounting) return;
+    if (!current()) return;
     
     // 拦截后端的错误报错并显示出来
     if (resData.data.status !== "success") {
@@ -685,20 +716,8 @@ const loadHistoricalTask = async (taskId) => {
 
     const d = resData.data;
     
-    // 1. 恢复前端配置和图表动态坐标
-    if (d.config_json) {
-      Object.assign(config, d.config_json);
-      config.selectedHistoryTask = taskId;
-      if (config.targetsList && config.targetsList.length > 0) {
-        const targetExists = config.targetsList.some(t => t.name === activeWaveTab.value);
-        if (!targetExists) activeWaveTab.value = config.targetsList[0].name;
-        
-        scatterConfig.xAxis = config.targetsList[0]?.name || "";
-        scatterConfig.yAxis = config.targetsList[1]?.name || config.targetsList[0]?.name || "";
-        scatterConfig.color = config.targetsList[2]?.name || config.targetsList[0]?.name || "";
-      }
-      if (config.cstPath) fetchModelPreview();
-    }
+    applySweepConfig(d.config_json || {}, d.config_json?.cstPath || d.cst_path || "", taskId);
+    fetchModelPreview();
 
     // 2. 只建立完整个体索引；波形在审查台选中时按需加载。
     clearSweepResults();
@@ -729,78 +748,120 @@ const loadHistoricalTask = async (taskId) => {
     }
 
     await nextTick();
+    if (!current()) return;
     refreshScatterChart();
     await updateInspectorChart();
     
-    if (config.selectedHistoryTask === taskId && !isRunning.value && !isPageUnmounting) {
-      message.success("已载入历史扫描记录");
-    }
-    
+    if (current()) message.success("已载入历史扫描记录");
   } catch (err) {
-    if (config.selectedHistoryTask === taskId && !isPageUnmounting) message.error("网络异常，数据恢复失败");
-    console.error(err);
+    if (current()) message.error("网络异常，数据恢复失败");
+  } finally {
+    if (request === sweepRequest) sweepLoading.value = false;
   }
 };
 
-// 3. 根据路径自动加载本地配置
-let configRequest = 0;
-const tryLoadConfig = async (path) => {
-  const request = ++configRequest;
+// 配置、历史任务和变量导入共享请求序号，防止 A → B → A 时旧响应覆盖新工程。
+let sweepRequest = 0;
+let boundSweepPath = "";
+const sweepLoading = ref(false);
+const sweepPathKey = path => {
+  const name = String(path || "").trim().replace(/\\/g, "/");
+  return /^(?:[a-z]:|\/\/)/i.test(name) ? name.toLowerCase() : name;
+};
+const resetSweepAxes = () => {
+  const names = config.targetsList.map(t => "metric:" + t.name);
+  activeWaveTab.value = config.targetsList[0]?.name || "";
+  scatterConfig.xAxis = names[0] || "";
+  scatterConfig.yAxis = names[1] || names[0] || "";
+  scatterConfig.color = names[2] || names[0] || "";
+};
+const applySweepConfig = (saved, path, taskId = null) => {
+  const blank = blankSweep();
+  boundSweepPath = sweepPathKey(path);
+  Object.assign(config, blank, {
+    cstPath: path, projectRevision: saved.projectRevision ?? null,
+    selectedHistoryTask: taskId, taskName: saved.taskName || blank.taskName,
+    env: { ...blank.env, ...saved.env },
+    paramsList: (Array.isArray(saved.paramsList) ? saved.paramsList : []).map(p => ({
+      ...p, id: Math.random().toString(36).slice(2),
+    })),
+    targetsList: Array.isArray(saved.targetsList) ? saved.targetsList.map(t => ({ ...t })) : [],
+  });
+  resetSweepAxes();
+};
+const syncSweepPath = async (value, force = false) => {
+  if (isRunning.value || isPageUnmounting) return;
+  const path = String(value || "").trim();
+  const key = sweepPathKey(path);
+  config.cstPath = path;
+  if (!force && boundSweepPath === key && !sweepLoading.value) return;
+  const request = ++sweepRequest;
+  sweepLoading.value = Boolean(path);
+  if ((boundSweepPath || config.selectedHistoryTask) && boundSweepPath !== key) {
+    applySweepConfig({}, path);
+    clearSweepResults();
+    logs.value = [];
+  }
+  boundSweepPath = key;
+  config.selectedHistoryTask = null;
+  fetchModelPreview();
   if (!path) return;
+  const current = () => request === sweepRequest && config.cstPath === path && !isPageUnmounting && !isRunning.value;
   try {
-    const res = await axios.post(`${API_BASE}/load_config`, {
-      cstPath: path,
-      configType: "sweep",
-    });
-    if (request !== configRequest || config.cstPath !== path || isPageUnmounting) return;
-    if (res.data.status === "error") {
-      message.error(res.data.message || "读取工程配置失败");
+    const { data } = await axios.post(`${API_BASE}/load_config`, { cstPath: path, configType: "sweep" });
+    if (!current()) return;
+    const saved = data.config;
+    const mismatched = saved && ((saved.configType && saved.configType !== "sweep") ||
+      (saved.cstPath && sweepPathKey(saved.cstPath) !== key));
+    const revisionChanged = config.projectRevision && data.projectRevision && config.projectRevision !== data.projectRevision;
+    if (data.status === "project_changed" || mismatched || (revisionChanged && data.status === "not_found")) {
+      applySweepConfig({ projectRevision: data.projectRevision }, path);
+      clearSweepResults();
+      logs.value = [];
+      message.warning(data.message || "工程路径或配置类型不匹配，已清空原扫参配置。");
       return;
     }
-    if (res.data.status === "success") {
-      const saved = res.data.config;
-
-      if (saved.taskName) config.taskName = saved.taskName;
-
-      // 1. 恢复参数列表并触发排序
-      if (saved.paramsList && Array.isArray(saved.paramsList)) {
-        config.paramsList = saved.paramsList.map((p) => ({
-          ...p,
-          id: p.id || `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        }));
-        sortParamsList();
-      }
-
-      // 2. 恢复动态目标列表
-      if (saved.targetsList && Array.isArray(saved.targetsList)) {
-        config.targetsList = saved.targetsList;
-        activeWaveTab.value = config.targetsList[0]?.name || "";
-        scatterConfig.xAxis = config.targetsList[0]?.name || "";
-        scatterConfig.yAxis =
-          config.targetsList[1]?.name || config.targetsList[0]?.name || "";
-        scatterConfig.color =
-          config.targetsList[2]?.name || config.targetsList[0]?.name || "";
-      }
-
-      message.success(`已载入这个工程上次保存的扫参配置`);
+    if (data.status === "not_found") {
+      config.projectRevision = data.projectRevision ?? config.projectRevision;
+      message.info("本工程没有已保存的扫参配置，请核对变量和目标。");
+      return;
     }
+    if (data.status !== "success" || !saved) return message.error(data.message || "读取工程配置失败");
+    applySweepConfig({ ...saved, projectRevision: data.projectRevision ?? saved.projectRevision }, path);
+    sortParamsList();
+    clearSweepResults();
+    logs.value = [];
+    if (data.legacyConfig) message.warning("已载入未记录工程版本的旧扫参配置，请核对变量、结果树和时间区间。");
+    else message.success("已载入这个工程上次保存的扫参配置");
   } catch (err) {
-    console.error("加载配置失败", err);
+    if (current()) message.error("读取扫参配置失败，请核对工程路径。");
+  } finally {
+    if (request === sweepRequest) sweepLoading.value = false;
   }
+};
+const sweepPayload = () => {
+  const { selectedHistoryTask, ...payload } = config;
+  return JSON.parse(JSON.stringify(payload));
 };
 
 // 4. 保存当前配置到本地
 const saveConfig = async () => {
+  if (sweepLoading.value || isRunning.value) return;
   if (!config.cstPath) {
     message.warning("请先填写 CST 路径再保存！");
     return;
   }
+  const submitted = sweepPayload();
+  const request = sweepRequest;
   try {
-    const res = await axios.post(`${API_BASE}/save_config`, config);
+    const res = await axios.post(`${API_BASE}/save_config`, submitted);
+    if (request !== sweepRequest || config.cstPath !== submitted.cstPath || isPageUnmounting) return;
     if (res.data.status === "success") {
+      config.projectRevision = res.data.projectRevision ?? config.projectRevision;
       message.success("扫参配置已保存！");
     }
   } catch (err) {
+    if (request !== sweepRequest || config.cstPath !== submitted.cstPath || isPageUnmounting) return;
     const detail = err.response?.data?.detail || err.response?.data?.message || err.message;
     message.error(`保存失败: ${detail}`);
   }
@@ -810,12 +871,28 @@ const saveConfig = async () => {
 const readFromCST = async () => {
   const path = config.cstPath;
   if (!path) return message.warning("请先填写 CST 项目路径！");
+  if (isRunning.value || sweepLoading.value) return;
+  const request = ++sweepRequest;
+  sweepLoading.value = true;
+  const current = () => request === sweepRequest && config.cstPath === path && !isPageUnmounting && !isRunning.value;
   message.loading("正在扫描 CST 变量...");
   try {
     const res = await axios.post(`${API_BASE}/parse_cst_params`, { cstPath: path });
-    if (config.cstPath !== path) return;
+    if (!current()) return;
     if (res.data.status === "success") {
-      config.paramsList = []; // 清空旧列表
+      const revision = res.data.projectRevision;
+      if (revision && config.projectRevision && config.projectRevision !== revision) {
+        applySweepConfig({}, path);
+        clearSweepResults();
+        logs.value = [];
+        message.warning("工程文件已变化，已清空旧的扫参变量和目标。请核对本次导入结果。");
+      }
+      config.projectRevision = revision ?? config.projectRevision;
+      const values = Object.values(res.data.params || {});
+      if (!values.length || !values.every(Number.isFinite)) {
+        return message.warning("没有读到完整的数值变量表，已保留当前配置。");
+      }
+      config.paramsList = [];
       let count = 0;
       for (const [p_name, p_val] of Object.entries(res.data.params)) {
         let p_min = p_val === 0 ? -10.0 : p_val > 0 ? p_val * 0.5 : p_val * 1.5;
@@ -824,8 +901,8 @@ const readFromCST = async () => {
         config.paramsList.push({
           id: Math.random().toString(36).substr(2, 9),
           name: p_name,
-          min: Number(p_min.toFixed(2)),
-          max: Number(p_max.toFixed(2)),
+          min: p_min,
+          max: p_max,
           val: p_val,
           points: 5, 
           isSweep: false, 
@@ -837,33 +914,33 @@ const readFromCST = async () => {
       message.warning(res.data.message);
     }
   } catch (err) {
-    if (config.cstPath === path) {
-      message.error(err.response?.data?.message || "变量读取失败，请检查后端连接");
-    }
+    if (current()) message.error(err.response?.data?.message || "变量读取失败，请检查后端连接");
+  } finally {
+    if (request === sweepRequest) sweepLoading.value = false;
   }
 };
 
-const config = reactive({
-  configType: "sweep",
-  cstPath: "",
-  taskName: "Sweep_Task_001",
-  paramsList: [],
-  targetsList: [
-    { name: "Power", display: "功率(MW)", path: "Tables\\1D Results\\AVGpower", extractMethod: "time_mean", multiplier: 1e-6 },
-    { name: "Efficiency", display: "效率(%)", path: "Tables\\1D Results\\EFF", extractMethod: "time_mean", multiplier: 100 },
-    { name: "Frequency", display: "频率(GHz)", path: "Tables\\1D Results\\FFT", extractMethod: "freq_peak", multiplier: 1 }
-  ]
+const blankSweep = () => ({
+  configType: "sweep", cstPath: "", projectRevision: null, selectedHistoryTask: null, taskName: "Sweep_Task_001",
+  env: { useStableTime: true, stableTime: 20 },
+  paramsList: [], targetsList: [],
 });
+const config = reactive(blankSweep());
 
-const addTarget = () => {
-  config.targetsList.push({ name: "NewMetric", display: "新指标", path: "", extractMethod: "time_mean", multiplier: 1 });
+const addTarget = (fields = {}) => {
+  config.targetsList.push({ name: "NewMetric", display: "新指标", path: "", extractMethod: "time_mean", multiplier: 1, ...fields });
+};
+const setSweepExtraction = (target, method) => {
+  if (target.extractMethod === method) return;
+  editMeasurement(target, "extractMethod", method);
+  delete target.sourceFrequencyUnit;
 };
 
 // 计算总仿真组合数 (Cartesian Product)
 const totalCombinations = computed(() => {
   const sweepVars = config.paramsList.filter((p) => p.isSweep);
   if (sweepVars.length === 0) return 0;
-  return sweepVars.reduce((acc, curr) => acc * (curr.points || 1), 1);
+  return sweepVars.reduce((acc, curr) => acc * sweepPointCount(curr.points), 1);
 });
 
 const isRunning = ref(false);
@@ -899,18 +976,18 @@ const inspectedParams = computed(
 
 // 散点图多维配置
 const scatterConfig = reactive({
-  xAxis: config.targetsList[0]?.name || "",
-  yAxis: config.targetsList[1]?.name || "",
-  color: config.targetsList[2]?.name || config.targetsList[0]?.name || ""
+  xAxis: "",
+  yAxis: "",
+  color: "",
 });
 // 动态生成坐标轴可选项 (包含参数和结果)
 const axisOptions = computed(() => {
   const options = [];
   config.paramsList.forEach(p => {
-    if (p.isSweep) options.push({ label: `[参数] ${p.name}`, value: p.name });
+    if (p.isSweep) options.push({ label: `[参数] ${p.name}`, value: "param:" + p.name });
   });
   config.targetsList.forEach(t => {
-    options.push({ label: `[指标] ${t.display || t.name}`, value: t.name });
+    options.push({ label: `[指标] ${t.display || t.name}`, value: "metric:" + t.name });
   });
   return options;
 });
@@ -1033,25 +1110,8 @@ const updateInspectorChart = async () => {
   const textColor = getThemeColor();
   const gridColor = getGridColor();
 
-  // 3. 动态配置坐标轴名称
-  let xName = "Time / Freq";
-  let yName = "Amplitude";
-  let multiplier = 1;
-  
-  // 自动从动态目标列表中查找当前激活的 Tab 配置
   const currentTargetConfig = config.targetsList.find(t => t.name === activeWaveTab.value);
-  if (currentTargetConfig) {
-      if (["freq_peak", "time_fft", "freq_point", "bandwidth"].includes(currentTargetConfig.extractMethod)) {
-          xName = "Frequency (GHz)";
-          yName = "幅度 (Amplitude)"; 
-      } else {
-          xName = "Time (ns)";
-          yName = currentTargetConfig.display || currentTargetConfig.name;
-      }
-      multiplier = currentTargetConfig.multiplier || 1;
-  }
-  const scaledY = wave.y.map(val => val * multiplier);
-
+  const series = waveformSeries(wave, currentTargetConfig, targetName);
   // 4. 组装 ECharts 渲染参数 (与优化界面保持一致的霓虹绿渐变风格)
   const option = {
     backgroundColor: "transparent",
@@ -1061,14 +1121,14 @@ const updateInspectorChart = async () => {
     },
     grid: { top: 40, right: 40, bottom: 40, left: 60 },
     xAxis: {
-      name: xName,
-      type: "category",
-      data: wave.x.map((val) => Number(val).toFixed(4)),
+      name: series.xName,
+      type: "value",
+      scale: true,
       axisLabel: { color: textColor },
       splitLine: { show: false },
     },
     yAxis: {
-      name: yName,
+      name: series.yName,
       type: "value",
       scale: true,
       axisLabel: { color: textColor },
@@ -1077,8 +1137,8 @@ const updateInspectorChart = async () => {
     series: [
       {
         type: "line",
-        data: scaledY,
-        smooth: true,
+        data: series.x.map((x, i) => [x, series.y[i]]),
+        smooth: false,
         showSymbol: false,
         lineStyle: { width: 3, color: "#22a87a" }, // 主题绿
         areaStyle: {
@@ -1105,7 +1165,8 @@ const refreshScatterChart = () => {
   const seriesData = Object.entries(allDataPool).flatMap(([idx, data]) => {
     if (data.is_valid === false) return [];
     const getVal = (key) => {
-      const raw = data.metrics?.[key] !== undefined ? data.metrics[key] : data.params?.[key];
+      const raw = key?.startsWith("metric:") ? data.metrics?.[key.slice(7)]
+        : key?.startsWith("param:") ? data.params?.[key.slice(6)] : null;
       if (raw == null || typeof raw === "boolean" || String(raw).trim() === "") return null;
       const value = Number(raw);
       return Number.isFinite(value) ? value : null;
@@ -1233,9 +1294,7 @@ const triggerFileInput = async () => {
         })
       : (await axios.get(`${API_BASE}/browse_cst`)).data;
     if (payload.status === "success") {
-      config.cstPath = payload.path;
-      fetchModelPreview();
-      tryLoadConfig(config.cstPath);
+      syncSweepPath(payload.path, true);
     }
   } catch (err) {
     message.error("唤起资源管理器失败");
@@ -1347,9 +1406,11 @@ const restoreMonitorSnapshot = async (taskId, socket, attaching) => {
     if (resData.data.status === "success") {
       const d = resData.data;
 
-      if (attaching && d.config_json) Object.assign(config, d.config_json);
-
-      if (attaching) clearSweepResults();
+      if (attaching) {
+        applySweepConfig(d.config_json || {}, d.config_json?.cstPath || d.cst_path || "");
+        clearSweepResults();
+        fetchModelPreview();
+      }
       indexArchivedIndividuals(d.scatter_data, !attaching);
 
       // 2. 更新最高扫参进度索引
@@ -1467,25 +1528,25 @@ const connectWebSocket = (taskId, attaching = false) => {
 };
 
 const startSweep = async () => {
-  if (isRunning.value) return;
-  if (!config.cstPath) return message.error("路径不能为空");
-  if (!config.paramsList.some((param) => param.isSweep)) {
-    return message.error("请至少选择一个扫描变量");
+  if (isRunning.value || sweepLoading.value) return;
+  if (config.env.useStableTime && !Number.isFinite(config.env.stableTime)) {
+    return message.error("请填写稳态起始时间，或关闭稳态截取。");
   }
-  if (!config.targetsList.length) {
-    return message.error("请至少配置一个结果指标");
-  }
+  if (!config.cstPath?.trim()) return message.error("路径不能为空");
+  const inputError = sweepInputError(config);
+  if (inputError) return message.error(inputError);
   isRunning.value = true;
 
   logs.value.push(
     "[INFO] 扫参任务已提交至后台...",
   );
   try {
-    const res = await axios.post(`${API_BASE}/start_sweep`, config);
+    const res = await axios.post(`${API_BASE}/start_sweep`, sweepPayload());
     if (res.data.status !== "success" || !res.data.task_id) {
       throw new Error(res.data.message || "后台未返回有效的任务编号");
     }
     clearSweepResults();
+    resetSweepAxes();
     config.selectedHistoryTask = null;
     logs.value = [`[SYSTEM] 扫参任务 ${res.data.task_id} 已启动`];
     currentTaskId.value = res.data.task_id;
@@ -1656,10 +1717,7 @@ onMounted(async () => {
   window.addEventListener("resize", handleResize);
   document.addEventListener("fullscreenchange", handleFullscreenChange);
   unsubscribeCstDrop = onCstFileDropped((droppedPath) => {
-    config.cstPath = droppedPath;
-    fetchModelPreview();
-    tryLoadConfig(config.cstPath);
-    message.success("已载入拖入的 CST 工程路径");
+    syncSweepPath(droppedPath, true);
   });
 
   try {
@@ -1679,7 +1737,9 @@ onMounted(async () => {
           negativeText: stopping ? "关闭" : "请求停止",
           onPositiveClick: async () => {
             if (isPageUnmounting) return;
-            currentTaskId.value = activeTaskId; // 需要在顶层 ref 声明一个 currentTaskId
+            ++sweepRequest;
+            sweepLoading.value = false;
+            currentTaskId.value = activeTaskId;
             isRunning.value = true;
             connectWebSocket(activeTaskId, true);
 

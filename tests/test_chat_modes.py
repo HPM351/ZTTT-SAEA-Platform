@@ -97,6 +97,56 @@ class TaskDbCase(unittest.TestCase):
 
 
 class ChatContextTests(TaskDbCase):
+    def test_bo_detail_uses_the_measured_objective_and_ignores_saved_scoring_weights(self):
+        with self.session() as db:
+            task = db.get(Task, "sim_a")
+            cfg = bo_config(True)
+            cfg["algo"]["bo"]["objective"] = "功率"
+            cfg["targetsList"][1].update(mode="minimize", outputUnit="MW", quantity="power", weight=5)
+            task.config_json = cfg
+            first = db.query(Individual).filter_by(task_id=task.id, gen_index=2).one()
+            first.metrics_json = bo_metrics("feasible", 30.0, power=1.234567891e-6)
+            first.score = -1.234567891e-6
+            first.params_json = {"small": 1e-8}
+            snapshot = main._chat_context(db, main.LlmDiscussRequest(task_id=task.id, message="q"))
+        summary, detail = snapshot["任务概览"][0], snapshot["任务详细快照"][0]
+        config = detail["算法与配置摘要"]
+        self.assertEqual((config["主目标"], config["优化方向"]), ("功率", "最小化"))
+        self.assertFalse(any("weight" in target for target in config["目标指标"]))
+        self.assertEqual(config["目标指标"][1]["outputUnit"], "MW")
+        self.assertEqual(config["目标指标"][2]["tolerance"], 0.05)
+        self.assertEqual(summary["最佳点"]["值"], 1.2345679e-6)
+        self.assertIn("最佳功率 1.2345679e-06 MW", task_chat._summary_line(summary))
+        for sample in (detail["最优样本 Top 5"][0], detail["最近 5 条评估记录"][1]):
+            self.assertNotIn("score", sample)
+            self.assertEqual(sample["主目标值"], summary["最佳点"]["值"])
+            self.assertEqual(sample["metrics"]["功率"], summary["最佳点"]["值"])
+            self.assertEqual(sample["params"]["small"], 1e-8)
+        self.assertEqual(detail["最近 5 条评估记录"][-1]["阶段"], "confirmation")
+        self.assertNotIn(5, [row["gen"] for row in detail["最优样本 Top 5"]])
+
+    def test_detail_keeps_weights_for_ga_and_omits_placeholder_scores_for_sweeps(self):
+        with self.session() as db:
+            ga, sweep = db.get(Task, "sim_c"), db.get(Task, "sweep_d")
+            cfg = bo_config(False)
+            cfg["targetsList"][0].update(weight=3, outputUnit="%", extractMethod="time_mean")
+            cfg["targetsList"][2].update(extractMethod="freq_peak", constraints={"min": 2})
+            ga.config_json = {**cfg, "algo": {"type": "SAEA-GA"}}
+            sweep.config_json = cfg  # 复用优化配置时按扫参任务处理
+            ga_detail = main._build_task_chat_snapshot(db, ga)
+            sweep_detail = main._build_task_chat_snapshot(db, sweep)
+            sweep_summary = chat_context.task_summary(db, sweep, 2)
+        self.assertEqual(ga_detail["算法与配置摘要"]["目标指标"][0]["weight"], 3)
+        self.assertEqual(ga_detail["最优样本 Top 5"][0]["score"], 0.95)
+        self.assertNotIn("主目标", ga_detail["算法与配置摘要"])
+        self.assertEqual(sweep_detail["算法与配置摘要"]["算法"], "联合扫参")
+        self.assertNotIn("weight", sweep_detail["算法与配置摘要"]["目标指标"][0])
+        self.assertEqual(sweep_detail["算法与配置摘要"]["目标指标"][2], {"name": "频率", "mode": "freq_peak"})
+        self.assertEqual(sweep_summary["指标单位"], {"效率": "%"})
+        self.assertIsNone(sweep_summary["频率目标"])
+        self.assertNotIn("score", sweep_detail["最优样本 Top 5"][0])
+        self.assertNotIn("主目标值", sweep_detail["最近 5 条评估记录"][0])
+
     def test_a_hybrid_run_is_summarised_from_its_feasible_points_only(self):
         with self.session() as db:
             summary = chat_context.task_summary(db, db.get(Task, "sim_a"), 5)
@@ -392,6 +442,17 @@ class ChatModeTests(unittest.TestCase):
         self.assertTrue(prompts["docs"].endswith("资料：" + context))
         self.assertEqual(task_chat._build_prompt(snapshot, [], "问", "nonsense")[0][1], prompts["task"])
 
+    def test_summary_chips_use_recorded_units_without_assuming_percent(self):
+        for units, value, expected in [
+            ({}, 0.42, "最优点效率 0.42"),
+            ({"效率": "1"}, 0.42, "最优点效率 0.42（比值）"),
+            ({"效率": "%"}, 42.0, "最优点效率 42.0%"),
+        ]:
+            row = {"指标单位": units, "最佳点": {"效率": value}}
+            self.assertEqual(task_chat._summary_line(row), expected)
+        bo = {"指标单位": {"主目标": "MW"}, "最佳点": {"主目标": "功率 (MW)", "值": 15.0}}
+        self.assertEqual(task_chat._summary_line(bo), "最佳功率 15.0 MW")
+
     def test_the_chips_say_what_was_read(self):
         run = {"任务": "sim_a", "名称": "甲", "点数": 48, "可行点": 24,
                "最佳点": {"第几个点": 42, "主目标": "效率", "值": 53.27, "效率": 53.27}}
@@ -405,7 +466,7 @@ class ChatModeTests(unittest.TestCase):
         other = {"任务": "sim_c", "名称": "GA 丙", "点数": 3, "最佳点": {"第几个点": 3, "效率": 20.0}}
         self.assertEqual(task_chat._summarize_snapshot_facts({"任务概览": [run, other], "任务详细快照": [{}, {}]}),
                          ["选了 2 个任务：甲、GA 丙", "甲：48 个点，可行 24 个，最佳效率 53.27（第 42 个点）",
-                          "GA 丙：3 个点，最佳效率 20.0%（第 3 个点）"])
+                          "GA 丙：3 个点，最优点效率 20.0（第 3 个点）"])
         self.assertEqual(task_chat._summarize_snapshot_facts({"任务概览": [{"名称": "空"}], "任务详细快照": [{}]}),
                          ["任务：空", "要点：没有可用的点"])
         # documents first, then the tasks that were picked alongside them

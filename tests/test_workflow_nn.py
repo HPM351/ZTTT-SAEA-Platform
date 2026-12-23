@@ -167,6 +167,24 @@ class NeuralNetworkWorkflowTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/nn/load", json={"model_name": "pair"}).status_code, 409)
         self.assertEqual(nn.task_status_flags, {"nn_existing": "stopping"})
 
+    def test_invalid_evolution_settings_fail_before_a_task_is_created(self):
+        self.load()
+        online = {"enable": True, "cstPath": "synthetic", "targetsList": [
+            {"name": "quality", "path": "q"}, {"name": "cost", "path": "c"}]}
+        for overrides in (
+            {"pop_size": None}, {"n_gen": 1.5}, {"pop_size": True}, {"pm": 1.1},
+            {"bounds": [[0, None], [1, 2]]}, {"bounds": [None, [1, 2]]},
+            {"online": {**online, "stableTime": None}}, {"online": {**online, "stableTime": -1}},
+            {"online": {**online, "kSamples": 2.5}}, {"online": {**online, "kSamples": 7}},
+            {"online": {**online, "targetsList": [
+                {"name": "quality", "path": "q", "extractMethod": "freq_peak", "multiplier": "-1"},
+                {"name": "cost", "path": "c"}]}},
+        ):
+            with self.subTest(overrides=overrides):
+                result = self.client.post("/api/nn/start_evolve", json={**self.config, **overrides})
+                self.assertEqual(result.status_code, 422, result.text)
+                self.assertEqual(nn.task_status_flags, {})
+
     def test_model_identity_input_order_and_required_measurement_paths_are_verified(self):
         self.load()
         for overrides, status in [

@@ -241,9 +241,9 @@ class RunTests(Sandbox):
         self.assertEqual((report["llm"]["model"], report["llm"]["note"]), ("fake", "腔半径拿不准"))
         self.assertNotIn("prompt", report["llm"])
         # 规律绑定已经存进规律库，任务启动时不用再调
-        laws = {law["law_id"]: law for law in lawlib.load_laws(ColdBO(cfg).names)}
+        laws = {law["law_id"]: law for law in lawlib.load_laws(ColdBO(cfg).names, scope=cfg["cstPath"])}
         self.assertTrue(laws["LW"]["bound"])
-        self.assertEqual(laws["LW"]["statement"], "已适配")
+        self.assertEqual(laws["LW"]["statement"], "异名律")
         # 这一次的结果按工程存了一份（给用户确认之后启动任务时用）
         staged = json.loads((precheck.staging_folder(TUBE, self.root) / "last.json").read_text(encoding="utf-8"))
         self.assertEqual(staged["prompt"], prompt)
@@ -510,6 +510,20 @@ class EndpointAndRunnerTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.bind.assert_called_once()
         self.assertEqual(self.client.get(f"/api/llm/records/{response.json()['task_id']}").json()["records"], [])
+
+    def test_incompatible_units_disable_model_calls_but_keep_numeric_runner(self):
+        tree = self.source.with_suffix("") / "Model" / "3D" / "ModelHistory.json"
+        tree.parent.mkdir(parents=True)
+        tree.write_text(json.dumps({"history": [{"code": ['Units.Voltage "kV"']}]}), encoding="utf-8")
+        body = self.payload(warmStart={"count": 1})
+        body["algo"]["bo"].update(cavities=12, physics={
+            "workingRatio": {"rA": 21, "b": .54}, "quota": {"count": 1, "every": 1}})
+        with patch.object(FakeAdvisor, "ask") as ask:
+            response = self.client.post("/api/start_optimization", json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.run.assert_called()
+            self.bind.assert_not_called()
+            ask.assert_not_called()
 
 
 if __name__ == "__main__":

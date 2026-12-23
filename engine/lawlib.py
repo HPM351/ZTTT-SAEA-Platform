@@ -1,11 +1,10 @@
 """规律库运行时接口：prompt 注入（load_laws）与语义绑定（agent_bind）。
 
-设计约定（2026-11-23 与用户定稿）：
+设计约定：
 - 一切操作 try/except 静默降级——规律库不可用绝不影响优化主流程
 - 变量匹配三级：精确名 → 归一化（radius≈r 等）→ agent LLM 绑定（缓存于 law_bindings 表）
-- 退役双轨：失活 dormant=≥5 次使用 0 confirmed 且无 violated；
-  证伪 falsified=≥2 个不同任务各自显著反号，注记失效范围不删除，仅人工复活
-- 运行中不回写（2026-12-05 删）：库的更新只走离线审计，任务跑完不改规律库
+- 加载仅限 active/candidate。状态由离线复核维护，已退役的记录不自动恢复。
+- 运行中只缓存变量映射，不让模型改写供后续任务使用的物理陈述。
 """
 import hashlib
 import json
@@ -16,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from project_config import get_lawlib_db_path
+from .law_catalog import reviewed
 
 logger = logging.getLogger(__name__)
 
@@ -41,37 +41,26 @@ def _connect():
 
 _ALIASES = {"radius": "r", "voltage": "v", "volt": "v", "va": "v",
             "length": "l", "len": "l", "angle": "ang"}
-_CANONICAL_LETTERS = {"v", "r", "l", "z", "b", "h"}
 
 
 def _norm_var(name):
-    """变量名归一化：按分隔符切 token、小写、同义展开后拼接。"""
+    """只接受完整词的同义名，不用前缀或后缀推断角色。"""
     tokens = re.split(r"[_\-\s]+", str(name).strip().lower())
-    return "".join(_ALIASES.get(t, t) for t in tokens if t)
+    normalized = "".join(_ALIASES.get(t, t) for t in tokens if t)
+    return "v" if normalized == "anodev" else normalized
 
 
 def _vars_compatible(law_var, task_var):
-    """精确或归一化兼容：全等 / 长词包含 / 短规范字母锚定（前缀或后缀）。
-
-    规则匹配只是 agent 绑定的降级兜底，宁缺勿错——歧义情形交给 agent。
-    """
-    if law_var == task_var:
-        return True
-    a, b = _norm_var(law_var), _norm_var(task_var)
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
-    if len(short) >= 4 and short in long_:
-        return True
-    if (short in _CANONICAL_LETTERS or len(short) >= 2) and \
-            (long_.startswith(short) or long_.endswith(short)):
-        return True
-    return False
+    normalized = _norm_var(law_var)
+    return bool(normalized) and normalized == _norm_var(task_var)
 
 
-def _vars_key(var_names):
+def _vars_key(var_names, scope=None):
+    if scope and (not isinstance(scope, dict) or scope.get("cstPath")):
+        from .job_files import project_identity
+        key = json.dumps([*project_identity(scope), sorted(var_names)], ensure_ascii=False)
+        return hashlib.sha256(key.encode()).hexdigest()
+    # 兼容没有工程上下文的离线工具。实际任务有工程路径时不复用旧的全局缓存。
     return hashlib.md5("|".join(sorted(var_names)).encode()).hexdigest()[:16]
 
 
@@ -133,17 +122,19 @@ def _mapping_for(vars_, var_names, binding):
                         binding["law_id"], binding["confidence"])
         else:
             agent_map = _loads(binding["mapping"])
-            if (set(agent_map) == set(vars_)
+            if isinstance(agent_map, dict) and set(agent_map) == set(vars_) and None in agent_map.values():
+                # 针对本工程明确排除了某个结构时，不能再通过同名兜底把它加回来。
+                return None, False
+            if (isinstance(agent_map, dict) and set(agent_map) == set(vars_)
                     and all(isinstance(v, str) and v in var_names for v in agent_map.values())
                     and len(set(agent_map.values())) == len(agent_map)):   # 两个规律变量不得指向同一任务变量
                 return dict(agent_map), True
     mapping = {}
     for lv in vars_:
-        hit = next((tv for tv in var_names
-                    if _vars_compatible(lv, tv) and tv not in mapping.values()), None)
-        if hit is None:
+        hits = [lv] if lv in var_names else [tv for tv in var_names if _vars_compatible(lv, tv)]
+        if len(hits) != 1 or hits[0] in mapping.values():
             return None, False
-        mapping[lv] = hit
+        mapping[lv] = hits[0]
     return mapping, False
 
 
@@ -176,37 +167,51 @@ def _gate(law_maps, values):
     return ok, rejected
 
 
-def load_laws(var_names, min_cred=0.4, values=None):
-    """返回变量可映射到 var_names、可信度达标且未退役的规律（三级匹配 + 验收闸）。
+def load_laws(var_names, min_cred=0.4, values=None, *, scope=None):
+    """返回可映射、通过历史评分门槛且未退役的规律。cred 只用于排序筛选，不表示概率。
 
     values: 可选的任务变量基准值 dict（供数值健全性闸使用）；不传则只做置信度与一致性闸。
     验收闸对规则匹配与 agent 绑定统一生效：置信度闸（仅 agent 绑定）、一致性闸、数值健全性闸。
-    返回 [{law_id, statement, relation, metric, cred, bound}]；库不存在/异常返回 []。
+    返回原陈述、来源、审查状态和变量映射等。库不存在或发生异常时返回 []。
     """
     try:
-        resolved = _resolve_all(var_names)
+        resolved = _resolve_all(var_names, scope)
         if resolved is None:
             return []
-        rows, law_maps, via_agent, bindings = resolved
+        rows, law_maps, via_agent = resolved
         accepted, _ = _gate(law_maps, values)
-        return _pack(rows, law_maps, via_agent, bindings, accepted, min_cred)
+        return _pack(rows, law_maps, via_agent, accepted, min_cred)
     except Exception:  # noqa: BLE001 红线：规律库任何异常静默降级
         logger.warning("规律库读取失败，本次注入跳过", exc_info=True)
         return []
 
 
-def _resolve_all(var_names):
-    """读库并求出每条规律的映射。返回 (rows, law_maps, via_agent, bindings)；库不可用返回 None。"""
+def _law_rows(db):
+    """兼容旧安装。只更新已识别的内置陈述，不更改运行库和用户自建条目。"""
+    rows = []
+    for record in db.execute("SELECT * FROM laws WHERE status IN ('active','candidate') ORDER BY law_id"):
+        row = dict(record)
+        try:
+            checked = reviewed(row)
+        except (TypeError, ValueError):
+            continue
+        row["reviewed"] = bool(checked)
+        if checked:
+            row.update(checked)
+        rows.append(row)
+    return rows
+
+
+def _resolve_all(var_names, scope=None):
+    """读库并求出每条规律的映射。库不可用返回 None。"""
     db = _connect()
     if db is None:
         return None
     try:
-        rows = db.execute(
-            "SELECT law_id, vars, relation, metric, statement, status, alpha, beta "
-            "FROM laws WHERE status != 'falsified'").fetchall()
+        rows = _law_rows(db)
         bindings = {r["law_id"]: r for r in db.execute(
-            "SELECT law_id, mapping, confidence, adapted FROM law_bindings WHERE vars_key=?",
-            (_vars_key(var_names),)).fetchall()}
+            "SELECT law_id, mapping, confidence FROM law_bindings WHERE vars_key=?",
+            (_vars_key(var_names, scope),)).fetchall()}
     finally:
         db.close()
     law_maps, via_agent = {}, {}
@@ -219,10 +224,10 @@ def _resolve_all(var_names):
         if mapping is not None:
             law_maps[r["law_id"]] = (vars_, mapping)
             via_agent[r["law_id"]] = bound
-    return rows, law_maps, via_agent, bindings
+    return rows, law_maps, via_agent
 
 
-def _pack(rows, law_maps, via_agent, bindings, accepted, min_cred):
+def _pack(rows, law_maps, via_agent, accepted, min_cred):
     out = []
     for r in rows:
         if r["law_id"] not in accepted:
@@ -230,16 +235,16 @@ def _pack(rows, law_maps, via_agent, bindings, accepted, min_cred):
         cred = r["alpha"] / max(r["alpha"] + r["beta"], 1e-9)
         if cred < min_cred:
             continue
-        b, bound = bindings.get(r["law_id"]), via_agent[r["law_id"]]
-        statement = (b["adapted"] if bound and b and b["adapted"] else r["statement"])
-        out.append({"law_id": r["law_id"], "statement": statement,
+        # 绑定只决定参数对应关系。历史 adapted 文本可能反转结论或丢失适用条件。
+        out.append({"law_id": r["law_id"], "statement": r["statement"],
+                    "source_ref": r.get("source_ref") or "", "reviewed": r["reviewed"],
                     "relation": r["relation"], "metric": r["metric"],
-                    "cred": round(cred, 2), "status": r["status"], "bound": bound,
+                    "cred": round(cred, 2), "status": r["status"], "bound": via_agent[r["law_id"]],
                     "mapping": law_maps[r["law_id"]][1]})
     return out
 
 
-def agent_bind(var_names, advisor, values=None):
+def agent_bind(var_names, advisor, values=None, *, scope=None):
     """agent 语义绑定：规律变量到任务变量的语义映射，缓存落库。
 
     决策权在 agent（读变量名、当前值、模型语义现场判断），规则归一化只是其不可用时的降级。
@@ -247,7 +252,7 @@ def agent_bind(var_names, advisor, values=None):
     返回绑定规律数；无 advisor/任何失败返回 0（降级）。
     """
     try:
-        return _agent_bind(var_names, advisor, values)
+        return _agent_bind(var_names, advisor, values, scope=scope)
     except Exception:  # noqa: BLE001
         logger.warning("规律库语义绑定失败（降级为规则匹配）", exc_info=True)
         return 0
@@ -258,8 +263,10 @@ def _binding_work(var_names):
     db = _connect()
     if db is None:
         return None
-    rows = db.execute("SELECT law_id, vars, statement FROM laws WHERE status != 'falsified'").fetchall()
-    db.close()
+    try:
+        rows = _law_rows(db)
+    finally:
+        db.close()
     todo, pre = [], []
     for r in rows:
         try:
@@ -268,20 +275,20 @@ def _binding_work(var_names):
             continue
         mapping = _mapping_for(vars_, var_names, None)[0]
         if mapping is None:
-            todo.append({"law_id": r["law_id"], "vars": vars_, "statement": r["statement"]})
+            todo.append({"law_id": r["law_id"], "vars": vars_, "metric": r["metric"]})
         else:
             pre.append({"law_id": r["law_id"], "mapping": mapping})
     return todo, pre
 
 
-BINDING_ASK = ("要求：只做物理上成立的对应，结合变量名与当前值判断（阴极半径应明显小于阳极半径，"
-               "电压量级为 1e5~1e6）；该器件没有的结构不要硬绑，映射给 null。")
+BINDING_ASK = ("只做物理上成立的对应，结合变量名、单位与当前值判断。"
+               "该器件没有的结构或含义不明确时，映射给 null。")
 BINDING_OUTPUT = ('输出 JSON: {"bindings": [{"law_id": "...", "mapping": {"规律变量": "任务变量或null"}, '
-                  '"confidence": "high|medium|low", "adapted_statement": "改写到任务术语的规律一句话"}], '
+                  '"confidence": "high|medium|low"}], '
                   '"corrections": [{"law_id": "...", "mapping": {"规律变量": "任务变量"}, '
                   '"confidence": "high|medium|low"}]}')
 BINDING_SHAPE = ('"bindings": [{"law_id": "...", "mapping": {"规律变量": "任务变量或null"}, '
-                 '"confidence": "high|medium|low", "adapted_statement": "改写到任务术语的规律一句话"}], '
+                 '"confidence": "high|medium|low"}], '
                  '"corrections": [{"law_id": "...", "mapping": {"规律变量": "任务变量"}, '
                  '"confidence": "high|medium|low"}]')
 
@@ -295,15 +302,15 @@ def binding_block(var_names, values=None):
         return None, ""
     todo, pre = work
     return work, ("\n\n## 规则层无法匹配、需你绑定的规律\n"
-                  + ("\n".join(f"- {t['law_id']}: 变量 {t['vars']}；{t['statement'][:80]}" for t in todo)
+                  + ("\n".join(f"- {t['law_id']}: 变量 {t['vars']}，涉及指标 {t['metric'] or '未指定'}" for t in todo)
                      if todo else "（无）")
                   + "\n\n## 规则层已给出的映射（请按数值合理性复核；不合理的在 corrections 里改）\n"
                   + ("\n".join(f"- {p['law_id']}: {p['mapping']}" for p in pre) if pre else "（无）")
                   + "\n\n" + BINDING_ASK)
 
 
-def store_binding(var_names, work, payload):
-    """把 agent 给的绑定和纠正写进 law_bindings（每条规律一行，按变量名集合缓存）。返回写入条数。"""
+def store_binding(var_names, work, payload, *, scope=None):
+    """按工程及变量名集合缓存绑定与明确排除，返回完整绑定数。"""
     if not work or not isinstance(payload, dict):
         return 0
     db = _connect()
@@ -311,25 +318,29 @@ def store_binding(var_names, work, payload):
         return 0
     todo, pre = work
     now = datetime.now().isoformat(timespec="seconds")
-    key = _vars_key(var_names)
+    key = _vars_key(var_names, scope)
     n_bind = 0
     try:
-        offered = {t["law_id"] for t in todo} | {p["law_id"] for p in pre}
-        for b in [*payload.get("bindings", []), *payload.get("corrections", [])]:
+        offered = {t["law_id"]: set(t["vars"]) for t in todo}
+        offered.update({p["law_id"]: set(p["mapping"]) for p in pre})
+        for b in [*(payload.get("bindings") or []), *(payload.get("corrections") or [])]:
             if not isinstance(b, dict):
                 continue
             law_id, mapping = b.get("law_id"), b.get("mapping") or {}
-            if law_id not in offered:
+            if not isinstance(law_id, str) or law_id not in offered or not isinstance(mapping, dict):
                 continue
             # 映射必须覆盖该规律的全部变量且都指向任务变量；任一为 null = agent 判定该器件无此结构
-            if not mapping or not all(
-                    isinstance(v, str) and v in var_names for v in mapping.values()):
+            if set(mapping) != offered[law_id] or not mapping:
+                continue
+            targets = [v for v in mapping.values() if v is not None]
+            if (not all(isinstance(v, str) and v in var_names for v in targets)
+                    or len(set(targets)) != len(targets)):
                 continue
             db.execute("INSERT OR REPLACE INTO law_bindings VALUES (?,?,?,?,?,?)",
                        (key, law_id, json.dumps(mapping, ensure_ascii=False),
-                        b.get("confidence", "low"),
-                        str(b.get("adapted_statement") or ""), now))
-            n_bind += 1
+                        str(b.get("confidence") or "low"),
+                        "", now))
+            n_bind += int(len(targets) == len(mapping))
         db.commit()
     finally:
         db.close()
@@ -338,24 +349,24 @@ def store_binding(var_names, work, payload):
     return n_bind
 
 
-def _agent_bind(var_names, advisor, values=None):
+def _agent_bind(var_names, advisor, values=None, *, scope=None):
     if advisor is None:
         return 0
-    work = _binding_work(var_names)
-    if not work or not (work[0] or work[1]):
+    work, block = binding_block(var_names, values)
+    if not work:
         return 0
 
     def show(v):
         val = values.get(v) if values else None
         return f"{v}" + (f"={val:g}" if isinstance(val, (int, float)) else "")
 
-    prompt = (f"## 任务优化变量（名称=当前值；单位按 CST 惯例 mm/V/deg/T）\n"
+    prompt = ("## 任务优化变量（名称=当前值，项目预期单位 mm/V/deg/T，需核对工程定义，不能以数值确定角色）\n"
               + ", ".join(show(v) for v in var_names)
-              + binding_block(var_names)[1] + "\n\n" + BINDING_OUTPUT)
+              + block + "\n\n" + BINDING_OUTPUT)
     result = advisor.ask(BINDING_SYSTEM, prompt, thinking="disabled",
                          tag="law_binding", want_json=True)
     if not result:
         return 0
-    return store_binding(var_names, work, result.get("json") or {})
+    return store_binding(var_names, work, result.get("json") or {}, scope=scope)
 
 

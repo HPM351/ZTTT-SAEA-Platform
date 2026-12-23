@@ -46,6 +46,42 @@ class ProjectCopyTests(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ))
         os.environ.pop("HPM_WORK_DIR", None)
 
+    def test_moved_project_keeps_content_id_but_not_other_projects_cached_roles(self):
+        from engine import precheck, lawlib
+        def keys(path):
+            return precheck.staging_folder(path, self.archive), lawlib._vars_key(["radius"], path)
+
+        original = job_files.project_revision(self.source)
+        original_keys = keys(self.source)
+        moved = self.root / "other-machine" / self.source.name
+        moved.parent.mkdir()
+        moved.write_bytes(self.source.read_bytes())
+        self.assertEqual(job_files.project_revision(moved), original)
+        self.source.write_bytes(b"another project")
+        self.assertEqual(keys({"cstPath": str(self.source), "projectRevision": original}), original_keys)
+        for path in (moved, self.source):
+            for old, new in zip(original_keys, keys(path)):
+                self.assertNotEqual(old, new)
+
+    def test_replacement_after_api_validation_is_not_published_as_a_work_copy(self):
+        revision = job_files.project_revision(self.source)
+        self.source.write_bytes(b"replaced")
+        with copy_settings(self.root):
+            with self.assertRaisesRegex(ValueError, "准备任务"):
+                job_files.working_project("sim_a", self.source, expected_revision=revision)
+            self.assertFalse(job_files.copy_location("sim_a", self.source).exists())
+
+    def test_resume_after_copy_mode_change_and_missing_stop_signature(self):
+        cfg = {"cstPath": str(self.source), "projectRevision": job_files.project_revision(self.source)}
+        self.source.write_bytes(b"saved by solver")
+        saved = job_files.project_revision(self.source)
+        with copy_settings(self.root):
+            self.assertEqual(job_files.check_resume_project(cfg, {"work_revision": saved}, "sim_a"), saved)
+            copy = Path(job_files.working_project("sim_a", self.source, expected_revision=saved))
+            copy.write_bytes(b"unrelated file after crash")
+            with self.assertRaisesRegex(ValueError, "工作副本"):
+                job_files.check_resume_project(cfg, {}, "sim_a")
+
     def test_default_copies_each_task_type_into_its_own_folder(self):
         with copy_settings(self.root):
             self.assertEqual(pc.get_project_copy_mode(), "keep")

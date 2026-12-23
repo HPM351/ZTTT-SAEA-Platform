@@ -200,6 +200,102 @@ class TubeRecordTests(unittest.TestCase):
                          [("raw", 2000, ""), ("old", 1200, "MW")])
         self.assertEqual(records[0]["with"]["power"], {"unit": "GW", "label": "功率", "value": 1})
 
+    def test_declared_units_compare_ratios_and_percentages_but_keep_recorded_values(self):
+        from engine.chat_context import task_summary
+        with self.session.begin() as db:
+            for days, eff_unit, out_unit, efficiency, power in [
+                (1, "%", "MW", 41, 1250), (0, "1", "GW", .52, .95),
+            ]:
+                cfg = bo_config()
+                cfg["targetsList"] = [
+                    {"name": "R (port 1)", "path": "p", "mode": "maximize", "quantity": "power",
+                     "sourceUnit": "W", "outputUnit": out_unit, "multiplier": 1e-9 if out_unit == "GW" else 1e-6},
+                    {"name": "eta1", "path": "e", "mode": "maximize", "quantity": "efficiency",
+                     "sourceUnit": "1", "outputUnit": eff_unit, "multiplier": 1 if eff_unit == "1" else 100},
+                    {"name": "center", "path": "f", "mode": "target", "quantity": "frequency",
+                     "extractMethod": "freq_peak", "sourceUnit": "GHz", "outputUnit": "MHz",
+                     "sourceFrequencyUnit": "GHz", "target_val": 2330, "tolerance": 10, "multiplier": 1000}]
+                tid = f"sim_{days}"
+                add_task(db, tid, tid, days, config=cfg)
+                db.add(Individual(task_id=tid, gen_index=1, ind_index=1, params_json={}, is_valid=True,
+                                  metrics_json={"eta1": efficiency, "R (port 1)": power, "center": 2328,
+                                                "_bo": {"status": "feasible"}}))
+        with self.session() as db:
+            eff, pw = home_summary.tube_records(db)["records"]
+            chat = task_summary(db, db.get(Task, "sim_0"), 1)
+        self.assertEqual((eff["label"], eff["value"], eff["unit"]), ("eta1", .52, "比值"))
+        self.assertEqual((pw["label"], pw["value"], pw["unit"]), ("R (port 1)", 1250, "MW"))
+        self.assertEqual(eff["with"]["power"]["unit"], "GW")
+        self.assertEqual(eff["with"]["frequency"]["unit"], "MHz")
+        self.assertEqual(chat["最佳点"]["主目标"], "eta1")
+        self.assertEqual(chat["最佳点"]["效率"], .52)
+        self.assertEqual(chat["频率目标"], "2330 ± 10 MHz")
+        self.assertEqual(chat["指标单位"], {"主目标": "1", "效率": "1", "频率": "MHz", "功率": "GW"})
+
+    def test_quantity_prevents_legacy_label_fallback_or_ambiguous_sweep_ranking(self):
+        from engine.chat_context import rank_samples
+        cfg = bo_config()
+        cfg["targetsList"] = [{"name": "效率", "quantity": "power", "path": "p", "outputUnit": "MW"}]
+        self.assertEqual(home_summary._metric_name(cfg, "power"), "效率")
+        self.assertIsNone(home_summary._metric_name(cfg, "efficiency"))
+        cfg["targetsList"].extend([{"name": n, "path": n, "quantity": "efficiency", "outputUnit": "%"}
+                                   for n in ("A", "B")])
+        task = Task(id="sweep_example", config_json=cfg)
+        row = Individual(is_valid=True, metrics_json={"效率": 8, "A": 2, "B": 3})
+        self.assertEqual(rank_samples(task, [row])[0], [])
+        cfg["algo"]["bo"]["objective"] = "B"
+        self.assertEqual(home_summary._metric_name(cfg, "efficiency"), "B")
+
+    def test_small_power_in_large_display_units_is_not_rounded_to_zero_in_chat(self):
+        from engine.chat_context import task_summary
+        cfg = bo_config()
+        cfg["targetsList"] = [
+            {"name": name, "quantity": "power", "sourceUnit": "W", "outputUnit": "GW", "multiplier": 1e-9,
+             "path": name, "mode": "maximize"}
+            for name in ("first", "second")]
+        with self.session.begin() as db:
+            task = add_task(db, "sim_tiny", "tiny", 0, config=cfg)
+            db.add(Individual(task_id=task.id, gen_index=1, ind_index=1, params_json={}, is_valid=True,
+                              metrics_json={"first": 1.5e-8, "second": 5, "_bo": {"status": "feasible"}}))
+            summary = task_summary(db, task, 1)
+        self.assertEqual(summary["最佳点"]["值"], 1.5e-8)
+        self.assertEqual(summary["最佳点"]["功率"], 1.5e-8)
+        self.assertEqual(summary["指标单位"]["功率"], "GW")
+
+    def test_replacing_a_project_in_place_isolates_the_home_records(self):
+        with self.session.begin() as db:
+            for days, revision in enumerate(("current", "old", None)):
+                add_task(db, str(days), "same path", days, config={**bo_config(), "projectRevision": revision})
+                add_point(db, str(days), 1, 30 + days, 1.5 + days, 5.8)
+        with self.session() as db:
+            result = home_summary.tube_records(db)
+        self.assertEqual((result["tasks"], result["points"]), (1, 1))
+        self.assertEqual([r["task_id"] for r in result["records"]], ["0", "0"])
+
+    def test_confirmation_cannot_set_a_new_design_record(self):
+        with self.session.begin() as db:
+            add_task(db, "sim_x", "result", 0, config=bo_config())
+            add_point(db, "sim_x", 1, 35, 1.5, 5.8)
+            add_point(db, "sim_x", 2, 58, 2.5, 5.8)
+            row = db.query(Individual).filter_by(gen_index=2).one()
+            row.metrics_json = {**row.metrics_json, "_bo": {"phase": "confirmation"}}
+        with self.session() as db:
+            result = home_summary.tube_records(db)
+        self.assertEqual(result["points"], 1)
+        self.assertEqual([r["index"] for r in result["records"]], [1, 1])
+
+    def test_metric_selection_uses_carrier_and_avoids_partial_name_matches(self):
+        from engine.chat_context import _frequency_target
+        cfg = bo_config()
+        cfg["targetsList"] = [{"name": n, "path": n} for n in ("功率损耗", "effective radius", "频率偏差")]
+        for kind in home_summary.METRIC_KEYWORDS:
+            self.assertIsNone(home_summary._metric_name(cfg, kind))
+        cfg["targetsList"].extend([{"name": n, "path": n, "mode": "target", "extractMethod": "time_fft",
+                                    "target_val": f} for n, f in [("A", 1), ("B", 2)]])
+        cfg["algo"]["bo"]["frequencyMetric"] = "B"
+        self.assertEqual(home_summary._metric_name(cfg, "frequency"), "B")
+        self.assertEqual(_frequency_target(cfg), "2")
+
     def test_unlabelled_metrics_separate_scales_but_normalize_numeric_formats(self):
         with self.session.begin() as db:
             for i, scale in enumerate((1, 1.0, "1", 0, 100)):

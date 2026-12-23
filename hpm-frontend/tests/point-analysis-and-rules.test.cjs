@@ -265,7 +265,7 @@ test("boPointAnalysis accurately explains point roles and enabled strategy impac
   assert.equal(fromLanding.roleBadge, "挑战者会话里的点");
   assert.ok(fromLanding.roleNote.includes("半径 0.0875") && fromLanding.roleNote.includes("换片区的落点"));
   const aroundBlocked = analyzePoint(sessionRow("blocked"), boTask, []);
-  assert.ok(aroundBlocked.roleNote.includes("半径 0.175") && aroundBlocked.roleNote.includes("差一点可行"));
+  assert.ok(aroundBlocked.roleNote.includes("半径 0.0875") && aroundBlocked.roleNote.includes("差一点可行"));
   assert.equal(aroundBlocked.strategyImpacts.find((s) => s.key === "challenger")?.tag, "主导本点");
 });
 

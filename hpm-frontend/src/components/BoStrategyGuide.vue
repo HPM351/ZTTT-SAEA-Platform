@@ -473,8 +473,8 @@
               <path :d="rescueVisual.bhCurvePath" class="bh-curve" />
               <!-- 曲线名放在曲线右段的上方（往右曲线越来越低，字不会压线） -->
               <text x="432" :y="rescueVisual.curveLabelY" class="svg-tiny is-danger svg-halo">π 模 Buneman-Hartree 门槛</text>
-              <text x="148" y="244" class="svg-tiny is-danger">低于起振门槛（未起振死区）</text>
-              <text x="592" y="100" text-anchor="end" class="svg-tiny is-success">起振工作区</text>
+              <text x="148" y="244" class="svg-tiny is-danger">低于 π 模参考电压</text>
+              <text x="592" y="100" text-anchor="end" class="svg-tiny is-success">高于 π 模参考电压</text>
 
               <!-- 手册公式目标阴极竖线 -->
               <line :x1="rescueVisual.targetX" y1="28" :x2="rescueVisual.targetX" y2="260" class="dashed-success" />
@@ -496,7 +496,7 @@
 
               <!-- 原始近带死点 -->
               <circle :cx="rescueVisual.deadX" :cy="rescueVisual.deadY" r="7" class="pt-danger" />
-              <text :x="rescueVisual.deadX + 10" :y="rescueVisual.deadY + 14" class="svg-tiny is-danger">近带死点 #4 (未起振)</text>
+              <text :x="rescueVisual.deadX + 10" :y="rescueVisual.deadY + 14" class="svg-tiny is-danger">近带低读数点 #4</text>
 
               <!-- 起振修复箭头与目标点；名字的位置由 rescueVisual 决定，避开 σ 标签和门槛曲线 -->
               <path :d="rescueVisual.arrowPath" class="action-arrow is-success" marker-end="url(#arr-rescue)" />
@@ -697,11 +697,11 @@
               当前 V_BH = {{ wrVisual.vbh.toFixed(1) }} kV · 工作比 = {{ wrVisual.ratio.toFixed(2) }}
             </text>
 
-            <text :x="(42 + wrRatioToX(wrState.low)) / 2" y="56" text-anchor="middle" class="svg-tiny is-danger">欠压难起振</text>
+            <text :x="(42 + wrRatioToX(wrState.low)) / 2" y="56" text-anchor="middle" class="svg-tiny is-danger">低于窗口</text>
             <text :x="(wrRatioToX(wrState.low) + wrRatioToX(wrState.high)) / 2" y="56" text-anchor="middle" class="svg-tiny is-success tabular-nums">
               工作比窗口 [{{ wrState.low.toFixed(2) }}, {{ wrState.high.toFixed(2) }}]
             </text>
-            <text :x="(wrRatioToX(wrState.high) + 598) / 2" y="56" text-anchor="middle" class="svg-tiny is-amber">过压：大多不起振</text>
+            <text :x="(wrRatioToX(wrState.high) + 598) / 2" y="56" text-anchor="middle" class="svg-tiny is-amber">高于窗口</text>
 
             <rect x="42" y="66" width="556" height="36" rx="10" class="plot-bg" />
             <!-- 左侧欠压区 -->
@@ -730,17 +730,17 @@
               <text :x="wrRatioToX(r)" y="123" text-anchor="middle" class="svg-tick tabular-nums">{{ r.toFixed(1) }}</text>
             </g>
 
-            <!-- 归档统计：三根管子的效率峰值都在 0.9–1.1；窗口右半段靠的是功率，不是效率 -->
+            <!-- 只标记示例窗口，不能由它推出起振或效率峰值。 -->
             <rect
-              :x="wrRatioToX(0.9)"
+              :x="wrRatioToX(wrState.low)"
               y="109"
-              :width="wrRatioToX(1.1) - wrRatioToX(0.9)"
+              :width="wrRatioToX(wrState.high) - wrRatioToX(wrState.low)"
               height="4"
               rx="2"
               class="bar-success"
             />
-            <text :x="(wrRatioToX(0.9) + wrRatioToX(1.1)) / 2" y="140" text-anchor="middle" class="svg-tiny is-success">
-              归档里效率峰值在 0.9–1.1
+            <text :x="(wrRatioToX(wrState.low) + wrRatioToX(wrState.high)) / 2" y="140" text-anchor="middle" class="svg-tiny is-success">
+              经验窗口，不能判定起振
             </text>
 
             <!-- 当前候选点指针 -->
@@ -1063,7 +1063,7 @@
             <!-- 子模式 2：基准后开局设计 -->
             <template v-else-if="llmState.stage === 'warmStart'">
               <rect x="22" y="34" width="144" height="84" rx="12" class="node-box is-primary-tint" />
-              <text x="94" y="64" text-anchor="middle" class="svg-node-title is-primary">第 1 步基准实测</text>
+              <text x="94" y="64" text-anchor="middle" class="svg-node-title is-primary">第 1 步基准仿真</text>
               <text x="94" y="84" text-anchor="middle" class="svg-node-sub">拿到本管真实基线</text>
               <text x="94" y="102" text-anchor="middle" class="svg-tiny">（计入本次预算）</text>
 
@@ -1073,8 +1073,8 @@
               <text x="309" y="48" text-anchor="middle" class="svg-node-title">三件套上下文信息包</text>
               <text x="309" y="69" text-anchor="middle" class="svg-node-sub">① 管型结构与工作比窗口</text>
               <text x="309" y="88" text-anchor="middle" class="svg-node-sub">② 规律库 &amp; 归档方向表</text>
-              <text x="309" y="107" text-anchor="middle" class="svg-node-sub">③ 第 1 步基准实测指标</text>
-              <text x="309" y="122" text-anchor="middle" class="svg-tiny">（对照试验时只给三条手册规律）</text>
+              <text x="309" y="107" text-anchor="middle" class="svg-node-sub">③ 第 1 步基准仿真指标</text>
+              <text x="309" y="122" text-anchor="middle" class="svg-tiny">（对照时按指定清单提供）</text>
 
               <line x1="416" y1="76" x2="448" y2="76" class="flow-edge is-active" marker-end="url(#arr-llm)" />
 
@@ -1136,7 +1136,7 @@
               <text x="38" y="198" class="svg-node-title is-amber">每次让大模型做什么</text>
               <text x="38" y="220" class="svg-node-sub">• 没有可行点时：要它提“修正”</text>
               <text x="38" y="240" class="svg-node-sub">• 有了可行点：奇数个要“改进”、偶数个要“探索”</text>
-              <text x="38" y="260" class="svg-node-sub">• 每次附上预期和实测的成绩单</text>
+              <text x="38" y="260" class="svg-node-sub">• 每次附上预期和仿真的成绩单</text>
               <text x="38" y="280" class="svg-tiny">≥3 个同向偏差时提示模型先修正系统误差</text>
 
               <rect x="326" y="172" width="292" height="124" rx="12" class="info-box" />
@@ -1161,7 +1161,7 @@
               <text x="328" y="64" text-anchor="middle" class="svg-node-title is-primary">后台异步分析</text>
               <text x="328" y="88" text-anchor="middle" class="svg-node-sub">汇总基准 vs 最优参数差</text>
               <text x="328" y="108" text-anchor="middle" class="svg-node-sub">提取全量灵敏度方向</text>
-              <text x="328" y="128" text-anchor="middle" class="svg-node-sub">检索磁控管手册知识库</text>
+              <text x="328" y="128" text-anchor="middle" class="svg-node-sub">核对手册、教材与论文</text>
 
               <line x1="418" y1="93" x2="450" y2="93" class="flow-edge is-active" marker-end="url(#arr-llm)" />
 
@@ -1169,7 +1169,7 @@
               <text x="534" y="64" text-anchor="middle" class="svg-node-title">写入任务记录</text>
               <text x="534" y="88" text-anchor="middle" class="svg-node-sub">优化成效与物理成因</text>
               <text x="534" y="108" text-anchor="middle" class="svg-node-sub">失败模式与下轮建议</text>
-              <text x="534" y="128" text-anchor="middle" class="svg-node-sub">附手册出处引用</text>
+              <text x="534" y="128" text-anchor="middle" class="svg-node-sub">标明出处和假设</text>
 
               <rect x="26" y="182" width="588" height="108" rx="12" class="info-box" />
               <text x="46" y="212" class="svg-node-title">在联合优化页顶部「任务记录」抽屉查看</text>
@@ -1388,9 +1388,9 @@
             <div class="ctrl-row">
               <span class="ctrl-label">快捷示例点</span>
               <div class="preset-btns">
-                <button type="button" class="mini-preset" @click="applyWrPreset(370, 11.0)">欠压难起振</button>
+                <button type="button" class="mini-preset" @click="applyWrPreset(370, 11.0)">低于窗口</button>
                 <button type="button" class="mini-preset" @click="applyWrPreset(510, 11.2)">窗口内</button>
-                <button type="button" class="mini-preset" @click="applyWrPreset(620, 12.4)">过压难起振</button>
+                <button type="button" class="mini-preset" @click="applyWrPreset(620, 12.4)">高于窗口</button>
               </div>
             </div>
             <div class="ctrl-grid-2">
@@ -1688,7 +1688,8 @@ const vBhKv = (fGhz, rAMm, rCMm, bT, modeN) => {
   const rC = rCMm * 1e-3;
   const first = (E_OVER_M / (C_LIGHT * C_LIGHT)) * bT * w * ((rA * rA - rC * rC) / (2 * modeN)) * M0C2_KEV;
   const x = (rA * w) / (C_LIGHT * modeN);
-  return first - M0C2_KEV * (1 - Math.sqrt(Math.max(1 - x * x, 0)));
+  if (!(rA > rC && rC > 0 && bT > 0 && Number.isInteger(modeN) && modeN > 0 && x > 0 && x < 1)) return NaN;
+  return first - M0C2_KEV * x * x / (1 + Math.sqrt(1 - x * x));
 };
 
 const diamondPath = (cx, cy, r) =>
@@ -1704,14 +1705,14 @@ const lifecyclePhases = [
 
 // ================= 依据的四个档 =================
 // 每个模块写明验证到哪一步；文字里带具体运行，过了日子要回头更新
-const EVIDENCE_LABELS = { real: "真机验证", offline: "离线回放", probe: "只有探针", mixed: "部分真机" };
+const EVIDENCE_LABELS = { real: "仿真记录", offline: "离线回放", probe: "只有探针", mixed: "部分仿真" };
 const EVIDENCE_DATE = "截至 2026-12-10";
 
 // ================= 术语 =================
 const GLOSSARY = {
   "可行点": "所有约束都达标的仿真点（频率在目标带内、模式判据达标等）。引擎从有可行点那一刻起换一种打分方式，模块 1 不再出手。",
-  "活点": "主目标读数不低于本轮最大值 5% 的点，也就是确实起振了的点。",
-  "死点": "没起振的点，读数只有噪声水平。",
+  "活点": "算法筛选标记。非负最大化任务要求读数为正且不低于本轮最大值的 5%。最小化或出现负值时按主目标准入和错误标记筛选。",
+  "死点": "未通过活点筛选的记录。判断是否起振还需检查波形、频谱等诊断。",
   "带内 / 带外": "主峰频率落在目标频带内 / 外。",
   "信赖域": "以中心为心画的一个方框，常规选点只在框里找候选。主搜索的半径固定 0.35，不随成败变大变小。",
   "重启步": "旧的收缩规则里，半径缩到底之后的那一步：候选铺满整个参数范围，不带敏感方向点。12-10 起这条规则默认关，默认没有重启步。",
@@ -1724,16 +1725,16 @@ const GLOSSARY = {
   "砍线": "模块 2 的边界：目标频带上下各往里收一个锁频余量。",
   "投影": "只动和频率关系最大的几个参数，把候选的预测频率挪回带中心；挪完的点代替原候选参加打分。",
   "软限制": "模块 2 的放宽方式：只出砍线一点点的候选不砍也不投影。默认关。",
-  "锚点": "已经仿真过、读数不低于最大值 5%、频率读数可靠的点；锚定预测拿它当附近的实测参照。",
+  "锚点": "通过活点筛选且有频率读数的仿真点。若配置杂模比约束，还需满足该约束。",
   "切比雪夫距离": "两个点各参数位移（归一化后）里最大的那一个。",
   "名额": "搜索阶段每隔几步留出的一步：这一步不听采集函数，直接仿真大模型给的设计。",
-  "成绩单": "名额建议的预期和实测对照表，每次问大模型时附上。",
+  "成绩单": "名额建议的预期和仿真对照表，每次问大模型时附上。",
   "被挡点": "读数比当前最佳可行点高 20% 以上、但被不超过 2 条约束挡住的历史点。换中心会话优先拿它当中心。",
   "会话": "卡住后换中心搜的一段：以被挡点为中心时半径 0.175，以大模型换片区的落点为中心时半径 0.0875，最多连搜 3 步。",
-  "换片区": "最后一招：卡住后手头没有被挡点、进带模块也走不动时，才请大模型给一个新片区的点：离当前最佳和之前的落点都不少于量程的 20%，起振并且在带内才围着它开会话。",
-  "工作比": "电压 ÷ π 模 Buneman-Hartree 门槛电压。归档里三根管子的高效点都在 0.9–1.1。",
+  "换片区": "最后一招：卡住后手头没有被挡点、进带模块也走不动时，才请大模型给一个新片区的点：离当前最佳和之前的落点都不少于量程的 20%，通过活点筛选并且在带内才围着它开会话。",
+  "工作比": "这里指电压幅值与 π 模 Buneman–Hartree 参考电压之比。手册中脉冲工作比指占空比，两者定义不同。",
   "锁频余量": "模块 2 的安全内带和目标频带之间留的缓冲，默认带宽的 1/8。",
-  "联合扰动": "开局时把一对强耦合的变量往同一个方向一起挪量程的 10%，看两个一起动时指标怎么变。",
+  "联合扰动": "开局时把一对可能耦合的变量往同一个方向一起挪量程的 10%，看两个一起动时指标怎么变。",
 };
 
 // ================= 9 个说明模块 =================
@@ -1764,7 +1765,8 @@ const strategyModules = [
       { label: "驱动算法 (Optimizer)", where: "基本", desc: "选“混合 BO”时才有下面这些模块" },
       { label: "逐点选点次数", where: "基本", desc: "就是 nGen，默认 24；进带、名额、挑战者的步都算在里面" },
       { label: "BO 主目标", where: "基本", desc: "要最大化的指标；留空时优先选名字含“效率”的" },
-      { label: "末尾复算", where: "内置", desc: "最多 3 次；电压是优化变量时含换电压、换结构的交叉验证" },
+      { label: "末尾复算次数（0 关闭）", where: "高级设置", desc: "默认上限为 3 次，复算结果单列，不参与搜索最优排名。" },
+      { label: "进带与锁频使用的频率目标", where: "基本", desc: "多个频率定值目标时可选择一个作为调频依据。留空使用第一条配置了路径的频率定值目标。" },
     ],
   },
   {
@@ -1778,10 +1780,10 @@ const strategyModules = [
     diagramSubtitle: "基准点 + 铺开点（LLM 建议顶替其中前 N 个）+ 基准附近的联合扰动",
     evidence: {
       level: "real",
-      text: "LLM 开局设计在三根管子的真机仿真里起振 12/12（12 腔）、12/12（ACO FR）、11/11（10 腔）；联合扰动只在代理模型上对比过。",
+      text: "开局建议在三种管型上有仿真记录。通过算法筛选不能证明物理起振，联合扰动的独立收益仍需对照试验。",
     },
     points: [
-      "第 1 次仿真固定是基准点；然后铺开点覆盖整个参数范围，开了 LLM 就用它给的开局建议顶掉前 N 个铺开位。高级设置里打开「LLM 开局设计排到铺开点之后」时顺序反过来：先仿真铺开点和联合扰动点，再请 LLM 出开局设计（它看得到这些点的实测），仿真次数和调用次数都不变。",
+      "第 1 次仿真固定是基准点；然后铺开点覆盖整个参数范围，开了 LLM 就用它给的开局建议顶掉前 N 个铺开位。高级设置里打开「LLM 开局设计排到铺开点之后」时顺序反过来：先仿真铺开点和联合扰动点，再请 LLM 出开局设计（它看得到这些点的仿真读数），仿真次数和调用次数都不变。",
       "最后在基准点附近加联合扰动点：按物理角色找两对变量（阳极腔半径 + 缝隙张角、阴极半径 + 电压），一对里的两个往同一个方向一起挪量程的 10%；有一侧挪出上下限的那对就少一个点。",
       "「参数按 2 位小数取值」打开时，所有点在取整后的网格上取，重复的点只仿一次。",
       "物理角色表同时管联合扰动、起振修复、工作比约束和开局设计；换管子或改变量名时在「物理角色」栏核对。",
@@ -1792,7 +1794,7 @@ const strategyModules = [
       { label: "开局加联合扰动点", where: "高级设置", desc: "默认开；关了开局是纯铺开（基准 + 铺开点），搜索阶段也就没有联合扰动给的敏感方向候选" },
       { label: "LLM 开局设计数", where: "高级设置", desc: "默认 4，不能超过铺开点数；只在 LLM 助手打开时出现" },
       { label: "LLM 开局设计排到铺开点之后", where: "高级设置", desc: "默认关；打开后先仿真铺开点和联合扰动点，再请 LLM 出开局设计" },
-      { label: "参数按 2 位小数取值", where: "高级设置", desc: "默认开" },
+      { label: "参数按 2 位小数取值", where: "高级设置", desc: "默认关。开启后每个优化变量的上下限之间须至少包含两个可用网格点。" },
       { label: "随机种子", where: "高级设置", desc: "默认 7；同一个种子铺开的点相同" },
       { label: "物理角色", where: "基本", desc: "阴极半径、电压、阳极内半径、轴向磁场、阳极腔半径、缝隙张角 6 项，外加腔数和自定义角色，在开关列表下方。角色对应的参数同时是管子参数的来源：固定参数取它的值，优化变量取基准值。自定义角色是自己写的参数说明，只给大模型看" },
     ],
@@ -1813,6 +1815,7 @@ const strategyModules = [
     points: [
       "每一步先定一个中心：有可行点时是当前最好的可行点，还没有时是离约束最近的点。以它为心画一个方框，这就是信赖域。",
       "框里撒 512 个覆盖点（Sobol 序列，铺得匀），再沿敏感方向加一批点；GP 给每个候选预测指标、频率和可行概率。",
+      "主目标与每个约束分别拟合 GP。α 越大，拟合越平滑。自动模式优先根据同点复测估计方差，否则用已有读数联合估计平滑程度和各变量的变化尺度。样本不足或读数相同时只做数值稳定处理。选点详情给出每项的样本数和 α 来源。",
       "打分：没有可行点时只比可行概率；有了可行点后比“预期提升 × 可行概率”。分数一样时先看可行概率，再看离已仿真点的距离，远一点的优先。",
       "半径固定 0.35，不随成败变大变小。旧规则下缩了半径的 64 个常规步只换来 2 次进步（合计 1.6 个百分点）；刷新最佳之后的下一个常规步，12 次里没有一次接着进步。",
       "连续 4 个常规步没刷新最佳可行点就算卡住，下一步换中心开一场会话（见“挑战者”）。谁刷新最佳都算，名额点和会话里的点刷新了也一样，计数从头来；还没有可行点时，哪一步成了离可行最近的点也算进步（常规步和进带步都算）；连着 3 场会话没换来更好的可行点，计数也清零，先让常规搜索走满 4 步再开下一批。",
@@ -1840,9 +1843,9 @@ const strategyModules = [
     },
     points: [
       "① 开跑前体检（不花仿真）：点“启动”之后、建任务之前，大模型认出每个变量的物理角色并做规律绑定，脚本检查半径次序、电压够不够得着工作比窗口、基准值贴不贴边。有发现就弹窗，由你选跳过还是回去修改。",
-      "② 开局设计：第 1 次基准仿真完成后调用，综合管型描述、规律库和方向表、基准实测给出 N 个开局设计，顶替前 N 个铺开位。提示词里要求其中 1 个是保守的保险设计，这是要求，不是保证。高级设置里可以改成排在铺开点和联合扰动点之后，那时它看到的是这些点的实测。",
+      "② 开局设计：第 1 次基准仿真完成后调用，综合管型描述、规律库和方向表、基准仿真给出 N 个开局设计，顶替前 N 个铺开位。提示词里要求其中 1 个是保守的保险设计，这是要求，不是保证。高级设置里可以改成排在铺开点和联合扰动点之后，那时它看到的是这些点的仿真读数。",
       "③ 搜索名额（默认关）：每隔几个搜索步留 1 步，直接仿真大模型的设计，默认每 5 步 1 个、共 5 个。没有可行点时让它提“修正”，有了可行点后“改进”“探索”轮流要（中间没有换片区时，就是奇数个改进、偶数个探索），每次附上成绩单。超时或越界就退回采集函数。",
-      "卡住后的大模型换片区也算一次名额：和周期名额撞在同一步时只问一次，间隔从它重新数。换片区成功（落点起振并且在带内）之后的第一个名额不按轮换，按“扎根”问：以刚换到的点为出发点，在那片里找既起振、带内，主目标又更高的设计。",
+      "卡住后的大模型换片区也算一次名额：和周期名额撞在同一步时只问一次，间隔从它重新数。换片区成功（落点通过活点筛选并且在带内）之后的第一个名额不按轮换，按“扎根”问：以刚换到的点为出发点，在那片里找符合约束且主目标更优的设计。",
       "④ 收尾复盘报告：大模型开关和复盘开关都开、跑完了开局、并且有达标点时，任务结束后在后台写复盘，进「任务记录」。",
     ],
     terms: ["名额", "成绩单", "可行点"],
@@ -1854,7 +1857,7 @@ const strategyModules = [
       { label: "名额设置", where: "子开关", desc: "共几个、每隔几个搜索步留 1 个；默认 5 个、每 5 步" },
       { label: "名额的思考强度", where: "子开关", desc: "默认高；别的档位这个项目里没验证过" },
       { label: "名额用哪个模型", where: "子开关", desc: "只管名额这一次调用" },
-      { label: "对照试验（做方法对比时才开）", where: "高级设置", desc: "打开后不读本管归档和规律库，只给三条手册规律，工作比窗口取别的管子的统计" },
+      { label: "对照试验（不读本管归档）", where: "高级设置", desc: "开局提示不自动带入本管归档或库中规律。仅使用配置里明确指定的规律清单和参考管编号，默认留空。" },
       { label: "敏感度来源（先前的敏感度分析任务）", where: "高级设置", desc: "从历史任务里选做过轴向扰动实验的任务：方向表进开局设计和名额的提示词，也给引擎的敏感方向候选用；选错了启动时会提醒" },
     ],
   },
@@ -1866,24 +1869,25 @@ const strategyModules = [
     icon: Target,
     phases: ["search"],
     diagramTitle: "模块 1：还没有可行点时的进带策略",
-    diagramSubtitle: "拉进带和起振修复共用一个开关；可拉的活点优先，其次可修复的死点",
+    diagramSubtitle: "拉进带和起振修复可单独选择，同时开启时优先处理可拉进带的活点",
     evidence: {
       level: "mixed",
-      text: "拉进带真机生效 1 次（12-04，三臂 B 前 20 点接 12 步：一步拉进带，5.858 GHz / 1.420 GW，复算一致）。起振修复只跑过 4 次探针，3 个起振，正式运行里还没触发过。",
+      text: "拉进带真机生效 1 次（12-04，三臂 B 前 20 点接 12 步：一步拉进带，5.858 GHz / 1.420 GW，复算一致）。起振修复仅做过少量探索性仿真，不能估计跨管型成功率。",
     },
     points: [
       "只在还没有可行点、并且设了定值频率目标时出手。最多连走 3 步就交回常规搜索；每个出发点只试一次。",
-      "先找活点（读数不低于本轮最大值的 5%）里离带最近的：离带不超过 1 个带宽（可在高级设置里改），就只动一个旋钮，把它改到预测频率落到带中心的位置。旋钮是重采样 24 次里方向最稳（至少 80% 同向）、影响最大的那个变量，可能是任何一个优化变量，不一定是几何尺寸。",
-      "没有可拉的活点时才对死点做起振修复：找一个离带不超过 1 个带宽的未起振点，几何不动，把阴极半径改成 σ × 阳极内半径（σ = 0.85 − 3.83/腔数），电压改成新阴极的 π 模门槛电压的 1.05 倍。",
+      "先找活点里离带最近的：离带不超过 1 个带宽（可在高级设置里改），就只动一个旋钮，把它改到预测频率落到带中心的位置。旋钮是重采样 24 次里方向最稳（至少 80% 同向）、影响最大的那个变量，可能是任何一个优化变量，不一定是几何尺寸。",
+      "没有可拉的活点时才对死点做起振修复：选取靠近频带、未通过算法筛选的点，保持腔体不变，把阴极半径改成 σ × 阳极内半径（σ = 0.85 − 3.83/腔数），电压改成新阴极的 π 模门槛电压的 1.05 倍。",
       "起振修复要求阴极半径和电压都是优化变量，并且取得到阳极内半径、磁场和腔数（角色对应的参数、手填的腔数、工程结构里读到的都算）；缺了就不做，配置页会写出缺的是哪一样、为什么。",
     ],
     terms: ["可行点", "活点", "死点", "带内 / 带外", "重采样"],
     configs: [
-      { label: "模块 1 · 尽快进带", where: "基本", desc: "默认开；拉进带和起振修复绑在一起" },
-      { label: "离带多远还算近 (GHz)", where: "高级设置", desc: "留空 = 1 个目标带宽" },
-      { label: "对频率的最小可辨影响 (GHz)，更小的当作无关", where: "高级设置", desc: "留空 = 带宽的 1/3；影响比它还小的变量不当调频旋钮" },
+      { label: "模块 1 · 尽快进带", where: "基本", desc: "默认开启拉进带，可单独启用起振修复。" },
+      { label: "起振修复", where: "子开关", desc: "新任务默认关闭。仅在磁控管的 π 模假设、单位和腔数都适用时开启。" },
+      { label: "离带多远还算近（同频率目标单位）", where: "高级设置", desc: "留空 = 1 个目标带宽" },
+      { label: "对频率的最小可辨影响（同频率目标单位）", where: "高级设置", desc: "留空 = 带宽的 1/3；影响比它还小的变量不当调频旋钮" },
       { label: "起振修复：门槛电压的倍数", where: "高级设置", desc: "默认 1.05" },
-      { label: "起振修复用的 σ：σ = a − b / 腔数", where: "高级设置", desc: "起振修复时把阴极半径设成 σ × 阳极内半径；默认 a = 0.85、b = 3.83，来自手册；只有 12 腔验证过" },
+      { label: "起振修复用的 σ：σ = a − b / 腔数", where: "高级设置", desc: "起振修复时把阴极半径设成 σ × 阳极内半径；默认参数取自《磁控管设计手册》式 (3.3.2)，是普通磁控管经验值，换管需重验" },
     ],
   },
   {
@@ -1909,9 +1913,9 @@ const strategyModules = [
     terms: ["砍线", "投影", "软限制", "重启步", "锁频余量"],
     configs: [
       { label: "模块 2 · 进带后锁频", where: "基本", desc: "默认开；需要定值频率目标" },
-      { label: "锁频余量 (GHz)", where: "高级设置", desc: "留空 = 带宽的 1/8（最多 1/4）" },
+      { label: "锁频余量（同频率目标单位）", where: "高级设置", desc: "留空 = 带宽的 1/8（最多 1/4）" },
       { label: "软限制", where: "子开关", desc: "默认关" },
-      { label: "出带多远以内不砍 (GHz)", where: "子开关", desc: "软限制打开后才有；留空 = 半个带宽" },
+      { label: "出带多远以内不砍（同频率目标单位）", where: "子开关", desc: "软限制打开后才有；留空 = 半个带宽" },
       { label: "重启步不锁频", where: "子开关", desc: "默认关" },
     ],
   },
@@ -1931,7 +1935,7 @@ const strategyModules = [
     points: [
       "常规搜索总围着“当前最好的可行点”转，容易错过“读数高得多、只差一两条约束”的点，也容易在一片已经走到头的区域里打转。",
       "触发条件：连续 4 个常规步没刷新最佳可行点。谁刷新的都算，名额点和会话里的点刷新了也从头数。",
-      "中心的来源有两种，现成的优先。历史里有读数比当前最佳高 20% 以上（可改）、被挡的约束不超过 2 条的点，就取其中读数最高、还没试过的当中心，半径 0.175。没有这样的点时，还没有可行点、进带模块有可拉或可救的点就先走它（一次仿真，不调大模型）；进带也走不动，才请大模型给一个换片区的落点，这是最后一招：离当前最佳和之前的落点都不少于量程的 20%，起振并且在带内才以它为中心，半径 0.0875。",
+      "中心的来源有两种，现成的优先。历史里有读数比当前最佳高 20% 以上（可改）、被挡的约束不超过 2 条的点，就取其中读数最高、还没试过的当中心，半径 0.175。没有这样的点时，还没有可行点、进带模块有可拉或可救的点就先走它（一次仿真，不调大模型）；进带也走不动，才请大模型给一个换片区的落点，这是最后一招：离当前最佳和之前的落点都不少于量程的 20%，通过活点筛选并且在带内才以它为中心，半径 0.0875。",
       "会话里最多连搜 3 步（可改），还是 GP 在小方框里选。这几步不计“连续没进步”的数；围着被挡点的会话中途刷出更好的可行点就提前结束。",
       "一场会话没换来更好的可行点，就接着换下一个中心；连着 3 场没换来，计数清零，先让常规搜索走满 4 步再开下一批。主搜索的半径一直是 0.35，刷新最佳后回到新最佳附近做常规搜索。",
     ],
@@ -1945,25 +1949,25 @@ const strategyModules = [
   {
     id: "workingRatio",
     shortTitle: "工作比约束",
-    badge: "默认开",
-    badgeTone: "success",
+    badge: "默认关",
+    badgeTone: "default",
     icon: Gauge,
     phases: ["search"],
     diagramTitle: "工作比窗口：窗口外的候选降分",
     diagramSubtitle: "按每个候选自己的阴极半径和电压算工作比，窗口外分数乘 0.1",
     evidence: {
       level: "offline",
-      text: "规律本身有仿真支持（不给它时开局设计起振 4/12，给了 12/12）；作为打分乘子只在 138 个归档点上离线验证过，没有单独的真机对比。",
+      text: "两组固定几何各七点的 CST 扫压可用于比较离散读数。尚未通过独立对照分离打分乘子的收益。",
     },
     points: [
-      "对每个候选，按它自己的阴极半径、电压和管子的阳极内半径、磁场、腔数，算 π 模 Buneman-Hartree 门槛电压 V_BH；工作比 = 电压 ÷ V_BH。",
-      "工作比在窗口 [0.9, 1.3] 里分数不变；在窗口外，分数乘 0.1。",
-      "窗口来自三根管子的归档统计（共约 1700 个点）：低于 0.9 不起振或很弱，效率峰值在 0.9–1.1，功率随工作比上升但起振率下降，1.3 以上大多不起振。",
-      "这是降分不是淘汰：窗口外分数特别高的候选仍然可能被选中。默认全程生效，也可以设成只在有可行点之前生效。",
+      "按候选的几何、磁场、腔数和固定参考频率估算 π 模 Buneman–Hartree 参考电压 V_BH。用外加电压幅值除以它得到名义电压比。",
+      "启用后，默认窗口 [0.9, 1.3] 内分数不变，窗口外分数乘 0.1。",
+      "该窗口是可调整的经验偏好。不同管型和工作点的效率分布有差异，单凭工作比无法判断起振、跳模或最优效率。",
+      "窗口外分数高的候选仍然可能被选中。默认全程生效，也可以设成只在有可行点之前生效。",
     ],
     terms: ["工作比", "可行点"],
     configs: [
-      { label: "工作比约束", where: "基本", desc: "默认开；需要定值频率目标、电压角色和管子参数" },
+      { label: "工作比约束", where: "基本", desc: "新任务默认关闭。用于磁控管，需要确认定值频率目标、电压角色、管子参数和单位。" },
       { label: "工作比窗口", where: "高级设置", desc: "默认 0.9 至 1.3；开跑前体检也用这个窗口" },
       { label: "工作比约束生效范围", where: "高级设置", desc: "全程（默认）或只在有可行点之前" },
     ],
@@ -2234,9 +2238,9 @@ const RESCUE_CAVITY_OPTIONS = RESCUE_CAVITIES.map((n) => ({ label: `${n} 腔`, v
 const RESCUE_VOLT_MAX = 860;
 // 这个 σ 值在每个腔数上的把握。引擎用的是手册计算式 σ = 0.85 − 3.83/N，不是手册表里的范围
 const SIGMA_HINTS = {
-  10: "计算式给 0.47，比手册表里 10 腔的范围（0.50–0.53）还低；已知的 10 腔 ACO 型管子阴极固定在 0.42，实测 55%。这个腔数上起振修复没试过。",
-  12: "计算式给 0.53，落在手册范围 0.50–0.58 里。12 腔实测 σ < 0.45 的 8 个点没有 1 个效率到 12%；起振修复探针跑过 4 次，3 个起振。只有这根管子验证过。",
-  14: "手册表里没有 14 腔，只有计算式的值，没有实测对照。",
+  10: "经验式约为 0.47，低于手册表 3.2 中 10 腔实例的 0.50–0.53。两者都需用本管仿真核验。",
+  12: "经验式约为 0.53，落在手册表 3.2 中 12 腔实例的 0.50–0.58。该范围不能用作本管的效率或起振边界。",
+  14: "表 3.2 没有 14 腔实例，图中只展示经验式算例。",
 };
 const sigmaHint = computed(() => SIGMA_HINTS[bandState.cavities] || "");
 
@@ -2653,12 +2657,16 @@ const tasksToOptions = (tasks) => (Array.isArray(tasks) ? tasks : [])
   .filter((t) => t && t.id && t.type === "opt" && (t.currentGen || 0) > 0)
   .map((t) => ({ value: t.id, label: t.name || t.id }));
 
-const runPointsFrom = (scatter, targets) => {
-  // 定值目标就是频率：目标值加减容差是目标频带
-  const band = (Array.isArray(targets) ? targets : []).find((t) => t && t.mode === "target" && Number.isFinite(t.target_val));
-  const hasBand = !!band && Number.isFinite(band.tolerance);
-  const low = hasBand ? band.target_val - band.tolerance : null;
-  const high = hasBand ? band.target_val + band.tolerance : null;
+const runPointsFrom = (scatter, targets, frequencyMetric) => {
+  // 仅明确配置为频谱定值目标的记录可用于判断进带情况。
+  const band = (Array.isArray(targets) ? targets : []).find((t) =>
+    t?.mode === "target" && t.path?.trim() && ["freq_peak", "time_fft"].includes(t.extractMethod)
+    && (!frequencyMetric || t.name === frequencyMetric));
+  const bounds = band?.constraints?.enable ? band.constraints : {};
+  const tolerance = Math.min(band?.tolerance ?? NaN, bounds.max_diff ?? Infinity);
+  const low = Math.max(band?.target_val - tolerance, bounds.min ?? -Infinity);
+  const high = Math.min(band?.target_val + tolerance, bounds.max ?? Infinity);
+  const hasBand = Number.isFinite(band?.target_val) && low < high && Number.isFinite(tolerance);
   return (Array.isArray(scatter) ? scatter : []).map((row) => {
     const metrics = (row && row.metrics) || {};
     const info = metrics._bo && typeof metrics._bo === "object" ? metrics._bo : {};
@@ -2681,7 +2689,7 @@ const runPointsFrom = (scatter, targets) => {
       label,
       kind,
       status: info.status || null,
-      freq,
+      freq, frequencyName: band?.name,
       inBand: freq === null ? null : freq >= low - 1e-9 && freq <= high + 1e-9,
     };
   });
@@ -2713,7 +2721,7 @@ const loadRealRun = async (id) => {
     const data = await res.json();
     if (request !== runRequest) return;
     if (!res.ok || data.status !== "success") throw new Error(data.message || `HTTP ${res.status}`);
-    realRun.points = runPointsFrom(data.scatter_data, data.config_json?.targetsList);
+    realRun.points = runPointsFrom(data.scatter_data, data.config_json?.targetsList, data.config_json?.algo?.bo?.frequencyMetric);
     if (!realRun.points.length) realRun.note = "这个任务还没有存下的点";
     else if (summarizeRun(realRun.points).plain === realRun.points.length) {
       realRun.note = "这些历史记录没有保存点的来源";
@@ -2750,7 +2758,7 @@ const runKindLabel = (kind) => (RUN_KINDS.find((k) => k.kind === kind) || { labe
 const runTip = (point) => {
   const parts = [`第 ${point.gen} 点：${runKindLabel(point.kind)}${point.label && point.label !== "锁频投影" ? "（" + (point.label === "救活" ? "起振修复" : point.label) + "）" : ""}`];
   if (point.status) parts.push(RUN_STATUS[point.status] || point.status);
-  if (point.freq !== null) parts.push(`实测 ${point.freq.toFixed(3)} GHz，${point.inBand ? "带内" : "带外"}`);
+  if (point.freq !== null) parts.push(`${point.frequencyName} 实测 ${Number(point.freq.toPrecision(7))}，${point.inBand ? "带内" : "带外"}`);
   return parts.join("；");
 };
 
@@ -2809,7 +2817,7 @@ const liveOutcome = computed(() => {
       return {
         tone: "primary",
         badge: "阶段：开局设计",
-        title: "先铺开空间并拿到基准实测",
+        title: "先铺开空间并拿到基准仿真",
         detail: "开了体检就先做不花仿真的检查；然后按「基准 → 铺开点（LLM 建议顶替前 N 个）→ 联合扰动」把开局设计跑完。",
       };
     }
@@ -3038,7 +3046,7 @@ const liveOutcome = computed(() => {
     return {
       tone: low ? "danger" : "amber",
       badge: `工作比 ${v.ratio.toFixed(2)} · 窗口外`,
-      title: `${low ? "电压偏低：很难起振" : "电压偏高：大多不起振"} → 分数乘 0.1`,
+      title: `${low ? "低于参考窗口" : "高于参考窗口"} → 分数乘 0.1`,
       detail: `V_BH = ${v.vbh.toFixed(1)} kV，工作比 ${v.ratio.toFixed(2)} 在窗口 [0.90, 1.30] 外，分数打一折（对数分减 2.30）。是降分不是淘汰：分数特别高的候选仍可能被选中。`,
     };
   }
@@ -3074,8 +3082,8 @@ const liveOutcome = computed(() => {
     return {
       tone: "amber",
       badge: "基准仿真完成后调用",
-      title: "结合本管第 1 次实测给出开局设计",
-      detail: "先跑完基准点再问模型，让建议对着本管的实测读数；开了「对照试验」就不读本管归档和规律库。",
+      title: "结合本管第 1 次仿真给出开局设计",
+      detail: "先跑完基准点再问模型，让建议对着本管的仿真读数；开了「对照试验」就不读本管归档和规律库。",
     };
   }
   if (llmState.stage === "quota") {
@@ -3092,7 +3100,7 @@ const liveOutcome = computed(() => {
     tone: "success",
     badge: "任务结束后在后台生成",
     title: "写机理分析和下一轮建议",
-    detail: "汇总参数改动、灵敏度和手册出处写进「任务记录」，帮着从一次运行里提炼能复用的经验。",
+    detail: "在「任务记录」中区分本轮仿真、归档差分和机制假设。复盘仅在有对应出处时引用资料。",
   };
 });
 </script>

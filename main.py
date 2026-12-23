@@ -59,16 +59,18 @@ from engine.api_settings import (
     settings_router,
 )
 from engine.api_chat_docs import chat_docs_router
+from engine import api_wechat
 from database import SessionLocal, Task, Generation, Individual
 from schemas import OptimizationConfig
 from engine.task_saea import run_optimization_task
-from engine.bo_cold import COLD_BO_TYPES, ColdBO
-from engine.task_bo import ARCHIVE_ROOT, run_cold_bo_task
+from engine.bo_cold import COLD_BO_TYPES, ColdBO, validate_cst_targets, required_number
+from engine.task_bo import ARCHIVE_ROOT, run_cold_bo_task, validate_resume
 from engine.checkpoint_manager import load_checkpoint
 from engine.precheck import advisor as precheck_advisor, run as run_precheck, validate_precheck, with_saved_roles
 from engine import home_summary, llm_store
 from typing import Dict, Any, List, Optional
 from engine.task_sweep import run_sweep_task
+from engine.job_files import project_revision, check_project_revision, check_resume_project
 from engine.task_runtime import get_running_task_id, guard_task_start, task_status_flags, worker_is_paused
 from fastapi import Query
 
@@ -299,6 +301,9 @@ app.include_router(nn_router)
 app.include_router(data_center_router)
 app.include_router(settings_router)
 app.include_router(chat_docs_router)
+app.include_router(api_wechat.router)
+
+
 @app.on_event("startup")
 def on_startup():
     init_db()
@@ -313,7 +318,14 @@ def on_startup():
         db.commit()
     finally:
         db.close()
+    if api_wechat.enabled():
+        api_wechat.assistant.startup()
     print("📦 数据库与 SAEA 引擎初始化完成")
+
+
+@app.on_event("shutdown")
+def stop_wechat_assistant():
+    api_wechat.assistant.shutdown()
 
 
 @app.get("/api/env_info")  # 如果你用的是 router，这里就是 @router.get
@@ -407,10 +419,17 @@ async def api_save_config(config: Dict[str, Any]):
             )
 
         config_dict = dict(config)
+        try:
+            revision = await asyncio.to_thread(check_project_revision, config_dict)
+        except (ValueError, OSError) as exc:
+            return JSONResponse(status_code=409, content={"status": "error", "message": str(exc)})
+        config_dict.pop("_savedProjectRevision", None)
+        if revision and not config_dict.get("projectRevision"):
+            config_dict["_savedProjectRevision"] = revision
         filename = get_config_filename(cst_path, config_dict.get("configType"))
         with open(filename, 'w', encoding='utf-8') as f:
             json.dump(config_dict, f, indent=4, ensure_ascii=False)
-        return {"status": "success", "message": f"配置已保存至 {filename}"}
+        return {"status": "success", "message": f"配置已保存至 {filename}", "projectRevision": revision}
     except Exception as e:
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
@@ -515,10 +534,25 @@ async def api_load_config(req: LoadConfigRequest):
         try:
             with open(filename, 'r', encoding='utf-8') as f:
                 saved_config = json.load(f)
-            return {"status": "success", "config": saved_config}
+            saved_path = saved_config.get("cstPath")
+            if saved_path and os.path.normcase(os.path.abspath(saved_path)) != os.path.normcase(os.path.abspath(req.cstPath)):
+                continue
+            if req.configType and saved_config.get("configType") not in (None, req.configType):
+                continue
+            revision = await asyncio.to_thread(project_revision, req.cstPath)
+            saved = saved_config.pop("_savedProjectRevision", None) or saved_config.get("projectRevision")
+            if saved and revision != saved:
+                return {"status": "project_changed", "projectRevision": revision,
+                        "message": "当前工程内容已变化，已跳过旧配置。请重新读取变量并核对目标。"}
+            return {"status": "success", "config": saved_config, "projectRevision": revision,
+                    "legacyConfig": bool(revision and not saved)}
         except Exception as e:
             return {"status": "error", "message": f"读取损坏: {str(e)}"}
-    return {"status": "not_found", "message": "未找到历史配置"}
+    try:
+        revision = await asyncio.to_thread(project_revision, req.cstPath)
+    except (ValueError, OSError) as exc:
+        return {"status": "error", "message": str(exc)}
+    return {"status": "not_found", "message": "未找到历史配置", "projectRevision": revision}
 # ==========================================
 # 2. WebSocket 连接管理器 (实时通信枢纽)
 # ==========================================
@@ -738,9 +772,17 @@ async def resume_pause(task_id: str):
 async def api_parse_cst_params(req: CstPathRequest):
     """供前端调用的提取变量接口"""
     from engine.cst_wrapper import parse_cst_parameters
-    params = parse_cst_parameters(req.cstPath)
+    from engine.tube_describe import parameter_role_hints
+    try:
+        revision = await asyncio.to_thread(project_revision, req.cstPath)
+        params = await asyncio.to_thread(parse_cst_parameters, req.cstPath)
+        hints = await asyncio.to_thread(parameter_role_hints, req.cstPath, params) if params else []
+        if revision != await asyncio.to_thread(project_revision, req.cstPath):
+            raise ValueError("读取期间工程发生变化，请重新读取变量")
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "message": str(exc)}
     if params:
-        return {"status": "success", "params": params}
+        return {"status": "success", "params": params, "projectRevision": revision, "roleHints": hints}
     else:
         return {"status": "error", "message": "未找到有效变量或目录不存在"}
 
@@ -848,22 +890,17 @@ async def start_sweep(config: Dict[str, Any], background_tasks: BackgroundTasks)
     接收前端发来的配置，准备启动网格化扫参引擎
     """
     try:
-        if not str(config.get("cstPath", "")).strip():
+        if not isinstance(config.get("cstPath"), str) or not config["cstPath"].strip():
             return JSONResponse(
                 status_code=422,
                 content={"status": "error", "message": "CST 项目路径不能为空"},
             )
-        params_list = config.get("paramsList") or []
-        if not any(param.get("isSweep") for param in params_list):
-            return JSONResponse(
-                status_code=422,
-                content={"status": "error", "message": "请至少选择一个扫描变量"},
-            )
-        if not config.get("targetsList"):
-            return JSONResponse(
-                status_code=422,
-                content={"status": "error", "message": "请至少配置一个结果指标"},
-            )
+        try:
+            from engine.task_sweep import validate_sweep_config
+            validate_sweep_config(config)
+            config["projectRevision"] = await asyncio.to_thread(check_project_revision, config)
+        except (ValueError, TypeError, OSError) as exc:
+            return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
 
         running_task_id = get_running_task_id()
         if running_task_id:
@@ -926,6 +963,7 @@ def precheck_config(config: OptimizationConfig):
             return {"status": "success", "precheck": {**empty, "reason": "只有混合 BO 做体检"}}
         if not llm_cfg.get("enabled") or not llm_cfg.get("precheck", True):
             return {"status": "success", "precheck": {**empty, "reason": "大模型助手或开跑前体检没有打开"}}
+        config_dict["projectRevision"] = check_project_revision(config_dict)
         report = run_precheck(config_dict, advisor=precheck_advisor(config.cstPath, ARCHIVE_ROOT), run_root=ARCHIVE_ROOT)
         return {"status": "success", "precheck": report}
     except Exception as exc:
@@ -978,14 +1016,44 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
         # 将 Pydantic 对象转换为字典
         config_dict = config.model_dump()
         cold_bo = config.algo.type in COLD_BO_TYPES
+        try:
+            config_dict["projectRevision"] = await asyncio.to_thread(check_project_revision, config_dict)
+        except (ValueError, OSError) as exc:
+            return JSONResponse(status_code=409, content={"status": "error", "message": str(exc)})
+        if config.algo.type == "BO":
+            try:
+                validate_cst_targets(config_dict["targetsList"])
+                names = [p.name.strip() for p in config.paramsList]
+                if not all(names) or len(names) != len(set(names)):
+                    raise ValueError("CST 参数名称必须非空且唯一")
+                for p in config.paramsList:
+                    if p.opt:
+                        if required_number(p.min, p.name + "下限") >= required_number(p.max, p.name + "上限"):
+                            raise ValueError(f"{p.name} 下限必须小于上限")
+                    else:
+                        required_number(p.val, p.name)
+                if not any(t.get("mode") != "display_only" for t in config.targetsList):
+                    raise ValueError("批次 BO 至少需要一个计分目标")
+                for t in config.targetsList:
+                    if t.get("mode", "maximize") not in {"maximize", "minimize", "target", "display_only"}:
+                        raise ValueError(f"{t['name']} 的目标模式无效")
+                    if t.get("mode") != "display_only" and (not (t.get("path") or "").strip()
+                            or required_number(t.get("reference_scale", 1), "参考尺度") <= 0
+                            or required_number(t.get("weight", 1), "权重") < 0):
+                        raise ValueError(f"{t['name']} 需填结果路径、正参考尺度及非负权重")
+            except (TypeError, ValueError, AttributeError) as exc:
+                return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
         if cold_bo:
             try:
                 if not os.path.isfile(config.cstPath) or not config.cstPath.lower().endswith(".cst"):
                     raise ValueError("请选择存在的 .cst 项目文件")
+                validate_cst_targets(config_dict["targetsList"])
                 # 这根管子上次体检确认过的角色对应表并进来（页面上手动指定的优先）：开局点数和任务里用的是同一份
                 validate_precheck(config_dict, ARCHIVE_ROOT)
                 with_saved_roles(config_dict, ARCHIVE_ROOT)
-                config_dict["bo_total_calls"] = ColdBO(config_dict).max_calls
+                policy = ColdBO(config_dict)
+                policy.validate_grid_budget()
+                config_dict["bo_total_calls"] = policy.max_calls
             except (TypeError, ValueError) as exc:
                 return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
         runner = run_cold_bo_task if cold_bo else run_optimization_task
@@ -1063,6 +1131,18 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
 
         config_dict = task.config_json
         task_name = task.name
+        try:
+            kind = config_dict["algo"]["type"]
+            if ckpt.get("algo_type") != kind:
+                raise ValueError("断点的算法与原任务不一致，已保留历史记录")
+            if kind in COLD_BO_TYPES:
+                validate_cst_targets(config_dict["targetsList"])
+                validate_resume(ColdBO(config_dict), ckpt)
+            resume_revision = await asyncio.to_thread(check_resume_project, config_dict, ckpt, task_id,
+                                                      ARCHIVE_ROOT if kind in COLD_BO_TYPES else None)
+        except (TypeError, ValueError, KeyError, AttributeError, OSError) as exc:
+            db.close()
+            return JSONResponse(status_code=409, content={"status": "error", "message": str(exc)})
         db.query(Task).filter(Task.id == task_id).update({"status": "running"})
         db.commit()
         db.close()
@@ -1072,7 +1152,8 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
         print(f"恢复优化任务: {task_name} | ID: {task_id} | 从 gen={ckpt['gen']+1} 继续")
 
         runner = run_cold_bo_task if ckpt["algo_type"] in COLD_BO_TYPES else run_optimization_task
-        background_tasks.add_task(runner, task_id, config_dict, manager.begin_run(task_id), loop, task_status_flags)
+        background_tasks.add_task(runner, task_id, config_dict, manager.begin_run(task_id), loop, task_status_flags,
+                                  resume_revision=resume_revision)
 
         # 逐点选点的 BO 按点号说，按批的 GA / PSO 按代说（断点里记的是已经做完几个，接着跑的是下一个）
         unit = "点" if ckpt["algo_type"] in COLD_BO_TYPES else "代"
@@ -1109,6 +1190,7 @@ class LlmDiscussResponse(BaseModel):
     error: bool = False
 
 def _round_compact_dict(raw, limit: int = 12):
+    from engine.chat_context import snapshot_number
     if not isinstance(raw, dict):
         return {}
     out = {}
@@ -1116,7 +1198,7 @@ def _round_compact_dict(raw, limit: int = 12):
         if idx >= limit:
             break
         if isinstance(v, float):
-            out[str(k)] = round(v, 5)
+            out[str(k)] = snapshot_number(v)
         elif isinstance(v, (int, str, bool)) or v is None:
             out[str(k)] = v
     return out
@@ -1124,7 +1206,7 @@ def _round_compact_dict(raw, limit: int = 12):
 
 def _build_task_chat_snapshot(db, task) -> dict:
     """Build a compact, factual read-only snapshot of a task for LLM discussion."""
-    from engine.chat_context import rank_samples, variable_params
+    from engine.chat_context import rank_samples, snapshot_number, variable_params
     all_inds = (
         db.query(Individual)
         .filter_by(task_id=task.id)
@@ -1144,8 +1226,11 @@ def _build_task_chat_snapshot(db, task) -> dict:
     }
 
     cfg = task.config_json if isinstance(task.config_json, dict) else {}
+    algo_cfg = cfg.get("algo") if isinstance(cfg.get("algo"), dict) else {}
+    sweep = task.id.startswith("sweep_")
+    cold_bo = not sweep and algo_cfg.get("type") in COLD_BO_TYPES
+    objective, minimize = home_summary.bo_objective(cfg) if cold_bo else (None, False)
     if cfg:
-        algo_cfg = cfg.get("algo") if isinstance(cfg.get("algo"), dict) else {}
         params_cfg = variable_params(task)
         targets_cfg = cfg.get("targetsList") if isinstance(cfg.get("targetsList"), list) else []
         opt_params = [
@@ -1153,7 +1238,7 @@ def _build_task_chat_snapshot(db, task) -> dict:
                 "name": p.get("name"),
                 "min": p.get("min"),
                 "max": p.get("max"),
-                "mode": "sweep" if task.id.startswith("sweep_") else "opt",
+                "mode": "sweep" if sweep else "opt",
                 "val": p.get("val"),
             }
             for p in params_cfg[:16]
@@ -1162,47 +1247,49 @@ def _build_task_chat_snapshot(db, task) -> dict:
         targets_summary = [
             {
                 "name": t.get("name") or t.get("display"),
-                "mode": t.get("mode") or t.get("extractMethod"),
-                "weight": t.get("weight"),
-                "constraints": t.get("constraints") if isinstance(t.get("constraints"), dict) else None,
+                "mode": t.get("extractMethod") if sweep else t.get("mode") or t.get("extractMethod"),
+                **({"weight": t["weight"]} if not (cold_bo or sweep) and "weight" in t else {}),
+                **({"outputUnit": t["outputUnit"]} if t.get("outputUnit") else {}),
+                **({"target_val": t.get("target_val"), "tolerance": t.get("tolerance")}
+                   if not sweep and t.get("mode") == "target" else {}),
+                **({"constraints": t["constraints"]}
+                   if not sweep and isinstance(t.get("constraints"), dict) else {}),
             }
             for t in targets_cfg[:8]
             if isinstance(t, dict)
         ]
         snapshot["算法与配置摘要"] = {
-            "算法": algo_cfg.get("type") or cfg.get("optimizer") or "",
+            "算法": "联合扫参" if sweep else algo_cfg.get("type") or cfg.get("optimizer") or "",
             "优化变量": opt_params,
             "目标指标": targets_summary,
         }
+        if objective:
+            snapshot["算法与配置摘要"].update({"主目标": objective, "优化方向": "最小化" if minimize else "最大化"})
+
+    def sample(ind):
+        metrics = ind.metrics_json if isinstance(ind.metrics_json, dict) else {}
+        item = {
+            "gen": ind.gen_index,
+            "ind": ind.ind_index,
+            "valid": bool(ind.is_valid),
+            "params": _round_compact_dict(ind.params_json),
+            "metrics": _round_compact_dict(metrics),
+        }
+        # BO 的内部 score 可能取了相反数，扫参的 score 是占位值。
+        if cold_bo:
+            item["主目标值"] = snapshot_number(metrics.get(objective)) if objective else None
+            audit = metrics.get("_bo")
+            if isinstance(audit, dict):
+                item.update({"阶段": audit.get("phase"), "结果状态": audit.get("status")})
+        elif not sweep:
+            item["score"] = snapshot_number(ind.score)
+        return item
 
     ranked, _ = rank_samples(task, valid_inds)
-    top_inds = [ind for _, ind in ranked[:5]]
-    if top_inds:
-        snapshot["最优样本 Top 5"] = [
-            {
-                "gen": ind.gen_index,
-                "ind": ind.ind_index,
-                "score": round(float(ind.score), 5) if ind.score is not None else None,
-                "valid": bool(ind.is_valid),
-                "params": _round_compact_dict(ind.params_json),
-                "metrics": _round_compact_dict(ind.metrics_json),
-            }
-            for ind in top_inds
-        ]
-
-    recent_inds = all_inds[-5:]
-    if recent_inds:
-        snapshot["最近 5 条评估记录"] = [
-            {
-                "gen": ind.gen_index,
-                "ind": ind.ind_index,
-                "score": round(float(ind.score), 5) if ind.score is not None else None,
-                "valid": bool(ind.is_valid),
-                "params": _round_compact_dict(ind.params_json),
-                "metrics": _round_compact_dict(ind.metrics_json),
-            }
-            for ind in recent_inds
-        ]
+    if ranked:
+        snapshot["最优样本 Top 5"] = [sample(ind) for _, ind in ranked[:5]]
+    if all_inds:
+        snapshot["最近 5 条评估记录"] = [sample(ind) for ind in all_inds[-5:]]
 
     return snapshot
 
@@ -1413,9 +1500,10 @@ def llm_options():
     """后端配置里的大模型名字（不带密钥），名额的“模型”“思考强度”下拉框用。
     思考强度只列接口认的三档：z.ai 文档里 GLM-5.4、GLM-5.3 系列只支持 low / high / max。"""
     from engine.llm_advisor import LLMAdvisor
+    from engine.tube_archive import cross_tube_options
     advisor = LLMAdvisor()
     return {"available": advisor.available, "model": advisor.model, "fallback": advisor.fallback_models,
-            "efforts": ["low", "high", "max"]}
+            "efforts": ["low", "high", "max"], "windowTubes": cross_tube_options()}
 
 
 @app.get("/api/llm/chat_options")
@@ -1519,9 +1607,9 @@ async def get_model_image(cst_path: str):
         dib_path = os.path.join(cst_dir, pure_name, "Model", "3D", "Model.dib")
 
         if os.path.exists(dib_path):
-            img = Image.open(dib_path)
             buf = io.BytesIO()
-            img.save(buf, format="PNG")
+            with Image.open(dib_path) as img:
+                img.save(buf, format="PNG")
             buf.seek(0)
             return StreamingResponse(buf, media_type="image/png")
         else:

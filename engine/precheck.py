@@ -11,7 +11,6 @@
 import hashlib
 import json
 import logging
-import os
 from datetime import datetime
 from pathlib import Path
 from time import time
@@ -21,18 +20,19 @@ import numpy as np
 
 from . import lawlib, llm_store, tube_describe
 from .bo_cold import DEFAULT_ROLES, ROLE_LABELS, ColdBO
-from .tube_describe import v_bh
+from .tube_archive import ratio_conflict
+from .tube_describe import valid_v_bh
 
 logger = logging.getLogger(__name__)
 
-# 给大模型看的角色说明；量级同时用来核对它认得对不对
+# 引擎的角色与单位约定。量级筛选仅用于阻止误绑定，不是器件工作范围。
 ROLE_HINTS = {
-    "cathode_radius": "发射面的半径，mm；明显小于阳极内半径",
-    "voltage": "阴极（二极管）电压，V；相对论磁控管在 1e5–1e6",
-    "anode_inner_radius": "阳极内半径，即叶片顶端半径，mm",
-    "magnetic_field": "轴向磁场，T；相对论磁控管在 0.1 到几 T",
-    "cavity_radius": "阳极谐振腔的半径（比叶片顶端半径大），mm",
-    "slot_angle": "阳极腔（叶片之间的缝隙）的张角，°",
+    "cathode_radius": "圆柱阴极发射面到器件轴线的半径，mm。区分直径、支撑和端帽尺寸",
+    "voltage": "阴阳极间加速电压幅值，V。区分带符号电势与电压幅值",
+    "anode_inner_radius": "互作用区阳极内缘到轴线的半径，叶片型结构取叶尖半径，mm",
+    "magnetic_field": "用于互作用区的轴向磁通密度幅值，T。区分励磁电流与磁场强度 H",
+    "cavity_radius": "从器件轴线量至阳极谐振腔外缘的半径，mm。区分孔腔自身半径、同轴腔尺寸",
+    "slot_angle": "耦合缝的张角，°。区分阳极腔张角、叶片角和挡板角，结构不明确时留空",
 }
 # 管型描述里直接读出来的参数名
 ROLE_FROM_TUBE = {"anode_inner_radius": "r_tip_expr", "cathode_radius": "cathode_r_expr"}
@@ -46,7 +46,7 @@ NEAR_BOUND = 0.05        # 基准值离上下限不到全量程的 5% 就算贴�
 CATHODE_SAMPLES = 25     # 阴极范围上取多少个点算工作比的覆盖
 ROLES_SYSTEM = (
     "你是高功率微波器件（相对论磁控管）建模与优化的顾问。给你一台磁控管 PIC 仿真模型的结构描述和参数表，"
-    "请把参数对到物理角色，并做规律变量的语义对应。只按物理含义和数值量级判断；"
+    "请把参数对到物理角色，并做规律变量的语义对应。优先依据结构、物理含义和单位，量级仅作辅助。"
     "这个器件没有的结构、拿不准的都给 null，不要硬对。只输出 JSON。"
 )
 
@@ -88,14 +88,18 @@ def _plausible(role, policy, name, r_tip=None):
 # ---------- 按工程保存的东西 ----------
 
 def _tube_key(cst_path):
-    return hashlib.md5(os.path.normcase(os.path.abspath(str(cst_path))).encode("utf-8")).hexdigest()[:16]
+    from .job_files import project_identity
+    key, revision = project_identity(cst_path)
+    if revision:
+        key += "|" + revision
+    return hashlib.md5(key.encode("utf-8")).hexdigest()[:16]
 
 
 from project_config import get_bo_runs_dir
 
 
 def staging_folder(cst_path, run_root=None):
-    """这个工程放体检暂存的目录（上一次的结果、确认过的角色表、大模型调用记录）。和任务归档放在同一个根目录下，按工程路径区分。"""
+    """体检结果、角色表和调用记录按路径与版本区分。任务传入配置，单独查询可传路径。"""
     root = Path(run_root) if run_root is not None else get_bo_runs_dir()
     return root / ("_precheck_" + _tube_key(cst_path))
 
@@ -121,10 +125,12 @@ def saved_roles(cst_path, run_root=None):
     return {str(k): str(v) for k, v in roles.items()} if isinstance(roles, dict) else {}
 
 
-def _save_roles(cst_path, run_root, roles):
-    """和引擎默认名一样的不用存（不存就是默认）。"""
-    keep = {role: name for role, name in roles.items() if name and name != DEFAULT_ROLES.get(role)}
-    folder = staging_folder(cst_path, run_root)
+def _save_roles(cst_path, run_root, roles, config=None):
+    """工程模式下所有确认值都要保留。旧模式仍省略引擎自动采用的默认名。"""
+    project_mode = (((config or {}).get("algo") or {}).get("bo") or {}).get("roleMode") == "project"
+    keep = {role: name for role, name in roles.items()
+            if role in ROLE_LABELS and name and (project_mode or name != DEFAULT_ROLES[role])}
+    folder = staging_folder(config or cst_path, run_root)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "roles.json"
     temporary = path.with_suffix(".tmp")
@@ -138,30 +144,66 @@ def with_saved_roles(config_dict, run_root=None):
     if (config_dict["algo"].get("bo") or {}).get("precheckId"):
         # 这次体检确认的映射已在 validate_precheck 中恢复，不再混入其他体检后来保存的映射。
         return config_dict
-    saved = saved_roles(config_dict.get("cstPath"), run_root)
+    saved = saved_roles(config_dict, run_root)
     if saved:
         known = {p["name"] for p in config_dict.get("paramsList") or []}
         bo = config_dict["algo"].setdefault("bo", None) or {}
         config_dict["algo"]["bo"] = bo
-        bo["roles"] = {**{k: v for k, v in saved.items() if v in known}, **(bo.get("roles") or {})}
+        manual = bo.get("roles") or {}
+        # 用户把某参数分配给别的角色时，不用上次的绑定把同一参数占用两次。
+        bo["roles"] = {**{k: v for k, v in saved.items()
+                           if k in ROLE_LABELS and v in known and v not in manual.values()}, **manual}
     return config_dict
 
 
 # ---------- 认角色 ----------
 
 def resolve_roles(policy, info, saved):
-    """角色对应表，按谁说的算：页面上手动指定的 > 这根管子上次确认过的 > 管型描述从几何里读出来的 > 引擎的默认名。
+    """角色对应表，依次采用手动指定、上次确认和几何读数。只有兼容模式回退到旧参数名。
     返回 ({角色: 参数名}, {角色: 来源})，只收这根管子上确实有的参数。"""
     known = set(policy.names) | set(policy.fixed)
-    manual = (policy.config["algo"].get("bo") or {}).get("roles") or {}
+    bo = policy.config["algo"].get("bo") or {}
+    manual = bo.get("roles") or {}
     roles, sources = {}, {}
-    for role in ROLE_LABELS:
-        for source, name in (("手动指定", manual.get(role)), ("上次确认的", saved.get(role)),
-                             ("管型描述", info.get(ROLE_FROM_TUBE.get(role))), ("默认名", DEFAULT_ROLES[role])):
-            if isinstance(name, str) and name.strip() in known:
+    geometry = {role: info.get(key) for role, key in ROLE_FROM_TUBE.items()}
+    proposals = [("手动指定", manual), ("上次确认的", saved), ("管型描述", geometry)]
+    if bo.get("roleMode") != "project":
+        proposals.append(("默认名", DEFAULT_ROLES))
+    for source, proposed in proposals:
+        for role in ROLE_LABELS:
+            name = proposed.get(role)
+            if (role not in roles and isinstance(name, str) and name.strip() in known
+                    and name.strip() not in roles.values()):
                 roles[role], sources[role] = name.strip(), source
-                break
     return roles, sources
+
+
+def _review_role_hints(policy, roles, sources, findings, metadata):
+    """将本地候选与已确认的映射分开。存在歧义、说明或单位冲突时留给用户选择。"""
+    hints = tube_describe.parameter_role_hints(policy.config.get("cstPath"), [*policy.names, *policy.fixed], metadata=metadata)
+    project_mode = (policy.config["algo"].get("bo") or {}).get("roleMode") == "project"
+    manual_only, reserved = set(), set()
+    for hint in hints:
+        role = hint["role"]
+        selected = roles.get(role)
+        candidates = hint["candidates"]
+        if selected and sources.get(role) != "默认名":
+            # 人工、历史确认或几何读数优先。只提示这个参数自身的单位冲突。
+            candidates = [row for row in candidates if row["name"] == selected and row["compatible"] is False]
+            if not candidates:
+                continue
+        conflict = any(row["compatible"] is False for row in candidates)
+        uncertain = conflict or hint["ambiguous"]
+        if not uncertain and (selected or (not project_mode and candidates[0]["source"] == "参数名")):
+            continue
+        manual_only.add(role)
+        reserved.update(row["name"] for row in candidates)
+        names = "、".join(f"{row['name']}（{row['unit'] or '单位未声明'}）" for row in candidates)
+        why = "单位冲突" if conflict else "指向不唯一" if hint["ambiguous"] else f"根据{candidates[0]['source']}匹配"
+        state = f"当前按{sources[role]}使用 {selected}" if selected else "未自动绑定"
+        findings.append({"kind": "role_hint", "severity": "warn" if uncertain else "info",
+                         "text": f"{hint['label']}（{hint['unit']}）{why}，候选为 {names}。{state}，请在物理角色中核对。"})
+    return manual_only, reserved
 
 
 def roles_prompt(policy, described, cst_path, asked, block, roles=None):
@@ -178,7 +220,7 @@ def roles_prompt(policy, described, cst_path, asked, block, roles=None):
         span = (f"{_fmt(p['min'])}–{_fmt(p['max'])}，基准 {_fmt(p['val'])}（优化变量）" if p["opt"]
                 else f"固定 {_fmt(p['val'])}")
         rows.append(f"- {p['name']}：{span}")
-    parts.append("## 参数表（单位按 CST 惯例 mm / V / deg / T）\n" + "\n".join(rows))
+    parts.append("## 参数表（引擎角色要求 mm / V / deg / T，不能据此假定工程实际单位。单位冲突时留空。）\n" + "\n".join(rows))
     # 已经对应上的角色和用户自己补充的说明：规律里的变量按它对应，还没认出的角色也参考（12-21）
     table = tube_describe.role_text(policy, roles)
     if table:
@@ -190,11 +232,11 @@ def roles_prompt(policy, described, cst_path, asked, block, roles=None):
         parts.append(("## 二、规律绑定" if asked else "## 规律绑定")
                      + "\n（绑定的目标只能是上面标了“优化变量”的参数）" + block)
     parts.append('## 输出 JSON\n{"roles": {"角色名": {"name": "参数名或 null", "confidence": "high|medium|low"}},\n '
-                 + lawlib.BINDING_SHAPE + ',\n "note": "一句话：哪里拿不准"}')
+                 + (lawlib.BINDING_SHAPE + ',\n ' if block else '') + '"note": "一句话：哪里拿不准"}')
     return "\n\n".join(parts)
 
 
-def _recognized(policy, asked, payload, info=None):
+def _recognized(policy, asked, payload, info=None, assigned=None):
     """从大模型的回复里取角色：参数名要在参数表里、量级要对、它自己的把握不能是 low。返回 (采用的, 没采用的和原因)。"""
     taken, rejected = {}, {}
     given = payload.get("roles") if isinstance(payload, dict) else None
@@ -212,6 +254,12 @@ def _recognized(policy, asked, payload, info=None):
             rejected[role] = f"它对到了 {name}，量级不对"
         else:
             taken[role] = name
+    # 两个角色都落到同一参数时不根据遍历次序猜谁是正确的。
+    names = list(taken.values())
+    for role, name in list(taken.items()):
+        if name in (assigned or {}).values() or names.count(name) > 1:
+            rejected[role] = f"参数 {name} 同时对应多个角色，需手动确认"
+            del taken[role]
     return taken, rejected
 
 
@@ -250,6 +298,8 @@ def _radius_span(policy, role, roles, info, fallback=None):
 def order_checks(policy, roles, info):
     """变量上下界的次序：阴极半径要小于阳极内半径，阳极内半径要小于阳极腔半径。给出不成立的那一段占多少。"""
     findings = []
+    if (info or {}).get("radius_conflict") or getattr(policy, "radius_conflict", False):
+        return findings
     for small, large in RADIUS_ORDER:
         s, l = _radius_span(policy, small, roles, info), _radius_span(policy, large, roles, info)
         if not s or not l or s[0] <= 0 or l[0] <= 0:
@@ -261,28 +311,28 @@ def order_checks(policy, roles, info):
         text = (f"{label_s} {_fmt(s[0])} mm 不小于{label_l} {_fmt(l[0])} mm" if s[0] == s[1] else
                 f"{label_s} {_fmt(s[0])}–{_fmt(s[1])} mm，{label_l}最小 {_fmt(l[0])} mm：{label_s}不小于{label_l}的那一段占它范围的 {share:.0%}")
         findings.append({"kind": "order", "severity": "warn" if share >= 0.5 else "info",
-                         "text": f"{text}，几何上不成立（{_ORDER_WHY[small]}）"})
+                         "text": f"{text}。按同轴半径定义且{label_l}取下限时，这样的组合几何上不成立（{_ORDER_WHY[small]}）"})
     return findings
 
 
 def working_ratio_coverage(policy, roles, info):
-    """电压范围够不够得着工作比窗口。阴极范围上逐点算 π 模 Buneman-Hartree 门槛（按目标中心频率，阳极内半径和磁场取基准值——
+    """电压范围够不够得着工作比窗口。阴极范围上逐点算 π 模 Buneman-Hartree 门槛（按引擎参考频率，阳极内半径和磁场取基准值——
     它们是优化变量时每个设计按自己的值，这里只看个大概），电压范围除以门槛就是够得着的工作比范围，再看和窗口重叠多少。
     返回算出来的数；工作比约束这次不生效、或者管子参数不全算不了时返回 None。"""
     wr = policy.physics.get("workingRatio")
-    if wr is None or not policy._tube_inputs_ready():
+    if wr is None or ratio_conflict(policy, info) or not policy._tube_inputs_ready():
         return None
     values = {**policy.physical(policy.anchor), **policy.fixed}
-    r_a = values.get(roles.get("anode_inner_radius")) or wr["rA"]
-    b = values.get(roles.get("magnetic_field")) or wr["b"]
+    r_a = values.get(roles.get("anode_inner_radius"), wr["rA"])
+    b = values.get(roles.get("magnetic_field"), wr["b"])
     cathode = _radius_span(policy, "cathode_radius", roles, info, fallback=wr.get("rC"))
     low_v, high_v = _range_of(policy, policy.named("voltage"))
     window = wr["high"] - wr["low"]
 
     def at(r_c):
         """(够得着窗口的比例, 电压范围对应的工作比下限, 上限)"""
-        threshold = v_bh(wr["f0"], r_a, r_c, b, wr["n"] // 2)
-        if threshold <= 1e-9:
+        threshold = valid_v_bh(wr["f0"], r_a, r_c, b, wr["n"] // 2)
+        if threshold is None:
             return 0.0, None, None
         reach_low, reach_high = low_v / 1e3 / threshold, high_v / 1e3 / threshold
         cover = (min(reach_high, wr["high"]) - max(reach_low, wr["low"])) / window
@@ -303,6 +353,8 @@ def working_ratio_coverage(policy, roles, info):
 
     grid = np.linspace(cathode[0], cathode[1], CATHODE_SAMPLES) if cathode[1] > cathode[0] else [cathode[0]]
     rows = [(float(r_c), *at(float(r_c))) for r_c in grid]
+    if not any(row[2] is not None for row in rows):
+        return None
     # 门槛随阴极半径单调下降，电压范围对应的工作比整体往右挪，所以“够得着整个窗口”的阴极是连着的一段
     full = [i for i, row in enumerate(rows) if row[1] >= 1 - 1e-9]
     segment = None
@@ -310,13 +362,15 @@ def working_ratio_coverage(policy, roles, info):
         lo = cathode[0] if full[0] == 0 else edge(rows[full[0] - 1][0], rows[full[0]][0])
         hi = cathode[1] if full[-1] == len(rows) - 1 else edge(rows[full[-1] + 1][0], rows[full[-1]][0])
         segment = (lo, hi)
-    worst = min(rows, key=lambda row: row[1])
+    worst = min((row for row in rows if row[2] is not None), key=lambda row: row[1])
     baseline = values.get(roles.get("cathode_radius")) if roles.get("cathode_radius") in policy.names else None
+    baseline_at = at(float(baseline)) if baseline is not None else None
     return {"low": wr["low"], "high": wr["high"], "low_v": low_v, "high_v": high_v, "r_a": r_a, "b": b,
             "n": wr["n"], "f0": wr["f0"], "cathode": cathode, "rows": rows, "full": segment, "worst": worst,
             # 整段够得着的阴极占阴极范围多少（按长度算，不是按取点数）
-            "full_share": 0.0 if segment is None else (segment[1] - segment[0]) / (cathode[1] - cathode[0]),
-            "baseline": None if baseline is None else at(float(baseline))[0]}
+            "full_share": (0.0 if segment is None else 1.0 if len(rows) == 1
+                           else (segment[1] - segment[0]) / (cathode[1] - cathode[0])),
+            "baseline": baseline_at[0] if baseline_at and baseline_at[1] is not None else None}
 
 
 def _ratio(value):
@@ -342,14 +396,18 @@ def coverage_finding(coverage):
         text = f"工作比窗口 {_fmt(low)}–{_fmt(high)}：{voltage}，在阴极 {_cathode(worst_rc)} mm 处{reach}（{how}）"
     else:
         full = coverage["full"]
-        head = (f"只在阴极 {_cathode(full[0])}–{_cathode(full[1])} mm 这一段够得着整个窗口（占阴极范围的 "
-                f"{coverage['full_share']:.0%}）" if full else "整个阴极范围里没有一处够得着整个窗口")
+        valid = sum(row[2] is not None for row in coverage["rows"])
+        head = (f"估计阴极 {_cathode(full[0])}–{_cathode(full[1])} mm 这一段够得着整个窗口（占阴极范围的 "
+                f"{coverage['full_share']:.0%}）" if full else f"在 {valid} 个可计算的阴极半径采样点中未发现完整覆盖")
+        if valid < len(coverage["rows"]):
+            head += f"，另有 {len(coverage['rows']) - valid} 个采样点无法计算参考电压"
         text = (f"工作比窗口 {_fmt(low)}–{_fmt(high)}：{voltage}，{head}；阴极 {_cathode(worst_rc)} mm 处只够得着 "
                 f"{worst_cover:.0%}"
-                + (f"（那里的电压只对应工作比 {_ratio(reach_low)}–{_ratio(reach_high)}）" if reach_low is not None else "")
+                + (f"（那里的电压只对应工作比 {_ratio(reach_low)}–{_ratio(reach_high)}）"
+                   if reach_low is not None else "（该处门槛无法计算）")
                 + (f"；基准点的阴极处够得着 {coverage['baseline']:.0%}" if coverage["baseline"] is not None else "")
                 + f"（{how}）")
-    text += "。够不着的地方不是不能起振，是电压怎么调都到不了高效区对应的工作比"
+    text += "。这只表示对设定工作比窗口的覆盖，不能据此判断起振或效率"
     warn = (coverage["baseline"] is not None and coverage["baseline"] < 1 - 1e-9) or coverage["full"] is None
     return {"kind": "working_ratio", "severity": "warn" if warn else "info", "text": text}
 
@@ -390,29 +448,47 @@ def run(config_dict, advisor=None, run_root=None):
 
     described, info = None, {}
     try:
-        described = tube_describe.describe(cst_path, policy)
-        info = described[2] or {}
+        if not policy.check_project_units(cst_path):
+            described = tube_describe.describe(cst_path, policy)
+            info = described[2] or {}
+            policy.field_conflict = bool(info.get("field_conflict"))
+            policy.radius_conflict = bool(info.get("radius_conflict"))
+            if policy.field_conflict or policy.radius_conflict:
+                areas = "、".join(k for k, v in (("磁场", policy.field_conflict), ("半径", policy.radius_conflict)) if v)
+                findings.append({"kind": "physics_conflict", "severity": "warn",
+                                 "text": f"工程建模历史与{areas}角色不能相互确认。已跳过工作比覆盖估算，请核对场定义、几何及角色。"})
+    except tube_describe.IncompatibleTubeUnits as exc:
+        policy.disable_tube_physics(exc)
     except Exception as exc:  # noqa: BLE001
         info = {}
         notes.append(f"管型描述没读出来（{type(exc).__name__}: {str(exc)[:60]}）：角色只能按名字认或用手动指定的；"
                      "阳极内半径、磁场、阴极半径按“物理角色”对应的参数取，腔数用手填的")
 
-    saved = saved_roles(cst_path, run_root)
+    saved = saved_roles(config_dict, run_root)
     roles, sources = resolve_roles(policy, info, saved)
-    asked = [role for role in ROLE_LABELS if role not in roles]
+    metadata = tube_describe.role_metadata(cst_path)
+    # 上次确认或几何识别补入的角色，首次按任务配置查单位时还没有。
+    conflicts = tube_describe.role_unit_conflicts(metadata[0], roles)
+    if conflicts and not policy.unit_conflict:
+        policy.disable_tube_physics("，".join(conflicts.values()))
+    manual_only, reserved = _review_role_hints(policy, roles, sources, findings, metadata)
+    asked = [] if policy.unit_conflict else [r for r in ROLE_LABELS if r not in roles and r not in manual_only]
     rejected = {}                      # 大模型给了答案但没通过的，连同原因说给用户
 
     # 大模型：认剩下的角色，顺带做规律绑定（合成一次调用）
     prompt = ""
     values = {**policy.physical(policy.anchor), **policy.fixed}
     try:
-        work, block = lawlib.binding_block(policy.names, values)
+        llm = (config_dict["algo"].get("bo") or {}).get("llmAssist") or {}
+        use_library = not policy.unit_conflict and (llm.get("warmStart") or {}).get("laws") is None
+        work, block = lawlib.binding_block(policy.names, values) if use_library else (None, "")
     except Exception:  # noqa: BLE001 红线：规律库任何异常静默降级
         logger.exception("体检：读规律库失败，这次不做绑定")
         work, block = None, ""
     if asked or work:
         if advisor is None or not getattr(advisor, "available", False):
-            notes.append("大模型不可用：没认出的角色可以在“物理角色”里手动指定，规律绑定留给任务启动时做")
+            notes.append("大模型不可用，没认出的角色可以在“物理角色”里手动指定"
+                         + ("，规律绑定留给任务启动时做" if work else ""))
         else:
             payload, call = recognize(policy, described, cst_path, asked, block, advisor, roles)
             prompt = call.get("prompt") or ""
@@ -421,14 +497,19 @@ def run(config_dict, advisor=None, run_root=None):
                 notes.append(f"大模型这一次没答上来（{call.get('error')}）：没认出的角色可以手动指定")
                 if work:
                     # 合并的那一次没成：规律绑定按原来的办法单独做一次，任务启动时就不用再调
-                    lawlib.agent_bind(policy.names, advisor, values=values)
+                    lawlib.agent_bind(policy.names, advisor, values=values, scope=config_dict)
             else:
-                taken, rejected = _recognized(policy, asked, payload, info)
-                for role, name in taken.items():
+                taken, rejected = _recognized(policy, asked, payload, info, assigned=roles)
+                rejected.update(tube_describe.role_unit_conflicts(metadata[0], taken))
+                for role, name in list(taken.items()):
+                    if name in reserved or role in rejected:
+                        rejected.setdefault(role, f"参数 {name} 需按工程说明手动核对")
+                        del taken[role]
+                        continue
                     roles[role], sources[role] = name, "大模型"
                 if work:
                     try:
-                        lawlib.store_binding(policy.names, work, payload)
+                        lawlib.store_binding(policy.names, work, payload, scope=config_dict)
                     except Exception:  # noqa: BLE001
                         logger.exception("体检：规律绑定写库失败")
                 if call.get("note"):
@@ -443,7 +524,7 @@ def run(config_dict, advisor=None, run_root=None):
 
     # 角色齐了再重算一遍物理约束（工作比约束要认出电压才建），然后把管子参数交给策略对象——
     # 和任务启动时 prepare_warm_start 做的一样，下面判断哪些模块这次不生效要用。
-    # 管型描述读到的优先；没读到的按“物理角色”对应的参数取，腔数用手填的（见 set_tube_parameters）
+    # 用户手填腔数优先，其余按管型描述及角色对应参数补齐。
     policy.roles.update(roles)
     options = policy.config["algo"].get("bo") or {}
     policy.physics = policy._physics_options(options.get("physics"))
@@ -461,8 +542,11 @@ def run(config_dict, advisor=None, run_root=None):
             ROLE_LABELS[role] + (f"（{rejected[role]}）" if role in rejected else "") for role in missing)
         findings.append({"kind": "role", "severity": "info", "text": text})
     for note in policy.idle_modules():
-        findings.append({"kind": "idle", "severity": "info", "text": f"这次不生效：{note}"})
-    if not policy.joint_perturbation:
+        conflict = bool(policy.unit_conflict and policy.unit_conflict in note)
+        findings.append({"kind": "idle", "severity": "warn" if conflict else "info", "text": f"这次不生效：{note}"})
+    if policy.joint_perturbation and len(policy.names) < 2:
+        findings.append({"kind": "pair", "severity": "info", "text": "只有一个优化变量，无联合扰动点"})
+    elif not policy.joint_perturbation:
         findings.append({"kind": "pair", "severity": "info", "text": "开局不带联合扰动点（纯铺开）"})
     else:
         pairs = sum(1 for a, b in JOINT_PAIRS if policy.variable(a) and policy.variable(b))
@@ -470,10 +554,13 @@ def run(config_dict, advisor=None, run_root=None):
             findings.append({"kind": "pair", "severity": "info",
                              "text": f"开局的联合扰动只有 {pairs} 对" + ("" if pairs else "，改成同时扰动前两个变量")
                                      + "（腔半径、缝隙张角、阴极半径、电压都是优化变量时是两对）"})
-    findings.extend(order_checks(policy, roles, info))
+    if not policy.unit_conflict:
+        findings.extend(order_checks(policy, roles, info))
     try:
         coverage = working_ratio_coverage(policy, roles, info)
         finding = coverage_finding(coverage) if coverage else None
+        if coverage is None and not ratio_conflict(policy, info) and policy._tube_inputs_ready():
+            notes.append("工作比门槛无法有效计算，请检查目标频率、腔数、半径、磁场和电压的单位及范围")
         if finding:
             findings.append(finding)
     except Exception:  # noqa: BLE001
@@ -509,12 +596,14 @@ def _config_hash(config, report):
     for key in ("precheckId", "precheckDecision"):
         bo.pop(key, None)
     payload = dict(config, algo=dict(config["algo"], bo=bo))
+    # 工程版本已包含在暂存目录标识中，旧客户端可不传回版本字段。
+    payload.pop("projectRevision", None)
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _stage(cst_path, run_root, report, prompt="", config=None):
     """每次预检独立保存，同时保留旧客户端使用的最近一份报告。"""
-    folder = staging_folder(cst_path, run_root)
+    folder = staging_folder(config or cst_path, run_root)
     folder.mkdir(parents=True, exist_ok=True)
     key = uuid4().hex
     content = json.dumps({
@@ -535,7 +624,7 @@ def _staged_report(config, run_root):
     key = ((config.get("algo") or {}).get("bo") or {}).get("precheckId")
     if key and (len(key) != 32 or any(c not in "0123456789abcdef" for c in key)):
         return None
-    staged = _read_json(staging_folder(config.get("cstPath"), run_root) / f"{key or 'last'}.json")
+    staged = _read_json(staging_folder(config, run_root) / f"{key or 'last'}.json")
     if key and (not staged or staged.get("precheckId") != key):
         return None
     return staged
@@ -589,7 +678,7 @@ def record_in_task(task_id, config_dict, decision, run_root=None):
     if not staged:
         return False
     try:
-        _save_roles(cst_path, run_root, {r["role"]: r.get("name") for r in staged.get("roles") or []})
+        _save_roles(cst_path, run_root, {r["role"]: r.get("name") for r in staged.get("roles") or []}, config_dict)
         root = Path(run_root) if run_root is not None else get_bo_runs_dir()
         folder = root / task_id / "llm"
         folder.mkdir(parents=True, exist_ok=True)

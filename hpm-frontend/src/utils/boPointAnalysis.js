@@ -187,8 +187,8 @@ function describePointRole(bo, algoType) {
     return {
       roleBadge: "挑战者会话里的点",
       roleNote: fromLanding
-        ? `卡住后开的换中心会话（12-10 起的条件是连续 4 个常规步没刷新最佳）：以第 ${bo.challenger.index} 点（大模型换片区的落点，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心、半径 0.0875 连搜几步，这是其中的一步。`
-        : `卡住后开的换中心会话（12-10 起的条件是连续 4 个常规步没刷新最佳）：以第 ${bo.challenger.index} 点（读数更高但差一点可行，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心、半径 0.175 连搜几步，这是其中的一步。`,
+        ? `换中心会话：以第 ${bo.challenger.index} 点（大模型换片区的落点，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心${bo.radius == null ? "" : `、半径 ${fmtNum(bo.radius, 6)}`} 连搜几步，这是其中的一步。`
+        : `换中心会话：以第 ${bo.challenger.index} 点（读数更高但差一点可行，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心${bo.radius == null ? "" : `、半径 ${fmtNum(bo.radius, 6)}`} 连搜几步，这是其中的一步。`,
     };
   }
   if (label.includes("锁频") || bo.selection_audit?.selected_source?.includes("锁频")) {
@@ -320,12 +320,12 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
       const parts = ["直接介入改写了本步候选：将原本预测出带的候选投影/替换为频带内候选。"];
       if (chosen.predicted_frequency != null) {
         parts.push(
-          `最终选中候选预测频率 ${fmtNum(chosen.predicted_frequency)} GHz、预测主目标 ${fmtNum(chosen.predicted_objective)}`,
+          `最终选中候选预测频率 ${fmtNum(chosen.predicted_frequency)}（频率目标输出单位）、预测主目标 ${fmtNum(chosen.predicted_objective)}`,
         );
       }
       if (audit.changed_choice && byCoverage.predicted_frequency != null) {
         parts.push(
-          `（若仅按覆盖选点，原本会选预测频率 ${fmtNum(byCoverage.predicted_frequency)} GHz、主目标 ${fmtNum(byCoverage.predicted_objective)} 的点，两者最大归一化参数差 ${fmtNum(audit.max_normalized_parameter_difference, 3)}）。`,
+          `（若仅按覆盖选点，原本会选预测频率 ${fmtNum(byCoverage.predicted_frequency)}（频率目标输出单位）、主目标 ${fmtNum(byCoverage.predicted_objective)} 的点，两者最大归一化参数差 ${fmtNum(audit.max_normalized_parameter_difference, 3)}）。`,
         );
       }
       impacts.push({
@@ -336,13 +336,13 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
         detail: parts.join(" "),
       });
     } else if (isSearch && !isQuotaPoint(quota) && !bo.band) {
-      const softText = boCfg?.lock?.softOn ? "（软限制开启）" : "（硬砍出带候选）";
+      const soft = boCfg?.lock?.soft || boCfg?.lock?.softOn;
       impacts.push({
         key: "lock",
         name: "模块 2 · 进带后锁频",
-        level: "active",
-        tag: "参与筛选",
-        detail: `本步候选池经过锁频检查${softText}；最终来源为「${source || "常规候选"}」${chosen.predicted_frequency != null ? `，预测频率 ${fmtNum(chosen.predicted_frequency)} GHz 满足锁频条件` : ""}。`,
+        level: "idle",
+        tag: "已配置",
+        detail: `锁频方式为${soft ? "软限制" : "硬限制"}，最终来源为「${source || "常规候选"}」${chosen.predicted_frequency != null ? `，预测频率 ${fmtNum(chosen.predicted_frequency)}（频率目标输出单位）` : ""}。记录未标明本步是否触发锁频。`,
       });
     } else {
       impacts.push({
@@ -371,8 +371,8 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
         level: "primary",
         tag: "主导本点",
         detail: bo.challenger.source === "llm"
-          ? `卡住后以大模型换片区的落点（第 ${bo.challenger.index} 点，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心、半径 0.0875 连搜几步，在它附近继续寻优，这是其中的一步。`
-          : `卡住后换中心：改以第 ${bo.challenger.index} 点（读数更高但差一点可行，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心、半径 0.175，在它附近继续寻优，这是其中的一步。`,
+          ? `卡住后以大模型换片区的落点（第 ${bo.challenger.index} 点，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心${bo.radius == null ? "" : `、半径 ${fmtNum(bo.radius, 6)}`} 连搜几步，在它附近继续寻优，这是其中的一步。`
+          : `卡住后换中心：改以第 ${bo.challenger.index} 点（读数更高但差一点可行，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心${bo.radius == null ? "" : `、半径 ${fmtNum(bo.radius, 6)}`}，在它附近继续寻优，这是其中的一步。`,
       });
     } else {
       impacts.push({
@@ -452,13 +452,13 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
     impacts.push({
       key: "working_ratio",
       name: "工作比约束",
-      level: isSearch ? "active" : "idle",
-      tag: isSearch ? "参与打分" : "本阶段未触发",
+      level: "idle",
+      tag: isSearch ? "已配置" : "本阶段未触发",
       detail:
         measuredWr != null
           ? `本轮工作比窗口 ${winText}（${scopeText}）；本点估算工作比为 ${fmtNum(measuredWr, 3)}。`
           : isSearch
-            ? `本轮启用了工作比窗口 ${winText}（${scopeText}），对电压偏离 π 模门槛窗口的候选施加降分约束。`
+            ? `本轮配置了工作比窗口 ${winText}（${scopeText}），无本步实际降分记录。`
             : `本轮配置了工作比窗口 ${winText}（${scopeText}），本阶段不参与采集打分。`,
     });
   }
@@ -476,6 +476,30 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
   }
 
   return impacts;
+}
+
+// 历史任务可能完全没有这份记录，不能用当前任务的默认值补写。
+export function gpTrainingRows(gp) {
+  if (!gp) return [];
+  const rows = [];
+  const append = (label, data) => {
+    if (!Number.isInteger(data?.count)) return;
+    const source = {
+      likelihood: "本指标边际似然估计", replicates: "同点复测方差", fixed: "手动指定",
+      sparse: "样本不足，仅数值稳定", flat: "读数无变化，仅数值稳定",
+    }[data.noise_source];
+    const alpha = Number.isFinite(data.alpha)
+      ? `，标准化噪声方差比 α = ${Number(data.alpha.toPrecision(5))}` : "";
+    rows.push({ label, value: `${data.count} 个训练样本${alpha}${source ? " · " + source : ""}` });
+  };
+  if (gp.objective) append("主目标 · " + (gp.objective.name || "未命名"), gp.objective);
+  for (const [name, info] of Object.entries(gp.constraints || {})) {
+    append("约束 · " + formatConstraintMetricLabel(name), info);
+  }
+  if (gp.frequency && Number.isFinite(gp.frequency_sd)) {
+    rows.push({ label: gp.frequency + " · 预测标准差", value: fmtNum(gp.frequency_sd, 6) });
+  }
+  return rows;
 }
 
 export const isRankedPoint = (row) =>
@@ -568,7 +592,7 @@ export function analyzePoint(row, task, allIndividuals = []) {
 
   // GP judge breakdown (for quota points)
   const judge = bo?.selection_audit?.gp_judge || null;
-  const gpJudgeRows = [];
+  const gpJudgeRows = gpTrainingRows(bo?.selection_audit?.gp);
   if (judge && typeof judge === "object") {
     if (judge.duplicate) {
       gpJudgeRows.push({ label: "重复点判定", value: "与已评估点重复" });
@@ -581,7 +605,7 @@ export function analyzePoint(row, task, allIndividuals = []) {
       }
       if (judge.predicted_frequency != null) {
         const fsd = judge.frequency_sd != null ? ` ± ${fmtNum(judge.frequency_sd, 3)}` : "";
-        gpJudgeRows.push({ label: "GP 预测频率", value: `${fmtNum(judge.predicted_frequency)} GHz${fsd}` });
+        gpJudgeRows.push({ label: "GP 预测频率", value: `${fmtNum(judge.predicted_frequency)}${fsd}（频率目标输出单位）` });
       }
       if (judge.predicted_objective != null) {
         const osd = judge.objective_sd != null ? ` ± ${fmtNum(judge.objective_sd, 3)}` : "";

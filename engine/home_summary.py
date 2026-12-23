@@ -7,12 +7,14 @@ from datetime import datetime, timedelta
 from sqlalchemy import desc, func
 
 from database import Generation, Individual, NnOnlineLog, Task
-from .bo_cold import COLD_BO_TYPES
+from .bo_cold import COLD_BO_TYPES, UNIT_SCALES, default_objective
 from .task_runtime import displayed_task_status
 
 FALLBACK = 5        # 时间窗口里一个任务都没有时，退回给最新的几个
-# 目标的名字里出现哪个词就算哪个物理量（英文不分大小写）
-METRIC_KEYWORDS = {"efficiency": ("效率", "eff"), "power": ("功率", "power"), "frequency": ("频率", "freq")}
+# 仅接受明确的量名。功率损耗、频率偏差和 effective radius 不能当作输出功率、载频和效率。
+METRIC_KEYWORDS = {"efficiency": ("效率", "eff", "efficiency", "电子效率", "转换效率", "输出效率"),
+                   "power": ("功率", "power", "输出功率", "平均功率", "output power", "output_power"),
+                   "frequency": ("频率", "freq", "frequency", "主频", "载频", "工作频率")}
 
 
 def _measured_targets(config):
@@ -29,9 +31,10 @@ def bo_objective(config):
         return None, False
     targets = [t for t in _measured_targets(config) if t.get("mode") in ("maximize", "minimize")]
     named = (algo.get("bo") or {}).get("objective")
-    chosen = (next((t for t in targets if t.get("name") == named), None)
-              or next((t for t in targets if "效率" in str(t.get("name", "")) or "efficien" in str(t.get("name", "")).lower()), None)
-              or (targets[0] if targets else None))
+    targets = [t for t in targets if isinstance(t.get("name"), str) and t["name"]]
+    if not named or not any(t["name"] == named for t in targets):
+        named = default_objective(targets)
+    chosen = next((t for t in targets if t["name"] == named), None)
     return (chosen["name"], chosen["mode"] == "minimize") if chosen else (None, False)
 
 
@@ -135,28 +138,49 @@ def _same_tube(path, key):
 
 
 def _metric_name(config, kind):
-    """这个任务的目标里哪一个是对应的物理量；没有返回 None。"""
-    for target in _measured_targets(config):
-        name = str((target or {}).get("name") or "")
-        if any(word in name or word in name.lower() for word in METRIC_KEYWORDS[kind]):
-            return name
-    return None
+    """优先按声明的物理量识别。旧目标才看名字，多列同类指标无法区分时留空。"""
+    targets = [t for t in _measured_targets(config) if isinstance(t.get("name"), str)
+               and t["name"] and (not t.get("quantity") or t["quantity"] == kind)]
+    options = (config.get("algo") or {}).get("bo") or {}
+    if kind == "frequency":
+        carriers = [t.get("name") for t in targets if t.get("mode") == "target"
+                    and t.get("extractMethod") in ("freq_peak", "time_fft") and t.get("name")]
+        if carriers:
+            explicit = options.get("frequencyMetric")
+            return explicit if explicit in carriers else carriers[0]
+    declared = [t["name"] for t in targets if t.get("quantity") == kind]
+    legacy = [t["name"] for t in targets if not t.get("quantity")
+              and _split_unit(t["name"])[0].strip().casefold() in METRIC_KEYWORDS[kind]]
+    objective = options.get("objective") or bo_objective(config)[0]
+    if objective in declared or objective in legacy:
+        return objective
+    possible = declared or legacy
+    return possible[0] if len(possible) == 1 else None
 
 
 def _split_unit(name):
     """“功率 (GW)” → (“功率”, “GW”)；名字后面没有带括号的单位时，单位是空串。"""
-    match = re.search(r"\s*[（(]([^（）()]*)[）)]\s*$", name)
+    match = re.search(r"\s*[（(\[]([^（）()\[\]]*)[）)\]]\s*$", name)
     return (name[:match.start()], match.group(1).strip()) if match else (name, "")
+
+
+def _metric_label(config, name):
+    """读数入库前已乘过倍率，只能按输出单位解释。保留探针名等非单位的括号。"""
+    target = next((t for t in _measured_targets(config) if t.get("name") == name), {})
+    label, unit = _split_unit(name)
+    if target.get("quantity"):
+        units = UNIT_SCALES.get(str(target["quantity"]), {})
+        output = str(target.get("outputUnit") or "")
+        return (label if unit in units else name), (output if output in units else "")
+    return label, str(target.get("outputUnit") or target.get("unit") or unit).strip()
 
 
 def _comparison_group(kind, name, config):
     """Only convert explicit compatible units. Keep unlabelled scales separate."""
-    label, unit = _split_unit(name)
-    watts = {"mW": 0.001, "W": 1.0, "kW": 1e3, "KW": 1e3, "MW": 1e6, "GW": 1e9, "TW": 1e12}
-    if kind == "power" and unit in watts:
-        return (kind, "W"), watts[unit]
-    if kind == "efficiency" and unit in ("%", "％"):
-        return (kind, "%"), 1.0
+    label, unit = _metric_label(config, name)
+    unit = {"KW": "kW", "％": "%", "ratio": "1"}.get(unit, unit)
+    if unit in UNIT_SCALES[kind]:
+        return (kind, "physical"), UNIT_SCALES[kind][unit]
     target = next((t for t in config.get("targetsList") or []
                    if isinstance(t, dict) and t.get("name") == name), {})
     multiplier = target.get("multiplier", 1)
@@ -165,6 +189,12 @@ def _comparison_group(kind, name, config):
     except (TypeError, ValueError, OverflowError):
         scale = str(multiplier)
     return (kind, label, unit, scale), 1.0
+
+
+def _record_label(config, name, kind):
+    """首页会把单位直接排在数值后面，避免显示成两个相邻的数。"""
+    label, unit = _metric_label(config, name)
+    return label, ("比值" if kind == "efficiency" and unit == "1" else unit)
 
 
 def tube_records(db):
@@ -177,12 +207,15 @@ def tube_records(db):
     if latest is None or not latest.cst_path:
         return empty
     key = os.path.normcase(os.path.abspath(str(latest.cst_path)))
+    revision = latest.config_json.get("projectRevision") if isinstance(latest.config_json, dict) else None
     best = {}
     n_tasks = n_points = 0
     for task in db.query(Task).order_by(desc(Task.created_at)).all():
         if not _same_tube(task.cst_path, key):
             continue
         config = task.config_json if isinstance(task.config_json, dict) else {}
+        if config.get("projectRevision") != revision:
+            continue
         if (config.get("algo") or {}).get("type") not in COLD_BO_TYPES:
             continue
         names = {kind: _metric_name(config, kind) for kind in METRIC_KEYWORDS}
@@ -195,6 +228,9 @@ def tube_records(db):
             Individual.task_id == task.id, Individual.is_valid.is_(True)).all()
         for index, metrics in rows:
             metrics = metrics if isinstance(metrics, dict) else {}
+            audit = metrics.get("_bo")
+            if isinstance(audit, dict) and audit.get("phase") == "confirmation":
+                continue
             numbers = {}
             for kind, name in wanted.items():
                 value = metrics.get(name)
@@ -216,10 +252,10 @@ def tube_records(db):
     for group, record in sorted(best.items(), key=lambda pair: pair[0][0]):
         kind = group[0]
         task = record["task"]
-        label, unit = _split_unit(record["names"][kind])
+        label, unit = _record_label(task.config_json, record["names"][kind], kind)
         companions = {}
         for other, value in record["with"].items():
-            other_label, other_unit = _split_unit(record["names"][other])
+            other_label, other_unit = _record_label(task.config_json, record["names"][other], other)
             companions[other] = {"label": other_label, "unit": other_unit, "value": value}
         records.append({"kind": kind, "label": label, "unit": unit, "value": record["value"],
                         "task_id": task.id, "task_name": task.name, "index": record["index"], "with": companions})

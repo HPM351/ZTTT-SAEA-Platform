@@ -12,6 +12,7 @@
 """
 
 import json
+import math
 import socket
 import threading
 import time
@@ -42,17 +43,18 @@ def extract_json(text):
             if part.startswith("{"):
                 text = part
                 break
-    start, depth = text.find("{"), 0
+    start = text.find("{")
     if start < 0:
         raise ValueError("回复中未找到 JSON")
-    for i in range(start, len(text)):
-        if text[i] == "{":
-            depth += 1
-        elif text[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return json.loads(text[start:i + 1])
-    raise ValueError("回复中 JSON 不完整")
+
+    def finite_number(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("回复中含非有限数值")
+        return value
+
+    decoder = json.JSONDecoder(parse_constant=finite_number, parse_float=finite_number)
+    return decoder.raw_decode(text, idx=start)[0]
 
 
 def _close_quietly(resp):

@@ -15,6 +15,7 @@ import database
 from database import SessionLocal, Task, TaskChatMessage
 from project_config import normalize_thinking_effort, resolve_chat_llm_config
 
+from .home_summary import _split_unit
 from .optimization_agent import _get_llm
 
 logger = logging.getLogger(__name__)
@@ -353,13 +354,22 @@ def _summary_line(row: Any) -> str:
         parts.append(f"可行 {row['可行点']} 个")
     best = row.get("最佳点") or {}
     if isinstance(best, dict) and best:
+        units = row.get("指标单位") or {}
         if best.get("值") is not None:
-            what = f"最佳{best['主目标']} {best['值']}" if best.get("主目标") else f"最佳 {best['值']}"
+            unit = units.get("主目标", "")
+            name = best.get("主目标") or ""
+            label, suffix = _split_unit(name)
+            if unit and suffix == unit:
+                name = label
+            what = f"最佳{name} {best['值']}"
         elif best.get("效率") is not None:
-            what = f"最佳效率 {best['效率']}%"
+            unit = units.get("效率", "")
+            what = f"最优点效率 {best['效率']}"
         else:
             what = ""
         if what:
+            if unit:
+                what += {"1": "（比值）", "%": "%", "％": "%"}.get(unit, f" {unit}")
             parts.append(what + (f"（第 {best['第几个点']} 个点）" if best.get("第几个点") is not None else ""))
     return "，".join(parts) if parts else "没有可用的点"
 

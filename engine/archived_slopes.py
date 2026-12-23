@@ -10,23 +10,85 @@
 """
 import json
 import logging
+import math
+import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from project_config import get_bo_runs_dir, get_db_path
 
 logger = logging.getLogger(__name__)
 
-ROOT = Path(__file__).resolve().parents[1]
+
+def _project_key(path):
+    # 运行中拿到的可能是每个任务自己的临时副本。匹配只使用原工程的规范完整路径。
+    return os.path.normcase(os.path.abspath(str(path))) if path else None
+
+
+def _same_setup(cfg, policy, project_path=None):
+    """同名工程不等于同一台管。固定值、联动关系、稳态窗口都可能改变方向。"""
+    current = policy.config
+    path = _project_key(current.get("cstPath") or project_path)
+    if not path or _project_key(cfg.get("cstPath")) != path:
+        return False
+    if cfg.get("projectRevision") != current.get("projectRevision"):
+        return False
+    params = cfg.get("paramsList") or []
+    names = {p["name"] for p in params if p.get("opt", True)}
+    fixed = {p["name"]: float(p["val"]) for p in params if not p.get("opt", True)}
+    if (len(params) != len(names) + len(fixed) or names != set(policy.names)
+            or fixed != policy.fixed):
+        return False
+    bo = (cfg.get("algo") or {}).get("bo") or {}
+    if bo.get("roleMode") != ((current.get("algo") or {}).get("bo") or {}).get("roleMode"):
+        return False
+    if bool(bo.get("centeredSlot")) != policy.centered_slot:
+        return False
+    if policy.centered_slot:
+        slot = bo.get("slotParameters") or {}
+        if (slot.get("start", "slot_z1"), slot.get("end", "slot_z2"), slot.get("height", "anode_h")) != (
+                policy.slot_start, policy.slot_end, policy.slot_height):
+            return False
+        values = {p["name"]: p["val"] for p in params}
+        total = float(values[policy.slot_start]) + float(values[policy.slot_end])
+        if bo.get("parameterDecimals") is not None:
+            total = round(total, int(bo["parameterDecimals"]))
+        if not math.isclose(total, policy.slot_sum, rel_tol=1e-12, abs_tol=1e-12):
+            return False
+    if bo.get("cavities") and policy.cavities and bo["cavities"] != policy.cavities:
+        return False
+    if any(policy.named(role) and policy.named(role) != name
+           for role, name in (bo.get("roles") or {}).items() if name and role in policy.roles):
+        return False
+    env, now = cfg.get("env") or {}, current.get("env") or {}
+    return (env.get("useStableTime", True) == now.get("useStableTime", True)
+            and (not env.get("useStableTime", True) or env.get("stableTime", 20) == now.get("stableTime", 20)))
+
+
+def matching_metric(source, current):
+    """只有读同一条结果、提取与缩放约定相同的指标才可直接复用数值或斜率。"""
+    if not source or not current or source.get("name") != current.get("name"):
+        return False
+    if any(source.get(key) != current.get(key) for key in ("quantity", "sourceUnit", "outputUnit")):
+        return False
+    if (not source.get("path") or source["path"].strip() != current["path"].strip()
+            or source.get("extractMethod", "time_mean") != current.get("extractMethod", "time_mean")
+            or float(source.get("multiplier", 1)) != float(current.get("multiplier", 1))):
+        return False
+    if source.get("sourceFrequencyUnit", "GHz") != current.get("sourceFrequencyUnit", "GHz"):
+        return False
+    return all(source.get(k) == current.get(k) for k in
+               ("unit", "freqUnit", "target_val", "target_freq", "freq_interp", "extremum_type",
+                "bw_threshold", "bw_compare", "bw_freq_range", "require_extremum"))
 
 
 def _source_policy(task_id):
     db_path = get_db_path()
     if not db_path.is_file():
         raise FileNotFoundError(f"数据库不存在: {db_path}")
-    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    row = db.execute("SELECT config_json FROM tasks WHERE id=?", (task_id,)).fetchone()
-    db.close()
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT config_json FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not row or not row[0]:
         raise ValueError(f"任务 {task_id} 没有配置")
     from .bo_cold import ColdBO
@@ -42,28 +104,60 @@ def _fixed_diff(source, current):
 def load_archived_slopes(task_id, current=None):
     """返回 {"task", "names", "slopes": {指标: {变量: 物理单位斜率}}, "n_axis", "baseline": {指标: 值}, "ranges", "fixed_diff"}；
     失败抛异常由调用方降级。给了当前任务的策略对象（current）时，fixed_diff 是来源任务固定参数与当前任务不同的项。"""
-    from .bo_cold import ColdBO  # noqa: F401
+    if not isinstance(task_id, str) or not task_id or Path(task_id).name != task_id or task_id in (".", ".."):
+        raise ValueError("归档任务编号无效")
     source = _source_policy(task_id)
+    if current is not None and not _same_setup(source.config, current):
+        raise ValueError("归档任务与当前工程或参数设置不一致")
     summary = get_bo_runs_dir() / task_id / "summary.json"
-    records = json.loads(summary.read_text(encoding="utf-8"))["records"]
-    n_axis = sum(1 for r in records if r.get("axis") is not None)
+    data = json.loads(summary.read_text(encoding="utf-8"))
+    if (data.get("source") and _project_key(data["source"]) != _project_key(source.config.get("cstPath"))
+            or data.get("projectRevision") != source.config.get("projectRevision")
+            or data.get("variable_names", source.names) != source.names):
+        raise ValueError("归档与数据库中的工程或变量顺序不一致")
+    records = data["records"]
+    if not records or records[0].get("error") or records[0].get("axis") is not None:
+        raise ValueError("归档缺少有效的基准点")
+    # 旧归档的 axis 只是索引。确保确实在同一基准上只改动了该坐标。
+    selected = []
+    for i, record in enumerate(records):
+        axis = record.get("axis")
+        if i and (axis is None or record.get("error") or record.get("status") == "solve_error"):
+            continue
+        x = record.get("x") or []
+        if ((i and (type(axis) is not int or not 0 <= axis < len(source.names)))
+                or len(x) != len(source.names) or not isinstance(record.get("metrics"), dict)
+                or any(type(v) not in (float, int) or not 0 <= v <= 1
+                       or (j != axis and not math.isclose(v, source.anchor[j], abs_tol=1e-8))
+                       for j, v in enumerate(x))):
+            raise ValueError("归档点与源任务的轴向实验不一致")
+        selected.append(record)
+    records = selected
+    n_axis = len(records) - 1
     if n_axis < len(source.names):
         raise ValueError(f"任务 {task_id} 只有 {n_axis} 个轴向记录，不够 {len(source.names)} 个变量")
     slopes = {}
     for metric in source.targets:
+        if current is not None and not matching_metric(source.targets[metric], current.targets.get(metric)):
+            continue
         grad, known = source._sensitivities(records, metric)
         if known:
-            slopes[metric] = {name: float(grad[source.names.index(name)]) / float(source.width[source.names.index(name)]) for name in known}
+            values = {name: float(grad[i] / source.width[i]) for i, name in enumerate(source.names) if name in known}
+            if values and all(math.isfinite(v) for v in values.values()):
+                slopes[metric] = values
+    if not slopes:
+        raise ValueError("没有与当前任务兼容的轴向斜率")
     base = records[0]
-    baseline = {metric: source.metric(base.get("metrics") or {}, metric) for metric in source.targets}
-    baseline[source.objective] = base.get("objective")
+    baseline = {metric: source.metric(base.get("metrics") or {}, metric) for metric in slopes}
+    if source.objective in slopes:
+        baseline[source.objective] = base.get("objective")
     return {"task": task_id, "names": list(source.names), "slopes": slopes, "n_axis": n_axis, "baseline": baseline,
             "ranges": measured_ranges(source, records),
             "fixed_diff": _fixed_diff(source, current) if current is not None else {}}
 
 
 def measured_ranges(policy, records):
-    """每个变量在轴向实验里实际取过的最小–最大物理值（含基准点）。方向只在范围内有效，范围外是外推。"""
+    """每个变量在轴向实验里实际取过的最小–最大物理值（含基准点）。不保证区间内单调。"""
     ranges = {}
     base = [float(v) for v in records[0]["x"]]
     for i, name in enumerate(policy.names):
@@ -78,30 +172,20 @@ def measured_ranges(policy, records):
 
 
 def matching_tasks(policy, project_path):
-    """同一根管子的归档任务：工程文件名相同、优化变量集合相同、固定参数相同，从新到旧。返回 [(task_id, config)]。
+    """同一根管子的归档任务：源工程路径、优化变量集合、固定参数、稳态窗口相同，从新到旧。返回 [(task_id, config)]。
     只看配置，不建策略对象——GA 时代的配置格式建不了现在的策略对象。任何一条读不了就跳过。"""
-    name = Path(project_path).name
     db_path = get_db_path()
     if not db_path.is_file():
         return []
-    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    rows = db.execute("SELECT id, config_json FROM tasks ORDER BY rowid DESC").fetchall()
-    db.close()
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT id, config_json FROM tasks ORDER BY rowid DESC").fetchall()
     out = []
     for task_id, config_json in rows:
         try:
             cfg = json.loads(config_json) if config_json else {}
-            if Path(cfg.get("cstPath") or "").name != name:
-                continue
-            params = cfg.get("paramsList") or []
-            names = {p["name"] for p in params if p.get("opt", True)}
-            fixed = {p["name"]: p.get("val") for p in params if not p.get("opt", True)}
-            if names != set(policy.names) or set(fixed) != set(policy.fixed):
-                continue
-            if any(abs(float(fixed[k]) - float(policy.fixed[k])) > 1e-9 for k in policy.fixed):
-                continue
-            out.append((task_id, cfg))
-        except Exception:  # noqa: BLE001
+            if _same_setup(cfg, policy, project_path):
+                out.append((task_id, cfg))
+        except (TypeError, ValueError, OverflowError, AttributeError, KeyError):
             continue
     return out
 
@@ -110,7 +194,12 @@ def _fmt_range(bounds):
     if not bounds:
         return "—"
     lo, hi = bounds
-    return f"{lo:.4g}–{hi:.4g}" if lo != hi else f"{lo:.4g}"
+
+    def compact(value):
+        text = f"{value:.4g}"
+        return text if float(text) == value else f"{value:.12g}"
+
+    return f"{compact(lo)}–{compact(hi)}" if lo != hi else compact(lo)
 
 
 def _arrow(value, scale):
@@ -121,7 +210,7 @@ def _arrow(value, scale):
 
 def _effect(slopes, ranges, metric, name):
     """一个变量在该指标上的“按轴向步长的效应”：斜率 × 半步长。不同变量的物理单位不同（GW/mm、GW/kV、GHz/°），
-    直接比斜率会把 Va 这种单位小的变量误判成 ≈0；按步长算才是实验真正测到的效应，各变量可比。没有实测范围时退回斜率本身。"""
+    直接比斜率会把 Va 这种单位小的变量误判成 ≈0；按步长算才是实验真正测到的效应，各变量可比。没有仿真采样范围时退回斜率本身。"""
     slope = slopes["slopes"][metric].get(name, 0.0)
     bounds = (ranges or {}).get(name)
     if not bounds:
@@ -130,7 +219,7 @@ def _effect(slopes, ranges, metric, name):
 
 
 def direction_table_text(slopes, policy, label="本管先前的轴向实验"):
-    """方向表：每个变量单独加大时各指标的方向，只给方向不给幅度（幅度是另一个工作点上测的，不能当量级用），并标出实测范围。
+    """方向表：每个变量单独加大时各指标的方向，只给方向不给幅度（幅度是另一个工作点上测的，不能当量级用），并标出仿真采样范围。
     ≈0 的判定按“斜率 × 半步长”比（各变量单位不同，不能直接比物理斜率）。"""
     metrics = [m for m in policy.targets if slopes["slopes"].get(m)]
     if not metrics:
@@ -138,29 +227,36 @@ def direction_table_text(slopes, policy, label="本管先前的轴向实验"):
     header = [m if m != policy.objective else f"{m}（主目标）" for m in metrics]
     if slopes.get("method") == "regression":
         # 没有轴向实验的管子：方向来自归档点在基线附近的局部回归（观察性，变量之间相关），表头要说清楚
+        counts = slopes.get("counts") or {}
+        sample = "，".join(f"{m} 用 {counts[m]} 点" for m in metrics if m in counts)
+        if slopes.get("eff_filter") is not None and policy.frequency in metrics:
+            sample += f"。频率仅拟合效率 ≥ {slopes['eff_filter']:g}% 的点，此筛选不能确认模式或起振"
         lines = [f"## 灵敏度方向（来自{label}：{slopes['task']}，{slopes['n_axis']} 个点的加权局部回归）",
-                 "只给方向。回归是观察性的，变量之间相关，只有最强的几个方向可信；换工作区后方向可能翻转，拿不准时按工作比窗口分情况判断。"
-                 "≈0 的意思是该变量按一步的效应不到最强变量的 5%，不是绝对为零。范围是回归用到的点在该变量上的 5–95% 分位："
-                 "范围内方向可信，范围外是外推，越远越不可靠。",
+                 (sample + "。" if sample else "") +
+                 "箭头为基准点附近的局部关联。变量可能相关，方向不代表因果。"
+                 "范围取权重至少为最大权重 10% 的全部邻近点在各轴的第 5–95 百分位，各指标的有效样本可不同。",
                  "| 变量加大 | 范围 | " + " | ".join(header) + " |", "|---|---|" + "---|" * len(metrics)]
     else:
         lines = [f"## 灵敏度方向（来自{label}：{slopes['task']} 的 {slopes['n_axis']} 个轴向扰动记录，"
-                 f"{len(slopes['names'])} 个变量每个单独 ±1 步）",
-                 "只给方向，幅度是在另一个工作点上测的，不要当量级用；换工作区后方向可能翻转，拿不准时按工作比窗口分情况判断。"
-                 "≈0 的意思是该变量按一步的效应不到最强变量的 5%，不是绝对为零。实测范围是该变量在轴向实验里真正取过的最小–最大值（含基准点）："
-                 "范围内方向可信，范围外是外推，越远越不可靠。",
-                 "| 变量加大 | 实测范围 | " + " | ".join(header) + " |", "|---|---|" + "---|" * len(metrics)]
+                 f"{len(slopes['names'])} 个变量，未测到的方向留空）",
+                 "箭头为归档轴向扰动中可用端点之间的差分方向。仿真采样范围为归档仿真取值的最小–最大值（含基准点）。",
+                 "| 变量加大 | 仿真采样范围 | " + " | ".join(header) + " |", "|---|---|" + "---|" * len(metrics)]
+    lines.insert(2, "≈0 表示按该轴所示半跨度折算的变化量小于本列最大绝对变化量的 5% 或全列为零。"
+                 "无范围时按原斜率显示，量纲不同时不可横向比较。标记不代表统计显著性。范围内也可能变向，跨工况需重新验证。")
     diff = slopes.get("fixed_diff") or {}
     if diff:
         lines.insert(2, "注意：来源任务的固定参数与当前任务不同——"
                     + "、".join(f"{k} {a:g}（当前 {b:g}）" for k, (a, b) in diff.items())
-                    + "。它是同一根管子的近似变体，方向可用，幅度更不能搬。")
+                    + "。方向和幅度都需要重新核实。")
     ranges = slopes.get("ranges") or {}
     for name in policy.names:
-        if name not in slopes["slopes"][metrics[0]]:
+        if not any(name in slopes["slopes"][m] for m in metrics):
             continue
         cells = []
         for m in metrics:
+            if name not in slopes["slopes"][m]:
+                cells.append("—")
+                continue
             scale = max(abs(_effect(slopes, ranges, m, n)) for n in slopes["slopes"][m])
             cells.append(_arrow(_effect(slopes, ranges, m, name), scale))
         bounds = ranges.get(name)

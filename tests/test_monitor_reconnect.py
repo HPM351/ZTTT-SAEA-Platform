@@ -31,13 +31,21 @@ class MonitorReconnectTests(unittest.IsolatedAsyncioTestCase):
         old = manager.begin_run("same")
         stopped = json.dumps({"type": "stopped"})
         await old.send_to_task(stopped, "same")
-        task = SimpleNamespace(status="completed", name="demo", config_json={})
+        config = {"algo": {"type": "BO-COLD", "nGen": 2, "bo": {"hybridRandom": 1}},
+                  "cstPath": "demo.cst",
+                  "paramsList": [{"name": "gap", "min": 0, "max": 1, "opt": True, "val": .25}],
+                  "targetsList": [{"name": "P", "mode": "maximize", "path": "signal"}]}
+        task = SimpleNamespace(status="completed", name="demo", config_json=config)
+        policy = main.ColdBO(config)
+        state = policy.new_state()
+        for point in policy.initial:
+            policy.observe(state, point, {"P": 1.0}, .1)
         database = MagicMock()
         database.query.return_value.filter.return_value.first.return_value = task
         start = MagicMock()
         with (patch.object(main, "manager", manager),
               patch.object(main, "get_running_task_id", return_value=None),
-              patch.object(main, "load_checkpoint", return_value={"algo_type": "BO-COLD", "gen": 2}),
+              patch.object(main, "load_checkpoint", return_value={"algo_type": "BO-COLD", "gen": 2, "bo_state": state}),
               patch.object(main, "SessionLocal", return_value=database),
               patch.dict(main.task_status_flags, {}, clear=True)):
             refused = await main.resume_optimization("same", start)

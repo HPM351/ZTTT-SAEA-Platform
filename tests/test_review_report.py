@@ -130,8 +130,8 @@ class ReviewAgentTests(unittest.TestCase):
         record = {"metrics": {"效率 (%)": 46.7479, "效率 (%)_fluc_rel": 0.005083, "功率 (GW)": 2.2218,
                               "功率 (GW)_fluc_rel": 0.005318, "功率 (GW)_fluc_abs": 0.011816}}
         self.assertEqual(optimization_agent._metrics_text(record),
-                         "效率 (%) 46.75，效率 (%)相对波动 0.005083，功率 (GW) 2.222，"
-                         "功率 (GW)相对波动 0.005318，功率 (GW)绝对波动 0.01182")
+                         "效率 (%) 46.7479，效率 (%)相对波动 0.005083，功率 (GW) 2.2218，"
+                         "功率 (GW)相对波动 0.005318，功率 (GW)绝对波动 0.011816")
         self.assertEqual(optimization_agent._metrics_text({"metrics": {}}), "无")
 
     def test_out_of_steps_reply_counts_as_failure(self):

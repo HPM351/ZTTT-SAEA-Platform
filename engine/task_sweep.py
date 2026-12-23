@@ -5,9 +5,59 @@ import math
 import os
 import numpy as np
 from database import SessionLocal, Task, Individual, Waveform
+from .bo_cold import required_number, validate_cst_targets
 from .cst_wrapper import run_single_simulation
 from .error_packager import ErrorPackager
 from .job_files import remove_working_project, working_project
+
+
+def sweep_environment(config):
+    """Use the saved sweep window, keeping the historical default for older projects."""
+    saved = config.get("env")
+    if saved is not None and not isinstance(saved, dict):
+        raise ValueError("扫参的时间设置必须是一个对象")
+    env = {"useStableTime": True, "stableTime": 20.0, **(saved or {})}
+    if not isinstance(env["useStableTime"], bool):
+        raise ValueError("截取稳态区间必须为开或关")
+    if env["useStableTime"]:
+        try:
+            start = float(env["stableTime"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("请填写有限的稳态起始时间") from exc
+        if isinstance(env["stableTime"], bool) or not math.isfinite(start):
+            raise ValueError("请填写有限的稳态起始时间")
+        env["stableTime"] = start
+    return env
+
+
+def validate_sweep_config(config):
+    """在创建任务前核对实际会使用的字段，统一历史配置中的数值字符串。"""
+    sweep_environment(config)
+    params = config.get("paramsList")
+    if not isinstance(params, list) or not all(isinstance(p, dict) for p in params):
+        raise ValueError("扫参参数列表格式无效")
+    if any(not isinstance(p.get("isSweep", False), bool) for p in params):
+        raise ValueError("扫描变量开关必须为开或关")
+    if not any(p.get("isSweep") for p in params):
+        raise ValueError("请至少选择一个扫描变量")
+    names = [p["name"].strip() if isinstance(p.get("name"), str) else "" for p in params]
+    if not all(names) or len(names) != len(set(names)):
+        raise ValueError("扫参变量名称必须非空且唯一")
+    for p, name in zip(params, names):
+        if not p.get("isSweep"):
+            p["val"] = required_number(p.get("val"), name + " 的固定值")
+            continue
+        points = required_number(p.get("points", 1), name + " 的扫描点数")
+        if not points.is_integer() or not 1 <= points <= 2**53 - 1:
+            raise ValueError(f"{name} 的扫描点数必须为正整数，且不能超出网页可精确表示的范围")
+        p["points"] = int(points)
+        p["min"] = required_number(p.get("min"), name + " 的起点")
+        if points > 1:
+            p["max"] = required_number(p.get("max"), name + " 的终点")
+    targets = config.get("targetsList")
+    if not isinstance(targets, list) or not targets:
+        raise ValueError("请至少配置一个结果指标")
+    validate_cst_targets(targets, require_paths=True)
 
 
 def split_results(result, targets):
@@ -41,13 +91,13 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
     cst_env = None
     cst_path = None
     try:
+        env_cfg = sweep_environment(config_dict)
+        env_cfg['task_id'] = task_id
         import cst.interface
         cst_env = cst.interface.DesignEnvironment()
-        cst_path = working_project(task_id, config_dict['cstPath'])
+        cst_path = working_project(task_id, config_dict['cstPath'], expected_revision=config_dict.get("projectRevision"))
         # 1. 动态获取目标列表 (TargetsList)
         targets_list = config_dict.get('targetsList', [])
-        env_cfg = dict(config_dict.get('env', {'useStableTime': True, 'stableTime': 20.0}))
-        env_cfg['task_id'] = task_id
         params_list = config_dict['paramsList']
 
         sweep_vars = []

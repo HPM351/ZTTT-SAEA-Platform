@@ -14,7 +14,7 @@ from sqlalchemy import func
 
 from database import Individual, Task
 from .bo_cold import COLD_BO_TYPES
-from .home_summary import METRIC_KEYWORDS, _metric_name, bo_objective
+from .home_summary import METRIC_KEYWORDS, _metric_label, _metric_name, bo_objective
 from .task_runtime import displayed_task_status
 
 MAX_TASKS = 6          # 一次对话最多带几个任务（每个详细快照几千字，带多了提示词太长）
@@ -30,6 +30,12 @@ def _number(value) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return float(value)
+
+
+def snapshot_number(value) -> Optional[float]:
+    """概览和逐点快照用同一显示精度，保留小量级读数。排名仍用原值。"""
+    number = _number(value)
+    return float(f"{number:.8g}") if number is not None else None
 
 
 def _tube(task) -> str:
@@ -49,25 +55,33 @@ def _algorithm(config: Dict[str, Any]) -> str:
 
 def _frequency_target(config: Dict[str, Any]) -> Optional[str]:
     """定值模式的频率目标，写成“5.8 ± 0.05”；没有就是 None。"""
+    selected = _metric_name(config, "frequency")
     for target in config.get("targetsList") or []:
         if not isinstance(target, dict) or target.get("mode") != "target":
             continue
         name = str(target.get("name") or "")
-        if "频率" not in name and "freq" not in name.lower():
+        if name != selected:
             continue
         center, tolerance = _number(target.get("target_val")), _number(target.get("tolerance"))
         if center is not None:
-            return f"{center:g} ± {tolerance:g}" if tolerance is not None else f"{center:g}"
+            text = f"{center:g} ± {tolerance:g}" if tolerance is not None else f"{center:g}"
+            unit = _metric_label(config, name)[1]
+            return f"{text} {unit}" if unit else text
     return None
 
 
+def _summary_name(config, kind):
+    """仅没有指标清单的旧档可按中文键回退，避免覆盖新任务的显式物理量。"""
+    return _metric_name(config, kind) if config.get("targetsList") else METRIC_KEYWORDS[kind][0]
+
+
 def _measured(metrics: Dict[str, Any], names: Dict[str, Optional[str]]) -> Dict[str, float]:
-    """效率、功率、频率的实测值。指标名按任务配置认（名字可能带单位）；配置里没写这个目标的，直接按“效率”这些名字找。"""
+    """保留任务中已完成换算的原读数。"""
     measured: Dict[str, float] = {}
     for kind in KINDS:
-        value = _number(metrics.get(names[kind] or METRIC_KEYWORDS[kind][0]))
+        value = snapshot_number(metrics.get(names[kind])) if names[kind] else None
         if value is not None:
-            measured[METRIC_KEYWORDS[kind][0]] = round(value, 4)
+            measured[METRIC_KEYWORDS[kind][0]] = value
     return measured
 
 
@@ -84,7 +98,7 @@ def rank_samples(task, rows):
     sweep = task.id.startswith("sweep_")
     is_bo = not sweep and (config.get("algo") or {}).get("type") in COLD_BO_TYPES
     objective, minimize = bo_objective(config)
-    efficiency = _metric_name(config, "efficiency") or "效率"
+    efficiency = _summary_name(config, "efficiency")
     ranked, feasible = [], []
     for row in rows:
         if not row.is_valid:
@@ -114,8 +128,8 @@ def task_summary(db, task, points: int) -> Dict[str, Any]:
     config = _config(task)
     is_sweep = task.id.startswith("sweep_")
     is_bo = not is_sweep and (config.get("algo") or {}).get("type") in COLD_BO_TYPES
-    names = {kind: _metric_name(config, kind) for kind in KINDS}
-    objective, _ = bo_objective(config)
+    names = {kind: _summary_name(config, kind) for kind in KINDS}
+    objective = bo_objective(config)[0] if is_bo else None
     rows = db.query(Individual.gen_index, Individual.ind_index, Individual.score,
                     Individual.is_valid, Individual.metrics_json).filter(Individual.task_id == task.id).all()
     ranked, feasible = rank_samples(task, rows)
@@ -127,9 +141,14 @@ def task_summary(db, task, points: int) -> Dict[str, Any]:
         "状态": displayed_task_status(task.id, task.status),
         "时间": str(task.created_at or "")[:16],
         "点数": points,
-        "频率目标": _frequency_target(config),
+        "频率目标": None if is_sweep else _frequency_target(config),
         "优化变量": [p["name"] for p in variable_params(task)],
     }
+    units = {METRIC_KEYWORDS[kind][0]: _metric_label(config, name)[1] for kind, name in names.items() if name}
+    if objective:
+        units["主目标"] = _metric_label(config, objective)[1]
+    if any(units.values()):
+        summary["指标单位"] = {key: unit for key, unit in units.items() if unit}
     if is_bo:
         summary["可行点"] = len(feasible)
         summary["首次可行点"] = min(feasible) if feasible else None
@@ -141,7 +160,7 @@ def task_summary(db, task, points: int) -> Dict[str, Any]:
         summary["最佳点"] = {
             "第几个点": row.ind_index if is_sweep else row.gen_index,
             "来源": info.get("label") if isinstance(info, dict) else None,
-            **({"主目标": objective, "值": round(value, 4)} if is_bo and objective else {}),
+            **({"主目标": objective, "值": snapshot_number(value)} if is_bo and objective else {}),
             **_measured(metrics, names),
         }
     return summary
@@ -177,8 +196,8 @@ def build_tasks_snapshot(db, tasks: Sequence[Any], detail: Callable[[Any], Dict[
     return {
         "说明": ("下面是用户选中的任务，可以是一个，也可以是几个：先每个任务一段概览，后面每个任务一份详细快照，次序相同。"
                  "混合 BO 和普通 BO 的“可行点”是约束全部通过的点，“最佳点”只在这些可行点里按主目标挑；"
-                 "遗传算法、粒子群按有效样本的最高分挑，扫参按效率最高的点挑。效率是百分数，功率和频率是任务里记录的原值。"
-                 "比较不同任务之前先看“管子”“频率目标”“优化变量”是不是同一个口径。"),
+                 "遗传算法、粒子群按有效样本的最高分挑，扫参按效率最高的点挑。各项读数沿用任务输出单位，效率单位 1 表示比值。"
+                 "比较任务前核对“管子”“指标单位”“频率目标”“优化变量”的口径。没有单位时不猜换算关系。"),
         "任务数": len(tasks),
         "任务概览": [task_summary(db, task, counts.get(task.id, 0)) for task in tasks],
         "任务详细快照": [detail(task) for task in tasks],

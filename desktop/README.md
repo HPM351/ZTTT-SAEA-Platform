@@ -36,7 +36,7 @@
 - **工作流不往 Gitee 传安装包**：GitHub 的机器传到 Gitee 不到 0.8 Mbps，12-15 和 12-16 两次都超时，所以刚发完时下载页只有 GitHub 链接。发版后在本机运行下面这条命令补镜像：
 
   ```powershell
-  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 0.7.4
+  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 0.7.5
   ```
 
   它从 GitHub 下载发布的安装包、补丁和清单，核对签名和文件后用本机 Git 保存的 Gitee 登录上传。也可以用环境变量 `GITEE_TOKEN` 指定令牌。上传后逐个匿名下载并比对，通过后才更新 `site` 分支。手工在 Gitee 网页上传过时，加 `--page-only` 只核对和生成下载页。之后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。
@@ -48,8 +48,8 @@
 本地打包使用 7-Zip、Windows 自带的 .NET Framework 4.x 编译器和装有 `cryptography` 的 Python。将 7z.exe 加入 PATH 或用 `-SevenZip` 指定路径。本地签名优先从同名环境变量读取私钥，未指定时读取当前用户的 `~\.hpm-opt-release\update-ed25519.key`。构建机只从密钥环境变量读取。示例命令在仓库根目录运行。
 
 ```powershell
-.\desktop\build_release.ps1 -PatchFrom 0.7.2,0.7.3 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\v0.7.4
-.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\v0.7.4 --version 0.7.4 --require-signature
+.\desktop\build_release.ps1 -PatchFrom 0.7.4,0.7.3 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\v0.7.5
+.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\v0.7.5 --version 0.7.5 --require-signature
 ```
 
 - [生成脚本](../tools/build_patches.py)从缓存或 GitHub 读取历史安装包并验证。0.7.2 和 0.7.3 使用已核对的正式版 SHA256，后续版本同时验证签名。按解包后的实际文件比较，包括 Python 依赖和前端分块。体积达到完整包 85% 的补丁会被略过。
@@ -83,4 +83,4 @@
 
 升级前先备份工作区。`app\` 和 `runtime\` 由安装器管理，不要把个人文件放进去。普通卸载会移除程序文件和快捷方式，保留数据及上次安装位置。重装时使用原位置即可复用保留的数据。
 
-选择「同时删除数据目录」会删除 `<安装目录>\data`、`%LOCALAPPDATA%\HPM_Opt` 以及该程序的 WebView 缓存。位于这些路径之外的工作区会留下。卸载时不会沿目录联接继续删除目标文件。旧版卸载器的行为可能不同，卸载旧版时请先备份并取消勾选删除数据。
+选择「同时删除数据目录」会删除 `<安装目录>\data`、`%LOCALAPPDATA%\HPM_Opt`、`%LOCALAPPDATA%\HPM-OPT-Lab-WeChat` 以及该程序的 WebView 缓存。位于这些路径之外的工作区会留下。卸载时不会沿目录联接继续删除目标文件。旧版卸载器的行为可能不同，卸载旧版时请先备份并取消勾选删除数据。

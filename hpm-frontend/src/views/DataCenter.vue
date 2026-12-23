@@ -162,11 +162,7 @@
                   >
                     {{ key }}:
                     {{
-                      typeof val === "number"
-                        ? val > 1000
-                          ? val.toExponential(2)
-                          : val.toFixed(3)
-                        : val
+                      typeof val === "number" ? Number(val.toPrecision(8)) : val
                     }}
                   </span>
                 </div>
@@ -467,7 +463,7 @@
             <n-card
               v-if="currentPointAnalysis && (currentPointAnalysis.llmProposalRows.length || currentPointAnalysis.gpJudgeRows.length)"
               size="small"
-              title="大模型建议与 GP 事后对照"
+              title="模型记录与选点依据"
               class="drawer-section-card"
             >
               <div v-if="currentPointAnalysis.llmProposalRows.length" class="detail-kv-tray">
@@ -487,7 +483,7 @@
                 class="detail-kv-tray"
                 :style="{ marginTop: currentPointAnalysis.llmProposalRows.length ? '12px' : '0' }"
               >
-                <div class="detail-kv-heading">GP 代理对该名额点的事后裁判</div>
+                <div class="detail-kv-heading">GP 训练样本与候选评估</div>
                 <div
                   v-for="(row, idx) in currentPointAnalysis.gpJudgeRows"
                   :key="`gp-${idx}`"
@@ -619,6 +615,7 @@ import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
 import { analyzePoint, bestRankedPoint, BO_STATUS_META, boLabelDisplay } from "../utils/boPointAnalysis";
 import { coldBoObjective, isColdBoConfig, scoreColumnTitle, trueScore } from "../utils/boScore";
+import { waveformSeries } from "../utils/waveformSeries";
 import { buildDocument, toolTrace } from "../utils/llmDocument";
 
 const TASK_FILTER_OPTIONS = [
@@ -885,25 +882,13 @@ const renderSelectedWave = (type) => {
   if (!waveformChart || !fetchedWaves.value[type]) return;
 
   const data = fetchedWaves.value[type];
-  let timeData = [];
-  let valueData = [];
-
-  if (data && data.x && data.y && Array.isArray(data.x)) {
-    timeData = data.x;
-    valueData = data.y;
-  }
 
   // 扫参的键为原名，优化任务通常附加 _curve。优先使用归档时保存的提取方式。
   const cfg = selectedTask.value?.config_json;
   const targets = cfg?.online?.targetsList ?? cfg?.targetsList ?? [];
   const name = type.replace(/_curve$/i, "");
   const target = targets.find(t => t.name === type) ?? targets.find(t => t.name === name);
-  const method = target?.extractMethod;
-  const isFreq = method
-    ? ["freq_peak", "time_fft", "freq_point", "bandwidth"].includes(method)
-    : /freq|fft|频率|频谱|频域|带宽/i.test(type);
-  const xName = isFreq ? "Frequency (GHz)" : "Time (ns)";
-  const yName = isFreq ? "幅度 (Amplitude)" : type;
+  const { x, y, xName, yName } = waveformSeries(data, target, type);
   const tc = getChartTextColor();
   const gc = getChartGridColor();
 
@@ -924,13 +909,13 @@ const renderSelectedWave = (type) => {
       },
       dataZoom: [{ type: "inside" }],
       xAxis: {
-        type: "category",
+        type: "value",
+        scale: true,
         name: xName,
         nameLocation: "middle",
         nameGap: 25,
         nameTextStyle: { color: tc },
         axisLabel: { color: tc },
-        data: timeData,
       },
       yAxis: {
         type: "value",
@@ -943,8 +928,8 @@ const renderSelectedWave = (type) => {
       series: [
         {
           type: "line",
-          data: valueData,
-          smooth: true,
+          data: x.map((v, i) => [v, y[i]]),
+          smooth: false,
           showSymbol: false,
           lineStyle: { width: 2.5, color: "#22a87a" },
           areaStyle: {
@@ -1275,9 +1260,9 @@ const selectTask = async (task) => {
     let dynamicCols = [];
     if (inds.length > 0) {
       const metricKeys = new Set(inds.flatMap((i) => Object.keys(i.metrics_json || {})));
-      const displayKeys = [...metricKeys].filter(
-        (k) => k !== "_bo" && !k.includes("_fluc") && !k.includes("_side_ratio"),
-      );
+      const targets = new Set((task.config_json?.targetsList || []).map(t => t.name));
+      const visibleMetric = k => k !== "_bo" && (targets.has(k) || !/_(fluc_abs|fluc_rel|side_ratio)$/.test(k));
+      const displayKeys = [...metricKeys].filter(visibleMetric);
       if (metricKeys.has("_bo")) {
         baseCols.push({
           title: "点角色 / 状态",
@@ -1309,9 +1294,7 @@ const selectTask = async (task) => {
         render: (row) => {
           const val = row.metrics_json?.[k];
           return val != null && Number.isFinite(Number(val))
-            ? val > 1000
-              ? Number(val).toExponential(2)
-              : Number(val).toFixed(2)
+            ? String(Number(Number(val).toPrecision(8)))
             : "--";
         },
         sorter: (a, b) => (a.metrics_json?.[k] || 0) - (b.metrics_json?.[k] || 0),
@@ -1321,7 +1304,7 @@ const selectTask = async (task) => {
       selectedTaskStats.topScore = bestInd?.score ?? null;
       selectedTaskStats.bestMetrics = Object.fromEntries(
         Object.entries(bestInd?.metrics_json || {}).filter(
-          ([key]) => key !== "_bo" && !key.includes("_fluc") && !key.includes("_side_ratio"),
+          ([key]) => visibleMetric(key),
         ),
       );
     } else {

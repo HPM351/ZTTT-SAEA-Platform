@@ -145,6 +145,26 @@ class TaskWorkflowTests(unittest.TestCase):
         self.assertEqual(self.client.post(route, json=request).json()["params"], {"x": -.015})
         self.environment.open_project.assert_not_called()
 
+    def test_config_and_sweep_guard_against_replaced_file_but_ignore_timestamp_changes(self):
+        for kind in ("sweep", "BO-COLD"):
+            config = self.config(kind)
+            request = {key: config[key] for key in ("configType", "cstPath")}
+            saved = self.client.post("/api/save_config", json=config).json()
+            self.assertTrue(saved["projectRevision"])
+            self.source.touch()
+            same = self.client.post("/api/load_config", json=request).json()
+            self.assertEqual(same["status"], "success")
+            self.assertEqual(same["projectRevision"], saved["projectRevision"])
+            self.source.write_bytes(b"changed: " + kind.encode())
+            different = self.client.post("/api/load_config", json=request).json()
+            self.assertEqual(different["status"], "project_changed")
+            self.assertNotIn("config", different)
+            config["projectRevision"] = saved["projectRevision"]
+            self.assertEqual(self.client.post("/api/save_config", json=config).status_code, 409)
+            if kind == "sweep":
+                self.assertEqual(self.client.post("/api/start_sweep", json=config).status_code, 422)
+        self.environment.open_project.assert_not_called()
+
     def test_disabled_precheck_starts_neither_a_model_call_nor_a_task(self):
         with patch.object(main, "precheck_advisor") as advisor, patch.object(main, "run_precheck") as run:
             for kind, enabled, precheck in (("PSO", True, True), ("BO-COLD", False, True),
@@ -435,6 +455,58 @@ class TaskWorkflowTests(unittest.TestCase):
             generations = db.query(Generation).filter_by(task_id=task_id).all()
             self.assertEqual(len(generations), 2)
             self.assertTrue(all(row.best_score is None for row in generations))
+
+    def test_sweep_rejects_bad_grid_and_missing_measurements_before_start(self):
+        for field, index, changes in (
+            ("paramsList", 0, {"points": None}), ("paramsList", 0, {"points": 0}),
+            ("paramsList", 0, {"points": 2.5}), ("paramsList", 0, {"points": True}),
+            ("paramsList", 0, {"min": None}), ("paramsList", 0, {"max": "nan"}),
+            ("paramsList", 2, {"val": ""}), ("paramsList", 2, {"val": False}),
+            ("targetsList", 0, {"path": "  "}), ("targetsList", 0, {"path": None}),
+            ("targetsList", 0, {"multiplier": None}), ("targetsList", 0, {"multiplier": 0}),
+            ("targetsList", 0, {"multiplier": "inf"}), ("targetsList", 0, {"multiplier": True}),
+            ("targetsList", 0, {"extractMethod": "freq_peak", "multiplier": -1}),
+            ("targetsList", 0, {"extractMethod": "time_fft", "multiplier": -1}),
+        ):
+            with self.subTest(field=field, changes=changes):
+                config = self.config("sweep")
+                config[field][index].update(changes)
+                response = self.client.post("/api/start_sweep", json=config)
+                self.assertEqual(response.status_code, 422, response.text)
+        self.environment.open_project.assert_not_called()
+        self.solver.assert_not_called()
+        with self.sessions() as db:
+            self.assertEqual(db.query(Task).count(), 0)
+
+    def test_sweep_allows_legacy_single_point_descending_grid_and_signed_scalars(self):
+        config = self.config("sweep")
+        config["paramsList"][0] = {"name": "x", "isSweep": True, "min": "0"}
+        config["paramsList"][1].update(min=1, max=0, points="2")
+        config["paramsList"][2]["val"] = "0"
+        config["targetsList"][0]["multiplier"] = -1
+        response = self.client.post("/api/start_sweep", json=config)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([call.args[1] for call in self.solver.call_args_list],
+                         [{"x": 0, "y": 1, "offset": 0}, {"x": 0, "y": 0, "offset": 0}])
+
+    def test_sweep_time_window_honors_project_settings_and_legacy_defaults(self):
+        self.assertEqual(task_sweep.sweep_environment({}), {"useStableTime": True, "stableTime": 20.0})
+        for start in (None, False, "bad", float("inf")):
+            with self.assertRaisesRegex(ValueError, "稳态起始时间"):
+                task_sweep.sweep_environment({"env": {"stableTime": start}})
+        for enabled, start in ((True, 0.0), (True, 0.003), (False, None)):
+            with self.subTest(enabled=enabled, start=start):
+                payload = self.config("sweep")
+                payload["env"] = {"useStableTime": enabled, "stableTime": start, "pollInterval": 2.0}
+                self.solver.reset_mock()
+                task = self.client.post("/api/start_sweep", json=payload).json()
+                self.assertEqual(len(self.rows(task["task_id"])), 6)
+                self.assertEqual(self.solver.call_count, 6)
+                for call in self.solver.call_args_list:
+                    env = call.args[3]
+                    self.assertIs(env["useStableTime"], enabled)
+                    self.assertEqual(env["stableTime"], start)
+                    self.assertEqual(env["pollInterval"], 2.0)
 
     def test_sweep_keeps_partial_data_and_real_zero_but_rejects_missing_or_nonfinite(self):
         config = self.config("sweep")

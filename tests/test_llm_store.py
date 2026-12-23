@@ -138,10 +138,10 @@ class OpeningOrderTests(unittest.TestCase):
         self.assertIn("开局已评估的点（本次优化的第 1–4 次仿真，计在本臂预算里）", prompt)
         self.assertIn("#1 基准点：", prompt)
         self.assertIn("#2 铺开：", prompt)
-        self.assertIn("#3 铺开：没起振（主目标读数 0.1，不到本次最大值的 5%）；频率读数 2.2 是噪声峰，不能当作工作频率", prompt)
-        self.assertIn("#4 铺开：solve_error（仿真出错，没有实测）", prompt)
+        self.assertIn("#3 铺开：未通过活点判据（主目标读数 0.1，需为正且不低于最大值的 5%）；频率读数 2.2 可能是噪声峰，不能当作工作频率", prompt)
+        self.assertIn("#4 铺开：solve_error（记录有错误）", prompt)
         self.assertIn("\n9. ", prompt)                                    # 要求里多了“不要和已评估的点重复”
-        self.assertNotIn("除这一个点外没有别的实测信息给你", prompt)
+        self.assertNotIn("本轮目前只有这一条仿真记录", prompt)
         self.assertEqual(len(state["warm_points"]), 1)
 
     def test_default_prompt_has_no_rule_nine(self):

@@ -81,7 +81,7 @@ export async function fetchSessionToken(forceRefresh = false) {
   return _tokenPromise;
 }
 
-const PROTECTED_API_RE = /^\/api\/(settings|setup|browse_|desktop\/)/;
+const PROTECTED_API_RE = /^\/api\/(settings|setup|browse_|desktop\/|wechat\/)/;
 
 export function installAuthInterceptor() {
   if (_interceptorInstalled) return;
@@ -90,7 +90,8 @@ export function installAuthInterceptor() {
   axios.interceptors.request.use(async (config) => {
     const url = String(config.url || "");
     const method = String(config.method || "get").toLowerCase();
-    if (method !== "get" && PROTECTED_API_RE.test(url)) {
+    // WeChat reads include a short-lived binding QR and private task previews.
+    if ((method !== "get" || url.startsWith("/api/wechat/")) && PROTECTED_API_RE.test(url)) {
       const token = await fetchSessionToken(false);
       if (token) {
         config.headers = config.headers || {};

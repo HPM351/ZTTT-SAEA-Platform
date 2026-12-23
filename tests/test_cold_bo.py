@@ -736,10 +736,17 @@ class ColdBOApiTests(unittest.TestCase):
 
     def test_llm_options_endpoint_names_the_models_without_the_key(self):
         """名额的模型、思考强度下拉框用的只读接口：只给模型名字，不给密钥。"""
+        from engine import tube_archive
         config = {"base_url": "https://example.invalid/v4", "api_key": "secret-key", "model": "m1", "fallback_models": ["m2"]}
         with patch("engine.llm_advisor.read_llm_config", return_value=config):
             body = self.client.get("/api/llm/options")
-        self.assertEqual(body.json(), {"available": True, "model": "m1", "fallback": ["m2"], "efforts": ["low", "high", "max"]})
+        payload = body.json()
+        choices = payload.pop("windowTubes")
+        self.assertEqual(payload, {"available": True, "model": "m1", "fallback": ["m2"], "efforts": ["low", "high", "max"]})
+        self.assertEqual([o["value"] for o in choices], list(tube_archive.CROSS_TUBE_STATS))
+        for option in choices:
+            self.assertIn("GHz", option["label"])
+            self.assertIn(option["label"], tube_archive.cross_tube_window_text([option["value"]]))
         self.assertNotIn("secret-key", body.text)
         with patch("engine.llm_advisor.read_llm_config", return_value=None):
             self.assertEqual(self.client.get("/api/llm/options").json()["available"], False)   # 没配置大模型：下拉框只有“默认”
@@ -952,7 +959,8 @@ class HybridKitTests(unittest.TestCase):
         self.assertAlmostEqual(tube_describe.v_bh(5.7875, 21.0, 11.0, 0.54, 6), 475.3, places=0)
         text = tube_describe.bh_derivation_text({"r_tip": 15.9187, "cathode_r": 8.3691, "n": 6}, 2.45, 0.35)
         self.assertIn("π 模（n = 3）145 kV", text)
-        self.assertIn("相邻模式（n = 2）202 kV", text)
+        self.assertIn("缺少邻模自身频率", text)
+        self.assertNotIn("202 kV", text)
         self.assertEqual(tube_describe.bh_derivation_text({"r_tip": 15.9, "n": 6}, 2.45, 0.35), "")
 
     def test_sigma_range_from_the_handbook(self):
@@ -975,7 +983,7 @@ class HybridKitTests(unittest.TestCase):
         self.assertLess(prompt.index("## 管型"), prompt.index("## 灵敏度方向（测试）"))
         self.assertIn("8. 除保险设计外，其余设计要分布在至少两个明显不同的区域", prompt)
         self.assertNotIn("阴极半径或阳极内半径差别明显", prompt)                            # 这句曾让每次抽样都出一个小阴极设计
-        self.assertIn("实测范围内有效", prompt)
+        self.assertIn("灵敏度方向在仿真采样范围内也可能改变，超出仿真采样范围属于外推", prompt)
         self.assertIn("\"expected_freq\"", prompt)
         seen = {}
         advisor = SimpleNamespace(available=True, ask=lambda *a, **k: seen.update(k) or {"text": "{}", "json": {}})
@@ -1033,12 +1041,12 @@ class WarmStartRobustnessTests(unittest.TestCase):
         policy = ColdBO(config())
         metrics = {"Eff": 58.0, "Eff_fluc_rel": 0.158, "Freq": 5.325, "Freq_side_ratio": 0.02, "P": 2.0, "P_fluc_rel": 0.13}
         text = llm_hooks.baseline_context_text(policy, {"x": policy.anchor, "metrics": metrics})
-        self.assertIn("基准点实测（本次优化的第 1 次仿真", text)
+        self.assertIn("基准点仿真读数（本次优化的第 1 次仿真", text)
         self.assertIn("Eff 相对波动 0.158", text)
         self.assertIn("Freq 5.325（在带外，要求 5.7–5.9）", text)                      # 频率的带就是任务的约束
         self.assertIn("Freq 杂模比 0.02", text)
         self.assertIn("参数 Va 500 kV", text)
-        self.assertIn("除这一个点外没有别的实测信息", text)
+        self.assertIn("本轮目前只有这一条仿真记录", text)
         self.assertIsNone(llm_hooks.baseline_context_text(policy, {"x": policy.anchor, "metrics": {}}))
 
 
@@ -1109,10 +1117,12 @@ class InrunProposalTests(unittest.TestCase):
         self.assertEqual((model.rmax, model.zmin, model.zmax), (30.0, 0.0, 40.0))
         info = {"r_tip": 21.57, "r_tip_expr": "anode_in_r", "r_tip_variable": True, "n": 10, "cathode_r": 9.5}
         text = tube_describe.bh_derivation_text(info, 5.9, 0.32, variable_b=True)
-        self.assertIn("Bz 是优化变量", text)
+        self.assertIn("轴向磁场 是优化变量", text)
         self.assertIn("参数 anode_in_r 的基准值", text)
-        self.assertIn("随 r_a、r_c、Bz 变化", text)
-        self.assertNotIn("Bz 是优化变量", tube_describe.bh_derivation_text(info, 5.9, 0.32))
+        self.assertIn("随 r_a、r_c、轴向磁场 变化", text)
+        self.assertIn("B_ext 是优化变量", tube_describe.bh_derivation_text(
+            dict(info, b_expr="B_ext"), 5.9, 0.32, variable_b=True))
+        self.assertNotIn("轴向磁场 是优化变量", tube_describe.bh_derivation_text(info, 5.9, 0.32))
         fixed = dict(info, cathode_variable=False)                                                 # 阴极固定（C_260515）：σ 一段不要让 LLM 去凑手册范围
         self.assertIn("阴极在本任务里是固定的", tube_describe.sigma_text(fixed))
         self.assertIn("不要把阴极推出范围", tube_describe.sigma_text(dict(info, cathode_variable=True)))
@@ -1175,27 +1185,34 @@ class TubeArchiveTests(unittest.TestCase):
         self.assertAlmostEqual(tube_archive.wr_of({"Va": 475000.0, "cathode_r": 11.0, "Bz": 0.54}, 5.7875, fixed, policy), 475.0 / tube_describe.v_bh(5.7875, 21.0, 11.0, 0.54, 6), places=4)
         self.assertIsNone(tube_archive.wr_of({"Va": 450000.0}, 5.8, {}, policy))
 
-    def test_units_are_normalised_per_task_and_rubbish_dropped(self):
+    def test_archive_scales_follow_declared_units_not_magnitude(self):
         from engine import tube_archive
-        rows = tube_archive._normalise([{"eff": 0.45, "pw": 891.0}, {"eff": 0.02, "pw": 30.0}, {"eff": 0.0, "pw": 0.0}])
-        self.assertEqual([r["eff"] for r in rows], [45.0, 2.0, 0.0])                    # 小数 → 百分数
-        self.assertAlmostEqual(rows[0]["pw"], 0.891)                                        # MW → GW（起振者功率中位 > 50）
-        rows = tube_archive._normalise([{"eff": 52.0, "pw": 1.43}, {"eff": 0.3, "pw": 0.01}])
-        self.assertEqual((rows[0]["eff"], rows[0]["pw"]), (52.0, 1.43))                   # 已经是百分数、GW 的不动
+        policy = self._policy()
+        policy.targets = {"效率 (%)": {}, "功率 (MW)": {}}
+        self.assertEqual(tube_archive.metric_definition(policy, "eff"), ("效率 (%)", 1.0))
+        self.assertEqual(tube_archive.metric_definition(policy, "pw"), ("功率 (MW)", 0.001))
+        policy.targets = {"功率 (GW)": {}, "效率": {"multiplier": 100}}
+        self.assertEqual(tube_archive.metric_definition(policy, "pw"), ("功率 (GW)", 1.0))
+        self.assertEqual(tube_archive.metric_definition(policy, "eff"), ("效率", 1.0))
+        policy.targets = {"功率": {}, "效率损失": {}}
+        self.assertIsNone(tube_archive.metric_definition(policy, "pw")[1])
+        self.assertIsNone(tube_archive.metric_definition(policy, "eff")[0])
 
-    def test_window_text_highlights_the_peak_bin_and_falls_back_to_cross_tube(self):
+    def test_window_text_reports_conditional_bin_medians_without_implicit_cross_tube_fallback(self):
         from engine import tube_archive
         pts = []
         for wr, eff in ((0.8, 0.0), (0.95, 30.0), (0.95, 40.0), (1.05, 50.0), (1.05, 55.0), (1.15, 20.0), (1.4, 0.0)):
             pts.append({"wr": wr, "eff": eff, "pw": 0.5 if eff >= 5 else None, "alive": eff >= 5, "stable": eff >= 5, "f": 5.8})
         text = tube_archive.window_text(tube_archive._bin_stats(pts, (5.6, 6.0)), "本管归档 7 个点")
-        self.assertIn("效率峰值在 1–1.1（52%）", text)
-        self.assertIn("1–1.1：2 个点里起振 100%", text)
+        self.assertIn("[1, 1.1)：效率过筛 2/2，过筛者效率中位数 52.5%", text)
+        self.assertIn("过筛且频率带内 2/2", text)
+        self.assertNotIn("效率峰值在", text)
+        self.assertNotIn("起振 100%", text)
         self.assertIn("来自别的管子", tube_archive.CROSS_TUBE_TEXT)                       # 没有归档时的跨管统计也在
-        self.assertIn("12 腔 C 波段（500 点）", tube_archive.CROSS_TUBE_TEXT)
+        self.assertIn("12 腔 C 波段（179 点，sim_05e94516e81e，5.8 GHz）", tube_archive.CROSS_TUBE_TEXT)
         policy = self._policy()
         self.assertEqual(tube_archive.working_ratio_window_text(policy, "Z:/nope/none.cst", {"n": 10, "cathode_r": 9.5, "r_tip": 22.5}),
-                         tube_archive.CROSS_TUBE_TEXT)                                      # 读不到本管归档 → 跨管统计，不抛异常
+                         "")  # 读不到本管归档时不引入别的管子的经验窗口。
 
     def test_regression_table_comes_from_the_archive_near_the_baseline(self):
         from engine import tube_archive, archived_slopes
@@ -1262,10 +1279,10 @@ class FirewallTests(unittest.TestCase):
     def test_cross_tube_window_can_leave_out_a_tube_without_touching_the_archive(self):
         from engine import tube_archive, archived_slopes
         text = tube_archive.cross_tube_window_text(["c10", "aco_fr"])
-        self.assertIn("10 腔 C 波段", text)
+        self.assertIn("C 波段（按 10 腔假设，903 点，sim_140576，5.8 GHz）", text)
         self.assertIn("ACO FR", text)
         self.assertNotIn("12 腔", text)
-        self.assertIn("12 腔 C 波段（500 点）", tube_archive.CROSS_TUBE_TEXT)
+        self.assertIn("12 腔 C 波段（179 点，sim_05e94516e81e，5.8 GHz）", tube_archive.CROSS_TUBE_TEXT)
         self.assertEqual(tube_archive.cross_tube_window_text(["nope"]), "")
         policy = self._policy()
         with patch.object(archived_slopes, "matching_tasks", side_effect=AssertionError("不该碰归档")):
@@ -1300,7 +1317,7 @@ class FirewallTests(unittest.TestCase):
             self.assertTrue(warm_cfg["tube"].startswith("TUBE"))
             self.assertEqual("工作比窗口（来自别的管子" in warm_cfg["tube"], expect_window)
             if expect_window:
-                self.assertIn("10 腔 C 波段", warm_cfg["tube"])
+                self.assertIn("C 波段（按 10 腔假设，903 点，sim_140576，5.8 GHz）", warm_cfg["tube"])
                 self.assertNotIn("12 腔", warm_cfg["tube"])
             self.assertNotIn("directions", warm_cfg)
             self.assertNotIn("context", warm_cfg)
@@ -1619,6 +1636,7 @@ class PhysicsAndQuotaTests(unittest.TestCase):
     def test_transcript_pairs_expectations_with_measurements_and_only_averages_a_consistent_bias(self):
         from engine import llm_hooks
         policy = self._policy(quota={"proposer": "llm"})
+        policy.targets["Eff"]["unit"] = "%"
         state = self._state(policy, search_done=0)
         opening = policy.physical(state["records"][1]["x"])               # 第 2 个点是开局建议
         state["records"][1].update(label="开局建议", metrics={"Eff": 30.0, "Freq": 5.72, "Eff_fluc_rel": 0.1}, feasible=True, status="feasible")
@@ -1627,11 +1645,11 @@ class PhysicsAndQuotaTests(unittest.TestCase):
         state["records"][2].update(objective=0.5, quota={"proposer": "llm", "role": "explore", "item": item},
                                    metrics={"Eff": 0.5, "Freq": 6.7}, feasible=False)      # 读数不到最大值的 5%：死点
         text = llm_hooks.quota_transcript_text(policy, state)
-        self.assertIn("#2 开局设计：预期 5.8 / 45 / 2 → 实测 5.72 / 30 / —（可行），频率差 -0.080 GHz，效率差 -15.0 点", text)
-        self.assertIn("#3 名额·探索：预期 5.95 / 50 / — → 没起振", text)               # 没起振的频率是噪声峰，不进统计
+        self.assertIn("#2 开局设计：预期 5.8 / 45 / 2 → 仿真读数 5.72 / 30 / —（可行），频率差 -0.080 GHz，效率差 -15.0 点", text)
+        self.assertIn("#3 名额·探索：预期 5.95 / 50 / — → 未通过活点判据", text)
         self.assertNotIn("平均", text)                                                   # 只有一个起振的点：不给平均
         prompt = llm_hooks.inrun_prompt(policy, state, {"quota": {"ordinal": 2, "count": 5, "role": "explore"}})
-        self.assertIn("## 你之前的提议：预期对实测（成绩单）", prompt)
+        self.assertIn("## 你之前的提议：预期对仿真读数（成绩单）", prompt)
         self.assertIn("（你的开局设计）", prompt)
         self.assertIn("（你的名额·探索）", prompt)
         self.assertIn("执行的是“探索”那个候选", prompt)
@@ -1648,8 +1666,8 @@ class PhysicsAndQuotaTests(unittest.TestCase):
         for index, expected, freq in ((4, 5.79, 5.80), (5, 5.77, 5.80), (6, 5.80, 5.82)):
             proposal(index, expected, freq)
         text = llm_hooks.quota_transcript_text(policy, state)
-        self.assertIn("4 个起振的点平均 +0.020 GHz（+0.010 到 +0.030）", text)
-        self.assertIn("效率：实测平均是预期的 0.92 倍", text)
+        self.assertIn("4 个有效点平均 +0.020 GHz（+0.010 到 +0.030）", text)
+        self.assertIn("效率：仿真读数平均是预期的 0.92 倍", text)
         proposal(7, 5.90, 5.80)                                           # 实测比预期低：频率偏差的方向不一致了
         text = llm_hooks.quota_transcript_text(policy, state)
         self.assertNotIn("频率偏差", text)
@@ -1997,12 +2015,13 @@ class StuckJumpTests(unittest.TestCase):
     def test_jump_landings_are_marked_for_the_llm_and_explained_in_the_log(self):
         from engine import llm_hooks
         policy = self._policy(quota={"count": 5, "every": 5})
+        policy.targets["Eff"]["unit"] = "%"
         state = self._stuck(policy)
         advisor, _ = self._llm()
         forced, entry = task_bo.quota_proposal(policy, state, advisor, {})
         policy.observe(state, policy.propose(state, forced=forced), {**self.SAME, "Eff": 45.0}, 1.0)
         self.assertEqual(llm_hooks.proposal_mark(state["records"][-1]), "（你的换片区落点）")
-        self.assertIn("名额·换片区：预期 5.78 / 48 / — → 实测 5.8 / 45 / —", llm_hooks.quota_transcript_text(policy, state))
+        self.assertIn("名额·换片区：预期 5.78 / 48 / — → 仿真读数 5.8 / 45 / —", llm_hooks.quota_transcript_text(policy, state))
         self.assertIn("（你的换片区落点）", llm_hooks.inrun_prompt(policy, state, {}))
         text, point_index, meta = llm_hooks.quota_explanation(
             policy, {**entry, "target_role": "jump"}, {"role": "jump", "target_role": "jump", "item": forced[2]["item"]}, 1)
@@ -2156,7 +2175,7 @@ class TrustCenterTests(unittest.TestCase):
         one.observe(state, {**one._point(np.array(x(0.8, 0.8, 0.8, 0.8)), "search", "t"), "challenger": dict(session)},
                     {"Eff": 30.0, "Freq": 5.4, "Eff_fluc_rel": 0.1}, 1.0)
         self.assertNotIn("challenger", state)                                          # 步数改成 1：走一步会话就结束
-        for trust, message in [({"challengers": True, "margin": -0.1}, "功率门槛不能为负"),
+        for trust, message in [({"challengers": True, "margin": -0.1}, "主目标改善门槛不能为负"),
                                ({"challengers": True, "steps": 0}, "步数须为正整数"),
                                ({"challengers": True, "radius": 0.3}, "只能是 challengers")]:
             with self.assertRaisesRegex(ValueError, message):
@@ -2347,12 +2366,11 @@ class BandModuleTests(unittest.TestCase):
         physical = policy.physical(step["x"])
         handbook = (0.85 - 3.83 / 12) * 22                                                 # 手册 σ = 0.85 − 3.83/N，N = 12
         self.assertAlmostEqual(physical["cathode_r"], handbook, delta=0.005)
-        self.assertAlmostEqual(physical["Va"] / 1e3, 1.05 * v_bh(5.8, 22, handbook, 0.5, 6), delta=0.01)   # π 模门槛的 1.05 倍
+        self.assertEqual(physical["Va"], round(1.05 * v_bh(5.8, 22, physical["cathode_r"], 0.5, 6) * 1e3, 2))
         for name in ("anode_cavity_r", "slot_angle"):                                      # 几何不动
             self.assertEqual(physical[name], policy.physical(dead["x"])[name])
-        self.assertEqual((step["band"]["kind"], step["band"]["from"]), ("rescue", 91))   # 记下的两个数是目标值，落点是网格上的
-        self.assertAlmostEqual(step["band"]["cathode_radius"], handbook, delta=0.005)
-        self.assertAlmostEqual(step["band"]["voltage"] / 1e3, 1.05 * v_bh(5.8, 22, handbook, 0.5, 6), delta=0.01)
+        self.assertEqual(step["band"]["cathode_radius"], physical["cathode_r"])
+        self.assertEqual(step["band"]["voltage"], physical["Va"])
         self.assertEqual(state["band_tried"], [91])
         self.assertIsNone(policy._band_target(state)[1])                                   # 没有别的死点在带边：不救第二次
         revived = {**dead, "index": 92, "band": {"kind": "rescue", "from": 91}}
@@ -2517,8 +2535,8 @@ class BandModuleTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         policy = ColdBO(self._config(band={"rescue": True, "cavities": 12}, search=2))
         state = policy.new_state()
-        cathode = (0.85 - 3.83 / 12) * 22
-        voltage = 1.05 * v_bh(5.8, 22, cathode, 0.5, 6) * 1e3
+        cathode = round((0.85 - 3.83 / 12) * 22, 2)
+        voltage = round(1.05 * v_bh(5.8, 22, cathode, 0.5, 6) * 1e3, 2)
 
         def evaluate(physical):                        # 开局全死（带内的峰是噪声）；阴极、电压落在救活值上的才起振
             if abs(physical["cathode_r"] - cathode) < 0.02 and abs(physical["Va"] - voltage) < 2:
@@ -2606,7 +2624,10 @@ class BandModuleTests(unittest.TestCase):
         near = x(0.6, 0.5, 0.5, 0.5)                                                      # 预测 5.81，在砍线内
         locked, labels, _ = policy._lock_pool(state, far + [near], ["覆盖"] * 3, set(), [])
         self.assertEqual(([list(p) for p in locked], labels), ([near], ["覆盖"]))         # 只留下带内的那一个
-        self.assertEqual(policy._search(state)["label"], "覆盖")
+        with patch.object(policy, "_candidate_pool", return_value=(far, ["覆盖"] * 2, set())):
+            selected = policy._search(state)
+        self.assertEqual(selected["label"], "覆盖")
+        self.assertIn(selected["x"], far)
 
     def test_lock_can_leave_the_restart_step_alone(self):
         """重启步豁免（lock.restartFree，默认关）：开着时重启那一步不砍也不投影，选点和锁频关着一样。"""

@@ -104,6 +104,7 @@ class PointWorkflowTests(unittest.TestCase):
 
     def test_minimum_and_missing_value_agree_across_history_and_archive(self):
         self.options.update(confirmationCount=1, parameterDecimals=2)
+        self.payload["env"].update(solverTimeout=7200, pollInterval=4)
         self.solver.side_effect = [{"cost": None}, {"cost": 4}, {"cost": 2}, {"cost": 2}]
         task_id = self.start(expected=4)
         rows = self.rows(task_id)
@@ -122,8 +123,97 @@ class PointWorkflowTests(unittest.TestCase):
         self.assertEqual(summary["pre_confirmation_candidate"]["index"], 3)
         for call in self.solver.call_args_list:
             self.assertEqual(call.args[3]["parameterPrecision"], {"x": 2})
+            self.assertEqual((call.args[3]["solverTimeout"], call.args[3]["pollInterval"]), (7200, 4))
             self.assertEqual(Path(call.args[4]), self.archive / task_id / self.source.name)
         self.assertEqual(self.source.read_bytes(), b"source")
+
+    def test_export_keeps_gp_training_counts_separate_from_measured_results(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+        self.payload["targetsList"][0]["constraints"] = {"enable": True, "max": 8}
+        self.solver.side_effect = [{"cost": None}, {"cost": 4}, {"cost": 2}]
+        task_id = self.start()
+        response = self.client.get(f"/api/tasks/{task_id}/export")
+        self.assertEqual(response.status_code, 200)
+        book = load_workbook(BytesIO(response.content), read_only=True)
+        self.addCleanup(book.close)
+        headers, _, _, last = list(book.active.values)
+        row = dict(zip(headers, last))
+        self.assertEqual((row["主目标名"], row["主目标入模点数"], row["约束入模点数_cost"]), ("cost", 1, 1))
+        self.assertEqual((row["目标预测"], row["指标_cost"], row["可行点的cost"]), (4, 2, 2))
+        self.assertGreater(row["目标预测标准差"], 0)
+
+    def test_resume_rejects_rebound_variable_before_state_changes(self):
+        self.solver.side_effect = InterruptedError("fixture")
+        task_id = self.start()
+        with self.sessions.begin() as db:
+            task = db.get(Task, task_id)
+            config = deepcopy(task.config_json)
+            config["paramsList"][0]["name"] = "new_name_same_dimension"
+            task.config_json = config
+        response = self.client.post(f"/api/resume_optimization/{task_id}")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("不一致", response.json()["message"])
+        self.assertEqual(self.solver.call_count, 1)
+        with self.sessions() as db:
+            self.assertEqual(db.get(Task, task_id).status, "stopped")
+            self.assertEqual(db.get(Checkpoint, task_id).gen, 1)
+
+    def test_a_replaced_working_copy_cannot_accept_the_previous_tasks_checkpoint(self):
+        self.solver.side_effect = InterruptedError("fixture")
+        task_id = self.start()
+        copy = self.archive / task_id / self.source.name
+        copy.write_bytes(b"unrelated-tube")
+        response = self.client.post(f"/api/resume_optimization/{task_id}")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("副本", response.json()["message"])
+        self.assertEqual(self.solver.call_count, 1)
+        with self.sessions() as db:
+            self.assertEqual(db.get(Task, task_id).status, "stopped")
+            self.assertEqual(db.get(Checkpoint, task_id).gen, 1)
+
+    def test_direct_run_allows_solver_save_but_refuses_another_tube_on_resume(self):
+        def stopped(*args):
+            self.source.write_bytes(b"saved-by-solver")
+            raise InterruptedError("fixture")
+        self.solver.side_effect = stopped
+        with self.copy_mode("none"):
+            task_id = self.start()
+            self.source.write_bytes(b"different-tube")
+            response = self.client.post(f"/api/resume_optimization/{task_id}")
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(self.solver.call_count, 1)
+            self.source.write_bytes(b"saved-by-solver")
+            self.solver.side_effect = [{"cost": 4}, {"cost": 3}]
+            self.request("POST", f"resume_optimization/{task_id}")
+            self.assertEqual(self.solver.call_count, 3)
+
+    def test_precheck_and_old_parameter_import_cannot_start_a_replaced_file(self):
+        self.options["llmAssist"] = {"enabled": True, "precheck": True, "report": False}
+        report = self.request("POST", "precheck", json=self.payload)["precheck"]
+        self.options.update(precheckDecision="skipped", precheckId=report["precheckId"])
+        revision = main.project_revision(self.source)
+        self.source.write_bytes(b"replaced-under-the-same-name")
+        self.assertEqual(self.client.post("/api/start_optimization", json=self.payload).status_code, 422)
+        self.payload["projectRevision"] = revision
+        self.assertEqual(self.client.post("/api/start_optimization", json=self.payload).status_code, 409)
+        self.solver.assert_not_called()
+
+    def test_cst_launch_refuses_unknown_extraction_and_ambiguous_batch_inputs(self):
+        for field in ("solverTimeout", "pollInterval"):
+            bad = deepcopy(self.payload)
+            bad["env"][field] = 0
+            self.assertEqual(self.client.post("/api/start_optimization", json=bad).status_code, 422)
+        for kind in ("BO", "BO-COLD"):
+            payload = deepcopy(self.payload)
+            payload["algo"]["type"] = kind
+            payload["targetsList"][0]["extractMethod"] = "unsupported"
+            self.assertEqual(self.client.post("/api/start_optimization", json=payload).status_code, 422)
+        payload = deepcopy(self.payload)
+        payload["algo"].update(type="BO", bo=None)
+        payload["paramsList"].append(self.variable("x"))
+        self.assertEqual(self.client.post("/api/start_optimization", json=payload).status_code, 422)
+        self.solver.assert_not_called()
 
     def copy_mode(self, mode, **settings):
         """设置页“工程副本”的取值写进一份临时设置文件（engine/job_files.py 建副本时现读）。"""

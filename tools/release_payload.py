@@ -21,9 +21,10 @@ CORE = ("main.py", "database.py", "project_config.py", "schemas.py", "VERSION",
 ENGINE = tuple(f"engine/{name}.py" for name in """
     __init__ addon_installer api_chat_docs api_data_center api_settings archived_slopes bo_cold
     chat_context chat_docs checkpoint_manager cst_wrapper desktop_updater error_packager evaluator
-    home_summary job_files lawlib llm_advisor llm_garble llm_hooks llm_store magic_bridge nn_service
+    home_summary job_files kb_evidence kb_sources law_catalog lawlib llm_advisor llm_garble llm_hooks llm_store magic_bridge nn_service
     optimization_agent precheck rag_local task_bo task_chat task_runtime task_saea task_sweep
-    tube_archive tube_describe
+    tube_archive tube_describe api_wechat wechat_ilink wechat_bot wechat_session
+    wechat_reports wechat_results
 """.split())
 MODELS = tuple(name + suffix for name in ("S_Band Six_Cavities", "trihead_magnetron_model")
                for suffix in (".json", "_meta.pth", "_traced.pt"))
@@ -240,7 +241,7 @@ def smoke(data, version):
 
     if Path(database.DB_PATH).resolve() != data / "saea_data.db" or config.get_app_version() != version:
         raise RuntimeError("Wrong database or version in the staged application")
-    with TestClient(service.app, base_url="http://127.0.0.1") as client:
+    with TestClient(service.app, base_url="http://127.0.0.1", client=("127.0.0.1", 34010)) as client:
         home = client.get("/home")
         tasks = client.get("/api/tasks")
         docs = client.get("/api/llm/docs/__docs__")
@@ -248,6 +249,13 @@ def smoke(data, version):
             raise RuntimeError("Staged desktop application did not start with an empty workspace")
         if docs.status_code != 200 or ".pdf" not in docs.json()["supported"]:
             raise RuntimeError("Staged desktop document API unavailable")
+        headers = {"X-HPM-Token": client.get("/api/auth/session").json()["token"]}
+        runtime = client.get("/api/settings", headers=headers).raise_for_status().json()["runtime"]
+        if runtime["app_version"] != version or not runtime["is_desktop_mode"]:
+            raise RuntimeError("Desktop settings report an unexpected version or mode")
+        assistant = client.get("/api/wechat/status", headers=headers).raise_for_status().json()
+        if not assistant["commands"] or assistant["state"] != "idle" or assistant["bound"]:
+            raise RuntimeError("Expected an unbound, idle WeChat assistant on first run")
         if not (data / "knowledge/lawlib.db").is_file():
             raise RuntimeError("First-run law library was not initialized")
     database.engine.dispose()

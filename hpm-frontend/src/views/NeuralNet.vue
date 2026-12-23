@@ -425,7 +425,7 @@
           </template>
 
           <div
-            v-if="hasFrequencyTarget"
+            v-if="hasFrequencyTarget && !config.online.enable"
             class="frequency-target-panel"
           >
             <div
@@ -442,10 +442,11 @@
             </div>
             <n-input-number
               v-model:value="config.algo.targetFreq"
+              placeholder="请填写目标频率"
               :step="0.01"
               size="small"
             >
-              <template #suffix>GHz</template>
+              <template #suffix>{{ frequencyUnit }}</template>
             </n-input-number>
           </div>
 
@@ -559,13 +560,13 @@
         >
           <n-select
             v-model:value="currentModelKey"
-            :disabled="isRunning"
+            :disabled="isRunning || modelSwitching"
             :options="modelOptions"
             size="large"
             placeholder="请选择预训练的神经网络模型"
             style="flex: 1"
           />
-          <n-button type="primary" secondary size="large" :disabled="isRunning || !currentModelKey || !torchAddonAvailable" @click="loadModel">
+          <n-button type="primary" secondary size="large" :loading="modelSwitching" :disabled="isRunning || modelSwitching || !currentModelKey || !torchAddonAvailable" @click="loadModel">
             <template #icon><n-icon><FolderOpen /></n-icon></template>
             加载 / 切换模型
           </n-button>
@@ -709,7 +710,7 @@
                           >效率</span
                         >
                         <span class="text-neon-green" style="font-size: 20px"
-                          >{{ Number(bestGlobalMetrics.eff).toFixed(2) }} %</span
+                          >{{ Number(bestGlobalMetrics.eff * efficiencyDisplayScale).toFixed(2) }} %</span
                         >
                       </div>
 
@@ -745,7 +746,7 @@
                           >频率</span
                         >
                         <span class="text-neon-blue" style="font-size: 20px"
-                          >{{ Number(bestGlobalMetrics.freq).toFixed(3) }} GHz</span
+                          >{{ Number(bestGlobalMetrics.freq * frequencyDisplayScale).toFixed(3) }} {{ frequencyUnit }}</span
                         >
                       </div>
 
@@ -1159,9 +1160,7 @@
                     <div class="prediction-tile">
                       <div class="prediction-tile-label">
                         {{
-                          out.name === "Power"
-                            ? out.display.replace("(W)", "")
-                            : out.display
+                          out.display || out.name
                         }}
                       </div>
 
@@ -1347,9 +1346,8 @@
             </n-form-item>
           </n-gi>
           <n-gi>
-            <n-form-item label="稳态提取起始时间 (Stable Time)">
+            <n-form-item label="稳态起始时间（CST 时间轴原单位）">
               <n-input-number v-model:value="config.online.stableTime" :min="0" :step="1">
-                <template #suffix>ns</template>
               </n-input-number>
             </n-form-item>
           </n-gi>
@@ -1584,7 +1582,7 @@ const dialog = useDialog();
 const isDarkMode = inject("globalTheme", ref(true));
 const islandState = inject("islandState");
 const currentModelMeta = ref({
-  targetFreq: 2.4, // 目标靶心频率
+  targetFreq: null,
   freqSpan: 0.2, // 仪表盘左右显示的跨度 (±0.2)
   safeZone: 0.05, // 绿色的合格安全区 (±0.05)
   powerMax: 1000, // 功率表盘的初始最大刻度
@@ -1624,6 +1622,7 @@ const currentTaskId = ref(null);
 const showOnlineConfigModal = ref(false);
 const isModelLoaded = ref(false);
 const currentModelKey = ref(null);
+const modelSwitching = ref(false);
 const torchAddonAvailable = ref(null);
 const torchAddonInstalled = ref(true);
 const API_BASE = "/api";
@@ -1684,7 +1683,7 @@ const config = reactive({
     nGen: 20,
     pc: 0.7,
     pm: 0.2,
-    targetFreq: 6.0,
+    targetFreq: null,
     weights: {},
     useAdaptiveMut: true,
     mutPhases: [0.5, 0.7],
@@ -1726,8 +1725,8 @@ const updateScatterChart = () => {
   const yName = yOption ? yOption.label : scatterY.value;
   const xConf = outputOptions.value.find((o) => o.value === scatterX.value);
   const yConf = outputOptions.value.find((o) => o.value === scatterY.value);
-  const xScale = xConf?.scale_factor || 1;
-  const yScale = yConf?.scale_factor || 1;
+  const xScale = xConf?.chartScale ?? 1;
+  const yScale = yConf?.chartScale ?? 1;
 
   // 将后端传来的对象数组，映射成 ECharts 需要的二维数组
   const plotData = paretoData.filter(d =>
@@ -1760,7 +1759,7 @@ const updateBoxplotChart = () => {
   const targetKey = boxplotTarget.value;
   const opt = outputOptions.value.find((o) => o.value === targetKey);
   const yName = opt ? opt.label : targetKey;
-  const scale = opt?.scale_factor || 1;
+  const scale = opt?.chartScale ?? 1;
 
   // 1. 从存满字典的 boxplotData 中，提取用户当前选中指标的历代数据，并执行缩放 (如 W 转 MW)
   const seriesData = boxplotData.map(({ values }) => {
@@ -1773,19 +1772,21 @@ const updateBoxplotChart = () => {
 
   // 2. 特例判断：如果当前看的是频率(Frequency)，画一条耀眼的绿色目标基准线
   let markLineOpt = null;
-  if (targetKey.toLowerCase().includes("freq")) {
-    const targetVal = config.algo.targetFreq;
+  const targetVal = config.online.enable
+    ? config.online.targetsList.find(t => t.name === targetKey && t.mode === "target")?.target_val
+    : config.algo.targetFreq;
+  if (/freq|频率/i.test(targetKey) && Number.isFinite(targetVal)) {
     markLineOpt = {
       symbol: ["none", "none"],
       data: [
         {
-          yAxis: targetVal,
+          yAxis: targetVal * scale,
           name: "Target",
           lineStyle: { color: "#22a87a", type: "dashed", width: 2 },
           label: {
             show: true,
             position: "end",
-            formatter: `靶心: ${targetVal} GHz`,
+            formatter: `靶心 ${targetVal * scale} ${frequencyUnit.value}`,
             color: "#22a87a",
           },
         },
@@ -1827,14 +1828,20 @@ const outputOptions = computed(() => {
         !out.name.toLowerCase().includes("logit") &&
         !out.name.toLowerCase().includes("class"),
     )
-    .map(({ out, originalIndex }) => ({
-      label: out.display,
-      value: out.name,
-      model_index:
-        out.model_index !== undefined ? out.model_index : originalIndex,
-      needs_inverse: out.needs_inverse,
-      scale_factor: out.scale_factor,
-    }));
+    .map(({ out, originalIndex }) => {
+      // 直接推演输出原始单位，演化监控已经乘过目标的量纲系数。
+      const target = config.online.targetsList.find(t => t.name === out.name);
+      const legacyPercent = out.name === "Efficiency" && out.display?.includes("%") && !out.unit;
+      const displayScale = out.scale_factor ?? (legacyPercent ? 100 : 1);
+      return {
+        label: out.display || out.name,
+        value: out.name,
+        model_index: out.model_index ?? out.index ?? originalIndex,
+        needs_inverse: out.needs_inverse,
+        scale_factor: out.scale_factor,
+        chartScale: displayScale / (Number(target?.multiplier) || 1),
+      };
+    });
 });
 
 const scatterAxisOptions = computed(() => {
@@ -1850,10 +1857,16 @@ const scatterAxisOptions = computed(() => {
 
 // 3. 判断是否包含需要靶向逼近的指标（比如频率）
 const hasFrequencyTarget = computed(() => {
-  return optimizableTargets.value.some((out) =>
-    out.name.toLowerCase().includes("freq"),
-  );
+  return optimizableTargets.value.some(out => /freq|频率/i.test(out.name));
 });
+const frequencyUnit = computed(() => {
+  const out = optimizableTargets.value.find(item => /freq|频率/i.test(item.name));
+  return out?.unit || out?.display?.match(/[kMGT]?Hz/i)?.[0] || "";
+});
+const frequencyDisplayScale = computed(() =>
+  outputOptions.value.find(item => /freq|频率/i.test(item.value))?.chartScale ?? 1);
+const efficiencyDisplayScale = computed(() =>
+  outputOptions.value.find(item => /efficiency|效率/i.test(item.value))?.chartScale ?? 1);
 const paramOptions = computed(() =>
   currentParams.value.map((p) => ({ label: p.name, value: p.cstName })),
 );
@@ -2289,11 +2302,15 @@ onMounted(async () => {
 });
 
 const applyModelConfig = (configObj) => {
+  if (currentModelConfig.value && currentModelConfig.value.model_id !== configObj.model_id) {
+    config.online.cstPath = "";
+  }
   currentModelConfig.value = configObj; // 存入全局，供图表和预测使用
 
   config.algo.weights = {}; // 清空上一个模型的权重
 
-  config.algo.targetFreq = configObj.meta?.target_freq || 6.0;
+  const frequency = Number(configObj.meta?.target_freq);
+  config.algo.targetFreq = Number.isFinite(frequency) && frequency > 0 ? frequency : null;
 
   // 分类标签由校验状态决定，不能作为需要填写测量路径的回归输出。
   const optTargets = configObj.outputs.filter(out =>
@@ -2302,7 +2319,9 @@ const applyModelConfig = (configObj) => {
   const defaultWeight = Math.floor(100 / (optTargets.length || 1));
 
   config.online.targetsList = optTargets.map((out) => {
-    const isFreq = out.name.toLowerCase().includes("freq");
+    const isFreq = /freq|频率/i.test(out.name);
+    const legacyEfficiency = out.name === "Efficiency" && out.display?.includes("%") &&
+      out.scale_factor == null && !out.unit;
 
     return {
       name: out.name,
@@ -2310,9 +2329,9 @@ const applyModelConfig = (configObj) => {
       path: "",
       mode: isFreq ? "target" : "maximize",
       extractMethod: isFreq ? "freq_peak" : "time_mean",
-      multiplier: 1.0,
-      reference_scale: isFreq ? (configObj.meta?.target_freq || 2.45) : 100.0,
-      target_val: isFreq ? (configObj.meta?.target_freq || 2.45) : 0.0,
+      multiplier: legacyEfficiency ? 100 : 1,
+      reference_scale: isFreq ? (config.algo.targetFreq ?? 1) : 100.0,
+      target_val: isFreq ? config.algo.targetFreq : 0.0,
       tolerance: isFreq ? 0.05 : 0.0,
       weight: defaultWeight,
       constraints: {
@@ -2339,13 +2358,13 @@ const applyModelConfig = (configObj) => {
 
   currentParams.value = configObj.input_features.map((p) => ({
     ...p,
-    cstName: p.cst_name,
+    cstName: p.cst_name || p.name,
     predValue: p.default ?? (p.min + p.max) / 2, // 支持 default 为 0
   }));
 
   // 更新仪表盘的元数据
-  currentModelMeta.value.targetFreq = configObj.meta.target_freq || 0;
-  currentModelMeta.value.powerMax = configObj.meta.power_max || 1000;
+  currentModelMeta.value.targetFreq = config.algo.targetFreq;
+  currentModelMeta.value.powerMax = configObj.meta?.power_max ?? 1000;
 
   if (currentParams.value.length >= 2) {
     scanX.value = currentParams.value[0].cstName;
@@ -2417,11 +2436,13 @@ const attachRunningTask = async (taskId) => {
 };
 
 const loadModel = async () => {
+  if (modelSwitching.value) return;
   if (!torchAddonAvailable.value) {
     return message.warning("PyTorch 可选组件未启用或未安装，请先在系统设置中检查组件状态");
   }
   if (!currentModelKey.value) return message.warning("请选择模型！");
   const requestedModel = currentModelKey.value;
+  modelSwitching.value = true;
   message.loading("正在从服务器加载模型与预处理张量...");
 
   try {
@@ -2433,15 +2454,22 @@ const loadModel = async () => {
     const data = await res.json();
 
     if (res.ok) {
+      if (isPageUnmounting) return;
+      if (data.manifest) modelRegistry.value[requestedModel] = data.manifest;
       historyRequest?.abort();
       clearAllData();
       predictionResults.value = {};
+      freqDeltaText.value = "";
+      scanX.value = scanY.value = scanZ.value = null;
+      surfaceChart?.clear();
       applyModelConfig(modelRegistry.value[requestedModel]);
+      const loaded = currentModelConfig.value;
       message.success(`模型载入完毕: 识别到 ${data.input_dim} 维输入特征`);
       fetch(`${API_BASE}/nn/global_importance`)
         .then((r) => (r.ok ? r.json() : {}))
         .then((imp) => {
           nextTick(() => {
+            if (isPageUnmounting || currentModelConfig.value !== loaded) return;
             initAllCharts();
             if (imp?.importance) renderGlobalShap(imp.importance);
             setTimeout(handleResize, 350);
@@ -2449,6 +2477,7 @@ const loadModel = async () => {
         })
         .catch(() => {
           nextTick(() => {
+            if (isPageUnmounting || currentModelConfig.value !== loaded) return;
             initAllCharts();
             setTimeout(handleResize, 350);
           });
@@ -2458,12 +2487,18 @@ const loadModel = async () => {
     }
   } catch (err) {
     message.error("网络请求失败");
+  } finally {
+    modelSwitching.value = false;
   }
 };
 
 const formatPower = (val) => {
-  const num = parseFloat(val);
-  if (isNaN(num)) return "--";
+  const out = optimizableTargets.value.find(item => /power|功率/i.test(item.name));
+  const scale = outputOptions.value.find(item => item.value === out?.name)?.chartScale ?? 1;
+  const num = Number(val) * scale;
+  if (!Number.isFinite(num)) return "--";
+  const unit = out?.unit || out?.display?.match(/[kMGTmµμn]?W\b/)?.[0] || "";
+  if (unit !== "W") return [num.toFixed(2), unit].filter(Boolean).join(" ");
   if (Math.abs(num) >= 1e6) return (num / 1e6).toFixed(2) + " MW";
   if (Math.abs(num) >= 1e3) return (num / 1e3).toFixed(2) + " kW";
   return num.toFixed(2) + " W";
@@ -2714,6 +2749,38 @@ const startOptimization = async () => {
   if (!currentParams.value.length) {
     return message.warning("当前模型没有可演化的输入参数！");
   }
+  const { popSize, nGen } = config.algo;
+  if (![popSize, nGen].every(value => Number.isSafeInteger(value) && value > 0)) {
+    return message.warning("种群数量和迭代代数必须为正整数");
+  }
+  if (currentParams.value.some(p => !Number.isFinite(p.min) || !Number.isFinite(p.max) || p.min > p.max)) {
+    return message.warning("请填写有效的输入参数上下限");
+  }
+  if (config.online.enable) {
+    const { kSamples, stableTime, useStableTime = true } = config.online;
+    if (!Number.isSafeInteger(kSamples) || kSamples < 1 || kSamples > popSize) {
+      return message.warning("每代验证样本数须为正整数且不超过种群数量");
+    }
+    if (useStableTime && (!Number.isFinite(stableTime) || stableTime < 0)) {
+      return message.warning("请按 CST 时间轴原单位填写有效的非负稳态起始时间");
+    }
+  }
+  for (const target of config.online.targetsList) {
+    const frequency = ["freq_peak", "time_fft"].includes(target.extractMethod);
+    const multiplier = target.multiplier === undefined ? 1 : Number(target.multiplier);
+    if (!Number.isFinite(multiplier) || !multiplier || (frequency && multiplier < 0)) {
+      return message.warning((target.display || target.name) + (frequency ? " 的频率量纲乘数须为正数" : " 的量纲乘数须为非零有限数"));
+    }
+    if (target.reference_scale !== undefined && !(Number.isFinite(target.reference_scale) && target.reference_scale > 0)) {
+      return message.warning((target.display || target.name) + " 的基准尺须为正数");
+    }
+    if (target.mode !== "target") continue;
+    const value = !config.online.enable && /freq|频率/i.test(target.name)
+      ? config.algo.targetFreq : target.target_val;
+    if (!Number.isFinite(value) || (frequency && value <= 0)) {
+      return message.warning("请填写有效的目标值 " + (target.display || target.name));
+    }
+  }
   if (config.online.enable && !config.online.cstPath?.trim()) {
     return message.warning("在线学习模式下必须配置 CST 项目路径！");
   }
@@ -2753,7 +2820,7 @@ const startOptimization = async () => {
       if (config.algo.weights[t.name] !== undefined) {
         t.weight = config.algo.weights[t.name];
       }
-      if (t.name.toLowerCase().includes('freq')) {
+      if (/freq|频率/i.test(t.name)) {
         t.target_val = config.algo.targetFreq;
       }
     });
@@ -2770,8 +2837,8 @@ const startOptimization = async () => {
     model_id: currentModelConfig.value?.model_id,
     bounds: bounds,
     param_names: currentParams.value.map((p) => p.cstName), 
-    pop_size: config.algo.popSize || 20,
-    n_gen: config.algo.nGen || 20,
+    pop_size: popSize,
+    n_gen: nGen,
     pc: config.algo.pc ?? 0.7,
     pm: config.algo.pm ?? 0.2,
     target_freq: config.algo.targetFreq,
@@ -2996,7 +3063,7 @@ const initAllCharts = () => {
       // 读取配置的最大值，如果没有则给一个默认值
       let gaugeMax = 100;
       if (out.name === "Power") gaugeMax = currentModelMeta.value.powerMax;
-      else if (out.name === "Frequency")
+      else if (out.name === "Frequency" && currentModelMeta.value.targetFreq)
         gaugeMax = currentModelMeta.value.targetFreq * 2;
 
       return {
@@ -3117,6 +3184,8 @@ const initOnlineLossChart = () => {
 
 // 预测执行
 const predictSingle = async () => {
+  const model = currentModelConfig.value;
+  if (!model || modelSwitching.value) return;
   message.loading("Neural Network Inference...");
   try {
     const selectedOpt =
@@ -3128,6 +3197,8 @@ const predictSingle = async () => {
         : 0
       : -1;
     const payload = {
+      model_id: model.model_id,
+      param_names: currentParams.value.map(p => p.cstName),
       features: currentParams.value.map((p) => p.predValue),
       target_index: targetIdx, //把索引发给后端
     };
@@ -3140,29 +3211,26 @@ const predictSingle = async () => {
 
     const result = await res.json();
 
+    if (isPageUnmounting || currentModelConfig.value !== model || modelSwitching.value) return;
     if (res.ok && result.raw_predictions) {
       if (currentModelConfig.value) {
         const newResults = {};
 
         currentModelConfig.value.outputs.forEach((out, loopIndex) => {
           // 优先读取 JSON 里的 model_index，让数据绝对对齐！
-          const idx =
-            out.model_index !== undefined ? out.model_index : loopIndex;
+          const idx = out.model_index ?? out.index ?? loopIndex;
           let val = result.raw_predictions[idx];
 
           // 如果 JSON 里配置了 scale_factor (比如 0.000001 转 MW)，自动换算
-          if (out.scale_factor !== undefined) {
+          if (out.scale_factor != null) {
             val = val * out.scale_factor;
-          } else if (out.name === "Efficiency" && val <= 1.05) {
+          } else if (out.name === "Efficiency" && out.display?.includes("%") && !out.unit) {
             val = val * 100;
           }
 
           const backendKey = out.name.toLowerCase();
           if (val !== undefined && val !== null && !isNaN(val)) {
-            // 如果是功率，直接使用自带的 formatPower 自动加上 MW / kW 单位
-            if (out.name === "Power") {
-              newResults[backendKey] = formatPower(val);
-            } else if (out.name === "Frequency") {
+            if (out.name === "Frequency") {
               newResults[backendKey] = val.toFixed(3);
             } else {
               newResults[backendKey] = val.toFixed(2);
@@ -3173,14 +3241,17 @@ const predictSingle = async () => {
 
           // 处理频率提示
           if (out.name === "Frequency") {
-            const target = currentModelMeta.value.targetFreq || 0;
-            const diff = Math.abs(val - target);
-            if (diff <= 0.05) {
+            const cfg = config.online.targetsList.find(t => t.name === out.name);
+            const target = config.online.enable ? cfg?.target_val : config.algo.targetFreq;
+            freqDeltaText.value = "";
+            if (!Number.isFinite(target) || cfg?.mode !== "target") return;
+            const diff = Math.abs(val - target * frequencyDisplayScale.value);
+            if (diff <= cfg.tolerance * Math.abs(frequencyDisplayScale.value)) {
               freqStatusClass.value = "text-neon-green";
-              freqDeltaText.value = `达标 · 偏离靶心 ${diff.toFixed(3)} GHz`;
+              freqDeltaText.value = `达标 · 偏离靶心 ${diff.toFixed(3)} ${frequencyUnit.value}`;
             } else {
               freqStatusClass.value = "text-neon-orange";
-              freqDeltaText.value = `偏离靶心 ${diff.toFixed(3)} GHz`;
+              freqDeltaText.value = `偏离靶心 ${diff.toFixed(3)} ${frequencyUnit.value}`;
             }
           }
         });
@@ -3189,7 +3260,7 @@ const predictSingle = async () => {
       }
       message.success("推演完成");
       nextTick(() => {
-        renderLocalShap(result.local_shap);
+        if (!isPageUnmounting && currentModelConfig.value === model) renderLocalShap(result.local_shap);
       }); //触发局部特征瀑布图
     } else {
       message.error(result.detail || "后端未返回有效的预测数据");
@@ -3288,7 +3359,8 @@ const restoreHistoryTask = async () => {
       ![sourceConfig.model_id, sourceConfig.saved_model_id].includes(model.model_id);
     const inputsChanged = sourceConfig?.param_names?.length &&
       JSON.stringify(sourceConfig.param_names) !== JSON.stringify(pNames);
-    const outputKeys = rows => rows.map(o => [o.name, o.model_index, o.scale_factor, o.display]);
+    const outputKeys = rows => rows.map((o, i) =>
+      [o.name, o.model_index ?? o.index ?? i, o.scale_factor, o.display, o.unit, o.needs_inverse]);
     const outputsChanged = snapshot?.outputs?.length &&
       JSON.stringify(outputKeys(snapshot.outputs)) !== JSON.stringify(outputKeys(model.outputs));
     if (differentModel || inputsChanged || outputsChanged) {
@@ -3399,6 +3471,8 @@ const restoreHistoryTask = async () => {
 
 // 生成 3D 曲面
 const generate3DScan = async () => {
+  const model = currentModelConfig.value;
+  if (!model || modelSwitching.value) return;
   if (scanX.value === scanY.value) return message.error("X和Y轴变量不能相同！");
   if (!scanZ.value) return message.error("请选择Z轴目标！");
   if (!surfaceChart) return;
@@ -3422,21 +3496,8 @@ const generate3DScan = async () => {
       return message.error("当前输出不支持地形图，请重新选择 Z 轴指标");
     }
 
-    //对齐 PyTorch 后端顺序与反归一化标志
-    let realIndex =
-      selectedOutput.model_index !== undefined ? selectedOutput.model_index : 1;
-    let needsInv = selectedOutput.needs_inverse === true;
-
-    const lowerName = selectedOutput.value.toLowerCase();
-    if (lowerName.includes("power")) {
-      realIndex = 1; // 功率头固定是 1
-      if (selectedOutput.needs_inverse === undefined) needsInv = true; // 功率必须反归一化
-    } else if (lowerName.includes("freq")) {
-      realIndex = 2; // 频率头固定是 2
-      if (selectedOutput.needs_inverse === undefined) needsInv = false;
-    }
-
     const payload = {
+      model_id: model.model_id,
       scan_x: scanX.value,
       scan_y: scanY.value,
       base_params: baseParams,
@@ -3446,10 +3507,9 @@ const generate3DScan = async () => {
       y_max: yParam.max,
       grid_size: 30,
 
-      // 发送硬核校准过的靶向信息给后端
-      target_index: realIndex,
+      target_index: selectedOutput.model_index,
       target_name: selectedOutput.value,
-      needs_inverse: needsInv,
+      needs_inverse: selectedOutput.needs_inverse === true,
     };
 
     const res = await fetch(`${API_BASE}/nn/scan3d`, {
@@ -3459,20 +3519,15 @@ const generate3DScan = async () => {
     });
     const result = await res.json();
 
+    if (isPageUnmounting || currentModelConfig.value !== model || modelSwitching.value ||
+      scanX.value !== payload.scan_x || scanY.value !== payload.scan_y || scanZ.value !== payload.target_name) return;
     if (!res.ok) {
       throw new Error(result.detail || "地形图计算失败");
     }
 
     if (res.ok) {
-      let zScale = selectedOutput.scale_factor || 1;
-      let axisName = selectedOutput.label || scanZ.value;
-
-      // 自动转换地形图为 MW 显示 
-      if (lowerName.includes("power") && zScale === 1) {
-        zScale = 1e-6; // 缩小 10^6 倍转为 MW
-        axisName = axisName.replace("(W)", "(MW)");
-        if (!axisName.includes("(MW)")) axisName += " (MW)";
-      }
+      const zScale = selectedOutput.scale_factor ?? 1;
+      const axisName = selectedOutput.label || scanZ.value;
 
       const scaledSurfaceData = result.surface_data.map((point) => [
         point[0],
@@ -3519,7 +3574,6 @@ const generate3DScan = async () => {
             max: "dataMax",
           },
 
-          // 使用处理好的轴名称 (MW)
           zAxis3D: {
             type: "value",
             name: axisName,

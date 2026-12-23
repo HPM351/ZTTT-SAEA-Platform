@@ -144,7 +144,8 @@ def browser_fixtures(main, root):
         torch.jit.trace(model, torch.ones(1, 2)),
         {"model_id": "fixture", "display_name": "Browser Model",
          "input_features": [{"name": x, "cst_name": x, "default": 1, "min": 0, "max": 2} for x in "xy"],
-         "outputs": [{"name": "Efficiency", "display": "Output", "model_index": 0, "type": "primary"}],
+         "outputs": [{"name": "Efficiency", "display": "Output", "model_index": 0, "type": "primary",
+                      "scale_factor": 100}],  # This fixture explicitly requests percentage display.
          "meta": {"topology": "single_head"}},
         {"scaler_X": scaler(2), "scaler_y": scaler(1)})
 

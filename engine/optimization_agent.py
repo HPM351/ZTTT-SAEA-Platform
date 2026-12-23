@@ -33,30 +33,43 @@ RECURSION_LIMIT = 16      # 每一轮“模型 + 工具”占 2 步：够 7 轮�
 
 
 def _value_text(policy, name, value):
-    """一个参数值：电压写成 kV，其余 4 位有效数字。"""
+    """一个参数值，电压写成 kV。"""
     if name == policy.roles.get("voltage"):
-        return f"{name} {float(value) / 1e3:.4g} kV"
-    return f"{name} {float(value):.4g}"
+        return f"{name} {float(value) / 1e3:.12g} kV"
+    return f"{name} {float(value):.12g}"
 
 
 def _change_text(policy, name, delta):
     """一个参数相对基准的变化，带正负号。"""
-    return f"{name} {float(delta) / 1e3:+.4g} kV" if name == policy.roles.get("voltage") else f"{name} {float(delta):+.4g}"
+    return f"{name} {float(delta) / 1e3:+.12g} kV" if name == policy.roles.get("voltage") else f"{name} {float(delta):+.12g}"
+
+
+def _reading(value, digits):
+    """保留原有简短显示，舍入会改变数值时用有效数字。"""
+    fixed = f"{value:.{digits}f}"
+    return fixed if float(fixed) == value else f"{value:.12g}"
 
 
 def _short_metric(key):
     return (key.replace("_fluc_rel", "相对波动").replace("_fluc_abs", "绝对波动").replace("_side_ratio", "杂模比"))
 
 
-def _metrics_text(record):
-    """一个点量到的各项指标，不是约束的也列（效率的绝对值）；没有的写“无读数”。"""
-    return "，".join(f"{_short_metric(k)} {'无读数' if v is None else format(v, '.4g')}"
-                     for k, v in (record.get("metrics") or {}).items()) or "无"
+def _metrics_text(record, policy=None):
+    """仿真结果保留有效数字，排除错误记录与谱峰缺失标记。"""
+    from .bo_cold import number
+    from .llm_hooks import prompt_metrics
+    if record.get("error") or record.get("status") == "solve_error":
+        return "记录有错误，不作数值比较"
+    metrics = record.get("metrics") or {}
+    if policy is not None:
+        metrics = prompt_metrics(policy, metrics)
+    return "，".join(f"{_short_metric(k)} {'无读数' if number(v) is None else format(float(v), '.12g')}"
+                     for k, v in metrics.items() if not k.startswith("_") and not k.endswith("_curve")) or "无"
 
 
 def _limit_text(bound):
-    low = "−∞" if bound.low == float("-inf") else format(bound.low, ".4g")
-    high = "+∞" if bound.high == float("inf") else format(bound.high, ".4g")
+    low = "−∞" if bound.low == float("-inf") else format(bound.low, ".12g")
+    high = "+∞" if bound.high == float("inf") else format(bound.high, ".12g")
     return f"{_short_metric(bound.metric)} ∈ [{low}, {high}]"
 
 
@@ -113,10 +126,12 @@ def _get_tools():
             return "错误：没有活跃的优化任务"
         records = state["records"]
         best = policy.best(records)
+        from .llm_hooks import reading_notes
         lines = [
             f"任务 {_ctx['task_id']} 状态:",
             f"  主目标: {'最大化' if policy.sign > 0 else '最小化'} {policy.objective}",
             "  约束: " + "；".join(_limit_text(b) for b in policy.limits),
+            *reading_notes(policy),
             f"  已完成: {len(records)} 点",
             f"  信赖域半径: {state['radius']:.3f}",
             f"  搜索策略: {'全域重启' if state['restart'] else '信赖域搜索'}",
@@ -124,16 +139,17 @@ def _get_tools():
         if best:
             # 复盘要讲“在哪些参数方向上成功”：最优点的参数、各项指标、相对基准改了什么，都得给它
             physical = policy.physical(best["x"])
-            lines.append(f"  当前最优: #{best['index']} 目标={best['objective']:.4f}")
+            lines.append(f"  当前最优: #{best['index']} 目标={_reading(best['objective'], 4)}（已搜索可行点，需另核复算）")
             lines.append("  最优点的参数: " + "，".join(_value_text(policy, name, physical[name]) for name in policy.names))
-            lines.append("  最优点的各项指标: " + _metrics_text(best))
+            lines.append("  最优点的各项指标: " + _metrics_text(best, policy))
             baseline = next((r for r in records if r.get("label") == "基准"), None)
             if baseline is not None:
                 base = policy.physical(baseline["x"])
                 changed = [_change_text(policy, name, physical[name] - base[name]) for name in policy.names
-                           if abs(physical[name] - base[name]) > 1e-9 * max(1.0, abs(base[name]))]
+                           if physical[name] != base[name]]
                 lines.append("  最优相对基准的参数变化: " + ("，".join(changed) or "无"))
-                lines.append("  基准点的各项指标: " + _metrics_text(baseline))
+                lines.append("  基准点的各项指标: " + _metrics_text(baseline, policy))
+                lines.append(f"  基准点可行={baseline['feasible']}，记录有错误={bool(baseline.get('error'))}")
         confirmation = [r for r in records if r.get("phase") == "confirmation"]
         searched = [r for r in records if r.get("phase") != "confirmation"]
         lines.append(f"  可行点: {sum(1 for r in searched if r['feasible'])} 个（开局和搜索共 {len(searched)} 点里）")
@@ -142,30 +158,30 @@ def _get_tools():
             lines.append("  收尾复算（已有设计重新仿真，不是搜索点）: " + "；".join(
                 f"#{r['index']} {r.get('label', '')}" + (f"，对应第 {r['candidate_index']} 个点" if r.get("candidate_index") else "")
                 + f"，{'可行' if r['feasible'] else '不可行'}" for r in confirmation))
+            for r in confirmation:
+                matched = bool(best and policy._point_key(r["x"]) == policy._point_key(best["x"]))
+                lines.append(f"  #{r['index']} 与当前最优参数相同={matched}，记录有错误={bool(r.get('error'))}，"
+                             + _metrics_text(r, policy))
         # 最近 5 个点的摘要
         lines.append("  最近点:")
         for r in records[-5:]:
-            obj = None if r["objective"] is None else round(r["objective"], 4)
+            obj = None if r["objective"] is None else f"{r['objective']:.12g}"
             freq = r["constraints"].get(policy.frequency) if policy.frequency else None
-            freq_s = f" 频率={freq:.3f}" if freq is not None else ""
+            freq_s = f" 频率={_reading(freq, 3)}" if freq is not None else ""
             again = "（收尾复算，不是搜索点）" if r.get("phase") == "confirmation" else ""
             lines.append(f"    #{r['index']} [{r['status']}] 目标={obj}{freq_s}{again}")
         return "\n".join(lines)
 
     @tool
     def get_sensitivity_report(query: str) -> str:
-        """获取灵敏度分析报告：各优化变量对各输出指标的带符号梯度。
+        """获取灵敏度分析报告，列出局部差分估计。
         可以查询某个变量的灵敏度，或全量报告。"""
         _ctx = context.get()
         policy, state = _ctx["policy"], _ctx["state"]
         if policy is None or state is None:
             return "错误：没有活跃任务"
-        report = policy.sensitivity_report(state["records"])
-        lines = ["灵敏度报告(带符号梯度,按归一化量程):"]
-        for target, grads in report.items():
-            if grads:
-                g = ", ".join(f"{k}={v:+.3g}" for k, v in grads.items())
-                lines.append(f"  {target}: {g}")
+        lines = ["灵敏度报告（局部差分斜率乘以本任务量程，不能外推全程或证明因果）"]
+        lines.extend(policy.sensitivity_prompt_lines(state["records"]))
         if len(lines) == 1:
             lines.append("  (灵敏度数据不足)")
             # 说清缺的原因：纯铺开开局、不带归档敏感度的运行本来就算不出梯度，模型别把它当成这一轮的毛病、建议下一轮重跑
@@ -175,7 +191,7 @@ def _get_tools():
             if missing:
                 lines.append("  （原因：这次运行没有" + "、也没有".join(missing)
                              + "，所以算不出梯度——这是开局的配置决定的（纯铺开、不带先验的运行本来就没有），不是灵敏度模块出了故障；"
-                               "机制解释只能依据知识库，报告里要注明是手册推出来的、不是实测梯度）")
+                               "若提出机制假设，请注明出处与验证条件，不得据此补写梯度）")
         return "\n".join(lines)
 
     @tool
@@ -200,18 +216,10 @@ def _get_tools():
 
     @tool
     def query_knowledge_base(query: str) -> str:
-        """检索磁控管设计手册和相对论磁控管论文知识库。
-        可以查询设计公式、物理机制、结构参数选取方法等。"""
+        """检索手册、教材和论文的适用范围与经核对的物理说明。"""
         try:
-            from engine.rag_local import search
-            results = search(query, top_k=3)
-            if not results:
-                return "知识库中未找到相关内容"
-            lines = []
-            for r in results:
-                src = r["source"][:30]
-                lines.append(f"[{src}] {r['content'][:300]}")
-            return "\n---\n".join(lines)
+            from engine.rag_local import format_evidence, search
+            return format_evidence(search(query, top_k=3), query) or "没有可核对的资料，请勿补造出处。"
         except Exception as e:
             return f"知识库查询失败: {e}"
 
@@ -243,10 +251,11 @@ def _get_or_create_agent():
         SYSTEM_PROMPT = (
             "你是高功率微波器件(相对论磁控管)的PIC仿真优化助手，"
             "嵌入在贝叶斯优化管线中。你可以通过工具查看当前任务状态和灵敏度数据，"
-            "检索磁控管设计手册知识库，以及在权限允许时调整优化参数。\n"
+            "检索手册、教材和论文，以及在权限允许时调整优化参数。\n"
             "行为准则:\n"
             "1. 回答基于工具返回的实际数据，不编造数值\n"
-            "2. 建议参数调整时给出物理依据(引用灵敏度梯度或手册条目)\n"
+            "2. 分开写本次仿真、历史差分、外部资料与推断。只按资料注明的范围和出处引用，"
+            "不推测缺失公式、页码或参数方向。多参数同时变化不能归因于单一变量。\n"
             "3. 不确定时明确说'数据不足，建议先跑X'\n"
             "4. 调整信赖域前先查看当前状态(用get_task_state)\n"
             "5. 回复用中文，简洁专业"

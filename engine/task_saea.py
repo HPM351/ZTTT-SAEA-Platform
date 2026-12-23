@@ -10,7 +10,7 @@ from .cst_wrapper import run_single_simulation
 from .evaluator import score_and_validity
 from .checkpoint_manager import save_checkpoint, load_checkpoint
 from .error_packager import ErrorPackager
-from .job_files import remove_working_project, working_project
+from .job_files import remove_working_project, working_project, remember_work_revision
 
 
 def recorded_batch(task_id, gen, population, names, fixed, planned):
@@ -59,7 +59,7 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
             scr, metrics, waves, valid = recorded[index]
         else:
             try:
-                param_key = tuple(round(p[k], 5) for k in sorted(p.keys()))
+                param_key = tuple(float(p[k]) for k in sorted(p))
                 if param_key in global_cache:
                     print(f"  -> Gen {gen_idx} | 个体 {index}/{n} 🎯 命中缓存！直接读取历史数据，跳过 CST...")
                     m = global_cache[param_key]
@@ -111,7 +111,7 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
 
 
 def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.AbstractEventLoop,
-                          task_status_flags: dict):
+                          task_status_flags: dict, *, resume_revision=None):
     """
     后台任务的主控枢纽：完美融合 SAEA-GA, PSO, BO 三大引擎
     """
@@ -124,7 +124,8 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
         import cst.interface
         cst_env = cst.interface.DesignEnvironment()
         # === 1. 解析前端全量配置 ===
-        cst_path = working_project(task_id, config_dict['cstPath'])
+        cst_path = working_project(task_id, config_dict['cstPath'],
+                                   expected_revision=resume_revision or config_dict.get("projectRevision"))
         algo_cfg = config_dict['algo']
 
         targets_cfg = config_dict.get('targetsList', [])
@@ -181,7 +182,9 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                         raise ValueError("断点中的待处理批次无效")
                 elif FitnV is None or FitnV.shape != (n_pop, 1):
                     raise ValueError("已完成批次的断点数据不完整")
-                global_simulation_cache = ckpt_state["cache"]
+                # 旧断点的缓存键保留五位小数，无法推断原始坐标。已落库的个体照常恢复。
+                if ckpt_state.get("cache_key_version") == 2:
+                    global_simulation_cache = ckpt_state["cache"]
                 asyncio.run_coroutine_threadsafe(
                     ws_manager.send_to_task(json.dumps({"type": "info", "message": f"已读取第 {start_gen - 1} 代断点"}), task_id),
                     loop)
@@ -201,7 +204,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
             try:
                 from skopt import Optimizer
                 from skopt.space import Real
-                bo_cfg = algo_cfg.get('bo', {})
+                bo_cfg = algo_cfg.get('bo') or {}
                 use_auto_acq = bo_cfg.get('useAutoAcq', False)
 
                 acq_func = 'LCB' if use_auto_acq else bo_cfg.get('acqFunc', 'EI')
@@ -212,9 +215,6 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 bo_opt = Optimizer(bo_space, base_estimator="GP", acq_func=acq_func,
                                    acq_func_kwargs={"kappa": kappa, "xi": xi})
 
-                if injection_vec is not None:
-                    asyncio.run_coroutine_threadsafe(ws_manager.send_to_task(
-                        json.dumps({"type": "info", "message": "🧠 贝叶斯代理模型正在吸收先验经验..."}), task_id), loop)
             except ImportError:
                 raise RuntimeError(
                     "缺失 scikit-optimize 库。请在后端运行: pip install scikit-optimize"
@@ -245,7 +245,6 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                         Chrom = np.clip(Chrom, ranges[0], ranges[1])
 
                 elif algo_type == 'BO':
-                    use_auto_acq = algo_cfg.get('bo', {}).get('useAutoAcq', False)
                     if use_auto_acq:
                         progress_ratio = gen / n_gen
                         target_acq = 'LCB' if progress_ratio <= 0.5 else 'EI'
@@ -253,8 +252,6 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                         if target_acq != current_bo_acq:
                             print(
                                 f"[{task_id}] 🧠 BO 策略自适应切换: 测绘完成，从 {current_bo_acq} 切换为 {target_acq} 极限收敛！")
-                            bo_cfg = algo_cfg.get('bo', {})
-                            kappa, xi = bo_cfg.get('kappa', 2.5), bo_cfg.get('xi', 0.01)
                             bo_opt = Optimizer(bo_space, base_estimator="GP", acq_func=target_acq,
                                                acq_func_kwargs={"kappa": kappa, "xi": xi})
 
@@ -262,11 +259,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                                 bo_opt.tell(bo_X_history, bo_Y_history)
                             current_bo_acq = target_acq
 
-                    if gen == 1 and injection_vec is not None:
-                        bo_batch = bo_opt.ask(n_points=n_pop - 1)
-                        bo_batch.insert(0, injection_vec)
-                    else:
-                        bo_batch = bo_opt.ask(n_points=n_pop)
+                    bo_batch = bo_opt.ask(n_points=n_pop)
                     Chrom = np.array(bo_batch)
 
                 elif pending_batch != gen:  # SAEA-GA, fresh batch
@@ -293,7 +286,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                     existing = recorded_batch(task_id, gen, Chrom, opt_names, fixed_dict, pending_batch == gen)
                     if pending_batch != gen and not save_checkpoint(
                             task_id, algo_type, gen - 1, Chrom, None, opt_names, global_simulation_cache,
-                            extra={"pending_gen": gen}):
+                            extra={"pending_gen": gen, "cache_key_version": 2}):
                         raise RuntimeError(f"第 {gen} 代计划未能保存到断点")
                     pending_batch = None
 
@@ -339,7 +332,8 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                     if gen == 1:
                         db.query(Task).filter_by(id=task_id).update({"name": config_dict.get('taskName', 'Unnamed_Task')})
                     if algo_type == 'SAEA-GA' and not save_checkpoint(
-                            task_id, algo_type, gen, Chrom, FitnV, opt_names, global_simulation_cache, session=db):
+                            task_id, algo_type, gen, Chrom, FitnV, opt_names, global_simulation_cache,
+                            extra={"cache_key_version": 2}, session=db):
                         raise RuntimeError(f"第 {gen} 代结果和断点未能写入数据库")
 
                 telemetry_data = {}
@@ -416,6 +410,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
         print(f"[{task_id}] 任务已安全手动终止。")
         db = SessionLocal()
         db.query(Task).filter(Task.id == task_id).update({"status": "stopped"})
+        remember_work_revision(db.get(Checkpoint, task_id), cst_path)
         db.commit()
         db.close()
         if task_id in task_status_flags: task_status_flags[task_id] = "stopped"
@@ -428,6 +423,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
         try:
             with SessionLocal.begin() as db:
                 db.query(Task).filter_by(id=task_id).update({"status": "error"})
+                remember_work_revision(db.get(Checkpoint, task_id), cst_path)
         except Exception as status_error:
             print(f"[{task_id}] 无法写入错误状态: {status_error}", flush=True)
         # error 状态保留 checkpoint，方便用户手动恢复
