@@ -26,6 +26,7 @@ GITEE = "https://gitee.com/HPM-ZTTT/ZTTT-SAEA-Platform/releases/download"
 SHELL = "hpm-opt-desktop.exe"
 # These releases predate the signing key. Never accept an alternate build for them.
 LEGACY = {
+    "0.7.1": "9f9c1b6743a4b0ab53f0b187e3fbe39d4a95bdfcd8dcf705876963dc6ef48e00",
     "0.7.2": "794163ba2db8f281e7d570cf380380a6bc5946a17f1ec3c09d8cf9f3d9b34e2f",
     "0.7.3": "8157a9c682adce27599695f5462cbe5c5f63bbb5837d9a21d41bd5466598f7c9",
 }
@@ -42,7 +43,7 @@ def validate_versions(version, bases):
     if len(set(bases)) != len(bases):
         raise ValueError("Repeated patch base")
     for base in bases:
-        if not (0, 7, 2) <= version_tuple(base) < target:
+        if not (0, 7, 1) <= version_tuple(base) < target:
             raise ValueError(f"Unsupported patch transition {base} -> {version}")
 
 
@@ -132,18 +133,30 @@ def extract(exe, dest, version, seven_zip):
     return inventory(dest, version)
 
 
-def make_payload(before, after, new_root, source, version, archive):
+def make_payload(before, after, new_root, source, version, archive, *, uninstallers=None):
     # The public feed enforces its own minimum baseline via validate_versions.
     # A separately verified local transition can use an older source.
     if version_tuple(source) >= version_tuple(version):
         raise ValueError("Patches must upgrade the installed version")
+    # Older NSIS templates remove resources by name and follow junctions. The
+    # hosted install check captures both generated uninstallers outside app/.
+    legacy = source == "0.7.1"
+    if legacy:
+        if not uninstallers:
+            raise ValueError("0.7.1 requires the hosted NSIS uninstaller pair")
+        old_uninstaller, replacement = uninstallers
+        before = {**before, "uninstall.exe": digest(old_uninstaller)}
+        after = {**after, "uninstall.exe": digest(replacement)}
+        if before["uninstall.exe"] == after["uninstall.exe"]:
+            raise ValueError("Legacy uninstaller was not replaced")
     all_paths = sorted(before.keys() | after.keys())
     if len({p.casefold() for p in all_paths}) != len(all_paths):
         raise ValueError("Cannot patch a case-only rename")
     changes, stable = [], []
     fingerprint = hashlib.sha256()
     for name in all_paths:
-        validate_path(name)
+        if not (legacy and name == "uninstall.exe"):
+            validate_path(name)
         if name != SHELL and before.get(name) == after.get(name):
             # Chroma can write to its own copy of the bundled index on first use.
             if not name.startswith("app/knowledge/kb_data/"):
@@ -161,7 +174,8 @@ def make_payload(before, after, new_root, source, version, archive):
         out.writestr("stable", "\n".join(stable).encode("utf-8"))
         for i, name in enumerate(changes):
             if name in after:
-                content = (new_root / name).read_bytes()
+                path = replacement if legacy and name == "uninstall.exe" else new_root / name
+                content = path.read_bytes()
                 if hashlib.sha256(content).hexdigest() != after[name]:
                     raise ValueError("File changed while packaging")
                 out.writestr(str(i), content)
@@ -211,11 +225,16 @@ def build(args):
             exe = get_baseline(args.base_dir or work / "bases", base)
             before = extract(exe, work / base, base, seven_zip)
             payload = work / f"{base}.zip"
-            count = make_payload(before, after, target, base, version, payload)
+            pair = None
+            if base == "0.7.1":
+                if not args.base_dir or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
+                    raise ValueError("The 0.7.1 transition requires generated uninstallers on the release runner")
+                pair = [args.base_dir / f"uninstall-{digest(exe)}.exe", args.base_dir / f"uninstall-{sha}.exe"]
+            count = make_payload(before, after, target, base, version, payload, uninstallers=pair)
             name = f"HPM-OPT-Lab_{base}_to_{version}_x64-patch.exe"
             patch = work / name
             compile_patch(payload, patch)
-            if patch.stat().st_size >= size * 0.85:
+            if patch.stat().st_size * 10 >= size * 7:
                 print(f"Skipping {base}: patch is too close to full size")
                 continue
             info = dict(from_version=base, sha256=digest(patch), size=patch.stat().st_size)

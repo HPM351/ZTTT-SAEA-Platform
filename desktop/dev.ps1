@@ -35,9 +35,7 @@ $CargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 if ((Test-Path $CargoBin) -and ($env:PATH -notlike "*$CargoBin*")) {
     $env:PATH = "$CargoBin;$env:PATH"
 }
-if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "HPM_Opt_Build\target"
-}
+$TargetDir = & (Join-Path $PSScriptRoot "resolve_cargo_target.ps1")
 
 function Show-LauncherError {
     param([string]$Message)
@@ -179,7 +177,7 @@ try {
 
     # 3. Build Tauri shell only when needed, then launch directly for instant startup
     $ProfileDir = if ($Release) { "release" } else { "debug" }
-    $DesktopExe = Join-Path $env:CARGO_TARGET_DIR "$ProfileDir\hpm-opt-desktop.exe"
+    $DesktopExe = Join-Path $TargetDir "$ProfileDir\hpm-opt-desktop.exe"
 
     if ($RebuildShell -or (Test-ShellNeedsRebuild $DesktopExe)) {
         if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -189,9 +187,9 @@ try {
         Push-Location $TauriDir
         try {
             if ($Release) {
-                & cargo build --release
+                & cargo build --release --target-dir $TargetDir
             } else {
-                & cargo build
+                & cargo build --target-dir $TargetDir
             }
             if ($LASTEXITCODE -ne 0) {
                 throw "Rust 桌面壳编译失败（退出码: $LASTEXITCODE）。如果已有桌面窗口在运行，请先从托盘彻底退出后重试。"

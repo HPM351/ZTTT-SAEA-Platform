@@ -6,6 +6,21 @@
 LangString HpmUnsafeTarget ${LANG_SIMPCHINESE} "这个位置是磁盘根目录、目录链接，或含有其他程序的数据。请选择一个新的空文件夹，或原有 HPM-OPT Lab 安装目录。"
 LangString HpmUnsafeTarget ${LANG_ENGLISH} "Select an empty folder or an existing HPM-OPT Lab installation. Drive roots, linked directories and unrelated application folders cannot be used."
 
+LangString HpmKeepFolder ${LANG_SIMPCHINESE} "请安装到原目录 $PreviousInstallDir，以便继续使用原来的数据和设置。"
+LangString HpmKeepFolder ${LANG_ENGLISH} "Use the original folder $PreviousInstallDir to keep your workspace and settings."
+LangString HpmCloseBeforeUpgrade ${LANG_SIMPCHINESE} "无法确认程序已退出。请保存工作，等待任务结束，从托盘选择「彻底退出」后再运行安装包。"
+LangString HpmCloseBeforeUpgrade ${LANG_ENGLISH} "Unable to confirm that the app has stopped. Save your work, wait for tasks to finish and quit from the system tray before installing again."
+LangString HpmDowngrade ${LANG_SIMPCHINESE} "已安装较新的版本。为保护已升级的数据库，不能直接覆盖安装旧版本。"
+LangString HpmDowngrade ${LANG_ENGLISH} "A newer version is installed. Downgrades are blocked to protect data that has already been migrated."
+LangString HpmPendingPatch ${LANG_SIMPCHINESE} "发现未清理的补丁事务。请先重新运行上次的补丁，让它完成恢复，再安装完整包。"
+LangString HpmPendingPatch ${LANG_ENGLISH} "A patch is still pending. Run the previous patch again to complete recovery before using the full installer."
+LangString HpmPendingFull ${LANG_SIMPCHINESE} "发现未完成的完整包更新。请保留安装目录中的 .hpm-full-pending 和 .hpm-program-backups，恢复旧程序后再安装。请勿卸载或删除数据。"
+LangString HpmPendingFull ${LANG_ENGLISH} "An installation is incomplete. Keep .hpm-full-pending and .hpm-program-backups in the install folder, and recover the previous program before retrying. Do not uninstall or delete user data."
+LangString HpmBackupFailed ${LANG_SIMPCHINESE} "无法备份或更换程序文件，已停止更新。请确认安装目录可写、文件未被占用后再试。"
+LangString HpmBackupFailed ${LANG_ENGLISH} "Unable to back up or replace the program. Check the folder permissions and close programs using it before retrying."
+LangString HpmExtractionFailed ${LANG_SIMPCHINESE} "程序文件未能完整解压。请检查磁盘空间和安装目录权限后再试。"
+LangString HpmExtractionFailed ${LANG_ENGLISH} "The program could not be fully extracted. Check disk space and folder permissions and retry."
+
 !macro HpmRejectLink Path
   StrCpy $0 "${Path}"
   System::Call 'kernel32::GetFileAttributesW(w r0) i.r1'
@@ -46,39 +61,16 @@ Var HpmAddonEmbedding
 ; 这次安装有没有给用户看过这一页；没看过（静默、被动、更新）就不改原来的勾选结果
 Var HpmAddonPageShown
 
-; 上一次安装时勾了什么：1 是勾了，0 是没勾。安装器一启动就读进这两个变量（installer.nsi 的 .onInit 调
-; HpmAddonRememberPrevious），因为升级时旧版本会先被卸掉，等这一页出现，安装目录里已经没有那个文件了
-Var HpmAddonPreviousPytorch
-Var HpmAddonPreviousEmbedding
-
-Function HpmAddonRememberPrevious
-  ClearErrors
-  FileOpen $0 "$INSTDIR\addon_selection.json" r
-  ${If} ${Errors}
-    Return
-  ${EndIf}
-  FileRead $0 $1
-  FileClose $0
-  ${If} $1 == ""
-    Return
-  ${EndIf}
-  ${StrLoc} $2 $1 '$\"pytorch$\": true' ">"
-  ${If} $2 != ""
-    StrCpy $HpmAddonPreviousPytorch 1
-  ${EndIf}
-  ${StrLoc} $2 $1 '$\"embedding$\": true' ">"
-  ${If} $2 != ""
-    StrCpy $HpmAddonPreviousEmbedding 1
-  ${EndIf}
-FunctionEnd
-
 Function HpmAddonPageCreate
+  ; 覆盖安装沿用组件选择，已安装的组件和待处理标识不变。
+  StrCpy $HpmAddonPageShown 0
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" skip_page
+  IfFileExists "$INSTDIR\addon_selection.json" skip_page
   ${If} ${Silent}
   ${OrIf} $PassiveMode = 1
   ${OrIf} $UpdateMode = 1
     Abort
   ${EndIf}
-  StrCpy $HpmAddonPageShown 1
 
   !insertmacro MUI_HEADER_TEXT_PAGE "$(HpmAddonTitle)" "$(HpmAddonSubtitle)"
 
@@ -101,15 +93,10 @@ Function HpmAddonPageCreate
   ${NSD_OnClick} $HpmAddonPytorchBox HpmAddonPytorchClicked
   ${NSD_OnClick} $HpmAddonEmbeddingBox HpmAddonEmbeddingClicked
 
-  ; 上次安装时勾过的，这次先勾上
-  ${If} $HpmAddonPreviousPytorch = 1
-    ${NSD_Check} $HpmAddonPytorchBox
-  ${EndIf}
-  ${If} $HpmAddonPreviousEmbedding = 1
-    ${NSD_Check} $HpmAddonEmbeddingBox
-  ${EndIf}
-
   nsDialogs::Show
+  Return
+  skip_page:
+    Abort
 FunctionEnd
 
 Function HpmAddonEmbeddingClicked
@@ -129,6 +116,7 @@ Function HpmAddonPytorchClicked
 FunctionEnd
 
 Function HpmAddonPageLeave
+  StrCpy $HpmAddonPageShown 1
   ${NSD_GetState} $HpmAddonPytorchBox $HpmAddonPytorch
   ${NSD_GetState} $HpmAddonEmbeddingBox $HpmAddonEmbedding
 FunctionEnd
@@ -137,10 +125,10 @@ FunctionEnd
 ; Tauri 的确认页上有一个“删除应用程序数据”的勾选框，原来只删窗口的缓存目录。installer.nsi 把这一页的显示函数
 ; 换成了下面的 un.HpmConfirmShow：先照原样建页，再把勾选框的文字说清楚、在下面加一行说明；卸载段里勾了才删数据目录。
 
-LangString HpmDeleteDataBox ${LANG_SIMPCHINESE} "同时删除数据目录（数据库、任务归档、设置、已下载的组件）"
+LangString HpmDeleteDataBox ${LANG_SIMPCHINESE} "同时删除数据目录、组件和旧程序备份"
 LangString HpmDeleteDataNote ${LANG_SIMPCHINESE} "数据目录在安装目录的 data 里，旧版本在 AppData\Local\HPM_Opt。删了恢复不了；不勾就原样留着，重新安装后还能接着用。"
 
-LangString HpmDeleteDataBox ${LANG_ENGLISH} "Also delete the data folder of this program"
+LangString HpmDeleteDataBox ${LANG_ENGLISH} "Also delete user data, components and program backups"
 LangString HpmDeleteDataNote ${LANG_ENGLISH} "It is the data subfolder of the install folder, previously AppData\Local\HPM_Opt. Deleting cannot be undone. Untick to keep it."
 
 !ifndef WS_CHILD

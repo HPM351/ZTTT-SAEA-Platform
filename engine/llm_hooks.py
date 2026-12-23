@@ -10,6 +10,7 @@ from math import isfinite
 import numpy as np
 
 from .bo_cold import number
+from .review_facts import bundle as fact_bundle, facts_text
 from .tube_archive import metric_definition, ratio_conflict
 
 AUDIT_SYSTEM = (
@@ -227,7 +228,7 @@ def warm_start_explanation(policy, info, initial):
             if point is None:
                 item.update(used="replaced", why="和已评估的点重复，这个槽位换回了铺开点")
             else:
-                item.update(used="adopted", point_index=point)
+                item.update(used="adopted", point_index=point + len(getattr(policy, "reuse_points", [])))
         items.append(item)
     adopted = [it["point_index"] for it in items if it.get("point_index")]
     if not designs:
@@ -274,8 +275,10 @@ def baseline_context_text(policy, record):
     LLM 能看到的仿真读数只有这一个点，而它本来就计在本臂的预算里。记录没有指标（仿真出错）时返回 None。"""
     if not record or not record.get("metrics") or record.get("error") or record.get("status") == "solve_error":
         return None
-    return (f"基准点仿真读数（本次优化的第 1 次仿真，各参数取基准值）："
-            f"{_measured_point_text(policy, record['metrics'], policy.physical(record['x']))}。本轮目前只有这一条仿真记录。")
+    index = record.get("index", 1)
+    note = "本轮目前只有这一条仿真记录。" if index == 1 else f"此前 {index - 1} 次为历史复验，以下只用基准点。"
+    return (f"基准点仿真读数（本次优化的第 {index} 次仿真，各参数取基准值）："
+            f"{_measured_point_text(policy, record['metrics'], policy.physical(record['x']))}。{note}")
 
 
 def opening_context_text(policy, records):
@@ -709,48 +712,33 @@ def run_quota_proposal(policy, state, advisor, cfg, step, info=None, role=None, 
             "target_role": role}
 
 
-def review_prompt(policy, state, kb_hits, query=""):
-    """LLM-5：全流程复盘与物理机制报告（论文素材初稿）。"""
+_NOT_COMPUTED = object()
+
+
+def review_prompt(policy, state, kb_hits, query="", facts=_NOT_COMPUTED):
+    """直接调用可现算清单。任务显式传入 None 时清单已降级，保留复盘通道。"""
+    if facts is _NOT_COMPUTED:
+        facts = fact_bundle(policy, state)
     records = state["records"]
-    best = policy.best(records)
-    baseline = records[0] if records else None
     lines = ["## 优化复盘请求", "",
              f"目标: {'最大化' if policy.sign > 0 else '最小化'} {policy.objective}；"
              f"共 {len(records)} 条仿真尝试记录，错误记录 {sum(bool(r.get('error')) for r in records)} 条",
-             _bounds_table(policy, propose=False), "任务约束（±inf 端不设限）"]
-    lines.extend(f"  - {b.metric}: [{b.low:.12g}, {b.high:.12g}]" for b in policy.limits)
-    if best and baseline:
-        lines.append(f"首点: 目标={baseline['objective']}，可行={baseline['feasible']}。"
-                     f"复算前最优可行点 #{best['index']}: 目标={best['objective']:.12g}。仅比较本次已评估的可行点。")
-        delta_phys = {n: float(policy.physical(best["x"])[n] - policy.physical(baseline["x"])[n])
-                      for n in policy.names}
-        lines.append(f"最优相对首点的参数变化: {delta_phys}")
-        same = 0
-        for r in records:
-            if r.get("phase") != "confirmation":
-                continue
-            is_same = policy._point_key(r["x"]) == policy._point_key(best["x"])
-            same += int(is_same)
-            label = "最优点同参数复算" if is_same else "不同参数的确认阶段记录"
-            lines.append(f"  - #{r['index']} {label}，可行={r['feasible']}，目标={r['objective']}，"
-                         f"约束值={r['constraints']}，记录有错误={bool(r.get('error'))}")
-        if not same:
-            lines.append("未提供最优点同参数复算记录。")
+             _bounds_table(policy, propose=False), "",
+             facts_text(facts) if facts else "事实清单不可用，请明确报告缺失内容，不推算点号、变化或复核结果。"]
     lines += ["", "灵敏度为两端可用读数的差分斜率乘以本任务量程，可能回退到归档轴向数据。"
                   "仅描述局部变化方向和尺度，不能视为全量程预测或本轮独立验证。"]
     lines.extend(policy.sensitivity_prompt_lines(records) or ["本次无可用差分数据，不得推测梯度。"])
-    if best and baseline:
-        lines += ["", "两个点的约束值对比:",
-                  f"  首点: {baseline['constraints']}",
-                  f"  最优: {best['constraints']}"]
+
     if kb_hits:
         from .rag_local import format_evidence
         evidence = format_evidence(kb_hits, query)
         if evidence:
             lines += ["", "## 可供核对的检索资料", evidence]
     lines += ["", "## 报告要求",
+              "0. 数值一律以事实清单为准（角色、来源、单位、逐项判定、异常、出处都在里面）。"
+              "对不上的地方要在报告里说明，不要用别处的数覆写；事实清单里写“没读到”的不要补。",
               "1. 先列出可核实的约束与仿真结果，区分复算前最优、同参数复算和其他参数记录。"
-              "首点不可行或读数缺失时不得宣称可行性能提升。未复算或复算不一致要说明。",
+              "本次基准点不可行或读数缺失时不得宣称可行性能提升。未复算或复算不一致要说明。",
               "2. 物理机制须标为推断并说明可检验条件。多变量同时变化不能归因于单个变量，"
               "缺少场、电子或模式诊断时不要宣称观察到相应机制。",
               "3. 仅列有证据的失败现象，区分仿真错误、未达约束和物理成因。信息不足时列明还需哪些验证。",
@@ -760,13 +748,15 @@ def review_prompt(policy, state, kb_hits, query=""):
     return "\n".join(lines)
 
 
-def run_review(policy, state, advisor):
-    """LLM-5 入口：RAG 检索 + 深思考复盘。返回 dict 或 None（降级）。"""
+def run_review(policy, state, advisor, facts=_NOT_COMPUTED):
+    """LLM-5 入口：RAG 检索 + 深思考复盘。返回 dict 或 None（降级）。
+
+    facts 是收尾复盘已经算好的事实清单（engine/review_facts.bundle 的结果）：提示词与事后核对共用同一份。"""
     if advisor is None or policy.best(state["records"]) is None:
         return None
     from . import rag_local
     query = (f"磁控管 {', '.join(policy.names)} {policy.objective} "
              f"{'提升' if policy.sign > 0 else '降低'} 物理机制")
     kb_hits = rag_local.search(query, top_k=4)
-    return advisor.ask(AUDIT_SYSTEM, review_prompt(policy, state, kb_hits, query),
+    return advisor.ask(AUDIT_SYSTEM, review_prompt(policy, state, kb_hits, query, facts=facts),
                        thinking="enabled", tag="review", want_json=True)

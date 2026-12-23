@@ -236,7 +236,7 @@ if "HPM PDF check" not in extract_text("check.pdf", pdf.getvalue()):
         if ($env:GITHUB_ACTIONS -eq "true") {
             $env:CARGO_TARGET_DIR = Join-Path $RepoRoot "desktop\src-tauri\target"
         } else {
-            $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "HPM_Opt_Build\target"
+            $env:CARGO_TARGET_DIR = & (Join-Path $PSScriptRoot "resolve_cargo_target.ps1")
         }
     }
     $env:CARGO_TARGET_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:CARGO_TARGET_DIR)

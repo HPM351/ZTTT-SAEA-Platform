@@ -1,0 +1,27 @@
+{
+  "_comment": "同一批设计的另一套单位：功率写成 GW。0.3 GW 与夹具 A 第 1 点的 300 MW 是同一个读数。",
+  "task": "sim_fixture_b",
+  "name": "夹具 B（功率 GW，跨任务同设计）",
+  "status": "completed",
+  "source": "F:/fixture/cband_10_cavity.cst",
+  "kind": "BO-COLD",
+  "budget": 2,
+  "completed": 2,
+  "objective": "功率 (GW)",
+  "constraints": [{"metric": "功率 (GW)", "min": 0.5, "max": null}],
+  "variable_names": ["a", "b"],
+  "parameters_by_point": {
+    "1": {"a": 1.0, "b": 1.0},
+    "2": {"a": 3.0, "b": 2.0}
+  },
+  "records": [
+    {"index": 1, "x": [0.25, 0.3333333333333333], "phase": "baseline", "label": "基准",
+     "status": "infeasible", "objective": 0.3, "feasible": false,
+     "constraints": {"功率 (GW)": 0.3}, "seconds": 20.0,
+     "metrics": {"功率 (GW)": 0.3}},
+    {"index": 2, "x": [0.75, 0.6666666666666666], "phase": "confirmation", "label": "最佳候选复算",
+     "status": "feasible", "objective": 0.6, "feasible": true,
+     "constraints": {"功率 (GW)": 0.6}, "seconds": 21.0,
+     "metrics": {"功率 (GW)": 0.6}}
+  ]
+}

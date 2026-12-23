@@ -24,7 +24,7 @@ def _apply_relative_penalty(score, penalty_ratio):
 # ==========================================
 # CST 提取。横轴、波形保持原始数值，指标的量纲换算由 cst_wrapper 统一处理。
 # ==========================================
-def _read_curve(results_obj, path):
+def _read_curve(results_obj, path, *, raise_read_errors=False):
     """Accept real 1-D samples only. The caller decides which statistic to extract."""
     try:
         item = results_obj.get_3d().get_result_item(path)
@@ -50,22 +50,25 @@ def _read_curve(results_obj, path):
         raise
     except Exception:
         # Live CST result access can fail independently for each requested curve.
+        if raise_read_errors:
+            raise
         return None
 
 
 def _preview(x, y, limit=4000):
     """Downsample only after measurement. Include the actual extrema in the plot."""
+    reduced = len(x) > limit
     if len(x) > limit:
         indices = np.linspace(0, len(x) - 1, limit - 2, dtype=int)
         indices = np.unique(np.r_[indices, np.argmin(y), np.argmax(y)])
         x, y = x[indices], y[indices]
-    return {"x": x.tolist(), "y": y.tolist()}
+    return {"x": x.tolist(), "y": y.tolist(), **({"downsampled": reduced} if len(x) >= limit - 2 or reduced else {})}
 
 
-def get_time_domain_metric(results_obj, result_path, stable_start):
+def get_time_domain_metric(results_obj, result_path, stable_start, *, raise_read_errors=False):
     """稳态样本的平均值、峰值绝对偏差及相对偏差。关闭稳态截取时使用完整曲线。"""
     res = {"mean": 0.0, "valid": False, "curve": None}
-    samples = _read_curve(results_obj, result_path)
+    samples = _read_curve(results_obj, result_path, raise_read_errors=raise_read_errors)
     if samples is None:
         return res
     x, y = samples
@@ -85,6 +88,12 @@ def get_time_domain_metric(results_obj, result_path, stable_start):
     return res
 
 
+def outside_peak_window(frequencies, target, gap):
+    """杂模统计区间的闭边界，支持标量和数组，换单位时忽略舍入误差。"""
+    rounding = 8 * np.finfo(float).eps * max(abs(target), gap)
+    return np.abs(frequencies - target) > gap + rounding
+
+
 def _side_ratio(frequencies, peaks, main_height, target, gap):
     """Use every positive peak outside the user's closed frequency interval."""
     if target is None or gap is None:
@@ -92,23 +101,27 @@ def _side_ratio(frequencies, peaks, main_height, target, gap):
     target, gap = _finite_float(target), _finite_float(gap)
     if target is None or gap is None or gap < 0:
         return None
-    # Avoid classifying an exact edge as outside after changing units.
-    rounding = 8 * np.finfo(float).eps * max(abs(target), gap)
-    outside = np.abs(frequencies - target) > gap + rounding
+    outside = outside_peak_window(frequencies, target, gap)
     return float(np.max(peaks[outside]) / main_height) if outside.any() else 0.0
 
 
-def analyze_spectrum(results_obj, fft_path, target_freq=None, gap_blind=None):
-    """Read a linear amplitude spectrum in the original CST frequency units."""
-    samples = _read_curve(results_obj, fft_path)
+def positive_peaks(frequency, amplitude):
+    """Indices of positive local maxima on the positive-frequency axis, including flat tops."""
+    peaks, _ = find_peaks(amplitude)
+    return peaks[(frequency[peaks] > 0) & (amplitude[peaks] > 0)]
+
+
+def analyze_spectrum(results_obj, fft_path, target_freq=None, gap_blind=None, *, raise_read_errors=False,
+                     full_curve=False):
+    """Read a spectrum once. Callers diagnosing narrow peaks can request the original arrays."""
+    samples = _read_curve(results_obj, fft_path, raise_read_errors=raise_read_errors)
     if samples is None:
         return -1, None, None
     x, y = samples
-    curve = _preview(x, y)
-    peaks, _ = find_peaks(y)
+    curve = {"x": x, "y": y} if full_curve else _preview(x, y)
     # The carrier is a positive-frequency local peak, not DC. Include weak
     # peaks as a user may explicitly require a side ratio below 5%.
-    peaks = peaks[(x[peaks] > 0) & (y[peaks] > 0)]
+    peaks = positive_peaks(x, y)
     if not len(peaks):
         return -1, None, curve
     main = peaks[np.argmax(y[peaks])]
@@ -116,9 +129,9 @@ def analyze_spectrum(results_obj, fft_path, target_freq=None, gap_blind=None):
     return float(x[main]), ratio, curve
 
 
-def analyze_time_spectrum(results_obj, signal_path, stable_start, target_freq=None, gap_blind=None):
+def analyze_time_spectrum(results_obj, signal_path, stable_start, target_freq=None, gap_blind=None, *, raise_read_errors=False):
     """Sampled CST port signal in ns, returned frequencies in GHz (1/ns)."""
-    samples = _read_curve(results_obj, signal_path)
+    samples = _read_curve(results_obj, signal_path, raise_read_errors=raise_read_errors)
     if samples is None:
         return -1, None, None
     t, signal = samples
@@ -169,10 +182,10 @@ def extract_freq_extremum(results_obj, result_path, extremum_type='min'):
     return dict(value=0.0, freq=0.0, valid=False, curve=None)
 
 
-def extract_bandwidth(results_obj, result_path, threshold, compare='less', freq_range=None):
+def extract_bandwidth(results_obj, result_path, threshold, compare='less', freq_range=None, *, raise_read_errors=False):
     """Return the widest contiguous measured band between qualifying samples."""
     res = dict(value=0.0, start_freq=0.0, end_freq=0.0, center_freq=0.0, valid=False, curve=None)
-    samples = _read_curve(results_obj, result_path)
+    samples = _read_curve(results_obj, result_path, raise_read_errors=raise_read_errors)
     threshold = _finite_float(threshold)
     if samples is None or compare not in ("less", "greater") or threshold is None:
         return res
@@ -200,10 +213,10 @@ def extract_bandwidth(results_obj, result_path, threshold, compare='less', freq_
     return res
 
 
-def extract_freq_point(results_obj, result_path, target_freq, interp=True, extremum_type=None):
+def extract_freq_point(results_obj, result_path, target_freq, interp=True, extremum_type=None, *, raise_read_errors=False):
     """Read a frequency point without extrapolation. Test extrema on the original samples."""
     res = dict(value=0.0, actual_freq=0.0, valid=False, curve=None)
-    samples = _read_curve(results_obj, result_path)
+    samples = _read_curve(results_obj, result_path, raise_read_errors=raise_read_errors)
     target_freq = _finite_float(target_freq)
     if samples is None or target_freq is None:
         return res
@@ -239,9 +252,10 @@ def calc_score(metrics, targets_list, algo_type="SAEA-GA"):
     return score_and_validity(metrics, targets_list, algo_type)[0]
 
 
-def score_and_validity(metrics, targets_list, algo_type="SAEA-GA"):
+def score_and_validity(metrics, targets_list, algo_type="SAEA-GA", *, distinguish_missing=False):
     """Penalty magnitude does not determine whether a measurement is valid."""
-    failed = (_failure_score(algo_type), False)
+    # 导入时缺测不参与拟合，约束超限仍需保留批次 BO 的真实惩罚分。
+    failed = (None if distinguish_missing else _failure_score(algo_type), False)
     # [Level 0] 致命错误：CST 崩溃或未能提取数据
     if not isinstance(metrics, dict) or 'error' in metrics:
         return failed

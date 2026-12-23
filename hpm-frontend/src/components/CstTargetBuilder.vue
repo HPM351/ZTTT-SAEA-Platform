@@ -71,7 +71,10 @@ const add = () => {
           @update:value="setMethod" />
       </label>
       <label class="wide">本工程 CST 结果树路径
-        <n-input v-model:value="draft.path" placeholder="粘贴当前工程的结果路径" />
+        <n-input-group>
+          <n-input v-model:value="draft.path" placeholder="粘贴当前工程的结果路径" />
+          <slot name="path-picker" :draft="draft" />
+        </n-input-group>
       </label>
       <label>{{ draft.extractMethod === 'time_fft' ? '原时间轴 → FFT 频率' :
         draft.quantity === 'frequency' ? '原频谱横轴' : 'CST 原始单位' }}

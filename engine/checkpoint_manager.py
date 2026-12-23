@@ -93,6 +93,7 @@ def save_checkpoint(
             if existing:
                 existing.algo_type = algo_type
                 existing.gen = gen
+                existing.finished = False
                 existing.state_json = state
                 existing.updated_at = datetime.now()
             else:
@@ -165,3 +166,47 @@ def delete_checkpoint(task_id: str):
             db.close()
     except Exception as e:
         logger.error(f"[{task_id}] Checkpoint 清理失败: {e}")
+
+
+def mark_finished(task_id: str, *, session=None) -> bool:
+    """任务跑完时给断点行打上完成标记，不删掉它：追加要点数或代数时要照这份完成快照接着算。
+
+    半路停下的任务不调用它，那一行仍是「断点续跑」用的断点。返回是否真的标上了（没有这一行就是 False）。"""
+    try:
+        db = session if session is not None else SessionLocal()
+        try:
+            row = db.get(Checkpoint, task_id)
+            if row is None:
+                return False
+            row.finished = True
+            if session is None:
+                db.commit()
+            else:
+                db.flush()
+            return True
+        finally:
+            if session is None:
+                db.close()
+    except Exception as e:
+        logger.error(f"[{task_id}] Checkpoint 完成标记失败: {e}")
+        return False
+
+
+def load_snapshot(task_id: str) -> Optional[Dict[str, Any]]:
+    """任务完成时留下的运行时状态（load_checkpoint 加一个完成标记的读法）。没有断点行时返回 None。
+
+    与 load_checkpoint 的还原规则一致（Chrom / FitnV / cache），供追加入口核对完成状态用。"""
+    state = load_checkpoint(task_id)
+    if state is None:
+        return None
+    try:
+        db = SessionLocal()
+        try:
+            row = db.get(Checkpoint, task_id)
+            state["finished"] = bool(row.finished) if row is not None else False
+        finally:
+            db.close()
+    except Exception as e:
+        logger.error(f"[{task_id}] Checkpoint 完成标记读取失败: {e}")
+        state["finished"] = False
+    return state

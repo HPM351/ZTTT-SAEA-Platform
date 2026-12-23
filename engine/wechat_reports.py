@@ -226,7 +226,7 @@ def _summary(db, task, query, live, now, title):
 
 
 def _report(db, query, index, live, now):
-    records = db.query(Task).filter(Task.status != "archived_logs").order_by(Task.created_at.desc(), Task.id.desc())
+    records = db.query(Task).filter(Task.status.notin_(("archived_logs", "imported"))).order_by(Task.created_at.desc(), Task.id.desc())
     if query == "recent":
         return _recent(db, records, live)
     if index:

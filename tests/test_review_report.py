@@ -197,6 +197,55 @@ class ClosingReviewTests(unittest.TestCase):
         record.assert_called_once()
         self.assertIn("AI 复盘报告已生成", self.sent[-1]["message"])
 
+    def test_facts_reach_the_model_and_the_reply_is_checked_against_them(self):
+        """发给模型的带着这次运行的事实清单（12-23）：回来的报告对着同一份事实核，对不上的写进 review.json。"""
+        captured = {}
+
+        class Graph:
+            def invoke(self, messages, config):
+                captured["prompt"] = str(messages["messages"][0][1])
+                return {"messages": [SimpleNamespace(content="第 6 点的功率 (GW) 是 0.9 GW，它是最佳可行点。")]}
+
+        graph, bind = Graph(), optimization_agent._get_tools()[1]
+        with patch.object(optimization_agent, "_agent_instance", (graph, bind)), \
+                patch.object(task_bo, "get_agent", return_value=(graph, bind)), \
+                patch.object(task_bo.llm_store, "record_agent_turn") as record:
+            self.review()
+        prompt = captured["prompt"]
+        self.assertIn("## 事实清单", prompt)
+        self.assertIn("### 物理角色与参数", prompt)      # 角色和来源写在每一项后面，不靠参数名猜
+        self.assertIn("来源 默认名（仅兼容旧配置）", prompt)
+        self.assertIn("### 逐点实测判定", prompt)
+        self.assertIn("### 单位口径", prompt)
+        written = self.written()
+        self.assertEqual([note["kind"] for note in written["facts_check"]], ["number"])
+        self.assertIn("0.9", written["facts_check"][0]["text"])
+        self.assertIn("对照事实清单核出 1 处", self.sent[-1]["message"])
+        self.assertTrue(record.call_args.kwargs["extra"]["facts_check"])
+
+    def test_unavailable_facts_keep_original_reply_on_both_paths(self):
+        from engine import rag_local
+        for agent in (True, False):
+            reply = "原回复 #6 实测功率 0.6 GW" + str(agent)
+            self.advisor.ask = lambda *args, **kwargs: {"json": {"summary": reply}}
+            with self.subTest(agent=agent), \
+                    patch.object(task_bo.review_facts, "bundle", side_effect=ValueError("清单失败")), \
+                    patch.object(llm_hooks, "fact_bundle", side_effect=AssertionError("不能重复构造清单")), \
+                    patch.object(task_bo.precheck, "staged_report", return_value=None), \
+                    patch.object(task_bo, "get_agent", return_value=(object() if agent else None, None)), \
+                    patch.object(task_bo, "run_agent", return_value={"reply": reply}), \
+                    patch.object(rag_local, "search", return_value=[]), \
+                    patch.object(task_bo.llm_store, "explain"), patch.object(task_bo.llm_store, "record_agent_turn"), \
+                    patch.object(task_bo.logger, "exception"):
+                self.review()
+                written = self.written()
+                self.assertIsNotNone(written)
+                self.assertEqual(written["agent_reply" if agent else "summary"], reply)
+                self.assertEqual(written["facts_check_status"], "unavailable")
+                self.assertEqual(written["facts_check"][0]["kind"], "unavailable")
+                self.assertIn("未核对", written["facts_check"][0]["text"])
+                self.assertIn("未核对", self.sent[-1]["message"])
+
     def test_out_of_steps_falls_back_to_the_plain_review(self):
         reply = {"reply": optimization_agent.OUT_OF_STEPS, "actions": [], "messages": [], "error": True}
         plain = {"json": {"summary": "兜底报告"}, "meta": {}}
@@ -205,7 +254,8 @@ class ClosingReviewTests(unittest.TestCase):
                 patch.object(*PLAIN_REVIEW, return_value=plain), \
                 patch.object(task_bo.llm_store, "record_agent_turn") as record:
             self.review()
-        self.assertEqual(self.written(), {"summary": "兜底报告"})
+        self.assertEqual(self.written()["summary"], "兜底报告")
+        self.assertIn("最佳可行点 #6（本次运行）", self.written()["facts_summary"])
         record.assert_not_called()
         self.assertIn("兜底报告", self.sent[-1]["message"])
 
@@ -215,7 +265,8 @@ class ClosingReviewTests(unittest.TestCase):
                 patch.object(task_bo, "run_agent", side_effect=AssertionError("agent 不可用就不该调它")), \
                 patch.object(*PLAIN_REVIEW, return_value=plain):
             self.review()
-        self.assertEqual(self.written(), {"summary": "没装 LangGraph 时的报告"})
+        self.assertEqual(self.written()["summary"], "没装 LangGraph 时的报告")
+        self.assertIn("本次 8 条记录", self.written()["facts_summary"])
 
     def test_both_paths_failing_writes_nothing(self):
         with patch.object(task_bo, "get_agent", return_value=(object(), None)), \

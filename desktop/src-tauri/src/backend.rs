@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,23 @@ pub struct BackendManager {
     active_port: Mutex<Option<u16>>,
     #[cfg(windows)]
     job_handle: Mutex<Option<isize>>,
+}
+
+// A multi-GB database may legitimately take longer than an ordinary startup.
+// Only explicit status markers from the backend extend its deadline.
+#[derive(Debug, PartialEq)]
+enum BootSignal {
+    Ready(u16),
+    DatabaseActive,
+    DatabaseFailed,
+}
+
+fn boot_signal(line: &str) -> Option<BootSignal> {
+    match line.trim() {
+        "HPM_DB_UPGRADE=ACTIVE" => Some(BootSignal::DatabaseActive),
+        "HPM_DB_UPGRADE=FAILED" => Some(BootSignal::DatabaseFailed),
+        other => other.strip_prefix("HPM_READY_PORT=")?.trim().parse().ok().map(BootSignal::Ready),
+    }
 }
 
 impl BackendManager {
@@ -110,7 +127,7 @@ impl BackendManager {
 
         // Mode 2: Desktop / isolated sandbox mode (FastAPI serves dist/ on dynamic free port)
         on_stage(24, "01 / 03", "BOOT_ENGINE");
-        let port = self.spawn_and_wait_ready_port()?;
+        let port = self.spawn_and_wait_ready_port(|| on_stage(45, "02 / 03", "BACKUP_DATABASE"))?;
 
         on_stage(64, "02 / 03", "VERIFY_STORAGE");
         let api_base = format!("http://127.0.0.1:{}", port);
@@ -169,7 +186,7 @@ impl BackendManager {
         Ok(())
     }
 
-    fn spawn_and_wait_ready_port(&self) -> Result<u16, String> {
+    fn spawn_and_wait_ready_port(&self, mut on_upgrade: impl FnMut()) -> Result<u16, String> {
         let main_py = self.config.app_dir.join("main.py");
         if !main_py.is_file() {
             return Err(format!("未找到后端入口文件：{}", main_py.display()));
@@ -214,20 +231,16 @@ impl BackendManager {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let found_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
+        let (signals, received) = mpsc::channel();
         let recent_err: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(20)));
 
         if let Some(out) = stdout {
-            let port_ref = Arc::clone(&found_port);
             thread::spawn(move || {
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
-                    if let Some(raw) = line.trim().strip_prefix("HPM_READY_PORT=") {
-                        if let Ok(p) = raw.trim().parse::<u16>() {
-                            if let Ok(mut g) = port_ref.lock() {
-                                *g = Some(p);
-                            }
-                        }
+                    if let Some(signal) = boot_signal(&line) {
+                        // Keep draining stdout after startup even if the receiver has gone.
+                        let _ = signals.send(signal);
                     }
                 }
             });
@@ -248,16 +261,30 @@ impl BackendManager {
             });
         }
 
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut deadline = Instant::now() + Duration::from_secs(30);
+        let mut upgrading = false;
         let mut ready_port: Option<u16> = None;
-        while Instant::now() < deadline {
-            if let Ok(g) = found_port.lock() {
-                if let Some(p) = *g {
-                    ready_port = Some(p);
-                    break;
+        'waiting: while Instant::now() < deadline {
+            for signal in received.try_iter() {
+                match signal {
+                    BootSignal::Ready(port) => {
+                        ready_port = Some(port);
+                        break 'waiting;
+                    }
+                    BootSignal::DatabaseActive => {
+                        if !upgrading {
+                            on_upgrade();
+                        }
+                        upgrading = true;
+                        deadline = Instant::now() + Duration::from_secs(180);
+                    }
+                    BootSignal::DatabaseFailed => upgrading = true,
                 }
             }
             if let Ok(Some(status)) = child.try_wait() {
+                if upgrading || received.try_iter().any(|msg| msg == BootSignal::DatabaseFailed) {
+                    return Err("数据库打开、备份或升级失败。请检查原数据库位置、磁盘空间和写入权限，关闭占用程序后重试。详情请查看本地日志。".into());
+                }
                 let tail = recent_err
                     .lock()
                     .map(|b| b.iter().cloned().collect::<Vec<_>>().join(" | "))
@@ -283,6 +310,9 @@ impl BackendManager {
         } else {
             let _ = child.kill();
             let _ = child.wait();
+            if upgrading {
+                return Err("数据库升级已连续 3 分钟没有进度。请检查磁盘状态、可用空间及数据库占用情况后重试。".into());
+            }
             let tail = recent_err
                 .lock()
                 .map(|b| b.iter().cloned().collect::<Vec<_>>().join(" | "))
@@ -437,15 +467,15 @@ fn default_local_app_dir() -> PathBuf {
 /// project_config.get_data_dir, so keep the two in step:
 /// 1. The data folder of an earlier version (%LOCALAPPDATA%\HPM_Opt) stays in use as soon as it holds anything
 ///    but bootstrap.json, so an upgrade finds the settings, archives and components already there.
-/// 2. A packaged install keeps its data in <install>\data; upgrade and uninstall leave that folder alone.
-/// 3. Otherwise %LOCALAPPDATA%\HPM_Opt, which is also where <install>\data cannot be created or written.
+/// 2. Existing <install>\data stays selected even if temporarily read-only.
+/// 3. Fall back to %LOCALAPPDATA%\HPM_Opt for a new installation without a writable data directory.
 fn resolve_default_data_dir(install_dir: Option<&Path>, legacy_dir: &Path) -> PathBuf {
     if folder_in_use(legacy_dir) {
         return legacy_dir.to_path_buf();
     }
     if let Some(install) = install_dir {
         let candidate = install.join("data");
-        if can_write_in(&candidate) {
+        if folder_in_use(&candidate) || can_write_in(&candidate) {
             return candidate;
         }
     }
@@ -457,6 +487,7 @@ fn resolve_default_data_dir(install_dir: Option<&Path>, legacy_dir: &Path) -> Pa
 fn folder_in_use(dir: &Path) -> bool {
     match fs::read_dir(dir) {
         Ok(entries) => entries.flatten().any(|entry| entry.file_name().to_string_lossy() != "bootstrap.json"),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => true,
         Err(_) => false,
     }
 }
@@ -546,7 +577,7 @@ fn resolve_python_exe(app_dir: &Path) -> PathBuf {
 
 fn read_bootstrap_data_dir(bootstrap_file: &Path) -> Option<PathBuf> {
     let raw = fs::read_to_string(bootstrap_file).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
+    let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let text = val.get("data_dir")?.as_str()?.trim();
     if text.is_empty() {
         None
@@ -646,13 +677,31 @@ fn wait_for_http_ready(url: &str, timeout: Duration) -> Result<(), String> {
 
 #[cfg(test)]
 mod default_data_dir_tests {
-    use super::{can_write_in, folder_in_use, resolve_default_data_dir};
+    use super::{boot_signal, can_write_in, folder_in_use, read_bootstrap_data_dir, resolve_default_data_dir, BootSignal};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    #[test]
+    fn startup_waits_only_for_database_progress_and_a_valid_ready_signal() {
+        assert_eq!(boot_signal("HPM_DB_UPGRADE=ACTIVE"), Some(BootSignal::DatabaseActive));
+        assert_eq!(boot_signal("HPM_DB_UPGRADE=FAILED"), Some(BootSignal::DatabaseFailed));
+        assert_eq!(boot_signal("HPM_READY_PORT=8123"), Some(BootSignal::Ready(8123)));
+        assert_eq!(boot_signal("HPM_READY_PORT=invalid"), None);
+        assert_eq!(boot_signal("error HPM_DB_UPGRADE=ACTIVE"), None);
+    }
+
+    #[test]
+    fn bootstrap_with_a_windows_utf8_bom_still_points_to_the_linked_workspace() {
+        let root = scratch();
+        let file = root.join("bootstrap.json");
+        fs::write(&file, "\u{feff}{\"data_dir\":\"D:/my data\"}").unwrap();
+        assert_eq!(read_bootstrap_data_dir(&file), Some(PathBuf::from("D:/my data")));
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     /// A private folder under the temp folder: the tests never touch a real install or the real %LOCALAPPDATA%.
     fn scratch() -> PathBuf {

@@ -173,7 +173,7 @@ def point_counts(db) -> Dict[str, int]:
 def chat_task_rows(db) -> List[Dict[str, Any]]:
     """面板里选任务用的清单：存了点的任务，新的在前。没有点的任务没有可聊的快照，不列。"""
     counts = point_counts(db)
-    tasks = db.query(Task).filter(Task.status != "archived_logs").order_by(Task.created_at.desc()).all()
+    tasks = db.query(Task).filter(Task.status.notin_(("archived_logs", "imported"))).order_by(Task.created_at.desc()).all()
     rows = []
     for task in tasks:
         if task.id not in counts:

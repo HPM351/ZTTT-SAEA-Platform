@@ -58,10 +58,11 @@ def explain(call_id, point_index, explanation, meta=None):
         logger.exception("大模型调用的采用说明写库失败，任务照常运行")
 
 
-def record_agent_turn(task_id, messages, actions):
+def record_agent_turn(task_id, messages, actions, extra=None):
     """收尾复盘走的是带工具的 agent（engine/optimization_agent.py），一次 invoke 里模型被调用好几次。
     整次 invoke 记成一行：prompt 是我们发给它的那条消息，reasoning 是各次模型调用的推理过程，response 是最终回复，
-    逐条消息（它调了什么工具、工具返回了什么）放在 meta.messages 里。返回行号。"""
+    逐条消息（它调了什么工具、工具返回了什么）放在 meta.messages 里。extra 是这一行另外的结构化细节
+    （对照事实清单的核对结论等）。返回行号。"""
     turns, reasoning, reply, question = [], [], "", ""
     for message in messages or []:
         kind = getattr(message, "type", "")
@@ -84,7 +85,7 @@ def record_agent_turn(task_id, messages, actions):
         f"用了工具 {'、'.join(used)}。" if used else "没有调用工具。") + " 逐条消息和工具返回见 meta.messages。"
     return record(task_id, {"ts": time.time(), "tag": "review_agent", "prompt": question or None,
                             "reasoning": "\n\n".join(reasoning), "response": reply or None},
-                  explanation=explanation, meta={"messages": turns, "actions": actions})
+                  explanation=explanation, meta={"messages": turns, "actions": actions, **(extra or {})})
 
 
 def _brief(row):

@@ -2,7 +2,8 @@ import os
 from datetime import datetime
 from sqlalchemy import create_engine, event, text, Column, Integer, String, Float, Boolean, JSON, DateTime, ForeignKey, Text
 from sqlalchemy.orm import declarative_base, sessionmaker
-from project_config import get_db_path
+from engine.db_upgrade import protect_upgrade
+from project_config import get_db_path, is_desktop_mode, read_settings
 
 # 1. 数据库文件路径（开发模式指向项目根目录；桌面模式指向安装时选定的数据/数据库目录）
 _RAW_DB_ENV = os.getenv("DB_PATH", "").strip()
@@ -125,6 +126,9 @@ class Checkpoint(Base):
     algo_type = Column(String, nullable=False)
     gen = Column(Integer, nullable=False)
     state_json = Column(JSON, nullable=False)  # Chrom, FitnV, cache 等运行时状态
+    # 任务跑完时这一行不再删掉，只打上完成标记：追加（见 engine/task_extend.py）要照它接着算，
+    # 半路停下的任务是 False（那是「断点续跑」用的断点）。旧库没有这一列，按 NULL＝False 兼容。
+    finished = Column(Boolean)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
 
 
@@ -178,6 +182,7 @@ def legacy_columns(connection):
         "individuals": {"gen_index", "ind_index", "params_json", "score", "metrics_json", "is_valid"},
         "waveforms": {"individual_id"},
         "nn_online_logs": {"details_json"},
+        "checkpoints": {"finished"},
     }
     additions = []
     for table in Base.metadata.sorted_tables:
@@ -199,32 +204,49 @@ def prepare_import(path):
     """Initialize only the detached import copy. No live connection or setting changes."""
     candidate = _create_sqlite_engine(f"sqlite:///{path}")
     try:
-        _initialize_schema(candidate)
+        _initialize_schema(candidate, detached=True)
     finally:
         candidate.dispose()
 
 
-def _initialize_schema(target):
+def _initialize_schema(target, *, detached=False):
     with target.begin() as connection:
-        # SQLite's legacy transaction mode does not begin a transaction for DDL.
-        connection.exec_driver_sql("BEGIN")
-        for column in legacy_columns(connection.connection.driver_connection):
-            # Preserve unknown historical values as NULL rather than inventing sample data.
-            sql_type = column.type.compile(dialect=target.dialect)
-            connection.exec_driver_sql(
-                f'ALTER TABLE "{column.table.name}" ADD COLUMN "{column.name}" {sql_type}'
-            )
-        Base.metadata.create_all(bind=connection)
-        # Some older releases deleted the task row but kept its learning logs.
-        # Restore only the known identity. Dates, configuration and paths are unknown.
-        connection.execute(text("""
-            INSERT INTO tasks (id, name, status)
-            SELECT DISTINCT l.task_id, '历史在线学习日志', 'archived_logs'
-            FROM nn_online_logs AS l
-            WHERE l.task_id IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM tasks AS t WHERE t.id = l.task_id)
-        """))
+        # SQLite legacy mode needs an explicit transaction for DDL. Reserve the
+        # writer before the snapshot so no commit can slip between it and ALTER.
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        raw = connection.connection.driver_connection
+        additions = legacy_columns(raw)
+        with protect_upgrade(raw, Base.metadata.tables, additions, detached=detached) as expected:
+            for column in additions:
+                # Do not invent historical data for newly added nullable columns.
+                sql_type = column.type.compile(dialect=target.dialect)
+                connection.exec_driver_sql(
+                    f'ALTER TABLE "{column.table.name}" ADD COLUMN "{column.name}" {sql_type}'
+                )
+            Base.metadata.create_all(bind=connection)
+            if additions and legacy_columns(raw):
+                raise ValueError("数据库升级后仍有缺失字段")
+            # Restore only the known identity of old tasks with orphaned logs.
+            restored = connection.execute(text("""
+                INSERT INTO tasks (id, name, status)
+                SELECT DISTINCT l.task_id, '历史在线学习日志', 'archived_logs'
+                FROM nn_online_logs AS l
+                WHERE l.task_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM tasks AS t WHERE t.id = l.task_id)
+            """))
+            if expected is not None:
+                expected["tasks"] += restored.rowcount
 
 
 def init_db():
-    _initialize_schema(engine)
+    try:
+        # Never let sqlite silently replace a disconnected, explicitly linked
+        # database with a fresh empty file. New workspaces still create normally.
+        if is_desktop_mode() and not _RAW_DB_ENV and read_settings().get("db_mode") == "existing":
+            if not os.path.isfile(DB_PATH) or not os.path.getsize(DB_PATH):
+                raise ValueError("找不到已关联的数据库或文件为空，请检查原工作区位置和磁盘连接")
+        _initialize_schema(engine)
+    except Exception:
+        if is_desktop_mode():
+            print("HPM_DB_UPGRADE=FAILED", flush=True)
+        raise

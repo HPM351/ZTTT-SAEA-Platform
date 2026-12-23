@@ -17,11 +17,22 @@ class PatchGeneration(unittest.TestCase):
                      "app/a:b", "app/a|b", "/app/ver", "uninstall.exe", "app/foo\\bar"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 bp.validate_path(path)
-        for base in ("0.7.1", "0.7.4", "0.8.0", "../0.7.2", "00.7.2", "0.7.2-rc1"):
+        for base in ("0.7.0", "0.7.4", "0.8.0", "../0.7.2", "00.7.2", "0.7.2-rc1"):
             with self.assertRaises(ValueError):
                 bp.validate_versions("0.7.4", [base])
         with self.assertRaises(ValueError):
             bp.validate_versions("0.7.4", ["0.7.3", "0.7.3"])
+
+    def test_all_five_bases_and_pinned_legacy_installer(self):
+        from tools import check_release
+        versions = [f"0.7.{i}" for i in range(1, 6)]
+        bp.validate_versions("0.8.0", versions)
+        for base in versions:
+            self.assertEqual(check_release.patch_name(base, "0.8.0"),
+                             f"HPM-OPT-Lab_{base}_to_0.8.0_x64-patch.exe")
+        self.assertIn("0.7.1", bp.LEGACY)
+        with self.assertRaisesRegex(ValueError, "uninstaller"):
+            bp.make_payload({}, {}, None, "0.7.1", "0.8.0", None)
 
     def test_message_binds_package_type_versions_and_digest(self):
         patch_entry = {"from_version": "0.7.3", "sha256": "a" * 64}
@@ -88,6 +99,29 @@ class PatchEngine(unittest.TestCase):
         self.personal = {"data/saea_data.db": b"personal", "data/addons/m": b"keep",
                          "addon_selection.json": b"{}", "uninstall.exe": b"old uninstaller"}
         self.write_files(self.install, {**self.old, **self.personal, "mock-registry": b"0.7.3"})
+
+    def test_legacy_uninstaller_is_swapped_and_rolled_back_with_program(self):
+        legacy = {**self.old, "app/VERSION": b"0.7.1\n"}
+        self.write_files(self.install, {**legacy, "mock-registry": b"0.7.1"})
+        old = self.install / "uninstall.exe"
+        replacement = self.install.parent / "replacement.exe"
+        replacement.write_bytes(b"safer uninstaller")
+        archive = self.install.parent / "legacy.zip"
+        before = {name: bp.digest(self.install / name) for name in legacy}
+        bp.make_payload(before, bp.inventory(self.root / "after", "0.7.4"), self.root / "after",
+                        "0.7.1", "0.7.4", archive, uninstallers=(old, replacement))
+        with zipfile.ZipFile(archive) as z:
+            paths = [line.split("\t")[0] for line in z.read("manifest").decode().splitlines()[3:]]
+        self.exe = self.install.parent / "legacy.exe"
+        bp.compile_patch(archive, self.exe, test=True)
+        self.run_patch(1, PATCH_FAIL=str(paths.index("uninstall.exe")))
+        self.assertEqual(old.read_bytes(), self.personal["uninstall.exe"])
+        self.assertEqual((self.install / "app/VERSION").read_bytes(), b"0.7.1\n")
+        self.run_patch()
+        self.assertEqual(old.read_bytes(), replacement.read_bytes())
+        for name, data in self.personal.items():
+            if name != "uninstall.exe":
+                self.assertEqual((self.install / name).read_bytes(), data)
 
     def run_patch(self, expected=0, **options):
         result = subprocess.run([self.exe, self.install], timeout=30, capture_output=True,

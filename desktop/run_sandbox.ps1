@@ -36,9 +36,7 @@ $CargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 if ((Test-Path $CargoBin) -and ($env:PATH -notlike "*$CargoBin*")) {
     $env:PATH = "$CargoBin;$env:PATH"
 }
-if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "HPM_Opt_Build\target"
-}
+$TargetDir = & (Join-Path $PSScriptRoot "resolve_cargo_target.ps1")
 
 # 1. Ensure production frontend dist/ exists
 if ($RebuildFrontend -or (-not (Test-Path $DistIndex))) {
@@ -58,16 +56,16 @@ if ($RebuildFrontend -or (-not (Test-Path $DistIndex))) {
 
 # 2. Ensure desktop shell exe is compiled
 $ProfileDir = if ($Release) { "release" } else { "debug" }
-$DesktopExe = Join-Path $env:CARGO_TARGET_DIR "$ProfileDir\hpm-opt-desktop.exe"
+$DesktopExe = Join-Path $TargetDir "$ProfileDir\hpm-opt-desktop.exe"
 
 if ($RebuildShell -or (-not (Test-Path $DesktopExe))) {
     Write-Host "[2/3] 正在编译 Tauri 2 桌面壳 ($ProfileDir)..." -ForegroundColor Yellow
     Push-Location $TauriDir
     try {
         if ($Release) {
-            & cargo build --release
+            & cargo build --release --target-dir $TargetDir
         } else {
-            & cargo build
+            & cargo build --target-dir $TargetDir
         }
         if ($LASTEXITCODE -ne 0) {
             throw "Rust 桌面壳编译失败 (exit $LASTEXITCODE)"

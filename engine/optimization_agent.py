@@ -58,13 +58,15 @@ def _metrics_text(record, policy=None):
     """仿真结果保留有效数字，排除错误记录与谱峰缺失标记。"""
     from .bo_cold import number
     from .llm_hooks import prompt_metrics
+    from .signal_diagnosis import SIGNAL_SUFFIX
     if record.get("error") or record.get("status") == "solve_error":
         return "记录有错误，不作数值比较"
     metrics = record.get("metrics") or {}
     if policy is not None:
         metrics = prompt_metrics(policy, metrics)
     return "，".join(f"{_short_metric(k)} {'无读数' if number(v) is None else format(float(v), '.12g')}"
-                     for k, v in metrics.items() if not k.startswith("_") and not k.endswith("_curve")) or "无"
+                     for k, v in metrics.items()
+                     if not k.startswith("_") and not k.endswith(("_curve", SIGNAL_SUFFIX))) or "无"
 
 
 def _limit_text(bound):

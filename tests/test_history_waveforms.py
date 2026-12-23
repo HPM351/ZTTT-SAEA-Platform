@@ -98,6 +98,19 @@ class HistoryWaveformTests(unittest.TestCase):
         body = b"".join(event.get("body", b"") for event in events if event["type"] == "http.response.body")
         return pd.read_excel(io.BytesIO(body))
 
+    def test_export_carries_the_per_model_admission_summary(self):
+        models = [{"key": "objective:功率", "role": "主目标", "metric": "功率", "count": 3, "total": 4,
+                   "excluded": [{"cause": "unreliable"}, {"cause": "unreliable"}]},
+                  {"key": "constraint:频率", "role": "约束", "metric": "频率", "count": 2, "total": 4,
+                   "excluded": []}]
+        with self.sessions.begin() as db:
+            db.add(Task(id="models", config_json={"algo": {"type": "BO-COLD"}, "targetsList": []}))
+            db.add(Individual(task_id="models", gen_index=1, ind_index=1, score=1.0,
+                              metrics_json={"_bo": {"phase": "search", "selection_audit": {"models": models}}}))
+        exported = self.export("models")
+        self.assertEqual(exported["逐模型准入"].tolist(),
+                         ["功率 3/4 点（信号不可信 2）；频率 2/4 点"])
+
     def test_export_names_the_score_column_after_what_it_is_for_this_algorithm(self):
         targets = [{"name": "频率偏差 (GHz)", "mode": "minimize"}, {"name": "功率 (GW)", "mode": "maximize"}]
         configs = {

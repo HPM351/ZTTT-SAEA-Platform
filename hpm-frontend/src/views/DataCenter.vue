@@ -7,13 +7,16 @@
           <n-h3 class="archive-title">
             <n-icon color="var(--accent-primary)"><Database /></n-icon> 任务归档
           </n-h3>
+          <n-button size="small" secondary type="primary" style="margin-left: auto"
+            @click="router.push({ name: 'CstOpt', query: { bo: 'online' } })" title="前往联合优化，选择工程和目标，导入已有结果">
+            导入 CST
+          </n-button>
           <n-button secondary circle size="small" :loading="taskListLoading" @click="fetchTasks" title="刷新任务列表">
             <template #icon><n-icon><RefreshCw /></n-icon></template>
           </n-button>
         </div>
 
-        <!-- 对齐联合优化页的新拟态凹槽轨道 + 滑动凸起深色胶囊，四格等宽严格居中 -->
-        <div class="task-filter-rail" role="tablist" aria-label="任务类型筛选">
+        <div class="task-filter-rail" role="tablist" aria-label="归档类型筛选" :style="{ '--filters': TASK_FILTER_OPTIONS.length }">
           <span
             class="task-filter-slider"
             :style="taskFilterSliderStyle"
@@ -57,6 +60,19 @@
                   {{ taskStatusLabels[task.status] || task.status }}
                 </n-tag>
                 <n-button
+                  v-if="isExtendable(task)"
+                  size="tiny"
+                  type="info"
+                  secondary
+                  :bordered="false"
+                  :disabled="!!resumingTaskId || !!extendingTaskId"
+                  :loading="extendingTaskId === task.id"
+                  @click.stop="extendTask(task)"
+                >
+                  <template #icon><n-icon :size="14"><PlusCircle /></n-icon></template>
+                  追加 1{{ extendUnit(task) }}
+                </n-button>
+                <n-button
                   v-if="isResumable(task)"
                   size="tiny"
                   type="warning"
@@ -75,7 +91,7 @@
             <div v-if="taskListError" class="task-list-empty" role="status">{{ taskListError }}</div>
             <div v-else-if="taskListLoading && !tasks.length" class="task-list-empty">正在读取任务归档…</div>
             <div v-else-if="filteredTasks.length === 0" class="task-list-empty">
-              暂无符合条件的归档任务
+              {{ taskFilter === 'dataset' ? '暂无数据集。点击「导入 CST」，配置变量和目标后预览工程中的已有结果。' : '暂无符合条件的归档任务' }}
             </div>
           </div>
         </n-scrollbar>
@@ -91,8 +107,12 @@
             <n-text v-if="!isLogArchive" depth="3" class="detail-path">项目路径: {{ selectedTask.cst_path }}</n-text>
           </div>
           <n-space>
+            <n-button v-if="isDataset" type="primary"
+              @click="router.push({ name: 'CstOpt', query: { dataset: selectedTask.id } })">
+              带入 BO 配置
+            </n-button>
             <n-button
-              v-if="!isLogArchive"
+              v-else-if="!isLogArchive"
               type="info"
               secondary
               @click="aiPanelVisible = !aiPanelVisible"
@@ -129,19 +149,26 @@
                   彻底删除
                 </n-button>
               </template>
-              确定彻底删除该任务吗？该任务在数据库中的迭代记录、样本、波形、断点、在线学习日志、大模型调用和 AI 对话记录将一并删除，无法恢复。磁盘上的任务归档文件夹会保留。删除后会尝试压缩数据库文件，操作结果将显示压缩是否完成。
+              <template v-if="isDataset">确定删除此数据集和已保存波形吗？删除后无法恢复，新任务将不再复用此数据集。原始 CST 工程和结果目录会保留。</template>
+              <template v-else>确定彻底删除该任务吗？该任务在数据库中的迭代记录、样本、波形、断点、在线学习日志、大模型调用和 AI 对话记录将一并删除，无法恢复。磁盘上的任务归档文件夹会保留。删除后会尝试压缩数据库文件，操作结果将显示压缩是否完成。</template>
             </n-popconfirm>
           </n-space>
         </div>
 
-        <n-grid v-if="!isLogArchive" :x-gap="24" :y-gap="24" :cols="isSweepTask ? 3 : 4" class="stats-grid">
+        <n-alert v-if="isDataset" type="info" :bordered="false">
+          同一工程的 BO 任务开启历史复用后会自动筛选兼容样本。「带入 BO 配置」仅载入变量、目标和算法设置，不会启动求解。
+        </n-alert>
+        <n-grid v-if="!isLogArchive" :x-gap="24" :y-gap="24" :cols="isSweepTask || isDataset ? 3 : 4" class="stats-grid">
           <n-gi>
-            <n-card size="small" title="最新记录代数" class="stat-card">
+            <n-card v-if="isDataset" size="small" title="原工程运行数" class="stat-card">
+              <span class="stat-value">{{ selectedTask.config_json?.cstDataset?.total ?? '—' }}</span>
+            </n-card>
+            <n-card v-else size="small" title="最新记录代数" class="stat-card">
               <span class="stat-value">{{ selectedTaskStats.totalInds ? (selectedTaskStats.totalGens ?? "—") : "—" }}</span>
             </n-card>
           </n-gi>
 
-          <n-gi v-if="!isSweepTask">
+          <n-gi v-if="!isSweepTask && !isDataset">
             <n-card
               size="small"
               :title="championTitle"
@@ -349,7 +376,20 @@
                         </li>
                       </ol>
                     </div>
-                    <span v-if="!llmParts.length && !llmToolSteps.length" class="llm-empty">这一条没有留下文字内容。</span>
+                    <div v-if="llmFactsCheck.length" class="llm-part">
+                      <div class="llm-part-head">
+                        <span class="llm-part-toggle is-static">
+                          <span class="llm-part-title">对照事实清单核出来的</span>
+                          <span class="llm-part-size">{{ llmFactsCheck.length }} 处</span>
+                        </span>
+                      </div>
+                      <ul class="llm-facts">
+                        <li v-for="(note, idx) in llmFactsCheck" :key="idx">
+                          <span class="llm-fact-kind">{{ note.label }}</span>{{ note.text }}
+                        </li>
+                      </ul>
+                    </div>
+                    <span v-if="!llmParts.length && !llmToolSteps.length && !llmFactsCheck.length" class="llm-empty">这一条没有留下文字内容。</span>
                   </template>
                   <span v-else class="llm-empty">左边选一条记录</span>
                 </div>
@@ -368,7 +408,8 @@
             <template #header>
               <div class="drawer-header-title">
                 <n-icon size="22" color="var(--accent-success)"><Activity /></n-icon>
-                <span>
+                <span v-if="isDataset">CST 数据集 · Run ID {{ currentViewingInd?.metrics_json?._bo?.run_id ?? '—' }}</span>
+                <span v-else>
                   第 {{ currentViewingInd?.gen_index ?? "--" }} 步 · 个体 #{{ currentViewingInd?.ind_index ?? "--" }} 深度档案
                 </span>
               </div>
@@ -378,10 +419,10 @@
             <n-card
               v-if="currentPointAnalysis"
               size="small"
-              title="点角色与优化定位"
+              :title="isDataset ? '导入时的测量结果' : '点角色与优化定位'"
               class="drawer-section-card"
             >
-              <div class="point-role-tags">
+              <div v-if="!isDataset" class="point-role-tags">
                 <n-tag type="info" :bordered="false" round>
                   {{ currentPointAnalysis.phaseLabel }}
                 </n-tag>
@@ -405,8 +446,17 @@
                 </n-tag>
               </div>
 
-              <div class="point-role-note">
+              <div v-if="!isDataset" class="point-role-note">
                 {{ currentPointAnalysis.roleNote }}
+              </div>
+              <div v-for="[label, value] in currentPointAnalysis.stepRows" :key="label" class="point-role-note">
+                {{ label }} · {{ value }}
+              </div>
+              <div v-for="item in currentPointAnalysis.signals" :key="item.name" class="point-role-note">
+                信号诊断 · {{ item.name }}：{{ item.head }}{{ item.note ? `（${item.note}）` : "" }}
+              </div>
+              <div v-for="item in currentPointAnalysis.models" :key="item.key ?? item.label" class="point-role-note">
+                逐模型准入 · {{ item.label }}：{{ item.head }}{{ item.prediction ? ` · 预测 ${item.prediction.text}` : "" }}
               </div>
 
               <div v-if="currentPointAnalysis.errorText" class="point-error-box">
@@ -422,7 +472,7 @@
                   <span class="point-metric-name">{{ item.name }}</span>
                   <strong class="point-metric-val">{{ item.value }}</strong>
                 </div>
-                <div v-if="currentViewingInd?.score != null" class="point-metric-pill">
+                <div v-if="!isDataset && currentViewingInd?.score != null" class="point-metric-pill">
                   <span class="point-metric-name">{{ scoreTitle }}</span>
                   <strong class="point-metric-val is-score">{{ formatScore(trueScore(currentViewingInd.score, selectedTask?.config_json)) }}</strong>
                 </div>
@@ -431,7 +481,7 @@
 
             <!-- 2. 本轮启用策略对本点的影响 -->
             <n-card
-              v-if="currentPointAnalysis && currentPointAnalysis.strategyImpacts.length"
+              v-if="!isDataset && currentPointAnalysis && currentPointAnalysis.strategyImpacts.length"
               size="small"
               title="本轮启用策略对该点的影响"
               class="drawer-section-card"
@@ -517,7 +567,7 @@
             <!-- 5. 优化案例结构参数 -->
             <n-card
               size="small"
-              title="优化案例结构参数 (Params)"
+              :title="isDataset ? 'CST 运行参数' : '优化案例结构参数 (Params)'"
               class="drawer-section-card"
             >
               <div class="params-tray">
@@ -565,7 +615,8 @@
 
             <template #footer>
               <n-text depth="3" style="font-size: 13px">
-                数据库 ID: {{ currentViewingInd?.id }} | 策略元数据来自 individuals / tasks 表，波形来自 waveforms 表
+                数据库 ID: {{ currentViewingInd?.id }}
+                <template v-if="!isDataset"> | 策略元数据来自 individuals / tasks 表，波形来自 waveforms 表</template>
               </n-text>
             </template>
           </n-drawer-content>
@@ -581,6 +632,7 @@
       </div>
     </div>
     <AIPanel
+      v-if="!isDataset"
       :visible="aiPanelVisible"
       :task-id="selectedTask?.id || ''"
       :context-label="selectedTask?.name || selectedTask?.id || ''"
@@ -602,6 +654,7 @@ import {
   Trash2,
   Activity,
   RotateCcw,
+  PlusCircle,
   Sparkles,
   ChevronRight,
 } from "lucide-vue-next";
@@ -616,13 +669,14 @@ import { formatScore } from "../format";
 import { analyzePoint, bestRankedPoint, BO_STATUS_META, boLabelDisplay } from "../utils/boPointAnalysis";
 import { coldBoObjective, isColdBoConfig, scoreColumnTitle, trueScore } from "../utils/boScore";
 import { waveformSeries } from "../utils/waveformSeries";
-import { buildDocument, toolTrace } from "../utils/llmDocument";
+import { buildDocument, factsCheck, toolTrace } from "../utils/llmDocument";
 
 const TASK_FILTER_OPTIONS = [
   { value: "all", label: "全部" },
-  { value: "opt", label: "联合优化" },
-  { value: "sweep", label: "网格扫参" },
-  { value: "nn", label: "在线微调" },
+  { value: "opt", label: "优化" },
+  { value: "sweep", label: "扫参" },
+  { value: "nn", label: "微调" },
+  { value: "dataset", label: "数据集" },
 ];
 
 const message = useMessage();
@@ -724,6 +778,7 @@ const handleMainTabChange = (val) => {
 const isSweepTask = computed(() => selectedTask.value?.id?.startsWith("sweep_") || false);
 const isNnTask = computed(() => selectedTask.value?.id?.startsWith("nn_") || false);
 const isLogArchive = computed(() => selectedTask.value?.status === "archived_logs");
+const isDataset = computed(() => selectedTask.value?.status === "imported");
 // “得分”是什么按算法叫（utils/boScore.js）：混合 BO 没有综合分，可行点记的是主目标的值（最小化目标是相反数），
 // 单点详情和冠军卡里写主目标的名字、显示真实值；别的算法是综合得分
 const scoreTitle = computed(() => scoreColumnTitle(selectedTask.value?.config_json));
@@ -746,6 +801,7 @@ const filteredTasks = computed(() => {
   if (taskFilter.value === "sweep") return tasks.value.filter((t) => t.id.startsWith("sweep_"));
   if (taskFilter.value === "opt") return tasks.value.filter((t) => t.id.startsWith("sim_"));
   if (taskFilter.value === "nn") return tasks.value.filter((t) => t.id.startsWith("nn_"));
+  if (taskFilter.value === "dataset") return tasks.value.filter((t) => t.status === "imported");
   return tasks.value;
 });
 const nnLogChartRef = ref(null);
@@ -970,8 +1026,33 @@ watch(isDarkMode, () => {
   }
 });
 
-const isResumable = (task) => !!task.has_checkpoint && !["running", "stopping", "completed"].includes(task.status);
+const isResumable = (task) => !!task.has_checkpoint && !["running", "stopping", "completed", "imported"].includes(task.status);
+// 跑完的任务留的是完成快照（has_checkpoint 仍然只指可续跑的断点），能不能追加看后端给的 can_extend
+const isExtendable = (task) => !!task.can_extend && task.status === "completed";
+const extendUnit = (task) => (task?.extend_unit === "代" ? "代" : "点");
 const resumingTaskId = ref(null);
+const extendingTaskId = ref(null);
+// 归档页只加一档（1 个单位）；要指定数量到检查台左栏选任务后加
+const extendTask = async (task) => {
+  if (!isExtendable(task) || extendingTaskId.value) return;
+  const { signal } = workspaceRequests;
+  extendingTaskId.value = task.id;
+  try {
+    const res = await axios.post(`${API_BASE}/extend_optimization/${encodeURIComponent(task.id)}`,
+      { extra: 1 }, { signal });
+    if (signal.aborted) return;
+    if (res.data?.status !== "success") throw new Error(res.data?.message || "后台未确认追加");
+    message.success(res.data.message || `已追加 1 ${extendUnit(task)}`);
+    await fetchTasks();
+  } catch (e) {
+    if (signal.aborted) return;
+    const body = e.response?.data;
+    message.error(`追加失败：${(typeof body === "string" ? body : body?.message || body?.detail) || e.message}`);
+  } finally {
+    if (!signal.aborted) extendingTaskId.value = null;
+  }
+};
+
 const resumeTask = async (task) => {
   if (!isResumable(task) || resumingTaskId.value) return;
   const { signal } = workspaceRequests;
@@ -1103,6 +1184,8 @@ const toggleLlmPart = (title) => {
 const llmSizeText = (text) => `${String(text ?? "").length.toLocaleString("en-US")} 字`;
 // 带工具的复盘查过什么、查到了什么（报告里的数字和公式能对着看）
 const llmToolSteps = computed(() => toolTrace(activeLlmCall.value?.meta));
+// 复盘对着事实清单核出来的条目（engine/review_facts.check）：对不上的和不带证据的说法
+const llmFactsCheck = computed(() => factsCheck(activeLlmCall.value?.meta));
 const openLlmTool = ref(null);
 // “怎么被采用”有的有五六百字，默认只露三行，不把正文顶到下面去
 const llmNoteOpen = ref(false);
@@ -1193,7 +1276,9 @@ const selectTask = async (task) => {
   const { signal } = taskRequest;
   if (isNnTask.value) fetchAndRenderNnLogs(task.id, signal);
   if (isLogArchive.value) return;
-  fetchLlmCalls(task.id, signal);
+  const imported = task.status === "imported";
+  if (imported) aiPanelVisible.value = false;
+  else fetchLlmCalls(task.id, signal);
   try {
     const res = await axios.get(`${API_BASE}/tasks/${task.id}/individuals`, { signal });
     if (signal.aborted) return;
@@ -1210,7 +1295,11 @@ const selectTask = async (task) => {
     }
 
     const baseCols = [
-      { title: "代数", key: "gen_index", width: 72, sorter: "default" },
+      imported
+        ? { title: "Run ID", key: "run_id", width: 82,
+          render: row => row.metrics_json?._bo?.run_id ?? "—",
+          sorter: (a, b) => (a.metrics_json?._bo?.run_id ?? -1) - (b.metrics_json?._bo?.run_id ?? -1) }
+        : { title: "代数", key: "gen_index", width: 72, sorter: "default" },
       {
         title: "追踪标识",
         key: "id",
@@ -1254,18 +1343,20 @@ const selectTask = async (task) => {
           );
         },
       },
-      scoreColumn(task?.config_json),
     ];
+    if (!imported) baseCols.push(scoreColumn(task?.config_json));
 
     let dynamicCols = [];
     if (inds.length > 0) {
       const metricKeys = new Set(inds.flatMap((i) => Object.keys(i.metrics_json || {})));
       const targets = new Set((task.config_json?.targetsList || []).map(t => t.name));
-      const visibleMetric = k => k !== "_bo" && (targets.has(k) || !/_(fluc_abs|fluc_rel|side_ratio)$/.test(k));
+      const visibleMetric = k => k !== "_bo" && !k.endsWith("_signal")
+        && (targets.has(k) || !/_(fluc_abs|fluc_rel|side_ratio)$/.test(k))
+        && !inds.some(i => i.metrics_json?.[k] != null && typeof i.metrics_json[k] === "object");
       const displayKeys = [...metricKeys].filter(visibleMetric);
       if (metricKeys.has("_bo")) {
         baseCols.push({
-          title: "点角色 / 状态",
+          title: imported ? "导入时状态" : "点角色 / 状态",
           key: "bo_status",
           width: 170,
           render: (row) => {
@@ -1276,7 +1367,7 @@ const selectTask = async (task) => {
               "div",
               { style: "display: flex; align-items: center; gap: 6px; flex-wrap: wrap;" },
               [
-                h("span", { style: "font-weight: 500;" }, boLabelDisplay(bo.label) || bo.phase || "--"),
+                imported ? null : h("span", { style: "font-weight: 500;" }, boLabelDisplay(bo.label) || bo.phase || "--"),
                 h(
                   NTag,
                   { size: "tiny", type: st.type, bordered: false, round: true },
@@ -1297,7 +1388,7 @@ const selectTask = async (task) => {
             ? String(Number(Number(val).toPrecision(8)))
             : "--";
         },
-        sorter: (a, b) => (a.metrics_json?.[k] || 0) - (b.metrics_json?.[k] || 0),
+        sorter: (a, b) => (Number(a.metrics_json?.[k]) || 0) - (Number(b.metrics_json?.[k]) || 0),
       }));
 
       const bestInd = bestRankedPoint(inds);
@@ -1406,6 +1497,7 @@ const exportToExcel = async (id) => {
 const getStatusType = (s) =>
   s === "completed" ? "success" : s === "error" ? "error" : "info";
 const taskStatusLabels = {
+  imported: "CST 数据集",
   running: "运行中", stopping: "正在停止", completed: "已完成", stopped: "已停止", error: "异常中断", archived_logs: "仅存日志",
 };
 const formatDate = (d) => (d ? new Date(d).toLocaleString() : "—");
@@ -1512,11 +1604,11 @@ onMounted(() => {
   color: var(--text-primary);
 }
 
-/* 凹槽轨道 + 滑动凸起深色胶囊，四格严格等宽居中 */
+/* 滑块与筛选项共用列数。 */
 .task-filter-rail {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--filters), minmax(0, 1fr));
   padding: 4px;
   border: 1px solid transparent;
   border-radius: 12px;
@@ -1529,7 +1621,7 @@ onMounted(() => {
   top: 4px;
   bottom: 4px;
   left: 4px;
-  width: calc((100% - 8px) / 4);
+  width: calc((100% - 8px) / var(--filters));
   border-radius: 8px;
   background-color: var(--pill-active-bg);
   box-shadow: var(--ctl-lift);
@@ -2148,6 +2240,33 @@ onMounted(() => {
 }
 
 /* 复盘时查过的资料：一条一次查询，点开看查到的内容 */
+.llm-facts {
+  margin: 0;
+  padding: 0 0 0 2px;
+  list-style: none;
+}
+
+.llm-facts li {
+  padding: 4px 0;
+  border-top: 1px solid var(--surface-subtle-hover);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.llm-facts li:first-child {
+  border-top: 0;
+}
+
+.llm-fact-kind {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: var(--radius-chip);
+  background: var(--surface-subtle-hover);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .llm-tools {
   margin: 0;
   padding: 0;

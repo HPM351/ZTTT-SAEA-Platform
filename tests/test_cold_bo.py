@@ -648,7 +648,8 @@ class ColdBOApiTests(unittest.TestCase):
                     self.assertEqual([r.score for r in rows], [None, 51, 52, 53])
                     self.assertEqual(db.query(Waveform).filter_by(task_id=task_id).count(), 1)
                     self.assertEqual(db.get(Task, task_id).status, "completed")
-                    self.assertIsNone(db.get(Checkpoint, task_id))
+                    snapshot = db.get(Checkpoint, task_id)   # 跑完不删：留下的是完成快照，不再是断点
+                    self.assertEqual((snapshot.gen, bool(snapshot.finished)), (4, True))
                 args = self.run.call_args.args
                 self.assertTrue(args[3]["requireFreshResults"])
                 self.assertEqual(args[3].get("parameterPrecision"), {"Va": 2} if precision else None)

@@ -1,22 +1,25 @@
 import os
 import io
+import json
 from collections import defaultdict
 
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.sql import func
 from sqlalchemy import and_, case, or_, select, text
 
 from database import SessionLocal, Task, Individual, Generation, Waveform, NnOnlineLog, Checkpoint, LlmCall, TaskChatMessage
 
-from . import task_chat
-from .bo_cold import NOISE_SOURCES
+from schemas import OptimizationConfig
+from . import cst_dataset, cst_external, task_chat, task_extend
+from .bo_cold import MODEL_CAUSE_LABELS, NOISE_SOURCES, metric_label
 from .home_summary import bo_objective
-from .task_runtime import ACTIVE_TASK_STATUSES, displayed_task_status, task_status_flags
+from .task_runtime import ACTIVE_TASK_STATUSES, displayed_task_status, guard_task_start, task_status_flags
 
 router = APIRouter(prefix="/api", tags=["DataCenter"])
 
@@ -27,6 +30,55 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+class CstPath(BaseModel):
+    cstPath: str
+
+
+class DatasetRequest(BaseModel):
+    config: OptimizationConfig
+    name: str | None = Field(default=None, max_length=160)
+
+
+class DatasetCommit(DatasetRequest):
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/cst_datasets/paths")
+def dataset_paths(request: CstPath):
+    try:
+        return {"status": "success", "paths": cst_external.cst_result_paths(request.cstPath)}
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def _read_dataset(request):
+    try:
+        return cst_dataset.inspect_dataset(request.config.model_dump(), request.name)
+    except (ValueError, TypeError, KeyError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/cst_datasets/preview")
+def preview_dataset(request: DatasetRequest, db: Session = Depends(get_db)):
+    result, _, _data = _read_dataset(request)
+    existing = db.get(Task, cst_dataset.dataset_id(result["fingerprint"]))
+    return {"status": "success", **result, "existing_id": existing.id if existing else None}
+
+
+@router.post("/cst_datasets/import")
+@guard_task_start
+def import_dataset(request: DatasetCommit, db: Session = Depends(get_db)):
+    preview, config, data = _read_dataset(request)
+    if preview["fingerprint"] != request.fingerprint:
+        raise HTTPException(409, "工程、结果或提取配置已改变，请重新预览后再导入")
+    try:
+        return {"status": "success", **cst_dataset.persist(db, config, data)}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(500, "数据集写入失败，已回滚本次导入。请检查数据库是否可写或被占用。") from exc
 
 
 def task_waveforms(db, task_id, individuals, *, include_payload=False, requested=None):
@@ -75,20 +127,27 @@ def task_waveforms(db, task_id, individuals, *, include_payload=False, requested
 @router.get("/tasks")
 def get_tasks(db: Session = Depends(get_db)):
     tasks = db.query(Task).order_by(Task.created_at.desc()).all()
-    # 查询哪些任务有 checkpoint（可恢复）
-    ckpt_ids = {row[0] for row in db.query(Checkpoint.task_id).all()}
+    # 有断点的任务才能续跑；跑完的任务留着的是完成快照（finished），那是追加用的，不算断点
+    rows = db.query(Checkpoint.task_id, Checkpoint.finished).all()
+    resumable = {row[0] for row in rows if not row[1]}
     result = []
     for t in tasks:
-        d = {
+        # 能不能追加按任务逐个算（不算总预算，那条要建策略对象）；原因和数字由
+        # GET /api/extend_optimization/{task_id} 给，页面选中任务时再取
+        report = task_extend.availability(db, t, totals=False)
+        result.append({
             "id": t.id,
             "name": t.name,
             "cst_path": t.cst_path,
             "status": displayed_task_status(t.id, t.status),
             "created_at": str(t.created_at) if t.created_at else None,
             "config_json": t.config_json,
-            "has_checkpoint": t.id in ckpt_ids,
-        }
-        result.append(d)
+            "has_checkpoint": t.id in resumable,
+            # 跑完留没留完成快照、现在能不能追加、按什么单位追加
+            "finish_snapshot": report["snapshot"],
+            "can_extend": report["extendable"],
+            "extend_unit": report["unit"],
+        })
     return result
 
 
@@ -156,6 +215,19 @@ def delete_task(task_id: str, db: Session = Depends(get_db)):
     return {"status": "success", "compacted": True, "message": "归档记录已删除，数据库文件已压缩。"}
 
 
+def _admission_note(entry):
+    """一个模型在这个点上收了多少点、没收的是什么（导出的一格里说完）。口径同 engine/bo_cold.py。"""
+    counts = {}
+    for item in entry.get("excluded") or []:
+        cause = item.get("cause")
+        counts[cause] = counts.get(cause, 0) + 1
+    text = f"{metric_label(entry.get('metric') or '')} {entry.get('count')}/{entry.get('total')} 点"
+    if counts:
+        text += "（" + "、".join(
+            f"{MODEL_CAUSE_LABELS.get(cause, cause)} {count}" for cause, count in counts.items()) + "）"
+    return text
+
+
 @router.get("/tasks/{task_id}/export")
 def export_to_excel(task_id: str, db: Session = Depends(get_db)):
     inds = db.query(Individual).filter(Individual.task_id == task_id).order_by(Individual.gen_index,
@@ -182,6 +254,8 @@ def export_to_excel(task_id: str, db: Session = Depends(get_db)):
             if k == "_bo":
                 row["是否满足约束"] = row.pop("是否有效(起振)")
                 audit = v if isinstance(v, dict) else {}
+                if "run_id" in audit:
+                    row["CST Run ID"] = audit["run_id"]
                 row.update({"阶段": audit.get("phase"), "试算标签": audit.get("label"), "结果状态": audit.get("status"),
                             "求解错误": audit.get("error"), "仿真耗时(s)": audit.get("seconds"), "选点模型": audit.get("model"),
                             "预测可行概率": audit.get("feasibility"), "目标预测": audit.get("prediction")})
@@ -199,6 +273,13 @@ def export_to_excel(task_id: str, db: Session = Depends(get_db)):
                         row[f"约束入模点数_{name}"] = info.get("count")
                         row[f"约束标准化噪声方差比_{name}"] = info.get("alpha")
                         row[f"约束噪声来源_{name}"] = NOISE_SOURCES.get(info.get("noise_source"))
+                # 逐模型准入：这个点上每个模型收了多少点、没收的是什么。常规选点记在审计上，名额点记在裁判记录里
+                models = selection.get("models") or (selection.get("gp_judge") or {}).get("models") or []
+                if models:
+                    row["逐模型准入"] = "；".join(_admission_note(entry) for entry in models)
+            elif isinstance(v, (dict, list)):
+                name = k.removesuffix("_signal")
+                row[f"诊断_{name}"] = json.dumps(v, ensure_ascii=False, default=str)
             else:
                 row[f"指标_{k}"] = v
 

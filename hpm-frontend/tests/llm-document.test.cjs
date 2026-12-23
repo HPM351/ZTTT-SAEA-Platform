@@ -257,6 +257,27 @@ test("buildDocument only reads JSON for the reply part", async () => {
   assert.deepEqual(buildDocument("", { structured: true }).blocks, []);
 });
 
+// ---------- 复盘的核对结论 ----------
+
+test("factsCheck labels each mismatch and drops the ones without text", async () => {
+  const { factsCheck } = await load("llmDocument.js");
+  const notes = factsCheck({
+    facts_check: [
+      { kind: "verdict", text: "第 2 点被说成达标，实测是未达标。" },
+      { kind: "mechanism", text: "提到了「模式竞争」，但这次运行没有带外峰值幅度比或峰值判定。" },
+      { kind: "什么都没见过", text: "照实列出。" },
+      { kind: "number", text: "   " },
+      "旧记录里只存了一串文字。",
+    ],
+  });
+  assert.deepEqual(notes.map((note) => note.label), ["判定", "机理证据", "核对", "核对"]);
+  assert.equal(notes[0].kind, "verdict");
+  assert.equal(notes[3].text, "旧记录里只存了一串文字。");
+  assert.deepEqual(factsCheck(null), []);
+  assert.deepEqual(factsCheck({}), []);
+  assert.deepEqual(factsCheck({ facts_check: "不是列表" }), []);
+});
+
 // ---------- 复盘的工具轨迹 ----------
 
 test("toolTrace pairs each call with its result in order and leaves the final report out", async () => {

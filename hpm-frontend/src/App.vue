@@ -225,8 +225,9 @@
           </div>
         </div>
         <PlatformManual />
-        <CstSetupModal ref="cstSetupModalRef" @visibility="onCstSetupVisibility" />
-        <AddonSetupModal ref="addonSetupModalRef" :blocked="cstSetupVisible" />
+        <CstSetupModal ref="cstSetupModalRef" :blocked="updatePromptVisible" @visibility="onCstSetupVisibility" />
+        <AddonSetupModal ref="addonSetupModalRef" :blocked="cstSetupVisible || updatePromptVisible"
+          @visibility="addonSetupVisible = $event" />
         <n-modal
           v-model:show="updatePromptVisible"
           preset="card"
@@ -300,6 +301,7 @@ import {
   onUnmounted,
 } from "vue";
 import { useRoute } from "vue-router";
+import axios from "axios";
 import { darkTheme } from "naive-ui";
 import { controlFromSnapshot, setIslandControl } from "./utils/taskControl";
 import { installDesktopUpdate, updateDownloadLabel } from "./utils/desktopUpdate";
@@ -374,6 +376,7 @@ provide("openCstSetupModal", () => {
 
 // 设置页「可选功能组件」里的下载安装
 const addonSetupModalRef = ref(null);
+const addonSetupVisible = ref(false);
 provide("openAddonSetupModal", (names) => {
   addonSetupModalRef.value?.open?.(names);
 });
@@ -698,29 +701,34 @@ watch(
 );
 
 let taskStatusPoll = null;
-let autoUpdateTimer = null;
+const startupUpdate = new AbortController();
 let navResizeObserver = null;
 let themeResizeObserver = null;
 
 const updatePromptVisible = ref(false);
+const queuedUpdate = ref(null);
 const pendingUpdate = ref(null);
 const installingAutoUpdate = ref(false);
 const installerLaunched = ref(false);
 const updateInstallError = ref("");
 
+// Keep whichever wizard is already open in front. Once shown, an update won't
+// be interrupted by a delayed setup probe or reopen when the user dismisses it.
+watch([queuedUpdate, cstSetupVisible, addonSetupVisible], ([info, setup, addons]) => {
+  if (!info || setup || addons) return;
+  pendingUpdate.value = info;
+  queuedUpdate.value = null;
+  updatePromptVisible.value = true;
+});
+
 const runStartupUpdateCheck = async () => {
   if (!isTauriDesktop()) return;
   try {
-    const settingsRes = await axios.get("/api/settings");
-    const desktopCfg = settingsRes?.data?.settings?.desktop || {};
-    if (desktopCfg.auto_check_update === false) return;
-    const checkRes = await axios.post("/api/desktop/check_update", {
-      update_url: desktopCfg.update_url || "",
-      allow_fallback: true,
-    });
-    if (checkRes?.data?.status === "success" && checkRes.data.has_update) {
-      pendingUpdate.value = checkRes.data;
-      updatePromptVisible.value = true;
+    // The server reads the saved preference without waiting for CST or add-on detection.
+    const { data } = await axios.post("/api/desktop/check_update", { startup: true },
+      { signal: startupUpdate.signal, timeout: 6500 });
+    if (!startupUpdate.signal.aborted && data?.status === "success" && data.has_update) {
+      queuedUpdate.value = data;
     }
   } catch {
     // 离线或尚未发布 Release 时保持静默，不打扰用户工作
@@ -824,15 +832,11 @@ onMounted(() => {
   window.requestAnimationFrame(() => {
     notifyAppReady();
   });
-  if (isTauriDesktop()) {
-    autoUpdateTimer = window.setTimeout(() => {
-      runStartupUpdateCheck();
-    }, 3500);
-  }
+  void runStartupUpdateCheck();
 });
 onUnmounted(() => {
   if (taskStatusPoll) window.clearInterval(taskStatusPoll);
-  if (autoUpdateTimer) window.clearTimeout(autoUpdateTimer);
+  startupUpdate.abort();
   if (focusTimer) window.clearTimeout(focusTimer);
   if (navResizeObserver) navResizeObserver.disconnect();
   if (themeResizeObserver) themeResizeObserver.disconnect();

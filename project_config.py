@@ -73,6 +73,9 @@ def _folder_in_use(path: Path) -> bool:
     # does not count.
     try:
         return any(entry.name != "bootstrap.json" for entry in path.iterdir())
+    except PermissionError:
+        # Do not treat another user's temporarily inaccessible workspace as empty.
+        return True
     except OSError:
         return False
 
@@ -124,8 +127,8 @@ def _default_desktop_data_dir() -> Path:
     to the back end, so this only decides when the back end is started by hand. Keep the two in step:
     1. The data folder of an earlier version (%LOCALAPPDATA%\\HPM_Opt) stays in use as soon as it holds
        anything but bootstrap.json.
-    2. Otherwise <install>\\data, where upgrade and uninstall leave it alone.
-    3. %LOCALAPPDATA%\\HPM_Opt again when <install>\\data cannot be created or written.
+    2. Otherwise keep any existing workspace in <install>\\data, even if it is temporarily read-only.
+    3. Fall back to %LOCALAPPDATA%\\HPM_Opt for new installations without a writable data directory.
     """
     global _DEFAULT_DESKTOP_DATA_DIR
     if _DEFAULT_DESKTOP_DATA_DIR is None:
@@ -133,7 +136,9 @@ def _default_desktop_data_dir() -> Path:
         chosen = legacy_dir
         if not _folder_in_use(legacy_dir):
             install_dir = _packaged_install_dir()
-            if install_dir is not None and _can_write_in(install_dir / "data"):
+            if install_dir is not None and (
+                _folder_in_use(install_dir / "data") or _can_write_in(install_dir / "data")
+            ):
                 chosen = install_dir / "data"
         _DEFAULT_DESKTOP_DATA_DIR = chosen
     return _DEFAULT_DESKTOP_DATA_DIR

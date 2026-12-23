@@ -204,6 +204,86 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(preview["x"][preview["y"].index(2)], frequency)
 
 
+class SignalDiagnosisTests(unittest.TestCase):
+    """信号诊断随读数一起落库。字段口径见 engine/signal_diagnosis.py 的模块说明。"""
+
+    def test_a_narrow_competitor_missing_from_the_preview_still_blocks_admission(self):
+        x = np.arange(16000) * .001
+        y = np.zeros_like(x)
+        y[5700], y[6201] = 1.0, .95
+        obj = results(x, y)
+        cfg = target("freq_peak", mode="target", target_val=5.7, tolerance=.1)
+        measured = _extract_target(obj, cfg, None)
+        obj.get_3d().get_result_item.assert_called_once()
+        self.assertLessEqual(len(measured["reading_curve"]["x"]), 4000)
+        self.assertNotIn(.95, measured["reading_curve"]["y"])
+        self.assertEqual(measured["reading_signal"]["samples"], len(x))
+        self.assertEqual(measured["reading_signal"]["kind"], "anomalous_peak")
+        self.assertEqual(measured["reading_signal"]["peaks"]["main"], measured["reading"])
+        policy = ColdBO({"paramsList": [{"name": "gap", "min": 0, "max": 1, "val": .5, "opt": True}],
+                         "targetsList": [{"name": "P", "mode": "maximize", "path": "P"}, cfg],
+                         "algo": {"type": "BO-COLD", "nGen": 1}})
+        state = policy.new_state()
+        policy.observe(state, policy._point([.5], "sensitivity", "样例"), {"P": 1, **measured}, 1)
+        self.assertEqual(policy._frequency_rows(state["records"]), [])
+        json.dumps(measured, allow_nan=False)
+
+    def test_power_target_records_its_own_time_domain_verdict(self):
+        t = np.arange(1600) * 0.01
+        d = _extract_target(results(t, np.sin(2 * np.pi * 5.75 * t)),
+                            target("time_mean", outputUnit="GW"), 8.0)
+        report = d["reading_signal"]
+        self.assertEqual(report["kind"], "oscillating")
+        self.assertEqual(report["unit"], {"time": "CST 原单位", "value": "GW"})
+        self.assertEqual(report["samples"], 1600)
+        # 功率目标没有频带，峰值判定为未知；用户统计窗按原样报覆盖
+        self.assertIsNone(report["peaks"])
+        self.assertEqual(report["window"]["start"], 8.0)
+        self.assertIs(report["window"]["covers"], True)
+
+    def test_unreadable_curve_leaves_the_measurement_missing_and_says_why(self):
+        d = _extract_target(results([0, 1], [float("nan"), 2.0]), target("time_mean"), None)
+        self.assertIsNone(d["reading"])
+        report = d["reading_signal"]
+        self.assertEqual(report["kind"], "unknown")
+        self.assertEqual(report["samples"], 0)
+        self.assertIn("结果树读不出", "".join(report["reasons"]))
+
+    def test_diagnosis_failure_never_breaks_the_measurement(self):
+        with patch("engine.cst_wrapper.diagnose", side_effect=RuntimeError("谱算不下去")):
+            d = _extract_target(results(np.arange(12), np.tile([3., 5.], 6)), target("time_mean"), None)
+        self.assertAlmostEqual(d["reading"], 4.0)
+        self.assertIn("谱算不下去", "".join(d["reading_signal"]["reasons"]))
+
+    def test_frequency_target_gets_peak_verdicts_without_a_second_read(self):
+        axis = np.arange(0, 10.01, 0.01)          # 结果树里存的就是（频率，幅度）谱
+        amp = (np.exp(-((axis - 5.75) / .05) ** 2) + 0.95 * np.exp(-((axis - 6.875) / .05) ** 2))
+        obj = results(axis, amp)
+        cfg = target("freq_peak", mode="target", target_val=5.75,
+                     constraints={"enable": True, "max_diff": .2})
+        d = _extract_target(obj, cfg, None)
+        report = d["reading_signal"]
+        self.assertEqual(report["kind"], "anomalous_peak")
+        self.assertIs(report["peaks"]["ambiguous"], True)
+        self.assertAlmostEqual(report["peaks"]["main"], 5.75, places=3)
+        self.assertIsNone(report["onset"]["time"])
+        self.assertIn("起振", report["onset"]["reason"])
+        obj.get_3d().get_result_item.assert_called_once()
+
+    def test_side_ratio_rides_along_with_the_peak_verdict(self):
+        obj = results(np.array([0, 2, 2.1, 2.2, 2.3, 2.4, 2.5]),
+                      np.array([0, 10, 0, 8, 0, .3, 0]))
+        cfg = target("freq_peak", mode="target", target_val=2.1,
+                     constraints={"enable": True, "max_diff": .1, "max_side_ratio": 1})
+        d = _extract_target(obj, cfg, None)
+        self.assertAlmostEqual(d["reading_side_ratio"], .03)
+        self.assertAlmostEqual(d["reading_signal"]["peaks"]["side_ratio"], .03)
+
+    def test_methods_without_a_time_signal_record_no_diagnosis(self):
+        d = _extract_target(results([1, 2, 3], [4, 3, 2]), target("freq_point", target_freq=2), None)
+        self.assertNotIn("reading_signal", d)
+
+
 class CSTWorkflowTests(unittest.TestCase):
     """Drive the actual write, run, verification and extraction paths through a fake CST."""
 

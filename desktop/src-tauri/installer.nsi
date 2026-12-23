@@ -37,9 +37,6 @@ ManifestDPIAwareness PerMonitorV2
 !include "Win\COM.nsh"
 !include "Win\Propkey.nsh"
 !include "Win\RestartManager.nsh"
-!include "StrFunc.nsh"
-${StrCase}
-${StrLoc}
 
 ; The tauri directory, i.e. the one holding `tauri.conf.json`. Defined here
 ; rather than with the other defines below because the installer hooks are
@@ -241,10 +238,11 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
 
-; 4. Custom page to ask user if he wants to reinstall/uninstall
-;    only if a previous installation was detected
-!include "pages\reinstall.nsh"
-Page custom PageReinstall PageLeaveReinstall
+; 4. HPM: always upgrade in place. Tauri's maintenance page defaults to
+; launching the previous uninstaller BEFORE the target is confirmed. That
+; can remove settings and components even if setup is cancelled afterwards.
+; Uninstall remains available in Windows Settings.
+Var ExistingVersionKind ; used by the stock Tauri translation files
 
 ; 5. Choose install directory page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
@@ -305,15 +303,8 @@ FunctionEnd
 !insertmacro MUI_UNPAGE_INSTFILES
 
 ;Languages
-; PageReinstall reads the misspelled `choowHowToInstall` as a fallback, and makensis warns
-; about a language string that is read but never set, so default it to an empty string for
-; every language. This runs before the language files are included, so a custom language
-; file that only defines the old spelling overrides the default and the fallback shows its
-; text. `0` as the language id means the language inserted right above.
-; TODO: remove the `choowHowToInstall` fallback in a future major version
 {{#each languages}}
 !insertmacro MUI_LANGUAGE "{{this}}"
-LangString choowHowToInstall 0 ""
 {{/each}}
 !insertmacro MUI_RESERVEFILE_LANGDLL
 {{#each language_files}}
@@ -331,10 +322,28 @@ Function HpmValidateTarget
   StrCmp "$INSTDIR" "$0" invalid
   StrCmp "$INSTDIR" "$0\" invalid
   StrCmp "$INSTDIR" "" invalid
+  ; A different installation directory changes the default workspace.
+  ; Guard explicit /D as well as the directory picker.
+  StrCmp "$PreviousInstallDir" "" check_target
+  StrCmp "$PreviousInstallDir" "$INSTDIR" check_target
+  IfFileExists "$PreviousInstallDir\${MAINBINARYNAME}.exe" keep_original
+  IfFileExists "$PreviousInstallDir\data\*.*" keep_original check_target
+  keep_original:
+    Pop $1
+    Pop $0
+    MessageBox MB_OK|MB_ICONSTOP "$(HpmKeepFolder)" /SD IDOK
+    Abort
+  check_target:
   !insertmacro HpmRejectLink "$INSTDIR"
   !insertmacro HpmRejectLink "$INSTDIR\app"
   !insertmacro HpmRejectLink "$INSTDIR\runtime"
   !insertmacro HpmRejectLink "$INSTDIR\data"
+  !insertmacro HpmRejectLink "$INSTDIR\.hpm-program-backups"
+  !insertmacro HpmRejectLink "$INSTDIR\.hpm-full-pending"
+  ; A patch can leave files in transition after a power interruption.
+  ; Re-run that patch to complete its own recovery before replacing files.
+  IfFileExists "$INSTDIR\.hpm-update-*" pending_patch
+  IfFileExists "$INSTDIR\.hpm-full-pending\*.*" pending_full
   !insertmacro HpmRejectLink "$INSTDIR\addon_selection.json"
   !insertmacro HpmRejectLink "$INSTDIR\${MAINBINARYNAME}.exe"
   !insertmacro HpmRejectLink "$INSTDIR\uninstall.exe"
@@ -346,11 +355,22 @@ Function HpmValidateTarget
   ; An arbitrary settings.json is not evidence of ownership.
   ReadRegStr $1 SHCTX "${MANUPRODUCTKEY}" ""
   StrCmp "$1" "$INSTDIR" done
+  IfFileExists "$INSTDIR\.hpm-program-backups\*.*" invalid
   IfFileExists "$INSTDIR\addon_selection.json" invalid
   IfFileExists "$INSTDIR\data\*.*" invalid done
   existing:
     IfFileExists "$INSTDIR\app\main.py" done
     IfFileExists "$INSTDIR\uninstall.exe" done invalid
+  pending_patch:
+    Pop $1
+    Pop $0
+    MessageBox MB_OK|MB_ICONSTOP "$(HpmPendingPatch)" /SD IDOK
+    Abort
+  pending_full:
+    Pop $1
+    Pop $0
+    MessageBox MB_OK|MB_ICONSTOP "$(HpmPendingFull)" /SD IDOK
+    Abort
   invalid:
     Pop $1
     Pop $0
@@ -359,6 +379,133 @@ Function HpmValidateTarget
   done:
     Pop $1
     Pop $0
+FunctionEnd
+
+; HPM: unlike the standard Tauri install path, never force-stop a running
+; simulation. Give the shell time to quit when it launched the installer.
+Function HpmRequireStopped
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 done
+  !insertmacro RestartManager_StartSession $RestartManagerSession
+  StrCmp $RestartManagerSession "" failed
+  !insertmacro RestartManager_RegisterFile $RestartManagerSession "$INSTDIR\${MAINBINARYNAME}.exe"
+  StrCmp $0 0 +2
+  Goto finish
+  IfFileExists "$INSTDIR\runtime\python.exe" 0 wait_for_exit
+  !insertmacro RestartManager_RegisterFile $RestartManagerSession "$INSTDIR\runtime\python.exe"
+  StrCmp $0 0 +2
+  Goto finish
+  wait_for_exit:
+    StrCpy $4 20
+  poll:
+    System::Call 'RSTRTMGR::RmGetList(i $RestartManagerSession, *i .r1, *i .r2, p 0, *i .r3) i .r0'
+    StrCmp $0 234 0 finish
+    IntOp $4 $4 - 1
+    IntCmp $4 0 finish
+    Sleep 250
+    Goto poll
+  finish:
+    !insertmacro RestartManager_EndSession $RestartManagerSession
+    StrCmp $0 0 done
+  failed:
+    MessageBox MB_OK|MB_ICONSTOP "$(HpmCloseBeforeUpgrade)" /SD IDOK
+    Abort
+  done:
+FunctionEnd
+
+; HPM: extract upgrades to a fresh directory on the same volume before
+; touching the live programs. Retain old binaries and unrecognised files in
+; a separate backup. No data, add-on selections or workspace paths move.
+Var HpmTarget
+Var HpmStage
+Var HpmBackup
+
+Function HpmBeginUpgrade
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 done
+  StrCpy $HpmTarget "$INSTDIR"
+  ${GetTime} "" "L" $0 $1 $2 $3 $4 $5 $6
+  System::Call 'kernel32::GetCurrentProcessId() i.r7'
+  StrCpy $HpmBackup "$INSTDIR\.hpm-program-backups\$2$1$0-$4$5$6-$7"
+  ClearErrors
+  CreateDirectory "$INSTDIR\.hpm-program-backups"
+  IfErrors failed
+  ; CreateDirectoryW must succeed, including when another installer races us.
+  System::Call 'kernel32::CreateDirectoryW(w "$HpmBackup", p 0) i.r0'
+  StrCmp $0 1 0 failed
+  System::Call 'kernel32::CreateDirectoryW(w "$INSTDIR\.hpm-full-pending", p 0) i.r0'
+  StrCmp $0 1 0 failed
+  StrCpy $HpmStage "$INSTDIR\.hpm-full-pending"
+  StrCpy $INSTDIR "$HpmStage"
+  Goto done
+  failed:
+    MessageBox MB_OK|MB_ICONSTOP "$(HpmBackupFailed)" /SD IDOK
+    Abort
+  done:
+FunctionEnd
+
+!macro HpmKeepItem Name Suffix
+  IfFileExists "$INSTDIR\${Name}${Suffix}" 0 +3
+  Rename "$INSTDIR\${Name}" "$HpmBackup\${Name}"
+  IfErrors rollback
+!macroend
+
+!macro HpmRestoreItem Name Suffix
+  ; An absent staged entry has just been placed at the destination. Move
+  ; it back first. Rename never replaces the backup on a failed restore.
+  IfFileExists "$HpmStage\${Name}${Suffix}" +2
+  Rename "$INSTDIR\${Name}" "$HpmStage\${Name}"
+  IfFileExists "$HpmBackup\${Name}${Suffix}" 0 +2
+  Rename "$HpmBackup\${Name}" "$INSTDIR\${Name}"
+!macroend
+
+Function HpmCommitUpgrade
+  StrCmp "$HpmStage" "" done
+  StrCpy $INSTDIR "$HpmTarget"
+  SetOutPath "$INSTDIR"
+  ; The user may have started the app during extraction.
+  Call HpmRequireStopped
+  ClearErrors
+  !insertmacro HpmKeepItem "${MAINBINARYNAME}.exe" ""
+  !insertmacro HpmKeepItem "uninstall.exe" ""
+  !insertmacro HpmKeepItem "app" "\*.*"
+  !insertmacro HpmKeepItem "runtime" "\*.*"
+  Rename "$HpmStage\app" "$INSTDIR\app"
+  IfErrors rollback
+  Rename "$HpmStage\runtime" "$INSTDIR\runtime"
+  IfErrors rollback
+  Rename "$HpmStage\uninstall.exe" "$INSTDIR\uninstall.exe"
+  IfErrors rollback
+  ; Make the new program launchable only after all dependencies are in place.
+  Rename "$HpmStage\${MAINBINARYNAME}.exe" "$INSTDIR\${MAINBINARYNAME}.exe"
+  IfErrors rollback
+  RMDir "$HpmStage"
+  StrCpy $HpmStage ""
+  Goto done
+  rollback:
+    ClearErrors
+    !insertmacro HpmRestoreItem "runtime" "\*.*"
+    !insertmacro HpmRestoreItem "app" "\*.*"
+    !insertmacro HpmRestoreItem "uninstall.exe" ""
+    IfErrors recovery
+    !insertmacro HpmRestoreItem "${MAINBINARYNAME}.exe" ""
+    IfErrors recovery
+    MessageBox MB_OK|MB_ICONSTOP "$(HpmBackupFailed)" /SD IDOK
+    Abort
+  recovery:
+    ; Keep the pending marker and both copies for manual recovery.
+    StrCpy $HpmStage ""
+    MessageBox MB_OK|MB_ICONSTOP "$(HpmPendingFull)" /SD IDOK
+    Abort
+  done:
+FunctionEnd
+
+Function .onInstFailed
+  ; The live program was either untouched or restored. Never delete partial
+  ; files recursively: keep them out of the way of a subsequent retry.
+  StrCmp "$HpmStage" "" done
+  StrCpy $INSTDIR "$HpmTarget"
+  SetOutPath "$INSTDIR"
+  Rename "$HpmStage" "$HpmBackup\partial"
+  done:
 FunctionEnd
 
 ; HPM: remove a directory tree without descending into Windows directory
@@ -370,6 +517,11 @@ Function un.HpmRemoveTree
   Push $2
   Push $3
   Push $4
+  ; Moving an old Python runtime under a timestamped backup may put its
+  ; deepest files over MAX_PATH. Use literal Win32 paths for local drives.
+  StrCpy $3 $0 2 1
+  StrCmp $3 ":\" 0 +2
+  StrCpy $0 "\\?\$0"
   System::Call 'kernel32::GetFileAttributesW(w r0) i.r3'
   IntCmp $3 -1 done
   IntOp $4 $3 & 0x10
@@ -384,6 +536,12 @@ Function un.HpmRemoveTree
     StrCmp $2 "" close
     StrCmp $2 "." next
     StrCmp $2 ".." next
+    ; Never truncate a long user-supplied name into another deletion target.
+    StrLen $3 $0
+    StrLen $4 $2
+    IntOp $3 $3 + $4
+    IntOp $3 $3 + 6
+    IntCmp $3 ${NSIS_MAX_STRLEN} next 0 next
     StrCpy $4 "$0\$2"
     System::Call 'kernel32::GetFileAttributesW(w r4) i.r3'
     IntCmp $3 -1 next
@@ -393,7 +551,7 @@ Function un.HpmRemoveTree
     Call un.HpmRemoveTree
     Goto next
   file:
-    Delete "$4"
+    System::Call 'kernel32::DeleteFileW(w r4)'
   next:
     ClearErrors
     FindNext $1 $2
@@ -401,7 +559,7 @@ Function un.HpmRemoveTree
   close:
     FindClose $1
   remove:
-    RMDir "$0"
+    System::Call 'kernel32::RemoveDirectoryW(w r0)'
   done:
     Pop $4
     Pop $3
@@ -411,6 +569,10 @@ Function un.HpmRemoveTree
 FunctionEnd
 
 Function .onInit
+  ; This product has only shipped per-user NSIS packages. Tauri's stock
+  ; shortcut and language includes still refer to the old page variables.
+  StrCpy $WixUninstallKey ""
+  StrCpy $ExistingVersionKind "$(older)"
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -431,6 +593,18 @@ Function .onInit
   !endif
 
   !insertmacro SetContext
+
+  ; Keep the original path even if only the uninstall key survived.
+  ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
+  ${If} $PreviousInstallDir == ""
+    ReadRegStr $PreviousInstallDir SHCTX "${UNINSTKEY}" "InstallLocation"
+    StrCpy $0 $PreviousInstallDir 1
+    StrCpy $1 $PreviousInstallDir 1 -1
+    ${If} $0 == '"'
+    ${AndIf} $1 == '"'
+      StrCpy $PreviousInstallDir $PreviousInstallDir -1 1
+    ${EndIf}
+  ${EndIf}
 
   ${If} $INSTDIR != "${PLACEHOLDER_INSTALL_DIR}"
     ; Remember the install dir passed with `/D=`,
@@ -457,40 +631,20 @@ Function .onInit
     Call RestorePreviousInstallLocation
   ${EndIf}
 
-  ; HPM: read what was ticked on the optional-components page the time before. It has to happen here:
-  ; on the upgrade path the old uninstaller, run from the reinstall page, removes that file before the page is shown.
-  Call HpmAddonRememberPrevious
-
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
   !endif
 
-  ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
-  ; silent, passive and update
-  !if "${ALLOWDOWNGRADES}" == "false"
-  ${If} ${Silent}
-  ${OrIf} $PassiveMode = 1
-  ${OrIf} $UpdateMode = 1
-    ; Compare with the same installation the reinstall page would: a WiX one first
-    Call FindWixInstall
-    ${If} $WixSearchResult != ""
-      ReadRegStr $ExistingVersion HKLM "$WixSearchResult" "DisplayVersion"
-    ${Else}
-      ReadRegStr $ExistingVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
-    ${EndIf}
+  ; A downgrade can reopen migrated data with an incompatible backend.
+  ReadRegStr $ExistingVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+  ${If} $ExistingVersion != ""
     nsis_tauri_utils::SemverCompare "${VERSION}" $ExistingVersion
     Pop $VersionCompareResult
-    ; If downgrading
     ${If} $VersionCompareResult = -1
-      ${If} ${Silent}
-        !insertmacro WriteErrorToConsole "$(silentDowngrades)"
-      ${Else}
-        MessageBox MB_ICONSTOP "$(silentDowngrades)"
-      ${EndIf}
+      MessageBox MB_OK|MB_ICONSTOP "$(HpmDowngrade)" /SD IDOK
       Abort
     ${EndIf}
   ${EndIf}
-  !endif
 FunctionEnd
 
 ; Sections run in the order they are declared,
@@ -505,14 +659,15 @@ Var InstalledDirCount
 
 Section Install
   Call HpmValidateTarget
+  Call HpmRequireStopped
+  Call HpmBeginUpgrade
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
-
+  ClearErrors
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
@@ -529,6 +684,19 @@ Section Install
     File /a "/oname={{this}}" "{{no-escape @key}}"
   {{/each}}
 
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  IfErrors incomplete
+  IfFileExists "$INSTDIR\app\main.py" 0 incomplete
+  IfFileExists "$INSTDIR\app\VERSION" 0 incomplete
+  IfFileExists "$INSTDIR\app\dist\index.html" 0 incomplete
+  IfFileExists "$INSTDIR\runtime\python.exe" 0 incomplete
+  IfFileExists "$INSTDIR\uninstall.exe" 0 incomplete
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" ready
+  incomplete:
+    Abort "$(HpmExtractionFailed)"
+  ready:
+  Call HpmCommitUpgrade
+
   ; Create file associations
   {{#each file_associations as |association| ~}}
     {{#each association.ext as |ext| ~}}
@@ -544,9 +712,10 @@ Section Install
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   {{/each}}
 
-  ; HPM: remember the optional components ticked on the custom page. Silent, passive and update
-  ; runs skip that page and leave an existing selection untouched.
+  ; HPM: create a first-install selection only. Preserve existing files
+  ; byte for byte, including flags from older optional components.
   ${If} $HpmAddonPageShown = 1
+  ${AndIfNot} ${FileExists} "$INSTDIR\addon_selection.json"
     FileOpen $0 "$INSTDIR\addon_selection.json" w
     FileWrite $0 '{"pytorch": '
     ${If} $HpmAddonPytorch = ${BST_CHECKED}
@@ -564,9 +733,6 @@ Section Install
     FileClose $0
   ${EndIf}
 
-  ; Create uninstaller
-  WriteUninstaller "$INSTDIR\uninstall.exe"
-
   ; Save $INSTDIR in registry for future installations
   WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
 
@@ -576,12 +742,9 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
   !endif
 
-  ; Remove old main binary if it doesn't match new main binary name
+  ; HPM: read the old name only for shortcut resolution. Never use an
+  ; arbitrary registry value as a file deletion path.
   ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
-  ${If} $OldMainBinaryName != ""
-  ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
-    Delete "$INSTDIR\$OldMainBinaryName"
-  ${EndIf}
 
   ; Save current MAINBINARYNAME for future updates
   WriteRegStr SHCTX "${UNINSTKEY}" "MainBinaryName" "${MAINBINARYNAME}.exe"
@@ -814,6 +977,8 @@ Section Uninstall
     Call un.HpmRemoveTree
     Push "$INSTDIR\data"
     Call un.HpmRemoveTree
+    Push "$INSTDIR\.hpm-program-backups"
+    Call un.HpmRemoveTree
     ; With the data gone the install folder itself may be empty now
     RMDir "$INSTDIR"
   ${EndIf}
@@ -850,7 +1015,6 @@ Function RestorePreviousInstallLocation
     Return
   ${EndIf}
 
-  ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
   StrCmp $PreviousInstallDir "" +2 0
     StrCpy $INSTDIR $PreviousInstallDir
 FunctionEnd

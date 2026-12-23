@@ -40,6 +40,7 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.flags = stack.enter_context(patch.object(task_runtime, "task_status_flags", {}))
         stack.enter_context(patch.object(task_runtime, "_installer_reservation", ""))
         stack.enter_context(patch.object(api_settings, "_REMOTE_MODELS_CACHE", {}))
+        stack.enter_context(patch.object(api_settings, "_recent_updates", {}))
         self.http = stack.enter_context(patch("urllib.request.urlopen", side_effect=AssertionError("unexpected HTTP")))
         self.feed = stack.enter_context(patch.object(desktop_updater, "_http_get_bytes"))
         self.install = stack.enter_context(patch.object(desktop_updater, "download_update"))
@@ -108,6 +109,35 @@ class DesktopWorkflowTests(unittest.TestCase):
                   "download_url": info["download_url"], "sha256": info["sha256"]}, 400)
         self.install.assert_not_called()
         self.http.assert_not_called()
+
+    def test_startup_respects_saved_opt_out_and_manual_check_remains_available(self):
+        self.post("settings", {"desktop": {"auto_check_update": False}})
+        self.assertEqual(self.post("desktop/check_update", {"startup": True})["status"], "skipped")
+        self.feed.assert_not_called()
+        self.feed.return_value = b'{"version":"999.1.0"}'
+        manual = self.post("desktop/check_update", {"reuse_recent": True})
+        self.assertTrue(manual["has_update"])
+        self.feed.assert_called_once()
+        self.install.assert_not_called()
+
+    def test_startup_uses_saved_source_without_cst_or_installer_and_manual_reuses_success(self):
+        self.post("settings", {"desktop": {"auto_check_update": True,
+                                           "update_url": desktop_updater.GITEE_UPDATE_URL}})
+        self.probe.reset_mock()
+        self.feed.side_effect = [TimeoutError("offline"), b'{"version":"999.1.0"}', b'{"version":"999.2.0"}']
+        startup = {"startup": True, "update_url": "https://unused.invalid/"}
+        self.assertEqual(self.post("desktop/check_update", startup)["status"], "error")
+        found = self.post("desktop/check_update", startup)
+        self.assertTrue(found["has_update"])
+        self.assertEqual(found["source_id"], "gitee")
+        self.assertTrue(self.post("desktop/check_update", {"reuse_recent": True})["cached"])
+        self.assertEqual(self.feed.call_count, 2)
+        changed = self.post("desktop/check_update", {
+            "reuse_recent": True, "update_url": desktop_updater.GITHUB_UPDATE_URL})
+        self.assertEqual(changed["latest_version"], "999.2.0")
+        self.assertEqual(self.feed.call_count, 3)
+        self.probe.assert_not_called()
+        self.install.assert_not_called()
 
     def test_update_feed_fallback_can_be_disabled_or_used_after_timeout(self):
         body = {"update_url": desktop_updater.GITHUB_UPDATE_URL, "allow_fallback": False}

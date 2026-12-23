@@ -14,6 +14,7 @@
 | `.\desktop\run_sandbox.ps1` | 用本地源码、开发 Python 和生产前端预览桌面版。默认临时创建数据库、设置、日志和窗口状态。 |
 | `.\desktop\build_release.ps1` | 在临时目录组装正式安装包，输出到 `release_out\`。 |
 
+- 要在本机指定桌面编译目录，可在仓库根目录的 `.cargo/config.toml` 中添加 `[build]` 和下一行 `target-dir = 'D:\HPM_Opt_Build\target'`。该文件不提交。开发、沙盒和本地打包共用此目录，显式设置的 `CARGO_TARGET_DIR` 优先。未配置时，脚本继续使用 `%LOCALAPPDATA%\HPM_Opt_Build\target`。
 - `dev.ps1` 启动的后端默认监听源码变更，`-NoReloadBackend` 可以关闭监听。复用的服务沿用原来的启动选项。修改 Rust 或启动页后需重启外壳。
 - `run_sandbox.ps1` 复用已有的 `dist\` 和桌面程序。可传 `-RebuildFrontend`、`-RebuildShell` 强制重建。`-KeepData` 或显式指定 `-SandboxDir` 时保留数据。预览仍可读取开发环境配置，编译也会使用前端和 Cargo 缓存。不要在预览中联动真实工作区做删除、导入或升级测试。
 - 外壳采用单实例模式。切换预览、开发和安装版前，先用托盘菜单「彻底退出」。启动页遇到错误可打开日志，后端日志通常位于数据目录的 `logs\backend.log`。
@@ -36,27 +37,28 @@
 - **工作流不往 Gitee 传安装包**：GitHub 的机器传到 Gitee 不到 0.8 Mbps，12-15 和 12-16 两次都超时，所以刚发完时下载页只有 GitHub 链接。发版后在本机运行下面这条命令补镜像：
 
   ```powershell
-  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 0.7.5
+  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 0.8.0
   ```
 
   它从 GitHub 下载发布的安装包、补丁和清单，核对签名和文件后用本机 Git 保存的 Gitee 登录上传。也可以用环境变量 `GITEE_TOKEN` 指定令牌。上传后逐个匿名下载并比对，通过后才更新 `site` 分支。手工在 Gitee 网页上传过时，加 `--page-only` 只核对和生成下载页。之后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。
 
 ## 增量更新与签名
 
-0.7.4 起，发布流程给最近两个不低于 0.7.2 的正式版本各生成一个跨版本补丁。首次发布需要在 GitHub Actions 配置仓库密钥 `HPM_UPDATE_SIGNING_KEY`。值是 Ed25519 私钥原始 32 字节的 Base64 文本。只将对应的公钥提交到 `desktop/src-tauri/update-public-key.txt`。私钥要在仓库外加密备份。旧客户端内置的公钥不变，替换密钥会使它们拒绝后续更新。
+从 0.8.0 开始，发布流程取最近五个不低于 0.7.1 的正式版本，分别制作直达补丁。0.8.0 在发布前检查五个补丁都存在，并在临时 Windows 环境对每个旧版本分别执行补丁安装和整包覆盖，检查历史任务、配置、组件、程序备份和升级后的启动。首次发布需要在 GitHub Actions 配置仓库密钥 `HPM_UPDATE_SIGNING_KEY`。值是 Ed25519 私钥原始 32 字节的 Base64 文本。只将对应的公钥提交到 `desktop/src-tauri/update-public-key.txt`。私钥要在仓库外加密备份。旧客户端内置的公钥不变，替换密钥会使它们拒绝后续更新。
 
 本地打包使用 7-Zip、Windows 自带的 .NET Framework 4.x 编译器和装有 `cryptography` 的 Python。将 7z.exe 加入 PATH 或用 `-SevenZip` 指定路径。本地签名优先从同名环境变量读取私钥，未指定时读取当前用户的 `~\.hpm-opt-release\update-ed25519.key`。构建机只从密钥环境变量读取。示例命令在仓库根目录运行。
 
 ```powershell
-.\desktop\build_release.ps1 -PatchFrom 0.7.4,0.7.3 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\v0.7.5
-.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\v0.7.5 --version 0.7.5 --require-signature
+.\desktop\build_release.ps1 -PatchFrom 0.7.5,0.7.4 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\local-test
+.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 0.8.0 --require-signature
 ```
 
-- [生成脚本](../tools/build_patches.py)从缓存或 GitHub 读取历史安装包并验证。0.7.2 和 0.7.3 使用已核对的正式版 SHA256，后续版本同时验证签名。按解包后的实际文件比较，包括 Python 依赖和前端分块。体积达到完整包 85% 的补丁会被略过。
+- [生成脚本](../tools/build_patches.py)从缓存或 GitHub 读取历史安装包并验证。0.7.1 至 0.7.3 使用已核对的正式版 SHA256，后续版本同时验证签名。按解包后的实际文件比较，包括 Python 依赖和前端分块。体积达到完整包 70% 的补丁会被略过。下载时按来源、大小和内容摘要区分断点，服务器不支持 Range 时从头下载。
 - 仅发布同一次构建的完整包、补丁、清单和校验码。同一版本重复构建的二进制可能不同。GitHub 发布完成后，镜像复用这些产物。直接执行不带 `-PatchFrom` 的本地构建仍可用于整包测试，生成的无签名清单不能在新客户端内启动更新。
 - [客户端](../engine/desktop_updater.py)按当前版本、目标版本及官方地址选择包，重新读取清单后下载。桌面外壳校验 Ed25519 签名和 SHA256，再检查任务占用并启动独立更新器。签名绑定包类型、起始版本、目标版本和文件摘要，因此两个镜像可以共用签名。它与 Windows Authenticode 代码签名相互独立。
 - [独立补丁](updater/Patch.cs)从当前用户的注册表核对安装位置及版本，等待主进程退出，核对旧文件后才替换。只操作清单中指定的程序文件，保留卸载程序、数据和选装组件。普通错误触发回滚，强制中断后再次运行同一补丁可恢复未完成的更新。安装完成时同步 Windows 显示版本。手动运行需要用户确认，应用内启动成功后会自动重启。
-- 0.7.2 以前的卸载逻辑不同，公开更新清单不为这类版本分发补丁。旧版软件的内置更新入口继续指向完整安装包。已用过自编译版本、缺少安装登记或手动改过程序文件时，优先使用完整安装包。
+- 0.7.1 的卸载逻辑不同。仅在干净的 Windows 发布环境中，分别从正式旧包和本次构建提取实际生成的卸载器，参与补丁校验、替换及回滚。0.7.1 至 0.7.3 的旧客户端只能手动下载补丁，软件内更新入口仍指向整包。用过自编译版本、非公开过渡补丁、缺少安装登记或手动改过程序文件时，请使用完整安装包。
+- 整包升级会在同一磁盘暂存新程序，将原程序目录和卸载器保留在安装目录下的 `.hpm-program-backups`。原有 `data`、用户配置、组件选择与外部工作区均保留。数据库首次升级时，在实际数据库旁的 `backups/db_upgrades` 创建 SQLite 快照，迁移失败时回滚。请为程序副本和数据库备份预留磁盘空间。
 
 ## 安装包内容
 

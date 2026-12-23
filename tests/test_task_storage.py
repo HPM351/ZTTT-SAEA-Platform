@@ -98,7 +98,9 @@ class TaskStorageTests(unittest.TestCase):
             self.assertEqual(db.query(Individual).filter_by(ind_index=1).one().id, first_id)
             self.assertEqual(db.query(Waveform).count(), 2)
             self.assertEqual(db.query(Generation).count(), 1)
-            self.assertIsNone(db.get(Checkpoint, "demo"))
+            # 跑完留下的不是断点，是完成快照（追加代数时照它接着算）
+            self.assertEqual(db.get(Checkpoint, "demo").gen, 1)
+            self.assertTrue(db.get(Checkpoint, "demo").finished)
 
     def test_old_checkpoint_keeps_a_previous_partial_batch(self):
         self.config["algo"].update(nGen=2, ga={"pm": 0, "pc": 0, "recCode": "dummy", "mutCode": "dummy"})
@@ -170,7 +172,8 @@ class TaskStorageTests(unittest.TestCase):
         evaluate.assert_not_called()
         self.assertEqual(self.flags["demo"], "completed")
         with self.sessions() as db:
-            self.assertIsNone(db.get(Checkpoint, "demo"))
+            snapshot = db.get(Checkpoint, "demo")
+            self.assertEqual((snapshot.gen, bool(snapshot.finished)), (1, True))
             self.assertEqual(db.query(Individual).count(), 2)
 
     def test_sweep_write_failure_protects_source_and_reports_error(self):

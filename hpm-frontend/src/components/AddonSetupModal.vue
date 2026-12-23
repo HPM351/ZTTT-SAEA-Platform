@@ -1,6 +1,6 @@
 <template>
   <n-modal
-    :show="visible"
+    :show="visible && !blocked"
     :mask-closable="false"
     :close-on-esc="false"
     :auto-focus="false"

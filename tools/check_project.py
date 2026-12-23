@@ -16,16 +16,22 @@ UI = ROOT / "hpm-frontend"
 
 def stage(dst, rust=False):
     # Deliberately omit .env, user settings, databases, project configs and model weights.
-    for pattern in ("*.py", "VERSION", "engine/*.py", "tools/*.py", "tools/download_page/*.html",
+    for pattern in ("*.py", "VERSION", "engine/*.py", "tools/*.py", "tools/bo_replay/*.py",
+                    "tools/bo_replay/fixtures/**/*.json", "tools/download_page/*.html",
                     "tests/*.py", "tests/IsolatedRegistryPatchHost.cs",
+                    "docs/bo_replay/*.md", "docs/bo_replay/*.json", "docs/bo_replay/out*/summary.json",
+                    "docs/bo_replay/out*/search_summary.json", "docs/bo_replay/out*/search_decisions.csv",
+                    "docs/bo_replay/out_gp/*.json", "docs/bo_replay/out_state/*.json",
                     "desktop/src-tauri/icons/128x128.png", "desktop/src-tauri/icons/icon.ico",
                     "desktop/updater/Patch.cs", "desktop/src-tauri/update-public-key.txt", "desktop/src-tauri/src/update.rs",
                     "desktop/src-tauri/tauri.conf.json", "desktop/src-tauri/tauri.release.conf.json",
-                    "desktop/src-tauri/build.rs", "desktop/src-tauri/src/lib.rs", "desktop/src-tauri/capabilities/*.json",
+                    "desktop/src-tauri/build.rs", "desktop/src-tauri/src/lib.rs", "desktop/src-tauri/src/backend.rs",
+                    "desktop/splash/index.html", "desktop/src-tauri/capabilities/*.json",
                     "desktop/src-tauri/Cargo.*", "desktop/src-tauri/installer.nsi", "desktop/src-tauri/hpm-addons.nsh",
                     "requirements-desktop.txt", "requirements-addons-*.txt", "desktop/build_release.ps1",
                     "knowledge/lawlib.seed.db", "hpm-frontend/src/**/*.vue",
-                    "hpm-frontend/src/**/*.js", "hpm-frontend/src/**/*.css"):
+                    "hpm-frontend/src/**/*.js", "hpm-frontend/src/**/*.css",
+                    "hpm-frontend/tests/*.cjs"):
         for source in ROOT.glob(pattern):
             if source.name == "auto_gen_deps.py":
                 continue

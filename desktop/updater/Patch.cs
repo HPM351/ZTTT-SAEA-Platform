@@ -21,7 +21,7 @@ internal static class Patch {
     const string Uninstall = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\HPM-OPT Lab";
     static string root, source, target, work, marker;
     static string step = "读取安装信息";
-    static bool silent, automatic = false;
+    static bool silent, automatic = false, rolledBack, restoring;
     static ZipArchive zip;
     static RegistryKey registration = null;
     static Form window;
@@ -55,7 +55,8 @@ internal static class Patch {
         } catch (FileNotFoundException) {} catch (DirectoryNotFoundException) {}
     }
     static string Managed(string name) {
-        Check(name == Shell || name.StartsWith("app/", StringComparison.Ordinal) ||
+        Check(name == Shell || (source == "0.7.1" && name == "uninstall.exe") ||
+              name.StartsWith("app/", StringComparison.Ordinal) ||
               name.StartsWith("runtime/", StringComparison.Ordinal), "补丁包含程序目录之外的文件。");
         string file = root;
         foreach (string part in name.Split('/')) {
@@ -139,7 +140,6 @@ internal static class Patch {
         }
 #endif
         for (var p = new DirectoryInfo(root); p != null; p = p.Parent) NoLink(p.FullName);
-        Check(File.Exists(Path.Combine(root, "uninstall.exe")), "缺少卸载程序，请使用完整安装包修复。");
     }
     static void LoadPlan() {
         string plan = Read("manifest");
@@ -158,6 +158,7 @@ internal static class Patch {
         }
         Check(names.Contains("app/VERSION") && changes.Count > 0 &&
               changes[changes.Count - 1].Path == Managed(Shell), "补丁缺少主程序或版本信息。");
+        Check(source != "0.7.1" || names.Contains("uninstall.exe"), "旧版升级包缺少卸载程序。");
     }
     static void WaitForExit() {
 #if !PATCH_TEST
@@ -213,6 +214,7 @@ internal static class Patch {
         return true;
     }
     static void Rollback() {
+        restoring = true;
         Progress("正在恢复原版本…");
         // Keep the app unlaunchable until all of its old dependencies are in place.
         Change shell = changes[changes.Count - 1];
@@ -248,6 +250,8 @@ internal static class Patch {
         if (RegisteredVersion == target)
             Check(SyncVersion(source), "无法恢复原版本登记，请检查安装权限。");
         File.Delete(Path.Combine(work, "pending"));
+        rolledBack = true;
+        restoring = false;
     }
     static void Clean() {
         foreach (var c in changes) {
@@ -272,6 +276,7 @@ internal static class Patch {
         foreach (var c in changes) Expect(c.Path, updated ? c.New : c.Old);
     }
     static void Apply() {
+        rolledBack = false;
         VerifyFiles(false);
         step = "准备更新文件";
         Directory.CreateDirectory(work);
@@ -341,6 +346,9 @@ internal static class Patch {
                 using (zip = new ZipArchive(data, ZipArchiveMode.Read)) {
                     LoadPlan();
                     bool recovering = Directory.Exists(work);
+                    NoLink(Path.Combine(root, "uninstall.exe"));
+                    Check((recovering && source == "0.7.1") || File.Exists(Path.Combine(root, "uninstall.exe")),
+                          "缺少卸载程序，请使用完整安装包修复。");
                     string display = RegisteredVersion;
                     Check(CanUpgradeFrom(display) || (recovering && display == target),
                           "此补丁仅适用于 " + source + "，Windows 登记版本为 " + display + "。请在下载页选择对应版本。");
@@ -384,10 +392,22 @@ internal static class Patch {
                 }
                 return synced ? 0 : 3;
             } catch (Exception ex) {
-                string error = step + "失败\n" + ex.Message +
-                    "\n\n请从托盘彻底退出软件后重试，或从 https://zttt-lab.com/ 下载完整安装包覆盖安装。";
+                string error = step + "失败\n" + ex.Message;
+                if (restoring) {
+                    error += "\n\n恢复未完成。请保留更新备份，彻底退出软件后再次运行同一补丁以恢复原版本。";
+                } else if (rolledBack) {
+                    error += "\n\n已回滚到原版本。可改用完整安装包覆盖原安装目录，无需卸载。";
+                } else {
+                    error += "\n\n请从托盘彻底退出软件后重试，或从 https://zttt-lab.com/ 下载完整安装包覆盖安装。";
+                }
                 if (silent) Console.Error.WriteLine(error);
-                else MessageBox.Show(error, Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                else if (rolledBack && !restoring) {
+                    if (MessageBox.Show(error + "\n是否打开官方下载页？", Title, MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Warning) == DialogResult.Yes) {
+                        try { Process.Start("https://zttt-lab.com/"); }
+                        catch (Exception) { MessageBox.Show("请在浏览器中打开 https://zttt-lab.com/", Title); }
+                    }
+                } else MessageBox.Show(error, Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return 1;
             } finally {
                 if (registration != null) registration.Dispose();

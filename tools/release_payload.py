@@ -20,9 +20,9 @@ CORE = ("main.py", "database.py", "project_config.py", "schemas.py", "VERSION",
 # An unrelated experiment (including a newly tracked script) must not become a release input.
 ENGINE = tuple(f"engine/{name}.py" for name in """
     __init__ addon_installer api_chat_docs api_data_center api_settings archived_slopes bo_cold
-    chat_context chat_docs checkpoint_manager cst_wrapper desktop_updater error_packager evaluator
+    chat_context chat_docs checkpoint_manager cst_dataset cst_external cst_wrapper db_upgrade desktop_updater error_packager evaluator
     home_summary job_files kb_evidence kb_sources law_catalog lawlib llm_advisor llm_garble llm_hooks llm_store magic_bridge nn_service
-    optimization_agent precheck rag_local task_bo task_chat task_runtime task_saea task_sweep
+    optimization_agent precheck rag_local review_facts signal_diagnosis task_bo task_chat task_extend task_reuse task_runtime task_saea task_sweep
     tube_archive tube_describe api_wechat wechat_ilink wechat_bot wechat_session
     wechat_reports wechat_results
 """.split())

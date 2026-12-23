@@ -14,6 +14,28 @@ task_status_flags: Dict[str, str] = {}
 ACTIVE_TASK_STATUSES = {"running", "stopping"}
 _waiting_tasks = set()
 _admission = Lock()
+_runner_lock = Lock()
+_runners = set()
+
+
+def runner_active(task_id):
+    with _runner_lock:
+        return task_id in _runners
+
+
+def run_guarded(runner, task_id, *args, **kwargs):
+    """完成状态先于复盘和文件清理写入，整个收尾期间仍要独占任务 ID。"""
+    with _runner_lock:
+        if task_id in _runners:
+            raise RuntimeError("该任务仍在运行或收尾")
+        _runners.add(task_id)
+    try:
+        return runner(task_id, *args, **kwargs)
+    finally:
+        with _runner_lock:
+            _runners.discard(task_id)
+
+
 _installer_reservation = ""
 
 

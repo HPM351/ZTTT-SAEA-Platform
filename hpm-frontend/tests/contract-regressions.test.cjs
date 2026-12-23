@@ -26,9 +26,10 @@ function optimization(post) {
   const page = handlers("CstOpt", [
     "DEFAULT_ROLES", "boRoleValue", "setBoRole", "defaultBo", "sanitizeBo", "normalizeBo", "applySavedAlgo", "buildConfigPayload",
     "invalidateProjectRequests", "chooseOptimizer", "syncPath", "blankOptimization", "generateId", "projectPathKey", "applyProjectConfig", "isBoFrequencyTarget", "boGridIssue", "boConfigurationIssue",
-    "renameTarget", "latestByAttempt", "historyInspectionPoint", "saveConfig", "tryLoadConfig", "applyPrecheckRoles", "precheckBeforeStart", "errorText", "startOptimization",
+    "renameTarget", "latestByAttempt", "historyInspectionPoint", "openConfigWorkspace", "checkStableTime", "saveConfig", "tryLoadConfig", "applyPrecheckRoles", "precheckBeforeStart", "errorText", "startOptimization",
   ], {
-    config: { cstPath: "A.cst", algo: { type: "BO-COLD" }, paramsList: [{ id: "x", name: "x", opt: true, max: 5 }],
+    configWorkspaceVisible: ref(false), configWorkspaceTab: ref("variables"),
+    config: { cstPath: "A.cst", env: { stableTime: 20 }, algo: { type: "BO-COLD" }, paramsList: [{ id: "x", name: "x", opt: true, max: 5 }],
       targetsList: [{ name: "value", path: "results", mode: "maximize" }] },
     projectLoading: ref(false), configBusy: ref(false), boundProject: "A.cst", activeWaveTab: ref(""),
     variablesLoading: ref(false), variableRequest: 0, historyRequest: 0, isLoadingHistory: ref(false),
@@ -113,10 +114,34 @@ test("同一位置更换 CST 文件也要清除旧管配置，提交时携带新
   assert.equal(page.buildConfigPayload().projectRevision, "next");
 });
 
+test("联合优化起振时间必填，旧版未启用的数值不能直接沿用，零和小数可用", async () => {
+  const calls = [];
+  const page = optimization(async url => calls.push(url));
+  assert.equal(page.blankOptimization().env.stableTime, null);
+  for (const stableTime of [null, undefined, "", false, -1, NaN, Infinity]) {
+    page.config.env.stableTime = stableTime;
+    await page.saveConfig();
+    await page.startOptimization();
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(page.configWorkspaceVisible.value, true);
+  assert.equal(page.configWorkspaceTab.value, "targets");
+  const disabled = { env: { stableTime: 8, useStableTime: false } };
+  page.applyProjectConfig(disabled, "A.cst");
+  assert.equal(page.config.env.stableTime, null);
+  assert.equal(disabled.env.useStableTime, false);
+  for (const stableTime of [0, 0.125]) {
+    page.applyProjectConfig({ env: { stableTime } }, "A.cst");
+    assert.equal(page.checkStableTime(), true);
+    assert.equal(page.buildConfigPayload().env.stableTime, stableTime);
+    assert.equal(page.buildConfigPayload().env.useStableTime, true);
+  }
+});
+
 test("单次求解的等待和轮询随新工程重置，配置提交保留自定义值，非正数在预检前拒绝", async () => {
   const calls = [];
   const page = optimization(async url => calls.push(url));
-  const env = page.blankOptimization().env;
+  const env = { ...page.blankOptimization().env, stableTime: 20 };
   assert.equal(env.solverTimeout, 1800);
   assert.equal(env.pollInterval, 15);
   page.config.env = { ...env, solverTimeout: 7200, pollInterval: 4 };

@@ -1944,25 +1944,55 @@ def api_browse_file(req: BrowseFileRequest):
     return _open_tk_dialog("file", req.title, req.initial_dir, filetypes=filetypes)
 
 
+# A WebView may open Settings while the startup request is still running.
+# Share only release information. Installation always fetches a fresh manifest.
+_UPDATE_CACHE_SECONDS = 60
+_recent_updates = {}
+_checking_updates = {}
+
+
+async def _check_desktop_feed(version, source, fallback):
+    key = (version, source, fallback)
+    now = time.monotonic()
+    cached = _recent_updates.get(key)
+    if cached and now - cached[0] < _UPDATE_CACHE_SECONDS:
+        return {**cached[1], "cached": True}
+
+    loop_key = (asyncio.get_running_loop(), key)
+    pending = _checking_updates.get(loop_key)
+    if pending is None:
+        async def run():
+            try:
+                result = await asyncio.to_thread(desktop_updater.check_for_update, version, source, fallback)
+                if result.get("status") == "success" and source in (
+                        desktop_updater.GITHUB_UPDATE_URL, desktop_updater.GITEE_UPDATE_URL):
+                    _recent_updates[key] = (time.monotonic(), result)
+                return result
+            finally:
+                _checking_updates.pop(loop_key, None)
+        pending = _checking_updates[loop_key] = asyncio.create_task(run())
+    return await asyncio.shield(pending)
+
+
 @settings_router.post("/desktop/check_update", dependencies=[Depends(require_settings_auth)])
 async def api_desktop_check_update(payload: Optional[Dict[str, Any]] = None):
     body = payload if isinstance(payload, dict) else {}
     settings = read_settings()
     desktop_cfg = settings.get("desktop") or {}
+    startup = body.get("startup") is True
+    # The WebView opts in. A development shell can share the regular local backend.
+    if startup and desktop_cfg.get("auto_check_update") is False:
+        return {"status": "skipped", "has_update": False}
     preferred_url = str(
         body.get("update_url")
-        if body.get("update_url") is not None
+        if not startup and body.get("update_url") is not None
         else desktop_cfg.get("update_url") or ""
-    ).strip()
+    ).strip() or desktop_updater.GITHUB_UPDATE_URL
     allow_fallback = bool(body.get("allow_fallback", True))
     current_version = get_app_version()
-    result = await asyncio.to_thread(
-        desktop_updater.check_for_update,
-        current_version,
-        preferred_url or desktop_updater.GITHUB_UPDATE_URL,
-        allow_fallback,
-    )
-    return result
+    if startup or body.get("reuse_recent") is True:
+        return await _check_desktop_feed(current_version, preferred_url, allow_fallback)
+    return await asyncio.to_thread(desktop_updater.check_for_update, current_version, preferred_url, allow_fallback)
 
 
 def _update_conflict():

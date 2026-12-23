@@ -15,8 +15,9 @@ ensure_cst_on_sys_path()
 
 # 从同级目录导入 evaluator
 from .evaluator import (analyze_spectrum, analyze_time_spectrum, extract_bandwidth,
-                        extract_freq_point, get_time_domain_metric)
+                        extract_freq_point, get_time_domain_metric, _preview, _read_curve)
 from .error_packager import ErrorPackager
+from .signal_diagnosis import SIGNAL_SUFFIX, diagnose, diagnose_spectrum, unknown_report
 from .task_runtime import task_status_flags
 
 
@@ -102,17 +103,51 @@ def _log(message):
     print(message.encode(encoding, errors="backslashreplace").decode(encoding), flush=True)
 
 
-def _wait_for_bo_postprocessing(modeler, result_wait):
+def _license_error(message):
+    text = str(message).casefold()
+    return any(token in text for token in ("license", "licence", "flexnet", "许可证", "授权失败"))
+
+
+def _wait_for_bo_postprocessing(modeler, result_wait, stop_requested, retry_log):
     # The primary solver can go idle while secondary quantities are still being evaluated.
+    def poll():
+        try:
+            # 两轮轮询共用一次状态重读机会。
+            if any(entry["stage"] == "result_read" for entry in retry_log):
+                info = modeler.get_solver_run_info()
+            else:
+                info = _read_once_more(modeler.get_solver_run_info, retry_log, stop_requested)
+            if not info.get("state") or info["state"] == "UNKNOWN":
+                raise RuntimeError(info.get("message") or "CST 未返回求解状态")
+            return info
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"无法确认 CST 后处理状态：{exc}") from exc
+
     time.sleep(max(5.0, result_wait))
-    deadline = time.monotonic() + 30.0
-    info = modeler.get_solver_run_info()
-    while info.get("state") == "RUNNING" and time.monotonic() < deadline:
-        time.sleep(1.0)
-        info = modeler.get_solver_run_info()
-    if info.get("state") == "RUNNING":
-        raise RuntimeError("等待 CST 后处理结束超时")
-    return info
+    info = poll()
+    window_seconds = 30
+    for window in range(2):
+        deadline = time.monotonic() + window_seconds
+        for _ in range(window_seconds):
+            if info.get("state") != "RUNNING":
+                return info
+            if stop_requested():
+                raise InterruptedError("User stopped the task manually.")
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(1.0)
+            info = poll()
+        if info.get("state") != "RUNNING":
+            return info
+        if stop_requested():
+            raise InterruptedError("User stopped the task manually.")
+        if window == 0:
+            # 只续等本次仿真。此时不能再次提交、更改参数或读取上一轮的结果。
+            retry_log.append({"stage": "postprocessing", "error": f"等待 CST 后处理结束超时（{window_seconds} s）"})
+            _log(f"  [CST] 后处理仍在运行，继续等本次结果，最多再等 {window_seconds} s")
+    raise RuntimeError(f"等待 CST 后处理结束超时（两轮共 {2 * window_seconds} s，状态仍为 RUNNING）")
 
 
 def _file_timestamp(path):
@@ -199,7 +234,7 @@ def _scaled(value, multiplier):
     return result if isfinite(result) else None
 
 
-def _extract_target(res, cfg, stable_time):
+def _extract_target(res, cfg, stable_time, *, raise_read_errors=False):
     """One target, one result-tree read. Missing measurements stay missing."""
     name, path = cfg["name"], cfg["path"].strip()
     method = cfg.get("extractMethod", "time_mean")
@@ -220,12 +255,20 @@ def _extract_target(res, cfg, stable_time):
         target = float(target) / multiplier if target is not None else None
         gap = float(gap) / multiplier if gap is not None else None
         if method == "time_fft":
-            frequency, ratio, spectrum = analyze_time_spectrum(res, path, stable_time, target, gap)
+            frequency, ratio, spectrum = analyze_time_spectrum(
+                res, path, stable_time, target, gap, raise_read_errors=raise_read_errors)
         else:
-            frequency, ratio, spectrum = analyze_spectrum(res, path, target, gap)
+            frequency, ratio, spectrum = analyze_spectrum(
+                res, path, target, gap, raise_read_errors=raise_read_errors, full_curve=True)
         metrics = {name: _scaled(frequency, multiplier) if frequency != -1 else -1, curve: spectrum}
         if ratio is not None:
             metrics[name + "_side_ratio"] = ratio
+        metrics[name + SIGNAL_SUFFIX] = _signal_report(
+            res, cfg, method=method, stable_time=stable_time, multiplier=multiplier,
+            raise_read_errors=raise_read_errors, spectrum=spectrum, side_ratio=ratio)
+        if method == "freq_peak" and spectrum is not None:
+            # 整谱用于取峰和诊断，只有交给绘图与归档的曲线抽稀。
+            metrics[curve] = _preview(spectrum["x"], spectrum["y"])
         return metrics
 
     if method == "0d_scalar":
@@ -236,7 +279,8 @@ def _extract_target(res, cfg, stable_time):
 
     if method == "bandwidth":
         data = extract_bandwidth(res, path, cfg.get("bw_threshold", -10.0),
-                                 cfg.get("bw_compare", "less"), cfg.get("bw_freq_range"))
+                                 cfg.get("bw_compare", "less"), cfg.get("bw_freq_range"),
+                                 raise_read_errors=raise_read_errors)
         metrics = {name: _scaled(data["value"], multiplier) if data["valid"] else None,
                    curve: data["curve"]}
         for field in ("start_freq", "end_freq", "center_freq"):
@@ -246,7 +290,8 @@ def _extract_target(res, cfg, stable_time):
     if method == "freq_point":
         required = cfg.get("require_extremum", False)
         extremum_type = cfg.get("extremum_type", "min") if required else None
-        data = extract_freq_point(res, path, cfg.get("target_freq"), cfg.get("freq_interp", True), extremum_type)
+        data = extract_freq_point(res, path, cfg.get("target_freq"), cfg.get("freq_interp", True), extremum_type,
+                                  raise_read_errors=raise_read_errors)
         metrics = {name: _scaled(data["value"], multiplier) if data["valid"] else None,
                    name + "_actual_freq": data["actual_freq"] if data["valid"] else None,
                    curve: data["curve"]}
@@ -257,23 +302,104 @@ def _extract_target(res, cfg, stable_time):
         return metrics
 
     if method == "time_mean":
-        data = get_time_domain_metric(res, path, stable_time)
+        data = get_time_domain_metric(res, path, stable_time, raise_read_errors=raise_read_errors)
         return {name: _scaled(data["mean"], multiplier) if data["valid"] else None,
                 curve: data["curve"], name + "_fluc_rel": data.get("fluc_rel"),
-                name + "_fluc_abs": _scaled(data.get("fluc_abs"), abs(multiplier))}
+                name + "_fluc_abs": _scaled(data.get("fluc_abs"), abs(multiplier)),
+                name + SIGNAL_SUFFIX: _signal_report(res, cfg, method=method, stable_time=stable_time,
+                                                     multiplier=multiplier, raise_read_errors=raise_read_errors)}
 
     raise ValueError(f"无法识别的提取规则 {method}")
+
+
+def _target_band(cfg, multiplier):
+    """目标频带（中心，半宽），与提取主峰时用同一组数，并换算到频谱自己的单位。
+
+    只对频率类提取有意义；没有目标值或没有带宽就返回 None，诊断里的峰值判定随之为未知。
+    """
+    if cfg.get("mode") != "target" or cfg.get("target_val") is None or not multiplier:
+        return None
+    limits = cfg.get("constraints") or {}
+    gap = limits.get("max_diff")
+    if gap is None and limits.get("enable") and limits.get("max_side_ratio") is not None:
+        gap = cfg.get("tolerance")
+    try:
+        return float(cfg["target_val"]) / float(multiplier), float(gap) / float(multiplier)
+    except (TypeError, ValueError):
+        return None
+
+
+def _signal_report(res, cfg, *, method, stable_time, multiplier=1.0, raise_read_errors=False,
+                   spectrum=None, side_ratio=None):
+    """这一条结果路径的信号诊断。判不出来只记未知，不挡测量本身。
+
+    时域路径（time_mean/time_fft）用原始时域样本判起振、稳态与后段；频谱路径（freq_peak）
+    拿 analyze_spectrum 已经返回的谱判峰值，不再读一次结果树。
+    """
+    unit = cfg.get("outputUnit") or cfg.get("display") or None
+    band = _target_band(cfg, multiplier) if method in ("freq_peak", "time_fft") else None
+    try:
+        if method == "freq_peak":
+            if spectrum is None:
+                return unknown_report(unit, "频谱读不出来，峰值与信号状态都记为未知")
+            return diagnose_spectrum(spectrum["x"], spectrum["y"], band=band, value_unit=unit,
+                                     side_ratio=side_ratio)
+        samples = _read_curve(res, cfg["path"].strip(), raise_read_errors=raise_read_errors)
+        if samples is None:
+            return unknown_report(unit, "结果树读不出这条路径的曲线，信号状态记为未知")
+        return diagnose(samples[0], samples[1], stable_start=stable_time, band=band, value_unit=unit)
+    except Exception as exc:                       # 诊断是附加读数，出错不拖垮测量
+        return unknown_report(unit, f"信号诊断没有跑完：{exc}")
+
+
+def _transient_read_error(exc):
+    return isinstance(exc, OSError) or any(
+        token in str(exc).casefold() for token in (
+            "timed out", "timeout", "temporarily unavailable", "sharing violation", "being used",
+            "file is locked", "正在使用", "被占用", "超时"))
+
+
+def _retry_read(retry_log, stage, exc, stop_requested, **detail):
+    if stop_requested():
+        raise InterruptedError("User stopped the task manually.")
+    _log(f"  [CST] 读取异常，稍后重读本次结果：{exc}")
+    retry_log.append({"stage": stage, "error": str(exc), **detail})
+    time.sleep(2.0)
+    if stop_requested():
+        raise InterruptedError("User stopped the task manually.")
+
+
+def _read_once_more(read, retry_log, stop_requested, **detail):
+    """只有临时文件占用、超时等访问错误可以在同一轮结果上重读一次。"""
+    try:
+        return read()
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        if _license_error(exc) or not _transient_read_error(exc):
+            raise
+        _retry_read(retry_log, "result_read", exc, stop_requested, **detail)
+    try:
+        return read()
+    except Exception as exc:
+        retry_log[-1]["retry_error"] = str(exc)
+        raise
 
 
 def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, cst_env=None):
     """
     执行单次 CST 仿真,提取特征并返回扁平化的物理量字典。
     支持动态目标列表解析与智能提取分发。
-    cst_env: 可选,用于失败时重新打开 project 做重试。
+    cancelBeforeStart: BO 在工程重开和重建期间收到停止时，取消尚未提交的求解。
     """
     metrics = {}
     failed_param = None  # 记录 CST 参数写入失败的参数, 随报错包携带
     fresh = env_cfg.get("requireFreshResults", False)
+    retry_log = []
+    task_id = env_cfg.get("task_id")
+
+    def stop_requested():
+        return task_id and task_status_flags.get(task_id) in {"stopping", "stopped"}
 
     use_stable_time = env_cfg.get('useStableTime', True)
     try:
@@ -296,8 +422,13 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 if not modeler.is_solver_running():
                     idle_ok = True
                     break
-            except Exception:
-                pass
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                if fresh and _license_error(exc):
+                    raise
+            if fresh and stop_requested():
+                raise InterruptedError("User stopped the task manually.")
             time.sleep(1.0)
             _idle_wait += 1.0
         if not idle_ok:
@@ -377,11 +508,17 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             rebuild_settle = float(env_cfg['rebuildSettle'])
         if rebuild_settle > 0:
             time.sleep(rebuild_settle)
+        if fresh and env_cfg.get("cancelBeforeStart") and stop_requested():
+            raise InterruptedError("User stopped the task manually.")
         try:
             modeler.start_solver()
         except InterruptedError:
             raise                      # 停止指令, 不重试
         except Exception as start_exc:
+            if fresh:
+                # BO 的工程重开由任务层统一限次。启动接口抛错时求解器也可能在跑。
+                metrics["_bo"] = {"start_exception": True}
+                raise
             # 启动失败: CST 前端会留下"求解器运行中"的假状态, 先中止清掉它, 再重试一次
             _log(f"  [CST] 启动求解器失败({start_exc}), 中止后重试一次")
             try:
@@ -400,8 +537,11 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 if modeler.is_solver_running():
                     confirmed_running = True
                     break
-            except Exception:
-                pass
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                if fresh and _license_error(exc):
+                    raise
             time.sleep(1.0)
             _start_wait += 1.0
 
@@ -411,14 +551,13 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
         elapsed = 0.0
         timed_out = False
         stopping = False
-        _stop_task_id = env_cfg.get('task_id')
         while modeler.is_solver_running():
             # 停止检查：前端急停指令到达后，无需等待看门狗超时，直接中止求解器。
             # 发出中止后不在这一圈里往上走，等求解器真的停下（12-11）：它刚启动时常常不理会中止、照常把这一点算完，
             # 那样就照常读结果、记进记录；被中止的才算中断。最多等到看门狗上限
-            if not stopping and _stop_task_id and task_status_flags.get(_stop_task_id) in {"stopping", "stopped"}:
+            if not stopping and stop_requested():
                 stopping = True
-                _log(f"  [CST] 收到停止指令({_stop_task_id})，中止求解器")
+                _log(f"  [CST] 收到停止指令({task_id})，中止求解器")
                 try:
                     modeler.abort_solver()
                 except Exception as abort_e:  # noqa: BLE001
@@ -450,18 +589,25 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
 
         result_wait = float(env_cfg.get('resultWaitTime', 3.0))
         try:
-            run_info = _wait_for_bo_postprocessing(modeler, result_wait) if fresh else {}
+            run_info = _wait_for_bo_postprocessing(modeler, result_wait, stop_requested, retry_log) if fresh else {}
         except RuntimeError:
             if stopping:                 # 停止之后后处理没等到头：和以前一样按中断算，不记成求解失败
                 raise InterruptedError("User stopped the task manually.") from None
             raise
         _log(f"  [CST] 求解器结束 (耗时 {elapsed:.0f}s)，保存项目...")
-        project.save()
         solver_state = run_info.get("state")
         solver_message = run_info.get("message") or f"CST 求解状态为 {solver_state}"
         verify_pic = (native_dir is not None and solver_state == "ERROR"
                       and solver_message.strip() == "Terminated on unknown error")
         failed = solver_state in {"ERROR", "FAILED", "ABORTED", "CANCELLED"} and not verify_pic
+        try:
+            project.save()
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if failed:
+                raise RuntimeError(f"{solver_message}；工程保存也失败：{exc}") from exc
+            raise
         if stopping and (failed or (native_dir is not None and _run_completed(native_dir, previous_writes) is not True)):
             # 中止生效了（接口报的是中止，或者 CST 自己的记录里没有这一轮算完的痕迹）：这一点算中断
             raise InterruptedError("User stopped the task manually.")
@@ -496,20 +642,26 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             try:
                 res = cst.results.ProjectFile(cst_path, allow_interactive=True)
                 break
+            except InterruptedError:
+                raise
             except Exception as open_e:
                 _log(f"  [CST] ⚠️ 打开结果文件失败 (尝试 {attempt+1}/3): {open_e}")
-                if attempt < 2:
+                if fresh:
+                    if _license_error(open_e) or attempt == 2:
+                        raise RuntimeError(f"无法打开 CST 结果文件：{open_e}") from open_e
+                    _retry_read(retry_log, "result_open", open_e, stop_requested)
+                elif attempt < 2:
                     time.sleep(2.0)
 
         if res is None:
             raise RuntimeError(f"无法打开 CST 结果文件 (已重试 3 次): {cst_path}")
         if fresh:
-            tree = res.get_3d()
+            tree = _read_once_more(res.get_3d, retry_log, stop_requested)
             checked_runs = [0] if param_dict else []
             if verified_run_id is not None and param_dict:
                 checked_runs.append(verified_run_id)
             for run_id in checked_runs:
-                current = tree.get_parameter_combination(run_id)
+                current = _read_once_more(lambda: tree.get_parameter_combination(run_id), retry_log, stop_requested)
                 mismatched = [name for name, value in param_dict.items()
                               if name not in current or not isclose(current[name], value, rel_tol=1e-10)]
                 if mismatched:
@@ -517,7 +669,8 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                     raise RuntimeError(f"CST {label} 的参数与本次提交不一致：{', '.join(mismatched)}")
             if verified_run_id is not None:
                 for path in target_paths:
-                    if not {0, verified_run_id}.issubset(tree.get_run_ids(path)):
+                    ids = _read_once_more(lambda: tree.get_run_ids(path), retry_log, stop_requested)
+                    if not {0, verified_run_id}.issubset(ids):
                         raise RuntimeError(f"CST Run ID {verified_run_id} 缺少本轮结果路径 {path}")
                 _log(f"  [CST] 接口报告通用错误，已核对本轮 PIC 完成记录、Run ID {verified_run_id} 和输出路径")
 
@@ -527,10 +680,16 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             if not name or not (cfg.get("path") or "").strip():
                 continue
             try:
-                extracted = _extract_target(res, cfg, stable_time)
+                if fresh:
+                    extracted = _read_once_more(lambda: _extract_target(res, cfg, stable_time, raise_read_errors=True),
+                                                retry_log, stop_requested, target=name)
+                else:
+                    extracted = _extract_target(res, cfg, stable_time)
             except InterruptedError:
                 raise
             except Exception as exc:
+                if fresh and _license_error(exc):
+                    raise
                 _log(f"⚠️ 指标 [{name}] 提取失败，记录为缺失。原因: {exc}")
                 metrics[name] = None
                 continue
@@ -538,8 +697,10 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 _log(f"⚠️ 指标 [{name}] 无有效读数，请检查路径、提取规则及测量范围。")
             metrics.update(extracted)
 
-    except InterruptedError:
+    except InterruptedError as exc:
         # 急停指令：直接穿透，交由任务层做 stopped 收尾，不判死区、不打包报错
+        if retry_log:
+            exc.retry_log = retry_log
         raise
     except Exception as e:
         # 外层的 try-except 现在只负责捕捉"致命错误"
@@ -565,4 +726,6 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             pass
         gc.collect()
 
+    if retry_log:
+        metrics.setdefault("_bo", {})["retry_log"] = retry_log
     return metrics

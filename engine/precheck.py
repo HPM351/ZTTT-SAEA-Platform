@@ -630,6 +630,15 @@ def _staged_report(config, run_root):
     return staged
 
 
+def staged_report(config, run_root=None):
+    """这次启动用的那份体检报告（读不出来或对不上就是 None）。收尾复盘用它认角色的来源，读不出来只少一份出处。"""
+    try:
+        return _staged_report(config, run_root)
+    except Exception:  # noqa: BLE001 红线：体检报告读不出来不挡复盘
+        logger.exception("体检报告读取失败")
+        return None
+
+
 def validate_precheck(config, run_root=None):
     """只接受与本次启动配置相符的体检。旧客户端省略编号时也必须匹配配置摘要。"""
     bo = config["algo"].get("bo") or {}

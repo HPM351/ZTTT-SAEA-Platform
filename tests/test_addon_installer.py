@@ -339,7 +339,7 @@ class InstallerTemplateTests(unittest.TestCase):
             for name in ("HpmAddonTitle", "HpmAddonSubtitle", "HpmAddonIntro", "HpmAddonPytorch", "HpmAddonEmbedding",
                          "HpmDeleteDataBox", "HpmDeleteDataNote"):
                 self.assertIn(f"LangString {name} ${{{language}}} ", text)
-        for function in ("HpmAddonRememberPrevious", "HpmAddonPageCreate", "HpmAddonPageLeave",
+        for function in ("HpmAddonPageCreate", "HpmAddonPageLeave",
                          "HpmAddonPytorchClicked", "HpmAddonEmbeddingClicked"):
             self.assertIn(f"Function {function}\n", text)
         # 卸载确认页先照 Tauri 的原样建，再把“删除应用程序数据”的文字换掉
@@ -372,7 +372,8 @@ class InstallerTemplateTests(unittest.TestCase):
             ('!insertmacro HpmRejectLink "$INSTDIR\\addon_selection.json"', 1),
             ('IfFileExists "$INSTDIR\\addon_selection.json" invalid', 1),
             ("${If} $HpmAddonPageShown = 1", 1),
-            ("Call HpmAddonRememberPrevious", 1),
+            ("Call HpmBeginUpgrade", 1),
+            ("Call HpmCommitUpgrade", 1),
             ("Function HpmValidateTarget", 1),
             ("Call HpmValidateTarget", 1),
             ("MUI_PAGE_CUSTOMFUNCTION_LEAVE HpmValidateTarget", 1),
@@ -405,8 +406,9 @@ class InstallerTemplateTests(unittest.TestCase):
         self.assertLess(remove_install_dir[0], tick)
         self.assertLess(data_dir, remove_install_dir[1])
         self.assertLess(remove_install_dir[1], text.index("${EndIf}", data_dir))
-        # 上次的勾选在安装器一启动时就读：升级时旧版本会先被卸掉，文件在那之前就没了
-        self.assertLess(text.index("Call RestorePreviousInstallLocation"), text.index("Call HpmAddonRememberPrevious"))
+        # 覆盖安装直接保留原选择文件，不能先调用老版本卸载器再根据两个开关重建。
+        self.assertNotIn("PageLeaveReinstall", text)
+        self.assertIn(r'${AndIfNot} ${FileExists} "$INSTDIR\addon_selection.json"', text)
         # 这一页夹在选安装目录之后、开始菜单之前
         directory, page, start_menu = (
             text.index(part) for part in

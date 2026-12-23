@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Optional, Dict, Any, Literal
 
 # --- 1. 变量参数模型 ---
@@ -12,8 +12,9 @@ class ParamItem(BaseModel):
 
 # --- 2. 环境配置模型 ---
 class EnvConfig(BaseModel):
-    stableTime: float
-    useStableTime: bool = True
+    # 新优化必须明确给出统计起点。续跑直接读取原任务配置，仍保留旧任务的提取方式。
+    stableTime: float = Field(ge=0, strict=True, allow_inf_nan=False)
+    useStableTime: Literal[True] = True
     # 单次求解的等待上限和轮询间隔，单位为秒。沿用包装器的兼容默认值。
     solverTimeout: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
     pollInterval: float = Field(default=15.0, gt=0, allow_inf_nan=False)
@@ -74,8 +75,18 @@ class BoConfig(BaseModel):
     slotParameters: Optional[Dict[str, str]] = None
     parameterDecimals: Optional[Literal[2]] = None
     discernible: Optional[float] = None                 # 与频率目标同单位，默认带宽的 1/3
+    reuse: Optional[Dict[str, Any]] = None              # 同一工程改目标后复用历史观测：enabled / verify（复验点数，默认 0）
     seed: int = Field(default=7, ge=0, lt=2**32)
     llmAssist: Optional[LlmAssistConfig] = None
+
+    @field_validator("reuse")
+    @classmethod
+    def validate_reuse(cls, value):
+        if value is not None and "verify" in value:
+            count = value["verify"]
+            if type(count) is not int or not 0 <= count <= 12:
+                raise ValueError("历史复验点数必须为 0 到 12 的整数")
+        return value
 
 class AlgoConfig(BaseModel):
     type: str = "SAEA-GA"  # ✨ 核心修复 1：注册算法类型，确保 BO 和 PSO 能被识别

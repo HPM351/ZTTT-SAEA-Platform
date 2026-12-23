@@ -1,0 +1,29 @@
+{
+  "_comment": "整轮没有一个可行点的任务：中断点不算失败计数，缺 seconds 的点按 0 累计。",
+  "task": "sim_fixture_c",
+  "name": "夹具 C（无可行点）",
+  "status": "stopped",
+  "source": "F:/fixture/aco_fr.cst",
+  "kind": "BO-COLD",
+  "budget": 46,
+  "completed": 3,
+  "objective": "效率",
+  "constraints": [],
+  "variable_names": ["a", "b"],
+  "parameters_by_point": {
+    "1": {"a": 0.5, "b": 0.5},
+    "2": {"a": 1.0, "b": 1.0},
+    "3": {"a": 1.5, "b": 1.0}
+  },
+  "records": [
+    {"index": 1, "x": [0.125, 0.16666666666666666], "phase": "baseline", "label": "基准",
+     "status": "infeasible", "objective": 12.0, "feasible": false,
+     "constraints": {}, "seconds": 30.0, "metrics": {"效率": 12.0}},
+    {"index": 2, "x": [0.25, 0.3333333333333333], "phase": "search", "label": "铺开",
+     "status": "interrupted", "objective": null, "feasible": false,
+     "constraints": {"效率": null}, "error": "用户停止", "metrics": {}},
+    {"index": 3, "x": [0.375, 0.3333333333333333], "phase": "search", "label": "铺开",
+     "status": "infeasible", "objective": 25.0, "feasible": false,
+     "constraints": {"效率": 25.0}, "metrics": {"效率": 25.0}}
+  ]
+}

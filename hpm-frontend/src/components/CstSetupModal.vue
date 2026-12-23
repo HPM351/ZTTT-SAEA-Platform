@@ -1,6 +1,6 @@
 <template>
   <n-modal
-    :show="visible"
+    :show="visible && !blocked"
     :mask-closable="false"
     :close-on-esc="false"
     :auto-focus="false"
@@ -217,6 +217,7 @@ import {
 import { browseDirectory, browseFile } from "../utils/desktopBridge";
 
 // completed：引导做完或跳过；visibility：窗口开着还是关着（App 用它错开别的引导窗口）
+defineProps({ blocked: { type: Boolean, default: false } });
 const emit = defineEmits(["completed", "visibility"]);
 const message = useMessage();
 

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 import hashlib
 import io
 import json
 import os
 import re
 import tempfile
+import threading
+import time
+import urllib.request
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -21,6 +25,94 @@ from engine import api_settings, desktop_updater
 
 
 class DesktopUpdaterUnitTests(unittest.TestCase):
+    def test_host_proxy_exceptions_do_not_require_dns(self):
+        handler = desktop_updater._FeedProxy({"https": "http://127.0.0.1:7890"},
+                                             "<local>;*.github.com;GITEE.COM;other.gitee.com:8443")
+        with patch("socket.gethostbyname", side_effect=AssertionError("unexpected DNS")), \
+                patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse DNS")):
+            for host in ("api.github.com", "gitee.com", "other.gitee.com:8443"):
+                request = urllib.request.Request("https://" + host + "/latest.json")
+                handler.https_open(request)
+                self.assertEqual(request.host, host)
+            request = urllib.request.Request(desktop_updater.GITHUB_UPDATE_URL)
+            handler.https_open(request)
+            self.assertEqual(request.host, "127.0.0.1:7890")
+            self.assertEqual(request.type, "https")
+            self.assertEqual(request._tunnel_host, "github.com")
+            with patch.object(urllib.request.ProxyHandler, "proxy_open") as original:
+                handler.https_open(urllib.request.Request("https://redirect.example.org/file"))
+                original.assert_called_once()
+        with patch("urllib.request.getproxies_environment", return_value={"https": "http://proxy"}):
+            self.assertIs(desktop_updater._feed_opener(desktop_updater.GITHUB_UPDATE_URL), urllib.request.urlopen)
+        self.assertIs(desktop_updater._feed_opener("https://example.org/latest.json"), urllib.request.urlopen)
+
+    def test_slow_primary_does_not_delay_a_newer_mirror_release(self):
+        release = threading.Event()
+        started = threading.Event()
+        calls = []
+
+        def fetch(url, _timeout):
+            calls.append(url)
+            if url == desktop_updater.GITHUB_UPDATE_URL:
+                started.set()
+                release.wait(2)
+            return b'{"version":"0.8.1"}'
+
+        try:
+            with patch.object(desktop_updater, "_FALLBACK_AFTER", 0.03):
+                result = desktop_updater.check_for_update("0.7.5", fetcher=fetch, timeout=1)
+            self.assertTrue(started.is_set())
+            self.assertTrue(result["has_update"])
+            self.assertTrue(result["fallback_used"])
+            self.assertEqual(calls, [desktop_updater.GITHUB_UPDATE_URL, desktop_updater.GITEE_UPDATE_URL])
+        finally:
+            release.set()
+
+    def test_recent_primary_can_beat_an_older_mirror(self):
+        mirror = threading.Event()
+
+        def fetch(url, _timeout):
+            if url == desktop_updater.GITHUB_UPDATE_URL:
+                mirror.wait(1)
+                return b'{"version":"0.8.1"}'
+            mirror.set()
+            return b'{"version":"0.7.5"}'
+
+        with patch.object(desktop_updater, "_FALLBACK_AFTER", 0.01):
+            result = desktop_updater.check_for_update("0.7.5", fetcher=fetch)
+        self.assertTrue(mirror.is_set())
+        self.assertTrue(result["has_update"])
+        self.assertFalse(result["fallback_used"])
+
+    def test_check_has_an_overall_deadline_even_if_a_fetcher_blocks(self):
+        release = threading.Event()
+        try:
+            start = time.monotonic()
+            result = desktop_updater.check_for_update("0.7.5", allow_fallback=False, timeout=0.08,
+                                                      fetcher=lambda *_: release.wait(2))
+            self.assertLess(time.monotonic() - start, 1.5)
+            self.assertEqual(result["status"], "error")
+            self.assertIn("超时", result["message"])
+        finally:
+            release.set()
+
+    def test_current_gitee_tag_skips_assets_only_during_check(self):
+        source = desktop_updater.GITEE_UPDATE_URL
+        attachment = desktop_updater.GITEE_RELEASES_PAGE + "/download/v0.7.5/latest-gitee.json"
+        release = {"tag_name": "v0.7.5", "assets": [
+            {"name": "latest-gitee.json", "browser_download_url": attachment}]}
+        calls = []
+
+        def fetch(url, _timeout):
+            calls.append(url)
+            return json.dumps(release if url == source else {"version": "0.7.5"}).encode()
+
+        result = desktop_updater.check_for_update("0.7.5", source, fetcher=fetch)
+        self.assertEqual((result["status"], result["has_update"]), ("success", False))
+        self.assertEqual(calls, [source])
+        desktop_updater.fetch_release_manifest(source, "0.7.5", fetcher=fetch)
+        self.assertEqual(calls, [source, source, attachment])
+
     def test_semver_comparison(self):
         self.assertTrue(desktop_updater.is_newer_version("0.6.0", "0.5.1"))
         self.assertTrue(desktop_updater.is_newer_version("v1.0.0", "0.9.9"))
@@ -253,6 +345,36 @@ class DesktopUpdaterUnitTests(unittest.TestCase):
             self.assertEqual(r_chk.status_code, 200)
             self.assertEqual(r_chk.json()["latest_version"], "0.6.0")
             mocked.assert_called_once()
+
+
+class SharedCheckTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shared_inflight_check_survives_one_waiter_cancelling_and_expires(self):
+        started, finish = threading.Event(), threading.Event()
+        async def call():
+            return await api_settings._check_desktop_feed("0.7.5", desktop_updater.GITHUB_UPDATE_URL, True)
+
+        def check(*args):
+            started.set()
+            finish.wait(2)
+            return {"status": "success", "latest_version": "0.8.0"}
+
+        with patch.object(api_settings, "_recent_updates", {}), patch.object(api_settings, "_checking_updates", {}), \
+                patch.object(desktop_updater, "check_for_update", side_effect=check) as checker:
+            first = asyncio.create_task(call())
+            self.assertTrue(await asyncio.to_thread(started.wait, 1))
+            second = asyncio.create_task(call())
+            await asyncio.sleep(0)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            finish.set()
+            self.assertEqual((await second)["latest_version"], "0.8.0")
+            self.assertTrue((await call())["cached"])
+            checker.assert_called_once()
+            with patch.object(api_settings, "_UPDATE_CACHE_SECONDS", 0):
+                await call()
+            self.assertEqual(checker.call_count, 2)
+            self.assertEqual(api_settings._checking_updates, {})
 
 
 if __name__ == "__main__":

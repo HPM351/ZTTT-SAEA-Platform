@@ -1,0 +1,172 @@
+"""只读访问已有 CST 工程中的 BO 观测。始终按 Run ID 绑定参数和结果。"""
+
+import json
+from math import isfinite
+from pathlib import Path
+
+from .cst_wrapper import _extract_target
+from .tube_describe import PROJECT_FILES, _packed_entries
+
+
+def _check_saved_model(source):
+    """包内与配套目录都保存了模型定义时，拒绝同名旧目录或配错的目录。
+
+    这里只核对存档的模型定义。Run 0 的当前参数不能拿来判断其它扫描点。
+    旧格式可能没有这些 JSON，仍由 CST 接口和逐条结果身份核对决定能否读取。
+    """
+    for name, packed in _packed_entries(source, PROJECT_FILES).items():
+        table = source.with_suffix("") / name
+        if not table.is_file():
+            continue
+        try:
+            same = json.loads(packed) == json.loads(table.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"无法核对配套目录的模型定义 {name}：{exc}") from exc
+        if not same:
+            raise ValueError(f"源工程与配套目录的 {name} 不一致，请核对是否为同一份已保存的工程")
+
+
+def _open_project(cst_path):
+    source = Path(cst_path or "")
+    if source.suffix.lower() != ".cst" or not source.is_file():
+        raise ValueError("请选择已有的 .cst 源工程文件")
+    results_dir = source.with_suffix("") / "Result"
+    if not results_dir.is_dir():
+        raise ValueError(f"找不到配套结果目录 {results_dir}，请保留源工程和同名文件夹")
+    _check_saved_model(source)
+    try:
+        import cst.results
+    except (ImportError, OSError) as exc:
+        raise ValueError("无法加载 CST 结果读取接口，请检查软件中的 CST 安装路径") from exc
+    try:
+        # 禁用交互访问，防止读到正在编辑或计算中的工程。此接口不创建 CST 实例。
+        return cst.results.ProjectFile(str(source), allow_interactive=False)
+    except Exception as exc:
+        raise ValueError(f"无法读取 CST 工程，请先保存并关闭工程，检查结果目录是否完整：{exc}") from exc
+
+
+def _tree_and_paths(project):
+    try:
+        tree = project.get_3d()
+        paths = tree.get_tree_items()
+    except Exception as exc:
+        raise ValueError(f"无法读取 CST 结果树：{exc}") from exc
+    if not paths:
+        raise ValueError("源工程中没有可读取的 0D/1D 结果")
+    return tree, paths
+
+
+def cst_result_paths(cst_path):
+    """供选择目标时列出工程中实际保存的 0D/1D 路径。"""
+    project = _open_project(cst_path)
+    return _tree_and_paths(project)[1]
+
+
+def _parameters(values, required):
+    params = {}
+    for name, value in values.items():
+        if isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if isfinite(number):
+            params[name] = number
+    missing = sorted(required - params.keys())
+    if missing:
+        raise ValueError("本次运行缺少有效参数：" + "、".join(missing))
+    return params
+
+
+class _RunResults:
+    """给通用指标提取器提供单次运行视图。仅缓存这一次的结果，严禁退回 Run 0。"""
+
+    def __init__(self, tree, run_id, required):
+        self.tree = tree
+        self.run_id = run_id
+        self.params = _parameters(tree.get_parameter_combination(run_id), required)
+        self.items = {}
+
+    def get_3d(self):
+        return self
+
+    def get_result_item(self, path):
+        if path not in self.items:
+            item = self.tree.get_result_item(path, self.run_id)
+            if item.run_id != self.run_id or item.treepath != path:
+                raise ValueError(f"结果路径或运行编号不一致：{path}")
+            if _parameters(item.get_parameter_combination(), self.params.keys()) != self.params:
+                raise ValueError(f"结果的参数与本次运行不一致：{path}")
+            self.items[path] = item
+        return self.items[path]
+
+
+def _read_run(tree, run_id, required, targets, start):
+    view = _RunResults(tree, run_id, required)
+    metrics = {}
+    for target in targets:
+        name = target["name"]
+        extracted = _extract_target(view, target, start, raise_read_errors=True)
+        value = extracted.get(name)
+        if value is None or not isfinite(value):
+            raise ValueError(f"{name} 没有有效读数，请核对结果路径、提取方式和统计起点")
+        if target.get("extractMethod") in ("freq_peak", "time_fft") and value <= 0:
+            raise ValueError(f"{name} 没有可用频谱峰，请核对信号和统计起点")
+        metrics.update(extracted)
+    return {"run_id": run_id, "params": view.params, "metrics": metrics}
+
+
+def read_cst_runs(config):
+    """以当前 BO 目标和固定统计窗提取历史观测，返回 runs、skipped 和 paths。
+
+    params 是当次 CST 保存的完整数值参数。固定值、联动关系、优化边界及
+    数据集兼容性由调用方判断。metrics 包含与新仿真一致的指标和绘图预览。
+    """
+    env = config.get("env") or {}
+    start = env.get("stableTime")
+    if (not env.get("useStableTime", True) or isinstance(start, bool)
+            or not isinstance(start, (float, int)) or not isfinite(start) or start < 0):
+        raise ValueError("请填写非负、有限的起振时间（统计起点）")
+    targets = config.get("targetsList") or []
+    if not targets or any(not (t.get("path") or "").strip() for t in targets):
+        raise ValueError("请为每个导入目标指定结果路径")
+    required = {p["name"] for p in config.get("paramsList") or []}
+    if not required:
+        raise ValueError("请先选择 BO 优化参数")
+    project = _open_project(config.get("cstPath"))
+    tree, paths = _tree_and_paths(project)
+    selected = {t["path"].strip() for t in targets}
+    missing = selected.difference(paths)
+    if missing:
+        raise ValueError("工程中没有以下结果路径：" + "、".join(sorted(missing)))
+    try:
+        # CST 默认仅返回每次自适应网格的最后一遍，防止把中间网格计作新观测。
+        final_ids = set(tree.get_all_run_ids())
+        by_path = {path: set(tree.get_run_ids(path)) & final_ids for path in sorted(selected)}
+    except Exception as exc:
+        raise ValueError(f"无法读取 CST 运行编号：{exc}") from exc
+    ids = set().union(*by_path.values())
+    if not ids:
+        raise ValueError("选定的结果路径没有保存可读取的运行记录")
+    runs, skipped = [], []
+    # Run 0 是当前结果的视图，常常与某一编号运行相同。保留原始编号，
+    # 仅在参数和全部提取结果都相同时跳过 0，不合并不同编号的真实复测。
+    for run_id in sorted(ids, key=lambda i: (i == 0, i)):
+        missing = [path for path, available in by_path.items() if run_id not in available]
+        if missing:
+            skipped.append({"run_id": run_id, "reason": "本次运行缺少结果：" + "、".join(missing)})
+            continue
+        try:
+            run = _read_run(tree, run_id, required, targets, start)
+        except Exception as exc:
+            skipped.append({"run_id": run_id, "reason": f"无法提取本次运行：{exc}"})
+            continue
+        if run_id == 0:
+            duplicate = next((r for r in runs if r["params"] == run["params"]
+                              and r["metrics"] == run["metrics"]), None)
+            if duplicate is not None:
+                skipped.append({"run_id": 0, "reason": f"当前结果与 Run {duplicate['run_id']} 重复"})
+                continue
+        runs.append(run)
+    return {"runs": runs, "skipped": skipped, "paths": paths}

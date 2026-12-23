@@ -71,6 +71,53 @@ async function taskPage(page) {
   await visible(page.getByRole('row').filter({ hasText: '42.00' }));
 }
 
+flow('09 桌面启动立即检查、提示新版且等待用户确认', async page => {
+  await page.addInitScript(() => {
+    window.shellCalls = [];
+    window.__TAURI_INTERNALS__ = {
+      invoke: async name => { window.shellCalls.push(name); return true; },
+    };
+  });
+  let checks = 0;
+  const installs = [];
+  page.on('request', req => {
+    if (req.url().includes('/desktop/install_update')) installs.push(req.url());
+  });
+  let releaseSetup;
+  const setupPending = new Promise(resolve => { releaseSetup = resolve; });
+  await page.route('**/api/setup/status*', async route => {
+    await setupPending;
+    await route.fulfill({ json: { status: 'success', needs_cst_setup: true } });
+  });
+  await page.route('**/api/desktop/check_update', async route => {
+    checks++;
+    await route.fulfill({ json: {
+      status: 'success', current_version: '0.7.5', latest_version: '0.7.6', has_update: true,
+      source_label: '测试清单', can_install: true, kind: 'patch', size: 1024, notes: '仅测试更新提醒',
+    } });
+  });
+  try {
+    const request = page.waitForRequest('**/api/desktop/check_update');
+    await page.goto(origin + '/home');
+    assert.equal((await request).postDataJSON().startup, true);
+    await visible(text(page, '发现新版本 v0.7.6'));
+    await visible(button(page, /下载补丁/));
+    assert.ok((await page.evaluate(() => window.shellCalls)).includes('app_ready'));
+    releaseSetup();
+    await page.waitForTimeout(250);
+    const wizard = page.getByRole('dialog').filter({ hasText: '首次启动环境配置' });
+    assert.equal(await wizard.isVisible(), false);
+    await button(page, '暂不更新').click();
+    await visible(wizard);
+    await button(page, '暂不更新').waitFor({ state: 'hidden' });
+    assert.equal(checks, 1);
+    assert.deepEqual(installs, []);
+    assert.ok(!(await page.evaluate(() => window.shellCalls)).includes('launch_desktop_update'));
+  } finally {
+    releaseSetup();
+  }
+});
+
 flow('01 工作台历史跳转、实际波形和 Excel 文件', async page => {
   await page.goto(origin + '/home');
   const row = page.getByRole('row').filter({ hasText: '浏览器样例' });
@@ -118,6 +165,15 @@ for (const [kind, path, label, start, api, count] of [
     const taskName = 'browser-' + kind;
     await input.fill(taskName);
     await button(page, /变量管理/).click();
+    if (kind === 'optimization') {
+      // The legacy fixture did not save a window. Require an explicit value before saving.
+      await button(page, '保存配置').click();
+      const startTime = page.getByPlaceholder('必填，按 CST 原时间轴单位填写');
+      await visible(startTime);
+      assert.equal(await startTime.inputValue(), '');
+      await startTime.fill('0.125');
+      await startTime.blur();
+    }
     await action(page, 'save_config', () => button(page, '保存配置').click());
     await page.keyboard.press('Escape');
     await button(page, '保存配置').waitFor({ state: 'hidden' });
@@ -125,6 +181,7 @@ for (const [kind, path, label, start, api, count] of [
     const saved = await action(page, 'load_config', () => button(page, '本地浏览').click());
     assert.equal(saved.config.taskName, taskName);
     assert.equal(saved.config.configType, kind);
+    if (kind === 'optimization') assert.equal(saved.config.env.stableTime, 0.125);
     const frames = [];
     page.on('websocket', ws => ws.on('framereceived', ({ payload }) => frames.push(JSON.parse(String(payload)))));
     const task = await action(page, api, () => button(page, start).click());

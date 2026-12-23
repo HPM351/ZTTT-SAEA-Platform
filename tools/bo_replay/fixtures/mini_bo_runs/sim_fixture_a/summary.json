@@ -1,0 +1,49 @@
+{
+  "_comment": [
+    "最小确定性样例：三个合成任务，覆盖重复设计、单位换算、缺字段、缺测、仿真失败和无可行点。",
+    "读数全部手填，没有仿真。a 的量程是 0-4、b 是 0-3，x 是相应的归一化坐标。"
+  ],
+  "task": "sim_fixture_a",
+  "name": "夹具 A（功率 MW，含重复与失败）",
+  "status": "completed",
+  "source": "F:/fixture/cband_10_cavity.cst",
+  "kind": "BO-COLD",
+  "budget": 6,
+  "completed": 6,
+  "objective": "功率 (MW)",
+  "constraints": [{"metric": "功率 (MW)", "min": 500, "max": null}],
+  "variable_names": ["a", "b"],
+  "parameters_by_point": {
+    "1": {"a": 1.0, "b": 1.0},
+    "2": {"a": 2.0, "b": 1.5},
+    "3": {"a": 2.0, "b": 1.5},
+    "4": {"a": 2.5, "b": 2.0},
+    "5": {"a": 3.5, "b": 2.5},
+    "6": {"a": 3.0, "b": 2.0}
+  },
+  "records": [
+    {"index": 1, "x": [0.25, 0.3333333333333333], "phase": "baseline", "label": "基准",
+     "status": "infeasible", "objective": 300.0, "feasible": false,
+     "constraints": {"功率 (MW)": 300.0}, "seconds": 10.0,
+     "metrics": {"功率 (MW)": 300.0, "频率 (GHz)": 5.7}},
+    {"index": 2, "x": [0.5, 0.5], "phase": "search", "label": "铺开",
+     "status": "infeasible", "objective": 400.0, "feasible": false,
+     "constraints": {"功率 (MW)": 400.0}, "seconds": 11.0,
+     "metrics": {"功率 (MW)": 400.0, "频率 (GHz)": 5.71}},
+    {"index": 3, "x": [0.5, 0.5], "phase": "search", "label": "铺开复算",
+     "status": "infeasible", "objective": 410.0, "feasible": false,
+     "constraints": {"功率 (MW)": 410.0}, "seconds": 12.0,
+     "metrics": {"功率 (MW)": 410.0, "频率 (GHz)": 5.72}},
+    {"index": 4, "x": [0.625, 0.6666666666666666], "phase": "search", "label": "铺开",
+     "status": "solve_error", "objective": null, "feasible": false,
+     "constraints": {"功率 (MW)": null}, "seconds": 3.0, "failure_kind": "license",
+     "error": "CST 许可检查失败", "metrics": {}},
+    {"index": 5, "x": [0.875, 0.8333333333333334], "phase": "search",
+     "status": "unavailable", "objective": null, "feasible": false,
+     "constraints": {"功率 (MW)": null}, "metrics": {}},
+    {"index": 6, "x": [0.75, 0.6666666666666666], "phase": "confirmation", "label": "最佳候选复算",
+     "status": "feasible", "objective": 600.0, "feasible": true,
+     "constraints": {"功率 (MW)": 600.0}, "seconds": 13.0,
+     "metrics": {"功率 (MW)": 600.0, "频率 (GHz)": 5.8}}
+  ]
+}

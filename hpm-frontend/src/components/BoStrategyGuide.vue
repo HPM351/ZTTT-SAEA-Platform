@@ -215,8 +215,32 @@
             <line x1="406" y1="45" x2="456" y2="45" class="flow-edge is-dashed-edge" :class="{ 'is-active': overviewPath === 'confirm' }" :marker-end="overviewPath === 'confirm' ? 'url(#arr-active)' : 'url(#arr-muted)'" />
             <text x="431" y="37" text-anchor="middle" class="svg-tiny">预算用尽</text>
 
-            <!-- 整轮预算：基准 1 + 开局设计 + 搜索 nGen + 末尾复算 3。点右边的数字换搜索步数 -->
+            <!-- 整轮预算：复验 + 基准 1 + 开局设计 + 搜索 nGen + 末尾复算 3。点数字换搜索步数，点「复验」换重测点数 -->
             <text x="18" y="340" class="svg-frame-kicker">整轮仿真预算（点数字换搜索步数）</text>
+            <text x="288" y="322" class="svg-tiny">同一工程改目标后重测的点数</text>
+            <g
+              v-for="option in REUSE_OPTIONS"
+              :key="'reuse-' + option"
+              class="svg-clickable"
+              @click="budgetState.reuse = option"
+            >
+              <rect
+                :x="reuseChipX(option)"
+                y="326"
+                width="56"
+                height="20"
+                rx="10"
+                class="budget-opt"
+                :class="{ 'is-on': budgetState.reuse === option }"
+              />
+              <text
+                :x="reuseChipX(option) + 28"
+                y="340"
+                text-anchor="middle"
+                class="svg-tiny tabular-nums"
+                :class="{ 'is-on': budgetState.reuse === option }"
+              >复验 {{ option }}</text>
+            </g>
             <g
               v-for="option in BUDGET_OPTIONS"
               :key="option"
@@ -242,19 +266,20 @@
             </g>
             <g>
               <rect x="18" y="350" width="604" height="22" rx="6" class="bar-track" />
-              <rect
-                v-for="key in BUDGET_KEYS"
-                :key="key"
-                :x="budget.x[key] + 1"
-                y="352"
-                :width="Math.max(2, budget.w[key] - 2)"
-                height="18"
-                rx="3"
-                class="budget-seg"
-                :class="`is-${key}`"
-              >
-                <title>{{ budget.titles[key] }}</title>
-              </rect>
+              <template v-for="key in BUDGET_KEYS" :key="key">
+                <rect
+                  v-if="budget.counts[key] > 0"
+                  :x="budget.x[key] + 1"
+                  y="352"
+                  :width="Math.max(2, budget.w[key] - 2)"
+                  height="18"
+                  rx="3"
+                  class="budget-seg"
+                  :class="`is-${key}`"
+                >
+                  <title>{{ budget.titles[key] }}</title>
+                </rect>
+              </template>
               <line
                 v-for="mark in budget.quotaMarks"
                 :key="mark"
@@ -265,6 +290,9 @@
                 class="budget-quota"
               />
             </g>
+            <text v-if="budget.w.reuse > 44" :x="budget.x.reuse + budget.w.reuse / 2" y="365" text-anchor="middle" class="svg-seg-label">
+              复验 {{ budget.counts.reuse }}
+            </text>
             <text v-if="budget.w.opening > 96" :x="budget.x.opening + budget.w.opening / 2" y="365" text-anchor="middle" class="svg-seg-label">
               开局设计 {{ budget.counts.opening }}
             </text>
@@ -433,7 +461,7 @@
                 <text x="66" :y="pullInFreqToY(f) + 4" text-anchor="end" class="svg-tick tabular-nums">{{ f.toFixed(2) }}</text>
               </g>
               <text x="22" y="144" text-anchor="middle" transform="rotate(-90 22 144)" class="svg-axis-label">预测主峰频率 (GHz)</text>
-              <text x="338" y="294" text-anchor="middle" class="svg-axis-label">示例里挑中的旋钮：阳极腔半径 anode_cavity_r (mm)，只动它、其余变量不动</text>
+              <text x="338" y="294" text-anchor="middle" class="svg-axis-label">单变量示例 · 阳极腔半径 anode_cavity_r (mm)</text>
               <text x="74" y="276" text-anchor="middle" class="svg-tick">26.0</text>
               <text x="338" y="276" text-anchor="middle" class="svg-tick">28.0</text>
               <text x="602" y="276" text-anchor="middle" class="svg-tick">30.0</text>
@@ -627,7 +655,7 @@
             <circle cx="176" cy="146" r="7" class="pt-primary" />
             <text x="176" y="130" text-anchor="middle" class="svg-node-title is-primary">主中心 #14</text>
             <text x="176" y="169" text-anchor="middle" class="svg-tiny tabular-nums">效率 48% · 可行</text>
-            <text x="176" y="212" text-anchor="middle" class="svg-tiny">连续 4 步没刷新最佳</text>
+            <text x="176" y="212" text-anchor="middle" class="svg-tiny">4 个常规步无进展</text>
 
             <!-- 候选挑战者 #19 -->
             <g :class="{ 'is-dim': !challengerVisual.qualified || (challengerState.step === 3 && challengerState.outcome === 'win') }">
@@ -959,7 +987,7 @@
               class="pt-amber"
             />
             <text x="236" y="259" text-anchor="middle" class="svg-node-title svg-halo" :class="trustVisual.inSession ? 'is-amber' : 'is-primary'">
-              {{ trustVisual.inSession ? trustVisual.sessionLabel : trustState.hasFeasible ? "中心：当前最佳可行点" : "中心：离约束最近的点" }}
+              {{ trustVisual.inSession ? trustVisual.sessionLabel : trustState.hasFeasible ? "中心：当前最佳可行点" : "示例中心：近可行点" }}
             </text>
 
             <!-- 右：半径、计数、最近几步、打分规则 -->
@@ -1698,7 +1726,7 @@ const diamondPath = (cx, cy, r) =>
 // ================= 生命周期四阶段 =================
 const lifecyclePhases = [
   { id: "pre", title: "启动前", desc: "体检认角色" },
-  { id: "open", title: "开局设计", desc: "基准·铺开·扰动" },
+  { id: "open", title: "开局设计", desc: "复验·基准·铺开·扰动" },
   { id: "search", title: "逐点选点", desc: "信赖域与策略" },
   { id: "close", title: "末尾收尾", desc: "复算与复盘" },
 ];
@@ -1714,9 +1742,9 @@ const GLOSSARY = {
   "活点": "算法筛选标记。非负最大化任务要求读数为正且不低于本轮最大值的 5%。最小化或出现负值时按主目标准入和错误标记筛选。",
   "死点": "未通过活点筛选的记录。判断是否起振还需检查波形、频谱等诊断。",
   "带内 / 带外": "主峰频率落在目标频带内 / 外。",
-  "信赖域": "以中心为心画的一个方框，常规选点只在框里找候选。主搜索的半径固定 0.35，不随成败变大变小。",
+  "信赖域": "以某个设计为中心，在周围寻找候选的区域。主搜索的默认半径固定为 0.35。首次达标前可从多个近可行点出发。",
   "重启步": "旧的收缩规则里，半径缩到底之后的那一步：候选铺满整个参数范围，不带敏感方向点。12-10 起这条规则默认关，默认没有重启步。",
-  "覆盖点": "在信赖域里均匀撒的候选点（512 个），保证框内每个角落都被看一眼。",
+  "覆盖点": "用 Sobol 序列在搜索区域内铺开的候选点。",
   "敏感方向点": "沿“改哪里指标动得最猛”的方向和它的反方向，放在离中心 25%、50%、85% 半径处的候选点。",
   "可行概率": "GP 根据已有数据估计的“这个点能全部达标的把握”，0 到 1。",
   "预期提升": "GP 估计的“这个点平均比现在最好的可行点好多少”。",
@@ -1735,6 +1763,8 @@ const GLOSSARY = {
   "工作比": "这里指电压幅值与 π 模 Buneman–Hartree 参考电压之比。手册中脉冲工作比指占空比，两者定义不同。",
   "锁频余量": "模块 2 的安全内带和目标频带之间留的缓冲，默认带宽的 1/8。",
   "联合扰动": "开局时把一对可能耦合的变量往同一个方向一起挪量程的 10%，看两个一起动时指标怎么变。",
+  "历史复验": "同一份工程改了目标、容差或取值范围之后，把先前任务里按当前口径重判仍可用的设计重新仿真一遍。原始读数取自旧任务，旧分数、旧预测和失败记录都不当成本次的观测。",
+  "完成快照": "任务跑完时留下的断点标记（不是可续跑的断点）。有它时追加按完成时的状态精确续算；没有它只能按库里的记录继承，选点轨迹会和原来不同。",
 };
 
 // ================= 9 个说明模块 =================
@@ -1754,19 +1784,21 @@ const strategyModules = [
       text: "流程按引擎代码核对。真机上接力验证过模块 1、模块 2 各一次；挑战者验证过一次，当时的要求是半径缩到 0.175 以下，12-10 起改成连续 4 步没刷新最佳，新条件还没上真机。都是单个种子。",
     },
     points: [
-      "一轮混合 BO 依次是：开跑前体检（可选，不花仿真）→ 开局设计（基准 + 铺开/LLM 建议 + 联合扰动）→ 逐点搜索 → 末尾复算。",
+      "一轮混合 BO 依次是：开跑前体检（可选，不花仿真）→ 开局设计（基准 + 铺开/LLM 建议 + 联合扰动）→ 逐点搜索 → 末尾复算。打开了「复用同一工程的历史设计」时，重判后可用的历史设计排在开局设计之前重测（历史复验），也是真实仿真。",
       "搜索期每一步按先后顺序问四件事：这一步是不是 LLM 名额步（卡住后的大模型换片区也算）→ 还没有可行点、模块 1 有没有可拉的点 → 是不是挑战者会话 → 都不是才走常规选点。先问到的先执行。卡住后也是这个先后：进带模块有可拉、可救的点就先走它，走不动才请大模型换片区。",
-      "常规搜索的半径固定 0.35。常规步连续 4 步没刷新最佳可行点就换中心开一场会话；名额点、进带步和会话里的步不计这个数。",
-      "仿真预算 = 基准 1 次 + 开局设计 + nGen 个搜索步 + 末尾复算最多 3 次。名额、进带、挑战者的步都算在 nGen 里。",
+      "常规搜索的默认半径固定为 0.35。连续 4 个常规步没有进展时尝试换中心。名额点、进带步、会话里的步和测量不完整的步不增加停滞计数。",
+      "仿真预算 = 历史复验 + 基准 1 次 + 开局设计 + nGen 个搜索步 + 末尾复算最多 3 次。名额、进带、挑战者的步都算在 nGen 里。跑完之后再点「追加」改的也是 nGen：逐点任务按点加、按批任务按代加，原记录不动，新点从下一个点号接着算。",
       "开关缺前提时（例如没设定值频率目标、没认出电压角色），配置页会写出原因，引擎跳过这个模块照常跑。",
     ],
-    terms: ["可行点", "名额", "信赖域"],
+    terms: ["可行点", "名额", "信赖域", "历史复验", "完成快照"],
     configs: [
       { label: "驱动算法 (Optimizer)", where: "基本", desc: "选“混合 BO”时才有下面这些模块" },
-      { label: "逐点选点次数", where: "基本", desc: "就是 nGen，默认 24；进带、名额、挑战者的步都算在里面" },
+      { label: "逐点选点次数", where: "基本", desc: "就是 nGen，默认 24；进带、名额、挑战者的步都算在里面，跑完后的「追加」加的也是它" },
       { label: "BO 主目标", where: "基本", desc: "要最大化的指标；留空时优先选名字含“效率”的" },
       { label: "末尾复算次数（0 关闭）", where: "高级设置", desc: "默认上限为 3 次，复算结果单列，不参与搜索最优排名。" },
       { label: "进带与锁频使用的频率目标", where: "基本", desc: "多个频率定值目标时可选择一个作为调频依据。留空使用第一条配置了路径的频率定值目标。" },
+      { label: "复用同一工程的历史设计", where: "高级设置", desc: "默认开。改了目标、容差或取值范围后，同一工程先前任务里的原始观测按当前口径重判（不重算分数、不改旧任务），可用的点交给模型" },
+      { label: "其中重测几个设计（0 = 只重判）", where: "高级设置", desc: "默认 0，上限 12；只有这一项才是新增的真实仿真，排在开局设计之前并占上面的仿真上限" },
     ],
   },
   {
@@ -1810,22 +1842,25 @@ const strategyModules = [
     diagramSubtitle: "名额、进带、换中心会话都不出手的那些步走这里",
     evidence: {
       level: "mixed",
-      text: "每一轮真机运行都在用。半径固定是 12-10 按四次有可行点的运行定的：半径小于 0.35 的 64 个常规步只带来 2 次进步，0.35 的 51 步带来 5 次。固定半径 12-10 起上过真机（12 腔纯 BO 的三个种子共 144 个点，半径一直是 0.35）；卡住换中心只在真实记录上离线推演过，还没上真机。",
+      text: "历史 12 腔纯 BO 的三个种子共 144 个点使用了固定半径 0.35。历史数据不能说明当前多起点搜索能否更早达标。",
     },
     points: [
-      "每一步先定一个中心：有可行点时是当前最好的可行点，还没有时是离约束最近的点。以它为心画一个方框，这就是信赖域。",
-      "框里撒 512 个覆盖点（Sobol 序列，铺得匀），再沿敏感方向加一批点；GP 给每个候选预测指标、频率和可行概率。",
+      "已有可行点时，以当前最好的可行点为中心。首次达标前，可同时保留接近可行的多个起点，兼顾不同的未通过项和参数区域。图中只示意其中一个区域。",
+      "比较约束时，只计算超过限值的部分。双侧除以允许区间宽度，单侧除以限值绝对值，零限值用非零实测值绝对值的中位数。例如波动上限 10%、实测 12%，这一项记 (12% − 10%) ÷ 10% = 0.2。各项相加得到总超限量。达标仍按原限值判定。",
+      "若主峰本身落在杂模统计窗口外，带外峰值幅度比会达到 100%。近可行排序将此项与频偏合并计分，达标判断仍分别检查。",
+      "先用 Sobol 序列生成 512 个覆盖点。有多个近可行起点时，前一半覆盖主信赖域，后一半分配给最多 3 个起点。再沿敏感方向增加候选。GP 给每个候选预测指标、频率和可行概率。",
       "主目标与每个约束分别拟合 GP。α 越大，拟合越平滑。自动模式优先根据同点复测估计方差，否则用已有读数联合估计平滑程度和各变量的变化尺度。样本不足或读数相同时只做数值稳定处理。选点详情给出每项的样本数和 α 来源。",
       "打分：没有可行点时只比可行概率；有了可行点后比“预期提升 × 可行概率”。分数一样时先看可行概率，再看离已仿真点的距离，远一点的优先。",
       "半径固定 0.35，不随成败变大变小。旧规则下缩了半径的 64 个常规步只换来 2 次进步（合计 1.6 个百分点）；刷新最佳之后的下一个常规步，12 次里没有一次接着进步。",
-      "连续 4 个常规步没刷新最佳可行点就算卡住，下一步换中心开一场会话（见“挑战者”）。谁刷新最佳都算，名额点和会话里的点刷新了也一样，计数从头来；还没有可行点时，哪一步成了离可行最近的点也算进步（常规步和进带步都算）；连着 3 场会话没换来更好的可行点，计数也清零，先让常规搜索走满 4 步再开下一批。",
+      "首次达标前，降低历史最小总超限量可清零停滞计数。若只差一项且归一化超限量不超过 1，首次出现这种超限或刷新同一项、同一方向的最佳记录也算进展。已达标后看最佳可行点是否改善。求解失败、中断和缺少必要指标的步不增加计数。",
+      "连续 4 个常规步没有进展时，开启的挑战者策略会尝试换中心。连续 3 场会话没换来更好的可行点，先恢复常规搜索。",
     ],
     terms: ["信赖域", "覆盖点", "敏感方向点", "可行概率", "预期提升", "会话", "GP"],
     configs: [
       { label: "逐点选点次数", where: "基本", desc: "常规选点的总预算，默认 24 步" },
       { label: "工作比约束", where: "基本", desc: "窗口外的候选分数乘 0.1" },
       { label: "锚定预测：锚定半径（归一化）", where: "高级设置", desc: "打开后候选的频率预测换成锚定值，可行概率跟着变" },
-      { label: "半径和卡住的规则", where: "内置", desc: "半径固定 0.35；连续 4 个常规步没刷新最佳算卡住，连着 3 场会话没换来就先走 4 步常规搜索" },
+      { label: "半径和卡住的规则", where: "内置", desc: "默认半径固定 0.35，连续 4 个常规步没有进展算卡住。连续 3 场会话没换来进展就先回到常规搜索。" },
     ],
   },
   {
@@ -1875,8 +1910,8 @@ const strategyModules = [
       text: "拉进带真机生效 1 次（12-04，三臂 B 前 20 点接 12 步：一步拉进带，5.858 GHz / 1.420 GW，复算一致）。起振修复仅做过少量探索性仿真，不能估计跨管型成功率。",
     },
     points: [
-      "只在还没有可行点、并且设了定值频率目标时出手。最多连走 3 步就交回常规搜索；每个出发点只试一次。",
-      "先找活点里离带最近的：离带不超过 1 个带宽（可在高级设置里改），就只动一个旋钮，把它改到预测频率落到带中心的位置。旋钮是重采样 24 次里方向最稳（至少 80% 同向）、影响最大的那个变量，可能是任何一个优化变量，不一定是几何尺寸。",
+      "只在还没有可行点、并且设了定值频率目标时出手。进带最多连续走 3 步。每个拉进带起点最多提交 2 个不同坐标。求解失败后可换方案，未找到新坐标时等有更多测量再考虑该起点。",
+      "在靠近频带的活点中，优先修正只有频率超限的设计。离带距离默认不超过 1 个带宽，可在高级设置里改。根据调频方向的稳定性、影响大小和参数范围，尝试单独或联合调整变量。点详情列出调整后的参数和预测频率，实际是否进带看仿真结果。",
       "没有可拉的活点时才对死点做起振修复：选取靠近频带、未通过算法筛选的点，保持腔体不变，把阴极半径改成 σ × 阳极内半径（σ = 0.85 − 3.83/腔数），电压改成新阴极的 π 模门槛电压的 1.05 倍。",
       "起振修复要求阴极半径和电压都是优化变量，并且取得到阳极内半径、磁场和腔数（角色对应的参数、手填的腔数、工程结构里读到的都算）；缺了就不做，配置页会写出缺的是哪一样、为什么。",
     ],
@@ -1927,14 +1962,14 @@ const strategyModules = [
     icon: Trophy,
     phases: ["search"],
     diagramTitle: "挑战者：卡住时换个中心搜几步",
-    diagramSubtitle: "连续 4 个常规步没刷新最佳时出手：有被挡的高读数点就围着它；没有时进带模块走得动就先走进带，走不动才请大模型换片区",
+    diagramSubtitle: "连续 4 个常规步没有进展时尝试换中心。优先选被挡的高读数点，没有时先检查进带方案，再考虑请大模型换片区。",
     evidence: {
       level: "mixed",
       text: "真机接力 2 次（12-04）：三臂 B 从 1.518 GW 到 1.964 GW，三臂 C 从 1.416 GW 到 2.063 GW，复算一致。各一个种子，C 靠一步、可行点数持平。当时的要求是主半径缩到 0.175 以下；12-10 改成连续 4 步没刷新最佳、加了请大模型换片区之后只有离线推演，没有上真机。",
     },
     points: [
       "常规搜索总围着“当前最好的可行点”转，容易错过“读数高得多、只差一两条约束”的点，也容易在一片已经走到头的区域里打转。",
-      "触发条件：连续 4 个常规步没刷新最佳可行点。谁刷新的都算，名额点和会话里的点刷新了也从头数。",
+      "连续 4 个常规步没有进展时触发。首次达标前，接近可行的进展也能清零计数。测量不完整的步不增加计数。",
       "中心的来源有两种，现成的优先。历史里有读数比当前最佳高 20% 以上（可改）、被挡的约束不超过 2 条的点，就取其中读数最高、还没试过的当中心，半径 0.175。没有这样的点时，还没有可行点、进带模块有可拉或可救的点就先走它（一次仿真，不调大模型）；进带也走不动，才请大模型给一个换片区的落点，这是最后一招：离当前最佳和之前的落点都不少于量程的 20%，通过活点筛选并且在带内才以它为中心，半径 0.0875。",
       "会话里最多连搜 3 步（可改），还是 GP 在小方框里选。这几步不计“连续没进步”的数；围着被挡点的会话中途刷出更好的可行点就提前结束。",
       "一场会话没换来更好的可行点，就接着换下一个中心；连着 3 场没换来，计数清零，先让常规搜索走满 4 步再开下一批。主搜索的半径一直是 0.35，刷新最佳后回到新最佳附近做常规搜索。",
@@ -1943,7 +1978,7 @@ const strategyModules = [
     configs: [
       { label: "挑战者", where: "基本", desc: "默认开" },
       { label: "当挑战者的门槛", where: "子开关", desc: "读数高百分之几以上、连搜几步；留空 = 20%、3 步" },
-      { label: "内置的保护规则", where: "内置", desc: "连续 4 步没刷新最佳才触发、被挡不超过 2 条约束、落点离当前最佳不少于量程 20%、连着 3 场没换来就先走 4 步常规搜索" },
+      { label: "内置的保护规则", where: "内置", desc: "连续 4 个常规步没有进展才触发、被挡不超过 2 条约束、落点离当前最佳不少于量程 20%、连着 3 场没换来就先走 4 步常规搜索" },
     ],
   },
   {
@@ -2077,14 +2112,18 @@ const overviewScoringLabel = computed(() => {
   return extras.length ? `${scoringBase.value}（${extras.join("、")}）` : scoringBase.value;
 });
 
-// 整轮预算 = 基准 1 + 开局设计 + 搜索步数 + 末尾复算最多 3，和联合优化页顶上那行算法相同
+// 整轮预算 = 历史复验 + 基准 1 + 开局设计 + 搜索步数 + 末尾复算最多 3，和联合优化页顶上那行算法相同
+// （复验点来自「复用同一工程的历史设计」，排在开局设计之前，同 engine/bo_cold.py 的 max_calls）
 const BUDGET_OPTIONS = [15, 24, 40];
-const BUDGET_KEYS = ["baseline", "opening", "search", "confirm"];
+const BUDGET_KEYS = ["reuse", "baseline", "opening", "search", "confirm"];
+const REUSE_OPTIONS = [0, 4, 8];
 const budgetChipX = (option) => 466 + BUDGET_OPTIONS.indexOf(option) * 54;
-const budgetState = reactive({ nGen: 24 });
+const reuseChipX = (option) => 288 + REUSE_OPTIONS.indexOf(option) * 60;
+const budgetState = reactive({ nGen: 24, reuse: 0 });
 
 const budget = computed(() => {
   const counts = {
+    reuse: budgetState.reuse,
     baseline: 1,
     opening: openingState.hybridRandom + openingVisual.value.jointTotal,
     search: budgetState.nGen,
@@ -2112,14 +2151,18 @@ const budget = computed(() => {
     w,
     quotaMarks,
     titles: {
+      reuse: counts.reuse
+        ? `历史复验 ${counts.reuse} 次：同一工程改目标后重判仍可用的设计，排在开局设计之前重测一遍`
+        : "历史复验 0 次：没有开启复用，或只重判不新增仿真",
       baseline: "基准点 1 次：先实测，开局建议都以它为参照",
       opening: `开局设计 ${counts.opening} 次：铺开点（LLM 建议顶替其中前几个）+ 联合扰动`,
       search: `逐点搜索 ${counts.search} 步：名额、进带、挑战者的步都算在里面`,
       confirm: "末尾复算，最多 3 次",
     },
     legend:
-      `合计 ${total} 次仿真 = 基准 1 + 开局设计 ${counts.opening} + 搜索 ${counts.search} + 末尾复算最多 3` +
-      (overviewState.quotaOn && quotaMarks.length ? `；竖线是名额步（每 5 步 1 个）` : ""),
+      `合计 ${total} 次仿真 = ` + (counts.reuse ? `复验 ${counts.reuse} + ` : "")
+      + `基准 1 + 开局设计 ${counts.opening} + 搜索 ${counts.search} + 末尾复算最多 3`
+      + (overviewState.quotaOn && quotaMarks.length ? `；竖线是名额步（每 5 步 1 个）` : ""),
   };
 });
 
@@ -2444,8 +2487,7 @@ const anchorVisual = computed(() => {
   };
 });
 
-// 9. 常规选点：信赖域。规则和 engine/bo_cold.py 一致：主搜索的半径固定；常规步连续 4 步没刷新最佳可行点算卡住，
-// 下一步换中心开会话（会话里的步不计这个数）；连着 3 场会话没换来更好的可行点，计数清零，先走满 4 步再开下一批
+// 9. 常规选点演示。只模拟有完整测量、挑战者开启且有可用中心的情形。
 const TRUST_RULE = { radius: 0.35, stall: 4, maxFailed: 3, steps: 3, blockedRadius: 0.175, jumpRadius: 0.0875 };
 const TRUST_CENTER_OPTIONS = [
   { label: "被挡点 · 半径 0.175", value: "blocked" },
@@ -2455,7 +2497,7 @@ const trustFresh = () => ({ failures: 0, sessionsFailed: 0, session: null });
 const trustSnapshot = (state) => ({ failures: state.failures, sessionsFailed: state.sessionsFailed, session: state.session && { ...state.session } });
 const trustResult = (state, fields) => ({ ...fields, failures: state.failures, sessionsFailed: state.sessionsFailed, session: state.session });
 
-// 常规步的结果回来：刷新了最佳可行点，卡住的计数和连着没换成的场数都从头来；没刷新就加一，满 stall 步开会话
+// improved 包括首次达标前的约束进展和取得更好的可行点。
 const trustAdvance = (state, improved) => {
   const snapshot = trustSnapshot(state);
   let event = null;
@@ -2850,7 +2892,7 @@ const liveOutcome = computed(() => {
         tone: "amber",
         badge: "切换中心：挑战者会话",
         title: "卡住后，临时换一个中心搜几步",
-        detail: `连续 4 个常规步没刷新最佳可行点：有读数高、只差一两条约束的点就换它当中心（半径 0.175），没有就用上一步大模型换片区的落点（半径 0.0875），连搜 3 步；候选池照常经过${overviewHasLock.value ? "模块 2 锁频" : "常规筛选"}，再按「${overviewScoringLabel.value}」打分。`,
+        detail: `连续 4 个常规步没有进展后，尝试以被挡的高读数点（半径 0.175）或大模型换片区的落点（半径 0.0875）为中心连搜 3 步。候选池照常经过${overviewHasLock.value ? "模块 2 锁频" : "常规筛选"}，再按「${overviewScoringLabel.value}」打分。`,
       };
     }
     return {
@@ -2859,7 +2901,7 @@ const liveOutcome = computed(() => {
       title: `由 GP 选出「${overviewScoringLabel.value}」最高的点`,
       detail: overviewHasLock.value
         ? "在信赖域里撒 512 个覆盖点，再加敏感方向点，先经模块 2 锁频，再打分选点。"
-        : "在信赖域里撒 512 个覆盖点，再加敏感方向点，打分选点。",
+        : "在信赖域里生成覆盖点和敏感方向点，打分选点。首次达标前，可从多个近可行点出发。",
     };
   }
 
@@ -2891,7 +2933,7 @@ const liveOutcome = computed(() => {
         tone: "primary",
         badge: "连续没进步 0/4",
         title: trustState.hasFeasible ? "在最佳可行点周围找“预期提升 × 可行概率”最高的点" : "还没有可行点：先找最可能达标的点",
-        detail: "点下面的按钮模拟这一步的结果：常规步的半径固定 0.35，连续 4 步没刷新最佳就换中心开会话。",
+        detail: "按钮模拟有完整测量的步。首次达标前，改善超限情况也可能算进展。这里假设连续 4 个常规步没有进展时有可用的新中心。",
       };
     }
     if (last.event === "stuck") {
@@ -2907,7 +2949,7 @@ const liveOutcome = computed(() => {
         tone: "neutral",
         badge: "连着 3 场会话没换成",
         title: "计数清零，先走 4 步常规搜索",
-        detail: "不让剩下的步全花在换中心上：常规步再连续 4 步没刷新最佳，才开下一批会话。",
+        detail: "先回到常规搜索。再连续 4 个常规步没有进展，才考虑下一批会话。",
       };
     }
     if (last.event === "chain") {
@@ -2924,8 +2966,8 @@ const liveOutcome = computed(() => {
         : { tone: "neutral", badge: "会话里的一步，没刷出", title: `还剩 ${last.session ? last.session.left : 0} 步`, detail: "会话里的步不计“连续没进步”的数；步数用完还没换来更好的可行点，这场才算没换成。" };
     }
     return last.improved
-      ? { tone: "success", badge: "有进步，计数从头来", title: "连续没进步 0/4", detail: "刷新最佳之后的下一个常规步，归档里 12 次没有一次接着进步，所以半径不因为进步而变。" }
-      : { tone: "neutral", badge: "没进步，半径不变", title: `连续没进步 ${last.failures}/4`, detail: "半径固定 0.35；连续满 4 步就换中心开会话。" };
+      ? { tone: "success", badge: "有进步，计数从头来", title: "连续没进步 0/4", detail: "首次达标前的约束进展和刷新最佳可行点都能清零计数。常规搜索半径保持 0.35。" }
+      : { tone: "neutral", badge: "没进步，半径不变", title: `连续没进步 ${last.failures}/4`, detail: "半径固定 0.35，连续 4 个常规步没有进展就尝试换中心。" };
   }
 
   if (activeModuleId.value === "band") {
@@ -2943,15 +2985,15 @@ const liveOutcome = computed(() => {
         return {
           tone: "primary",
           badge: "触发：活点拉进带",
-          title: `只动 anode_cavity_r，改到 ${v.targetParam.toFixed(2)} mm`,
-          detail: `离带 ${v.gap.toFixed(2)} GHz，不超过 ${bandState.reach.toFixed(2)} GHz。示例里挑中的旋钮是阳极腔半径，只改它、其余变量不动；挑中哪个由重采样的方向稳定度和影响大小决定，也可能是别的变量。`,
+          title: `单变量示例 · 把 anode_cavity_r 改到 ${v.targetParam.toFixed(2)} mm`,
+          detail: `离带 ${v.gap.toFixed(2)} GHz，不超过 ${bandState.reach.toFixed(2)} GHz。这里以单独调整阳极腔半径为例。实际搜索也可联合调整多个变量。`,
         };
       }
       return {
         tone: "danger",
         badge: "超出拉动范围",
         title: "离带太远，交给常规选点",
-        detail: `离带 ${v.gap.toFixed(2)} GHz 超过 ${bandState.reach.toFixed(2)} GHz，单旋钮外推风险偏大，这一步不走拉进带。`,
+        detail: `离带 ${v.gap.toFixed(2)} GHz 超过 ${bandState.reach.toFixed(2)} GHz，超出当前设置的拉进带范围。`,
       };
     }
     const r = rescueVisual.value;
@@ -2997,7 +3039,7 @@ const liveOutcome = computed(() => {
       return {
         tone: "amber",
         badge: "条件满足",
-        title: "连续 4 步没刷新最佳，选中被挡点 #19",
+        title: "连续 4 个常规步没有进展，选中被挡点 #19",
         detail: `#19 的读数比最佳可行点 #14 高 +${v.gainPct.toFixed(1)}%（门槛 ${challengerState.margin}%），并且只被频率 1 条约束挡住，准备换中心。手头没有这样的点时，改成请大模型给一个换片区的落点。`,
       };
     }
@@ -4032,6 +4074,7 @@ const liveOutcome = computed(() => {
 .budget-seg.is-opening { fill: var(--accent-amber); }
 .budget-seg.is-search { fill: var(--accent-primary); }
 .budget-seg.is-confirm { fill: var(--accent-success); }
+.budget-seg.is-reuse { fill: var(--accent-cyan); }
 
 .budget-quota {
   stroke: var(--surface-card);

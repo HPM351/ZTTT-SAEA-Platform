@@ -109,7 +109,7 @@ def recent_tasks(db, task_type="all", days=0, limit=FALLBACK):
     """任务及其真实进度。days 大于 0 时只看最近几天；limit 是条数上限，0 表示不限条数。
     时间窗口里一个任务都没有时退回给最新的 FALLBACK 个，并标明 fallback。
     返回 {tasks, total, days, fallback}，total 是给出的任务总数。"""
-    query = db.query(Task).filter(Task.status != "archived_logs")
+    query = db.query(Task).filter(Task.status.notin_(("archived_logs", "imported")))
     if task_type == "sweep":
         query = query.filter(Task.id.like("sweep_%"))
     elif task_type == "opt":
@@ -203,14 +203,14 @@ def tube_records(db):
     返回 {cst_path, tube, tasks, points, records}；records 里每条是
     {kind, label, unit, value, task_id, task_name, index, with}，with 是同一个点上的另外两个物理量。"""
     empty = {"cst_path": None, "tube": "", "tasks": 0, "points": 0, "records": []}
-    latest = db.query(Task).filter(Task.status != "archived_logs").order_by(desc(Task.created_at)).first()
+    latest = db.query(Task).filter(Task.status.notin_(("archived_logs", "imported"))).order_by(desc(Task.created_at)).first()
     if latest is None or not latest.cst_path:
         return empty
     key = os.path.normcase(os.path.abspath(str(latest.cst_path)))
     revision = latest.config_json.get("projectRevision") if isinstance(latest.config_json, dict) else None
     best = {}
     n_tasks = n_points = 0
-    for task in db.query(Task).order_by(desc(Task.created_at)).all():
+    for task in db.query(Task).filter(Task.status != "imported").order_by(desc(Task.created_at)).all():
         if not _same_tube(task.cst_path, key):
             continue
         config = task.config_json if isinstance(task.config_json, dict) else {}

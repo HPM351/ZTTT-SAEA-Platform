@@ -553,7 +553,8 @@ test("cross-tube references use the server catalog and flag unsupported saved ke
 
 test("the simulation budget shown on the page follows the engine's opening layout", () => {
   const config = { paramsList: [], algo: { nGen: 24, bo: null } };
-  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "BO_CONFIRM_COUNT", "defaultBo", "boRoleValue", "boJointKept", "coldBoInitialBudget", "coldBoBudget"], {
+  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "BO_CONFIRM_COUNT", "defaultBo", "boRoleValue", "boJointKept",
+    "coldBoReuseBudget", "coldBoInitialBudget", "coldBoBudget"], {
     config, computed: computedLike,
   });
   config.algo.bo = page.defaultBo();
@@ -622,6 +623,14 @@ test("the sensitivity source list offers earlier tasks with this project's first
   assert.equal(page.sensitivitySourceOptions.value.every(o => o.label.startsWith("别的工程")), true);
 });
 
+test("historical verification accepts only integer counts from zero through twelve", () => {
+  const page = loadHandlers("CstOpt", ["defaultBo", "normalizeBo", "sanitizeBo"], {});
+  for (const verify of [0, 12]) assert.equal(page.normalizeBo({reuse: {verify}}).reuse.verify, verify);
+  for (const verify of [true, -1, 1.9, 13, "3"]) {
+    assert.throws(() => page.normalizeBo({reuse: {verify}}), /复验点数/);
+  }
+});
+
 test("the phase label counts recorded points, so relay runs that keep numbering stay right", async () => {
   const record = (gen, phase) => ({ gen, ind: 1, metrics: { _bo: { phase, label: "铺开" } } });
   const scatterDataArrayRaw = [record(2, "sensitivity"), record(3, "sensitivity"), record(31, "search"),
@@ -645,6 +654,19 @@ test("the phase label counts recorded points, so relay runs that keep numbering 
   // a run still in progress goes by the plan, or by the records once they have gone past it
   historyTasks.value = [{ id: "sim_relay", status: "running" }];
   assert.equal(page.boPhaseDetail.value, "第 3/28 步");
+  config.algo.nGen = 24;
+  for (const used of [0, 2, 4]) {
+    page.runtimeTotal.value = 15 + 24 + 3 + used;
+    scatterDataArrayRaw.push(...Array.from({length: used}, (_, i) => record(20 + i, "reuse")));
+    assert.equal(page.boPhaseDetail.value, "第 3/24 步");
+    if (used) {
+      page.currentGen.value = 20;
+      assert.equal(page.boPhaseLabel.value, "历史复验");
+      page.currentGen.value = 33;
+      scatterDataArrayRaw.splice(-used);
+    }
+  }
+  page.runtimeTotal.value = 13;
   config.algo.nGen = 2;
   assert.equal(page.boPhaseDetail.value, "第 3/3 步");
   page.currentGen.value = 3;
@@ -964,6 +986,18 @@ test("a point's detail is laid out as titled sections holding only what was stor
     radius: 0.7, restart: false, band: { kind: "pullIn", from: 6, variable: "anode_cavity_r", position: 27.4 } });
   assert.ok(pairs(rows).includes("进带=从第 6 点出发，把 anode_cavity_r 改到 27.4"));
   assert.ok(pairs(rows).includes("选点策略=进带"));
+  rows = rowsOf({ phase: "search", label: "拉进带", status: "feasible", band_skipped: [4],
+    band: { kind: "pullIn", from: 8, variable: "Va", position: 500000,
+      positions: { Va: 500000, slot_angle: 0 }, predicted_frequency: 5.82 },
+    progress: { kind: "first_feasible", failures: 0 },
+    retry_log: [{ stage: "result_open" }] });
+  assert.ok(pairs(rows).includes("进带=从第 8 点出发，把 Va 改到 500000、slot_angle 改到 0"));
+  assert.ok(pairs(rows).includes("调频时的预测频率=5.82"));
+  assert.ok(pairs(rows).includes("本步未生成进带方案的起点=第 4 点"));
+  assert.ok(pairs(rows).includes("本步进展=首次全部达标"));
+  assert.ok(!pairs(rows).some(text => text.startsWith("归一化总超限量=")));
+  assert.ok(pairs(rows).includes("停滞计数=0"));
+  assert.ok(pairs(rows).includes("自动恢复记录=重新打开结果文件"));
   rows = rowsOf({ phase: "search", label: "救活", status: "feasible", seconds: 12, constraints: {}, strategy: "进带", model: "—", radius: 0.7,
     restart: true, band: { kind: "rescue", from: 4, cathode_radius: 11.2, voltage: 525000 }, challenger: { index: 7, objective: 2.063, left: 2 } });
   assert.ok(pairs(rows).includes("进带=从第 4 点出发，阴极改成 11.2 mm、电压改成 525 kV"));
@@ -1409,11 +1443,12 @@ test("the guide's tabs walk in the order they are shown and deep links land on a
 test("the guide's round budget is the same sum the joint-optimization page shows", () => {
   const page = loadHandlers("BoStrategyGuide", [
     "JOINT_STEP", "DEMO_LHS_COORDS", "DEMO_LLM_COORDS", "openingState", "openingVisual", "overviewState",
-    "BUDGET_OPTIONS", "BUDGET_KEYS", "budgetChipX", "budgetState", "budget",
+    "BUDGET_OPTIONS", "BUDGET_KEYS", "budgetChipX", "budgetState", "budget", "REUSE_OPTIONS", "reuseChipX",
   ], guideBindings(), "components");
   // 1 baseline + 10 spread + 4 joint points + 24 search steps + up to 3 confirmations, as on the page (15 + 24 + 3)
   assert.deepEqual(snapshot([page.openingVisual.value.total, page.budget.value.total]), [15, 42]);
-  assert.deepEqual(snapshot(page.budget.value.counts), { baseline: 1, opening: 14, search: 24, confirm: 3 });
+  assert.deepEqual(snapshot(page.budget.value.counts),
+    { reuse: 0, baseline: 1, opening: 14, search: 24, confirm: 3 });
   // the joint points move a tenth of the range, so a baseline sitting on a limit loses one of them
   assert.equal(page.JOINT_STEP, 0.1);
   page.openingState.pinnedEdge = true;
@@ -1431,6 +1466,44 @@ test("the guide's round budget is the same sum the joint-optimization page shows
   const { x, w } = page.budget.value;
   assert.ok(Math.abs(x.baseline - 18) < 1e-9 && Math.abs(x.confirm + w.confirm - 622) < 1e-9);
   assert.deepEqual(snapshot(page.BUDGET_OPTIONS.map((option) => page.budgetChipX(option))), [466, 520, 574]);
+  // re-verifying a design of the same project costs budget the way the page counts it: it comes first
+  assert.deepEqual(snapshot(page.REUSE_OPTIONS), [0, 4, 8]);
+  assert.deepEqual(snapshot(page.REUSE_OPTIONS.map((option) => page.reuseChipX(option))), [288, 348, 408]);
+  assert.ok(page.reuseChipX(8) + 56 <= page.budgetChipX(15), "the re-verification chips do not reach the search-step chips");
+  page.budgetState.reuse = 4;
+  assert.equal(page.budget.value.counts.reuse, 4);
+  assert.equal(page.budget.value.total, 4 + 1 + 14 + 40 + 3);
+  assert.equal(page.budget.value.x.reuse, 18);
+  assert.ok(page.budget.value.x.baseline > 18, "the baseline moves right, the re-verification points come first");
+  assert.ok(Math.abs(page.budget.value.x.reuse + page.budget.value.w.reuse - page.budget.value.x.baseline) < 1e-9);
+  assert.match(page.budget.value.legend, /^合计 62 次仿真 = 复验 4 \+ 基准 1/);
+  assert.match(page.budget.value.titles.reuse, /历史复验 4 次：同一工程改目标后重判仍可用的设计，排在开局设计之前重测一遍/);
+  // zero re-verification points draw no segment and leave the sum alone
+  page.budgetState.reuse = 0;
+  assert.equal(page.budget.value.total, 58);
+  assert.equal(page.budget.value.counts.reuse, 0);
+  assert.equal(page.budget.value.legend.includes("复验"), false);
+  assert.match(page.budget.value.titles.reuse, /只重判不新增仿真/);
+});
+
+test("the guide's overview says where the re-verification points come from and that a finished task can be appended to", () => {
+  const page = loadHandlers("BoStrategyGuide",
+    ["GLOSSARY", "strategyModules", "lifecyclePhases"], guideBindings(), "components");
+  const overview = page.strategyModules.find((module) => module.id === "overview");
+  const text = overview.points.join("\n");
+  assert.match(text, /仿真预算 = 历史复验 \+ 基准 1 次/);
+  assert.match(text, /「复用同一工程的历史设计」/);
+  assert.match(text, /排在开局设计之前重测（历史复验）/);
+  assert.match(text, /跑完之后再点「追加」/);
+  assert.match(text, /逐点任务按点加、按批任务按代加，原记录不动/);
+  const labels = overview.configs.map((config) => config.label);
+  assert.ok(labels.includes("复用同一工程的历史设计"), "the guide names the switch on the page");
+  assert.ok(labels.includes("其中重测几个设计（0 = 只重判）"), "the guide names the re-verification count");
+  for (const term of overview.terms) assert.ok(page.GLOSSARY[term], term + " is not explained");
+  assert.match(page.GLOSSARY["历史复验"], /旧分数、旧预测和失败记录都不当成本次的观测/);
+  assert.match(page.GLOSSARY["完成快照"], /精确续算/);
+  // the lifecycle strip shows the re-verification points before the opening design
+  assert.ok(page.lifecyclePhases.find((phase) => phase.id === "open").desc.includes("复验"));
 });
 
 test("the rescue demo shows the handbook's cathode and voltage as they are, inside the chart, for every cavity count", () => {
@@ -1479,7 +1552,10 @@ test("the guide explains the modules in plain words and no longer claims that pu
   for (const leftover of ["P_feas", "cEI", "电压与阴极不动", "电压与阴极不变", "过压易跨模", "(hybridRandom)", "(margin)", "(reach)", "(anchor.radius)", ">8 腔<"]) {
     assert.ok(!template.includes(leftover), "the guide still says " + leftover);
   }
-  for (const needed of ["只改它、其余变量不动", "也可能是别的变量", "候选池全被砍光时", "本步没走到", "已有可行点：模块 1 不参与", "这是要求，不是保证"]) {
+  for (const stale of ["每个出发点只试一次", "就只动一个旋钮", "还没有时是离约束最近的点"]) {
+    assert.ok(!raw.includes(stale), "the guide still says " + stale);
+  }
+  for (const needed of ["单变量示例", "联合调整多个变量", "归一化超限量", "候选池全被砍光时", "本步没走到", "已有可行点：模块 1 不参与", "这是要求，不是保证"]) {
     assert.ok(raw.includes(needed), "the guide lost the line " + needed);
   }
 });
@@ -1584,6 +1660,54 @@ test("every chart the manual describes has one description, starts collapsed, an
   for (const gone of ["重点看", "去看这张图", "goToChart", "manual-jump", "manual-readout"]) {
     assert.ok(!manual.includes(gone), "the manual still has " + gone);
   }
+});
+
+// The five things the 12-23 slices added: signal diagnosis, per-model admission, reuse of one project's
+// earlier designs, appending points to a finished task, and the closing review checked against the facts.
+test("the manual and the README say what each new record is for, where to read it and what it costs", () => {
+  const content = loadManualContent();
+  const manual = fs.readFileSync(path.join(__dirname, "../src/content/platformManual.js"), "utf8");
+  const readme = fs.readFileSync(path.join(__dirname, "../../README.md"), "utf8");
+  const items = content.manualGuideSections.flatMap((section) => section.items);
+  const chartText = content.manualChartSections.flatMap((section) => section.items).map((item) => item.desc).join("\n");
+  const all = manual + "\n" + chartText;
+
+  // 点详情：信号诊断与逐模型准入都写在同一份详情里，预测是预测、实测是实测
+  for (const needed of ["信号诊断", "逐模型准入与预测", "统计窗有没有落在稳态区间内", "原量纲", "不是实测值"]) {
+    assert.ok(all.includes(needed), "the manual lost " + needed);
+  }
+  assert.ok(items.some((item) => item.points.some((point) => point.includes("H<源点号>"))),
+    "reused observations keep their own point numbers");
+  assert.ok(items.some((item) => item.points.some((point) => point.includes("对照事实清单核出来的"))),
+    "the closing review is checked against the run's own facts");
+
+  // 续跑 / 追加 / 历史复验：三条路各管一件事，单位与预算变化都写清
+  const continuing = items.find((item) => item.id === "data-continue-options");
+  assert.ok(continuing, "the manual answers how a finished or stopped task goes on");
+  const joined = continuing.points.join("\n");
+  for (const needed of ["断点续跑", "追加", "完成快照", "精确续算", "安全继承", "历史复验", "只重判不新增仿真",
+    "同工程兼容界限", "工程不同", "变量或边界不兼容", "指标口径不同", "主目标不可重算", "源数据不足", "summary.json"]) {
+    assert.ok(joined.includes(needed), "the continuing entry lost " + needed);
+  }
+  assert.match(joined, /逐点任务按「点」说、按批的 GA \/ PSO \/ BO 按「代」说/);
+
+  // 归档与导出：完成快照能追加，导出列名照实写（试算标签、逐模型准入）
+  assert.match(chartText, /完成快照，可以在卡片上直接「追加 1点\/1代」/);
+  assert.match(chartText, /试算标签（这个点是怎么选出来的）/);
+  assert.match(chartText, /「逐模型准入」一格写完每个模型收了多少点/);
+  assert.equal(chartText.includes("选点来源"), false, "the export column is named after what it stores");
+
+  // 统计窗控制与诊断阈值：起点是用户的设置，判据写死在代码里
+  assert.ok(items.some((item) => item.points.some((point) =>
+    point.includes("起振时间（统计起点）") && point.includes("允许 0 和小数") && point.includes("engine/signal_diagnosis.py"))),
+    "the manual says which setting moves the window and which code holds the thresholds");
+  const datasetGuide = items.find(item => item.id === "data-import-cst");
+  assert.ok(datasetGuide && datasetGuide.points.join("").includes("带入 BO 配置"));
+
+  // README 的第 4、5 节说同一件事
+  assert.match(readme, /追加「点」或「代」/);
+  assert.match(readme, /历史复验/);
+  assert.match(readme, /信号诊断/);
 });
 
 test("the manual's search reads titles, purposes and bullets and drops the sections left empty", () => {
@@ -2178,4 +2302,122 @@ test("the project copy setting offers three modes, warns about the source projec
   await page.saveAllSettings();
   assert.equal(sent.length, 1);
   assert.equal(sent[0].project_copy_mode, "none");
+});
+
+// ====== 已完成任务的追加：原预算、正整数增量、新总量与可用条件 ======
+
+test("检查台给跑完的任务追加点数：按后端说过的预算报新预算，原结果不动", async () => {
+  const sent = [];
+  const page = loadHandlers("CstOpt", ["extendOptimization"], {
+    extendableTask: ref({ id: "sim_point", status: "completed", can_extend: true, extend_unit: "点" }),
+    extendPlan: ref({ budget: 1, completed: 3, total: 4, unit: "点", resume: "precise", resume_note: null }),
+    extendCount: ref(2), extendUnit: ref("点"), extendBudgetWord: ref("逐点选点预算"), isExtending: ref(false),
+    isRunning: ref(false), displayedTaskId: ref("sim_point"), currentTaskId: ref("sim_point"),
+    autoTrackLatest: ref(false), pauseState: ref("none"), isColdBo: ref(true), islandState: null,
+    doneSteps: ref(3), totalGen: ref(4), selectLatestColdBoPoint() {}, updateInspectorChart() {},
+    connectWebSocket() {}, fetchHistoryTasks() {}, logs: ref([]), scrollToBottom() {}, message,
+    axios: { post: async (url, body) => {
+      sent.push({ url, body });
+      return { data: { status: "success", message: "已追加 2 点", budget: 1, new_budget: 3,
+        total: 4, new_total: 6 } };
+    } },
+  });
+  await page.extendOptimization();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].url, "/api/extend_optimization/sim_point");
+  assert.equal(sent[0].body.extra, 2);                    // 增量原样交给后端，页面不自己算新预算
+  assert.equal(page.currentTaskId.value, "sim_point");
+  assert.ok(page.logs.value.some(line => line.includes("逐点选点预算 1 点") && line.includes("新逐点选点预算 3 点")));
+  assert.ok(page.logs.value.some(line => line.includes("总调用 4 → 6")));
+});
+
+test("历史复验输入不在失焦时取整，启动前明确拒绝超限和小数", () => {
+  const page = loadHandlers("CstOpt", ["boConfigurationIssue"], {});
+  for (const verify of [true, -1, 1.9, 13]) {
+    assert.match(page.boConfigurationIssue({ algo: { bo: { reuse: { verify } } } }), /0 到 12 的整数/);
+  }
+});
+
+test("the append hint names the budget the way the page names it, per algorithm", () => {
+  const hint = (unit, word, completed, budget, total, extra = {}) => {
+    const page = loadHandlers("CstOpt", ["extendHint"], {
+      computed: computedLike,
+      extendPlan: ref({ budget, completed, total, unit, resume: "precise", resume_note: null, reason: null, ...extra }),
+      extendableTask: ref({ id: "sim_x", status: "completed", can_extend: true, extend_unit: unit }),
+      extendUnit: ref(unit), extendBudgetWord: ref(word), extendCount: ref(2),
+    });
+    return page.extendHint.value;
+  };
+  // a finished point task: nGen is the per-point selection budget, the finished count is every stored point
+  const point = hint("点", "逐点选点预算", 42, 24, 42);
+  assert.match(point, /^已完成 42 点，逐点选点预算 24 点，追加 2 点 后逐点选点预算 26 点，总调用最多 44 点，按完成时的状态精确续算。$/);
+  assert.match(hint("点", "逐点选点预算", 42, 24, 42, { confirmations: 4, new_confirmation_limit: 2 }),
+    /另有最多 2 次复核，原有 4 次复核保留，总调用最多 46 点/);
+  // a batch task: nGen is the generation budget
+  assert.match(hint("代", "迭代代数预算", 20, 20, 20), /^已完成 20 代，迭代代数预算 20 代，追加 2 代 后迭代代数预算 22 代，总计 22 代/);
+  // an inherited append says what went back to its default
+  const page = loadHandlers("CstOpt", ["extendHint"], {
+    computed: computedLike,
+    extendPlan: ref({ budget: 10, completed: 10, total: 24, unit: "点", resume: "inherited",
+      reason: null, resume_note: "信赖域半径、卡住计数回到默认" }),
+    extendableTask: ref({ id: "sim_old", status: "completed", can_extend: true, extend_unit: "点" }),
+    extendUnit: ref("点"), extendBudgetWord: ref("逐点选点预算"), extendCount: ref(1),
+  });
+  assert.match(page.extendHint.value, /按任务库里的记录继承（信赖域半径、卡住计数回到默认）/);
+  // a task the backend has not judged yet, or one it refuses: say the reason instead of inventing numbers
+  const refused = loadHandlers("CstOpt", ["extendHint"], {
+    computed: computedLike,
+    extendPlan: ref({ budget: 10, completed: 10, total: 24, unit: "点", resume: "none", reason: "任务没有任何记录，无从追加" }),
+    extendableTask: ref({ id: "sim_empty", status: "completed", can_extend: false, extend_unit: "点" }),
+    extendUnit: ref("点"), extendBudgetWord: ref("逐点选点预算"), extendCount: ref(1),
+  });
+  assert.equal(refused.extendHint.value, "这个任务已经跑完：任务没有任何记录，无从追加");
+  const checking = loadHandlers("CstOpt", ["extendHint"], {
+    computed: computedLike, extendPlan: ref(null),
+    extendableTask: ref({ id: "sim_y", status: "completed", can_extend: true, extend_unit: "点" }),
+    extendUnit: ref("点"), extendBudgetWord: ref("逐点选点预算"), extendCount: ref(1),
+  });
+  assert.equal(checking.extendHint.value, "这个任务已经跑完：正在核对能不能追加");
+});
+
+test("检查台的追加增量必须是正整数，未选中跑完的任务不发请求", async () => {
+  const sent = [];
+  const errors = [];
+  const page = loadHandlers("CstOpt", ["extendOptimization"], {
+    extendableTask: ref({ id: "sim_point", status: "completed", can_extend: true }),
+    extendPlan: ref(null), extendCount: ref(0), extendUnit: ref("点"), isExtending: ref(false),
+    isRunning: ref(false), displayedTaskId: ref("sim_point"), currentTaskId: ref(null),
+    autoTrackLatest: ref(false), pauseState: ref("none"), isColdBo: ref(false), islandState: null,
+    doneSteps: ref(0), totalGen: ref(0), selectLatestColdBoPoint() {}, updateInspectorChart() {},
+    connectWebSocket() {}, fetchHistoryTasks() {}, logs: ref([]), scrollToBottom() {},
+    message: { ...message, error: note => errors.push(note) },
+    axios: { post: async (url, body) => { sent.push({ url, body }); return { data: { status: "success" } }; } },
+  });
+  await page.extendOptimization();                       // 增量 0：只提醒，不发请求
+  assert.deepEqual(sent, []);
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0].includes("至少追加 1 点"));
+  page.extendCount.value = 1;
+  await page.extendOptimization();
+  assert.equal(sent.length, 1);                          // 增量 1：发出去，原预算与总调用照后端说的写进日志
+  assert.equal(sent[0].url, "/api/extend_optimization/sim_point");
+  assert.ok(page.logs.value.some(line => line.includes("追加")));
+});
+
+test("数据中心给跑完的归档任务追加一个单位，单位跟着算法走", async () => {
+  const sent = [];
+  const page = loadHandlers("DataCenter", ["isExtendable", "extendUnit", "extendTask"], {
+    extendingTaskId: ref(null), workspaceRequests: { signal: new AbortController().signal },
+    message: { ...message, error: assert.fail }, fetchTasks: async () => {},
+    axios: { post: async url => { sent.push(url); return { data: { status: "success", message: "已追加 1 代" } }; } },
+  });
+  assert.equal(page.isExtendable({ id: "a", status: "completed", can_extend: true }), true);
+  assert.equal(page.isExtendable({ id: "b", status: "running", can_extend: true }), false);
+  assert.equal(page.isExtendable({ id: "c", status: "completed", can_extend: false }), false);
+  assert.equal(page.extendUnit({ extend_unit: "代" }), "代");
+  assert.equal(page.extendUnit({ extend_unit: "点" }), "点");
+  await page.extendTask({ id: "sim_running", status: "running", can_extend: true });
+  assert.deepEqual(sent, []);                            // 正在跑的：后端说还在跑，不发请求
+  await page.extendTask({ id: "sim_ga", status: "completed", can_extend: true, extend_unit: "代" });
+  assert.deepEqual(sent, ["/api/extend_optimization/sim_ga"]);
 });

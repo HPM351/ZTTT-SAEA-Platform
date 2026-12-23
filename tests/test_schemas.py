@@ -12,6 +12,16 @@ class ConfigSchemaTests(unittest.TestCase):
             paramsList=[{"id": "1", "name": "Va", "min": 400e3, "max": 600e3, "val": 500e3, "opt": True}],
             algo={"type": "BO", "nPop": 2, "nGen": 2, "bo": bo})
 
+    def test_new_optimization_requires_a_numeric_fixed_window_start(self):
+        data = self.config({}).model_dump()
+        for start in (0, 0.125, 20):
+            env = OptimizationConfig(**{**data, "env": {"stableTime": start}}).env
+            self.assertTrue(env.useStableTime)
+            self.assertEqual(env.stableTime, start)
+        for start in (None, False, True, -1, "", "0", float("inf"), float("nan")):
+            with self.subTest(start=start), self.assertRaises(ValueError):
+                OptimizationConfig(**{**data, "env": {"stableTime": start}})
+
     def test_dump_keeps_the_fields_the_skopt_bo_reads(self):
         bo = self.config({"useAutoAcq": False, "acqFunc": "LCB", "kappa": 3.0, "xi": 0.02}).model_dump()["algo"]["bo"]
         self.assertEqual({k: bo[k] for k in ("useAutoAcq", "acqFunc", "kappa", "xi")},

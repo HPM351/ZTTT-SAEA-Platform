@@ -19,6 +19,36 @@ function page(file, names, bindings) {
 const ref = value => ({ value });
 const reply = data => ({ ok: true, json: async () => data });
 
+test("desktop startup queues only a newer version, without loading full settings or downloading", async () => {
+  const requests = [];
+  let response;
+  const signal = { aborted: false };
+  const ctx = page("App", ["runStartupUpdateCheck"], {
+    isTauriDesktop: () => true, queuedUpdate: ref(null), startupUpdate: { signal },
+    axios: { post: async (url, data) => {
+      requests.push({ url, startup: data.startup });
+      if (response instanceof Error) throw response;
+      return { data: response };
+    } },
+  });
+  for (response of [{ status: "skipped" }, { status: "success", has_update: false },
+    { status: "error", has_update: true }, new Error("offline")]) {
+    await ctx.runStartupUpdateCheck();
+    assert.equal(ctx.queuedUpdate.value, null);
+  }
+  response = { status: "success", has_update: true, latest_version: "1.2.3" };
+  await ctx.runStartupUpdateCheck();
+  assert.equal(ctx.queuedUpdate.value, response);
+  ctx.queuedUpdate.value = null;
+  signal.aborted = true;
+  await ctx.runStartupUpdateCheck();
+  assert.equal(ctx.queuedUpdate.value, null);
+  ctx.isTauriDesktop = () => false;
+  await ctx.runStartupUpdateCheck();
+  assert.equal(requests.length, 6);
+  assert.ok(requests.every(r => r.url === "/api/desktop/check_update" && r.startup));
+});
+
 test("startup update keeps the reason for a refusal and prevents a second installer launch", async () => {
   const requests = [];
   const ctx = page("App", ["startAutoUpdateInstall"], {
@@ -117,10 +147,10 @@ test("a failed guide list can be retried", async () => {
 
 test("a rejected submission preserves the task currently on screen", async () => {
   const errors = [];
-  const ctx = page("views/CstOpt", ["errorText", "startOptimization"], {
+  const ctx = page("views/CstOpt", ["errorText", "checkStableTime", "startOptimization"], {
     isRunning: ref(false), prechecking: ref(false), isResuming: ref(false), isPageUnmounting: false,
     configBusy: ref(false), isColdBo: ref(false),
-    config: { cstPath: "example", paramsList: [{ opt: true }], targetsList: [{}] },
+    config: { cstPath: "example", env: { stableTime: 0 }, paramsList: [{ opt: true }], targetsList: [{}] },
     logs: ref([]), pauseState: ref("none"), scatterDataArrayRaw: [{ id: 9 }],
     precheckBeforeStart: async () => ({ decision: null }), scrollToBottom() {}, buildConfigPayload: () => ({}),
     console: { error() {} }, message: { error: text => errors.push(text) },

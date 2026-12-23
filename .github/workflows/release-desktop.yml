@@ -54,10 +54,11 @@ jobs:
           if ($LASTEXITCODE) { throw "Cannot enumerate release tags" }
           $bases = @($tags | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' } |
             ForEach-Object { $_.Substring(1) } |
-            Where-Object { [version]$_ -ge [version]'0.7.2' -and [version]$_ -lt [version]$ver } |
-            Sort-Object { [version]$_ } -Descending | Select-Object -First 2)
+            Where-Object { [version]$_ -ge [version]'0.7.1' -and [version]$_ -lt [version]$ver } |
+            Sort-Object { [version]$_ } -Descending | Select-Object -First 5)
           if (-not $bases.Count) { throw "No compatible release tag found for patch generation" }
           "bases=$($bases -join ',')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "legacy=$($bases -contains '0.7.1')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           $notesText = $env:INPUT_NOTES
           if (-not $notesText) {
@@ -122,6 +123,15 @@ jobs:
             -Version "${{ steps.meta.outputs.version }}" `
             -NotesFile "release_notes.md"
 
+      # Use the generated NSIS uninstaller from this exact build when replacing
+      # the 0.7.1 uninstaller. Run both installers before exposing the signing key.
+      - name: Capture uninstallers for the legacy transition
+        if: steps.meta.outputs.legacy == 'true'
+        shell: pwsh
+        run: |
+          python -B -X utf8 tools\check_release.py --version "${{ steps.meta.outputs.version }}" `
+            --prepare-uninstallers --base-dir "$env:RUNNER_TEMP\hpm-bases"
+
       - name: Generate patches and sign the release
         shell: pwsh
         env:
@@ -136,7 +146,8 @@ jobs:
         shell: pwsh
         run: |
           python -B -X utf8 tools\check_release.py --version "${{ steps.meta.outputs.version }}" `
-            --require-signature --install --base-dir "$env:RUNNER_TEMP\hpm-bases"
+            --require-signature --install --base-dir "$env:RUNNER_TEMP\hpm-bases" `
+            --test-bases "${{ steps.meta.outputs.bases }}"
 
       - name: Select verified release assets and compose release notes
         id: assets
@@ -155,7 +166,7 @@ jobs:
           }
           @('files<<FILES') + $files + @('FILES') | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           $patchGuide = if ($patchNotes) {
-            "### 已安装旧版`n先结束任务并备份工作区，从托盘选择「彻底退出」，再运行与当前版本对应的补丁。其他版本或补丁不适用时，请使用完整安装包。`n" + ($patchNotes -join "`n")
+            "### 已安装旧版`n先结束任务并备份工作区，从托盘选择「彻底退出」，再运行与当前版本对应的补丁。0.7.1 至 0.7.3 请手动选择补丁。其他版本或补丁不适用时，可用完整安装包覆盖原目录，无需卸载。`n" + ($patchNotes -join "`n")
           } else { "" }
           $body = @"
           ## HPM-OPT Lab $tag（Windows x64）
@@ -185,6 +196,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: HPM-OPT Lab ${{ steps.meta.outputs.tag }}
           body_path: release_body.md
           draft: false

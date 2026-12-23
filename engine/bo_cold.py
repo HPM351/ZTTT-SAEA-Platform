@@ -5,13 +5,15 @@
 
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from math import isfinite, prod
+from math import isclose, isfinite, prod
 
 import numpy as np
 from scipy.special import log_ndtr, ndtr
 from scipy.stats import qmc
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import Matern, WhiteKernel
+
+from .signal_diagnosis import SIGNAL_SUFFIX, KIND_LABELS, WEAK_SNR
 
 
 # BO-ONLINE 是 11 月在线网络实验的类型名，网络已删；留作别名是因为任务库里有 10 个这种类型的历史任务，而后端按这个集合
@@ -43,13 +45,40 @@ MIN_RADIUS = 0.035
 GP_JITTER = float(np.sqrt(np.finfo(float).eps))
 NOISE_SOURCES = {"likelihood": "本指标边际似然估计", "replicates": "同点复测方差",
                  "flat": "读数无变化，仅数值稳定", "sparse": "样本不足，仅数值稳定", "fixed": "手动指定"}
+# 主读数缺失时只丢弃派生数值，保留 _signal 中的缺测原因。下表也用于校验目标名冲突。
 DERIVED_SUFFIXES = {
-    "time_mean": ("_fluc_abs", "_fluc_rel"),
-    "freq_peak": ("_side_ratio",),
-    "time_fft": ("_side_ratio",),
+    "time_mean": ("_fluc_abs", "_fluc_rel", SIGNAL_SUFFIX),
+    "freq_peak": ("_side_ratio", SIGNAL_SUFFIX),
+    "time_fft": ("_side_ratio", SIGNAL_SUFFIX),
     "bandwidth": ("_start_freq", "_end_freq", "_center_freq"),
     "freq_point": ("_actual_freq", "_extremum_val", "_extremum_freq", "_is_extremum"),
 }
+
+
+# ---- 逐模型准入（12-23 起）：一次运行里有几个代理模型、每个模型用哪个指标，全由配置说话 ----
+# 主目标可以是功率也可以是效率，定频指标可以是约束也可以只是参考；准入按每个模型自己的判据走，
+# 一个点进了主目标模型不代表它进了频率模型。中文口径与 hpm-frontend/src/utils/boPointAnalysis.js 一致。
+MODEL_KIND_LABELS = {"objective": "主目标", "constraint": "约束", "auxiliary": "辅助模型"}
+MODEL_DIRECTION_LABELS = {"maximize": "越大越好", "minimize": "越小越好", "interval": "落进区间",
+                          "upper": "不超过上限", "lower": "不低于下限", "gradient": "往带内调（梯度）"}
+# 一条读数为什么没进这个模型：status 求解未完成、missing 读数缺失、unreliable 信号不可信、
+# not_usable 读数在但不满足这个模型的判据、duplicate 同一设计的复测（复测仍入模，只写进提醒）
+MODEL_CAUSE_LABELS = {"status": "求解未完成", "missing": "读数缺失", "unreliable": "信号不可信",
+                      "not_usable": "不满足本模型判据", "duplicate": "同一设计的复测"}
+MODEL_STATUS_CAUSES = {"solve_error": "求解失败", "interrupted": "运行中断", "unavailable": "指标缺失"}
+# 与 frequency_moves / _resampled_frequency_models 的下限一致：不同坐标不足它估不出局部斜率
+MIN_SLOPE_SAMPLES = 6
+# 选点审计里随点存下来的字段（准入结论 + 这一步的预测）。完整报告见 ColdBO.admission 与 summary.json。
+LEDGER_FIELDS = ("key", "kind", "role", "metric", "parent", "target", "direction", "unit", "unit_note",
+                 "unit_declared", "quantity", "extract", "reliability", "used_by", "band",
+                 "count", "total", "training", "sources", "excluded", "duplicates", "notes", "scale",
+                 "slope_ready", "slope_reason")
+
+
+def metric_label(metric):
+    """派生指标的中文名。前端 formatConstraintMetricLabel 与它一一对应。"""
+    return (metric.replace("_fluc_rel", " 波动（相对）").replace("_fluc_abs", " 波动（绝对）")
+            .replace("_side_ratio", " 带外峰值幅度比").replace("_is_extremum", " 是否极值点"))
 
 
 def ratio_conflict(policy, info=None):
@@ -158,10 +187,27 @@ class Limit:
         return max(self.low - value, value - self.high, 0.0)
 
     def scale(self, values):
+        """超限量相对允许区间宽度或单侧限值。零限值没有自身尺度，才借用典型非零读数。"""
         if isfinite(self.low) and isfinite(self.high) and self.high > self.low:
             return self.high - self.low
-        finite_limits = [abs(v) for v in (self.low, self.high) if isfinite(v)]
-        return max([float(np.ptp(values)) if len(values) else 0.0, *finite_limits]) or 1.0
+        limit = self.low if isfinite(self.low) else self.high
+        if isfinite(limit) and limit != 0:
+            return abs(limit)
+        magnitudes = [abs(v) for v in values if v and isfinite(v)]
+        return float(np.median(magnitudes)) if magnitudes else 1.0
+
+
+@dataclass(frozen=True)
+class _ConstraintGap:
+    record: dict
+    distance: float
+    blocked: tuple  # (指标名, 上限或下限)，保留越界方向，区分频带两侧
+    linked: tuple = ()  # 因主峰本身落入带外统计区而超限的杂模比，达标时仍须逐项检查
+
+    @property
+    def single(self):
+        # 只差一项且超出不超过一个约束尺度，避免极远的单项超限挤掉近可行点。
+        return len(self.blocked) == 1 and self.distance <= 1.0
 
 
 def _standardize(values, flat_scale):
@@ -270,6 +316,7 @@ class ColdBO:
                 raise ValueError(f"GP 噪声方差比不能小于数值稳定下限 {GP_JITTER:.4g}，留空为自动估计")
         self.seed = int(options.get("seed", 7))
         self.search_calls = int(config["algo"]["nGen"])
+        self.prior_confirmations = int(config.get("bo_prior_confirmations", 0))
         self.confirm_calls = int(options.get("confirmationCount", 3))
         self.step = required_number(options.get("perturbation", 0.10), "扰动比例")
         self.centered_slot = bool(options.get("centeredSlot", False))
@@ -450,9 +497,9 @@ class ColdBO:
             required_number(options["discernible"], "可辨影响门槛"))
         if self.discernible <= 0:
             raise ValueError("可辨影响门槛须为正")
-        # 模块 1（进带，默认开；拉进带和救活共用这一个开关）：还没有可行点时，按“离带最近的点”走一步。
-        #   pullIn    活点拉进带：峰离带不超过 reach 的活点，只动一个频率旋钮（全量程对频率影响不低于 discernible 且重采样
-        #             方向稳定度不低于 80% 的里面取影响最大的），改到预测的带中心；电压、阴极这些起振条件不动。每个点只拉一次
+        # 模块 1（进带，默认开）：首次可行前，优先调频修正其它约束均已满足的近带活点。
+        #   pullIn    在 reach 内，用可辨且方向稳定的变量做单轴或联合修正，按网格取整后再验证预测频移。
+        #             同一起点可以换不同坐标再试一次。试算无解的起点在获得新读数后重新考虑。
         #   rescue    死点起振修复（12-12 起界面上的叫法；代码注释和记录里的标签仍写“救活”）：峰在带内或离带不超过 reach 的死点，
         #             几何不动，阴极改成手册 σ = sigma[0] − sigma[1] / N 对应的
         #             半径、电压改成 π 模门槛的 ratio 倍（按新阴极算）。救活出来的点不再当救活的出发点
@@ -523,8 +570,19 @@ class ColdBO:
         self.archived_slope_source = None
         self.field_conflict = False
         self.radius_conflict = False
+        # 同一工程改了目标之后复用历史观测（engine/task_reuse.py）：不配就是原启动行为（只读重判、不新增仿真）。
+        # reuse_report / reuse_rows / reuse_points 由任务运行器在启动时设置，见 adopt_reuse
+        self.reuse = self._reuse_options(options.get("reuse"))
+        self.reuse_report = None
+        self.reuse_rows = []
+        self.reuse_points = []
         self._initial = None   # 惰性求值：初始设计在首次访问时生成，
         self._max_calls = None  # 让任务启动时的 agent 语义绑定（规律里说的参数是哪一个）能赶上
+        self._model_plan = None    # 惰性求值：模型表（谁用哪个指标、什么方向、什么单位），见 model_plan
+        self._parents = {bound.metric: bound.parent for bound in self.limits}   # 派生指标 → 它的主读数
+        # 服务端在首次运行前选定实际复验点，读回和追加都沿用这份计划。
+        if config.get("bo_reuse_plan") is not None:
+            self.adopt_reuse(config["bo_reuse_plan"])
 
     def _cavity_count(self, value, label):
         if value is None:
@@ -798,10 +856,91 @@ class ColdBO:
         return self._initial
 
     @property
+    def opening_count(self):
+        # 首次读回时还未恢复开局建议的顺序，先用冻结的预算，避免提前生成另一份点表。
+        saved = ((self.reuse_report or {}).get("budget") or {}).get("opening")
+        if self._initial is None and type(saved) is int and saved > 0:
+            return saved
+        return len(self.initial)
+
+    @property
     def max_calls(self):
         if self._max_calls is None:
-            self._max_calls = len(self.initial) + self.search_calls + self.confirm_calls
+            self._max_calls = (len(self.reuse_points) + self.opening_count
+                               + self.search_calls + self.confirm_calls + self.prior_confirmations)
         return self._max_calls
+
+    def _reuse_options(self, raw):
+        """bo.reuse：同一工程改了目标之后复用历史观测。不开、不配都是原启动行为（见 task_reuse.plan）。
+
+        enabled 默认开（找不到可用数据时也不改启动行为）；verify 是要新增的真实仿真点数，默认 0——
+        只读重判不占预算，复验才占。"""
+        if raw is None:
+            return {"enabled": True, "verify": 0}
+        if not isinstance(raw, dict):
+            raise ValueError("历史复用须是一个对象")
+        unknown = sorted(set(raw) - {"enabled", "verify"})
+        if unknown:
+            raise ValueError("历史复用的未知设置：" + "、".join(unknown))
+        enabled = raw.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("历史复用的开关须为布尔值")
+        verify = raw.get("verify", 0)
+        if type(verify) is not int or not 0 <= verify <= 12:
+            raise ValueError("历史复验点数必须为 0 到 12 的整数")
+        return {"enabled": enabled, "verify": verify}
+
+    def adopt_reuse(self, report):
+        """把重判结论交给策略对象：候选点进逐模型准入与拟合，复验点排进本次开局之前。
+
+        复验点与开局点表里的设计重了就不再复验（同一个设计不重测），固定精度时域里放不下也少复验几个；
+        少掉的数量记进 reuse_report，界面和日志照实说。返回真正会跑的复验点。"""
+        from .task_reuse import REUSE_LABEL, observations      # 循环引用：task_reuse 在模块级读 bo_cold
+        report = report if isinstance(report, dict) else {}
+        self.reuse_rows = observations(report)
+        frozen = report.get("frozen") is True
+        taken = set() if frozen else {self._point_key(item["x"]) for item in self.initial}
+        points, selected = [], []
+        dropped = list(report.get("dropped") or []) if frozen else []
+        available = (prod(int(n) + 1 for n in self.grid_steps) - len(self.initial) - self.search_calls
+                     if not frozen and self.grid_steps is not None else None)
+        for item in report.get("verify") or []:
+            x = self._snap(np.asarray(item["x"], dtype=float))
+            duplicate = self._point_key(x) in taken
+            if not frozen and (duplicate or (available is not None and len(points) >= available)):
+                dropped.append({"source": item.get("source"), "source_index": item.get("source_index"),
+                                "cause": "opening_or_repeat" if duplicate else "grid"})
+                continue
+            taken.add(self._point_key(x))
+            selected.append(item)
+            points.append(self._point(x, "reuse", REUSE_LABEL, origin="reuse", source=item.get("source"),
+                                      source_index=item.get("source_index"), previous=item.get("previous")))
+        budget = report.get("budget") if isinstance(report.get("budget"), dict) else {}
+        ids = {(item.get("source"), item.get("source_index")) for item in selected}
+        candidates = [{**item, "reverify": (item.get("source"), item.get("source_index")) in ids}
+                      for item in report.get("candidates") or []]
+        self._max_calls = None
+        self.reuse_points = points
+        self.reuse_report = report
+        self.reuse_report = {**report, "verify_dropped": len(dropped), "dropped": dropped,
+                             "frozen": True, "verify": selected, "candidates": candidates,
+                             "budget": {**budget, "verify_used": len(points), "opening": self.opening_count,
+                                        "search": self.search_calls, "confirm": self.confirm_calls,
+                                        "prior_confirmations": self.prior_confirmations,
+                                        "total": self.max_calls}}
+        return points
+
+    def reuse_evaluated(self, state):
+        """排在前面的历史复验点里有几条已经评估完。它们不占开局、搜索和复核的名额（见 own_records）。"""
+        rows = (state or {}).get("records") or []
+        done = 0
+        while done < len(rows) and rows[done].get("origin") == "reuse":
+            done += 1
+        return done
+
+    def own_records(self, state):
+        """本次运行自己评估的记录（不含排在最前面的历史复验点）。"""
+        return ((state or {}).get("records") or [])[self.reuse_evaluated(state):]
 
     def rebuild_initial(self):
         """按当前的 warm_points 重建初始点表并重算预算，返回 (重建前的点数, 重建后的点数)。
@@ -813,10 +952,10 @@ class ColdBO:
         return before, len(self.initial)
 
     def validate_grid_budget(self):
-        """固定精度时，开局和搜索需要不同坐标。复核允许复算。"""
+        """固定精度时，开局和搜索需要不同坐标。复核与历史复验允许复算、也各自占坐标。"""
         if self.grid_steps is not None:
             capacity = prod(int(n) + 1 for n in self.grid_steps)
-            needed = len(self.initial) + self.search_calls
+            needed = len(self.reuse_points) + self.opening_count + self.search_calls
             if capacity < needed:
                 raise ValueError(f"当前精度最多有 {capacity} 个不同参数组合，开局和搜索需要 {needed} 个。"
                                  "请关闭固定小数精度、扩大范围或减少选点次数")
@@ -914,7 +1053,9 @@ class ColdBO:
                     if hard_tolerance <= 0:
                         raise ValueError(f"{name} 的最大偏离容差须大于零")
                     tol = min(tol, hard_tolerance)
-                add(name, name, low=center - tol, high=center + tol)
+                # 先按用户输入的小数计算闭区间，避免 5.8 + 0.1 被舍入到 5.9 以下。
+                midpoint, width = Decimal(str(center)), Decimal(str(tol))
+                add(name, name, low=float(midpoint - width), high=float(midpoint + width))
             if bounds.get("enable"):
                 if bounds.get("min") is not None or bounds.get("max") is not None:
                     add(name, name, bounds.get("min"), bounds.get("max"))
@@ -949,6 +1090,9 @@ class ColdBO:
         return number(raw.get(key))
 
     def assess(self, raw, status=None):
+        if status in {"interrupted", "solve_error", "unavailable"}:
+            return {"status": status, "objective": None, "feasible": False,
+                    "constraints": {b.metric: None for b in self.limits}}
         measured = {b.metric: None if "error" in raw else self.metric(raw, b.metric, b.parent) for b in self.limits}
         known = [b for b in self.limits if measured[b.metric] is not None]
         objective = None if "error" in raw else self.metric(raw, self.objective)
@@ -972,6 +1116,327 @@ class ColdBO:
         return {"status": status, "objective": objective if usable else None,
                 "feasible": feasible, "constraints": measured}
 
+    # ==================== 逐模型准入与逐点预测 ====================
+    # 一次运行会拟合哪几个代理模型、每个模型收哪些点、在某个点上预测多少，都从这里出。
+    # 选点审计（_search / forced_point）、任务遥测（task_bo）和离线回放共用这一份口径。
+
+    def model_plan(self):
+        """这次运行会拟合哪几个代理模型：谁用哪个指标、什么方向、什么单位、可信度看时域均值还是谱峰。
+
+        全部由配置说话：主目标取 mode 为 maximize/minimize 且被指定为 objective 的那一项，
+        约束取每条 Limit，辅助模型是频率读数的重采样模型（锁频投影、拉进带、锚定预测共用）。
+        不假设功率总是目标、频率总是约束——反过来也成立。"""
+        if self._model_plan is not None:
+            return self._model_plan
+        plan = [self._plan_entry("objective", self.objective, direction="maximize" if self.sign > 0 else "minimize",
+                                 sign=self.sign, used_by=["选点打分（期望改进）"])]
+        for bound in self.limits:
+            direction = ("interval" if isfinite(bound.low) and isfinite(bound.high)
+                         else "upper" if isfinite(bound.high) else "lower")
+            plan.append(self._plan_entry("constraint", bound.metric, direction=direction,
+                                         used_by=["约束打分（可行概率）"]))
+        if self.frequency is not None:
+            key = f"auxiliary:{self.frequency}"
+            if key not in {entry["key"] for entry in plan}:
+                plan.append(self._plan_entry("auxiliary", self.frequency, direction="gradient",
+                                             used_by=self.frequency_used_by()))
+        self._model_plan = plan
+        return plan
+
+    def frequency_used_by(self):
+        """频率读数还给哪些模块用（拉进带、锁频投影、锚定预测、重采样的频率梯度）。"""
+        used = ["频率梯度（重采样）"]
+        if self.lock_margin is not None:
+            used.append("锁频投影")
+        if self.band["pullIn"]:
+            used.append("拉进带")
+        if self.anchor_radius is not None:
+            used.append("锚定预测")
+        return used
+
+    def _plan_entry(self, kind, metric, *, direction, sign=0, used_by):
+        target = self.targets.get(metric) or {}
+        parent = self._parents.get(metric, metric)
+        owner = self.targets.get(parent) or {}
+        declared = metric == parent and isinstance(owner.get("quantity"), str)
+        unit, note = (owner.get("outputUnit") if declared else None), None
+        if metric != parent:
+            # 派生量：波动绝对值与读数同单位，相对波动、杂模比和是否极值点无量纲
+            if metric.endswith("_fluc_abs"):
+                unit, note = owner.get("outputUnit"), "绝对波动，与主读数同单位"
+            elif metric.endswith("_fluc_rel"):
+                note = "无量纲（相对摆幅）"
+            elif metric.endswith("_side_ratio"):
+                note = "无量纲（带外峰与主峰的幅度比）"
+            elif metric.endswith("_is_extremum"):
+                note = "取值 0 / 1"
+        extract = owner.get("extractMethod", "time_mean")
+        bound = next((item for item in self.limits if item.metric == metric), None)
+        return {
+            "key": f"{kind}:{metric}", "kind": kind, "role": MODEL_KIND_LABELS[kind],
+            "metric": metric, "parent": parent, "target": parent if parent in self.targets else None,
+            "direction": direction, "sign": sign, "quantity": owner.get("quantity"),
+            "unit": unit, "unit_declared": bool(declared and unit), "unit_note": note,
+            "extract": extract, "used_by": list(used_by),
+            # 双侧限值才是「落进区间」：单侧限值没有区间可言
+            "band": (bound.low, bound.high) if bound is not None and isfinite(bound.low)
+            and isfinite(bound.high) else None,
+            # 谱峰类读数看峰是不是载频，均值类读数看均值可不可信
+            "reliability": "peak" if metric.endswith("_side_ratio") or extract in FREQUENCY_METHODS else "mean",
+        }
+
+    def _bound_of(self, entry):
+        """这个模型对应的约束（主目标模型没有；一条约束的指标就是它自己的 Limit）。"""
+        if entry["kind"] == "objective":
+            return None
+        return next((bound for bound in self.limits if bound.metric == entry["metric"]), None)
+
+    def _row_value(self, entry, record):
+        """这个模型在这个点上用的读数（原量纲）。手写的记录缺 constraints 时按缺失处理。"""
+        if entry["kind"] == "objective":
+            return record.get("objective")
+        return (record.get("constraints") or {}).get(entry["metric"])
+
+    def _signal_of(self, record, metric):
+        """这个点这条读数的信号诊断。派生指标（波动、杂模比）用它主读数的那一份。"""
+        metrics = record.get("metrics") or {}
+        report = metrics.get(metric + SIGNAL_SUFFIX)
+        if isinstance(report, dict):
+            return report
+        parent = self._parents.get(metric, metric)
+        if parent != metric:
+            report = metrics.get(parent + SIGNAL_SUFFIX)
+            if isinstance(report, dict):
+                return report
+        return None
+
+    def _objective_gap(self, record):
+        """主目标读数为空的原因：载频没检出，或参与主目标判据的约束没读过、超限。"""
+        measured = record.get("constraints") or {}
+        gaps = []
+        if self.frequency is not None and measured.get(self.frequency) is None:
+            gaps.append(f"{metric_label(self.frequency)} 未检出")
+        for bound in self.limits:
+            if not bound.required_for_objective:
+                continue
+            value = measured.get(bound.metric)
+            if value is None:
+                gaps.append(f"{metric_label(bound.metric)} 没有读数")
+            elif bound.violation(value) > 0:
+                gaps.append(f"{metric_label(bound.metric)} 超限")
+        return "主目标判据未过：" + "；".join(gaps) if gaps else None
+
+    def _signal_verdict(self, entry, record):
+        """(排除原因, 提醒)。没有诊断记录时两者都是 None：旧记录按保守口径入模。"""
+        report = self._signal_of(record, entry["metric"])
+        if not isinstance(report, dict):
+            return None, None
+        kind = report.get("kind")
+        peaks, drift, window = report.get("peaks") or {}, report.get("drift") or {}, report.get("window") or {}
+        if entry["reliability"] == "peak" and peaks.get("main") is None and peaks.get("reason"):
+            return "unreliable", peaks["reason"]
+        if kind == "unknown":
+            return None, "信号诊断判不出来（资料不足），按保守口径入模"
+        reasons = []
+        if entry["reliability"] == "peak":
+            if kind in ("flat", "monotone"):
+                reasons.append(f"{KIND_LABELS.get(kind, kind)}，主峰不是载频")
+            if kind == "weak":
+                snr = number(report.get("snr"))
+                reasons.append(f"主峰幅度只有频谱中位幅度的 {snr:.1f} 倍（阈值 {WEAK_SNR:g} 倍），峰位不可靠"
+                               if snr is not None else "主峰幅度贴着记录自身的抖动，峰位不可靠")
+            if peaks.get("masked"):
+                reasons.append("主峰在带外、带内另有峰，读到的峰可能不是载频")
+            if peaks.get("ambiguous"):
+                reasons.append("两个峰的幅度接近，分不出主峰")
+            if kind == "anomalous_peak" and not reasons:
+                reasons.append("信号诊断记录了异常主峰")
+            if reasons:
+                return "unreliable", "；".join(reasons)
+            # 带外峰是真实竞争模：不是假峰，频率响应面仍按它使用
+            return None, ("主峰在带外但是真实竞争模，频率响应面仍按它使用"
+                          if peaks.get("out_of_band_valid") else None)
+        if kind == "weak":
+            snr = number(report.get("snr"))
+            reasons.append(f"主峰幅度只有频谱中位幅度的 {snr:.1f} 倍（阈值 {WEAK_SNR:g} 倍），均值不可靠"
+                           if snr is not None else "幅度贴着记录自身的抖动，均值不可靠")
+        if drift.get("verdict") == "unstable":
+            reasons.append("后段摆幅翻倍，均值被后段拉偏")
+        if reasons:
+            return "unreliable", "；".join(reasons)
+        # 分块估算的起振时刻只供查看，不能推翻用户指定的统计起点。
+        if kind == "monotone":
+            return None, "整段曲线方向反转较少，请核对统计起点与波形"
+        if window.get("covers") is False:
+            return None, window.get("reason") or "请核对统计起点是否合适"
+        return None, None
+
+    def _admission_rows(self, records, keys=None):
+        """每个模型的准入过程：入模的记录与读数、每个被排除的点为什么、复测和提醒。
+
+        keys 给了就只算那几个模型（选点路径上只要频率模型时用）。返回 {模型键: {plan, report, rows}}。
+        排在前面的历史复用观测（reuse_rows，点号带 H 前缀）也算进来：它们是按当前口径重判过的原始读数。"""
+        inherited = self.reuse_rows or []
+        records = [*inherited, *records] if inherited else records
+        # 保留旧报告的 H 点号。同号来自多个任务时才在标签中追加来源。
+        origins = {}
+        for record in inherited:
+            origins.setdefault(record.get("index"), set()).add(record.get("source"))
+        wanted = set(keys) if keys is not None else None
+        out = {}
+        for entry in self.model_plan():
+            if wanted is not None and entry["key"] not in wanted:
+                continue
+            report = {**{field: entry.get(field) for field in
+                         ("key", "kind", "role", "metric", "parent", "target", "direction", "unit",
+                          "unit_note", "unit_declared", "quantity", "extract", "reliability", "used_by",
+                          "band")},
+                      "values": [], "training": [], "sources": [], "excluded": [], "duplicates": [],
+                      "replicates": 0, "unreported": [], "notes": [], "count": 0, "total": len(records),
+                      "available": False, "reason": None, "scale": None,
+                      "slope_ready": False, "slope_reason": None}
+            seen, rows = {}, []
+            for record in records:
+                index = record.get("index")
+                source = {}
+                if record.get("source") is not None and record.get("source_index") is not None:
+                    source = {"source": record["source"], "source_index": record["source_index"]}
+                    if len(origins.get(index, ())) > 1:
+                        index = f"{index}@{record['source']}"
+                    report["sources"].append({"index": index, **source})
+                value = self._row_value(entry, record)
+                verdict = None
+                if record.get("error") or record.get("status") in ("solve_error", "interrupted"):
+                    # 这一次尝试没有跑完：读数是空的，原因在求解本身
+                    verdict = ("status", MODEL_STATUS_CAUSES.get(record.get("status"), "求解失败"))
+                elif value is None:
+                    gap = self._objective_gap(record) if entry["kind"] == "objective" else None
+                    verdict = (("not_usable", gap) if gap
+                               else ("missing", f"{metric_label(entry['metric'])} 没有读数"))
+                else:
+                    verdict = self._signal_verdict(entry, record)
+                cause, reason = verdict if verdict else (None, None)
+                if cause is not None:
+                    report["excluded"].append({"index": index, "cause": cause, "reason": reason, **source})
+                    continue
+                rows.append(record)
+                report["training"].append(index)
+                report["values"].append([index, value])
+                if self._signal_of(record, entry["metric"]) is None:
+                    report["unreported"].append(index)
+                key = self._point_key(record["x"])
+                if key in seen:
+                    report["duplicates"].append({"index": index, "of": seen[key]})
+                    report["replicates"] += 1
+                    report["notes"].append({"index": index,
+                                            "reason": f"第 {seen[key]} 点是同一设计的复测，入模后按复测估噪声"})
+                seen[key] = index
+                if reason:
+                    report["notes"].append({"index": index, "reason": reason})
+            report["count"] = len(report["training"])
+            report["available"] = bool(rows)
+            report["reason"] = None if rows else self._admission_reason(report)
+            distinct = len({self._point_key(record["x"]) for record in rows})
+            report["slope_ready"] = report["count"] >= MIN_SLOPE_SAMPLES and distinct >= MIN_SLOPE_SAMPLES
+            report["slope_reason"] = None if report["slope_ready"] else (
+                f"入模 {report['count']} 点、{distinct} 个不同坐标，少于 {MIN_SLOPE_SAMPLES} 个，估不出局部斜率")
+            if report["count"] >= 2:
+                values = [value for _, value in report["values"]]
+                try:
+                    _, offset, spread = _standardize(np.asarray(values, dtype=float), None)
+                except ValueError:
+                    offset = spread = None
+                report["scale"] = ({"offset": offset, "spread": spread,
+                                    "standardized": bool(spread)} if offset is not None else None)
+            out[entry["key"]] = {"plan": entry, "report": report, "rows": rows}
+        return out
+
+    @staticmethod
+    def _admission_reason(report):
+        """一个点都没准入时，把排除原因按类别数出来。"""
+        counts = {}
+        for item in report["excluded"]:
+            counts[item["cause"]] = counts.get(item["cause"], 0) + 1
+        if not counts:
+            return "还没有任何已评估的记录"
+        return "没有点满足准入：" + "、".join(
+            f"{MODEL_CAUSE_LABELS.get(cause, cause)} {count}" for cause, count in counts.items())
+
+    def admission(self, records):
+        """每个模型在给定记录上的准入结论（完整报告，可序列化）。
+
+        count 是实际训练样本数，total 是参与判定的点数；excluded 逐点写清为什么没收，
+        notes 是收了但要提醒的（带外竞争模、判不出来、同一设计的复测），unreported 是没有
+        信号诊断的点（旧记录），scale 是标准化实际用的偏移与幅度。"""
+        return [item["report"] for item in self._admission_rows(records).values()]
+
+    def _fit_entry(self, entry, rows):
+        """按准入结论拟合一个模型，返回 (模型, 训练读数)。约束模型沿用原有的尺度兜底：
+        双侧限值用区间宽度，单侧限值借限值自身或典型读数，主目标模型不传 flat_scale。"""
+        values = [self._row_value(entry, record) for record in rows]
+        bound = self._bound_of(entry)
+        scale = None
+        if bound is not None:
+            scale = bound.scale(values) if isfinite(bound.low) and isfinite(bound.high) else (
+                max(abs(values[0]), *(abs(v) for v in (bound.low, bound.high) if isfinite(v))) or 1.0)
+        return gp([record["x"] for record in rows], values, flat_scale=scale, alpha=self.gp_alpha), values
+
+    def _ledger_item(self, entry, report, fit, index, *, skip=None, raw_frequency=None, anchored=None):
+        """一个模型在一个点上的准入与预测记录。fit = (模型, 各候选点的均值, 各候选点的标准差)；
+        skip 是这一步没拟合的原因（例如杂模比本步不参与排序）。选点审计与 predict_point 共用。"""
+        item = {field: report.get(field) for field in LEDGER_FIELDS}
+        model = fit[0] if fit else None
+        item["predicted"] = number(fit[1][index]) if fit else None
+        item["sd"] = number(fit[2][index]) if fit else None
+        if entry["kind"] != "objective" and entry["metric"] == self.frequency:
+            item["raw_predicted"] = number(raw_frequency[index]) if raw_frequency is not None else None
+            item["anchored"] = anchored is not None and index in anchored
+        bound = self._bound_of(entry)
+        if fit and bound is not None and entry["kind"] != "objective":
+            sd = max(float(fit[2][index]), np.finfo(float).tiny)
+            item["probability"] = number(float(np.exp(log_interval_probability(
+                np.array([fit[1][index]]), np.array([sd]), bound.low, bound.high)[0])))
+        else:
+            item["probability"] = None
+        item["noise_source"] = model.noise_source_ if model is not None else None
+        item["alpha"] = number(model.alpha) if model is not None else None
+        item["reason"] = skip or (report.get("reason") if model is None else None)
+        return item
+
+    def predict_point(self, records, x, *, with_slope=False):
+        """用给定记录（该点被评估之前的那些，不含它自己的观测）拟合每个模型并预测。
+
+        每一项都带预测对象（指标、方向、单位）、实际训练样本数、排除原因、原量纲的预测值与
+        不确定度；拟合不了时 predicted 是 None 并写明原因。with_slope 时另给频率辅助模型在各
+        变量上的重采样中位梯度与方向稳定度（归一化坐标：变量走完全量程频率变多少）。"""
+        admitted = self._admission_rows(records)
+        point = np.clip(np.asarray(x, dtype=float).reshape(1, -1), 0.0, 1.0)
+        out = []
+        frequency_fit = raw_frequency = anchored = None
+        models = []
+        for entry in self.model_plan():
+            item = admitted[entry["key"]]
+            fit = None
+            is_frequency = entry["kind"] != "objective" and entry["metric"] == self.frequency
+            if is_frequency and frequency_fit is not None:
+                fit = frequency_fit
+            elif item["rows"]:
+                model, _ = self._fit_entry(entry, item["rows"])
+                mu, sd = model.predict(point, return_std=True)
+                if is_frequency:
+                    raw_frequency = mu
+                    mu, models, anchored = self._frequency_mean(
+                        records, item["rows"], model, point, mu, models, with_slope=with_slope)
+                    frequency_fit = (model, mu, sd)
+                fit = (model, mu, sd)
+            row = self._ledger_item(entry, item["report"], fit, 0, raw_frequency=raw_frequency, anchored=anchored)
+            if with_slope and entry["kind"] == "auxiliary" and models:
+                slope, stable = self._slope_at(models, point[0])
+                row["slopes"] = {name: float(slope[i]) for i, name in enumerate(self.names)}
+                row["stability"] = {name: float(stable[i]) for i, name in enumerate(self.names)}
+            out.append(row)
+        return out
+
     @staticmethod
     def _point(x, phase, label, **metadata):
         return {"x": np.asarray(x).tolist(), "phase": phase, "label": label, **metadata}
@@ -984,6 +1449,7 @@ class ColdBO:
         points = [self._point(self.anchor, "baseline", "基准")]
         design = qmc.LatinHypercube(len(self.names), scramble=True, seed=self.seed).random(self.hybrid_random)
         seen = {self._point_key(self.anchor)}
+        seen.update(self._point_key(r["x"]) for r in self.reuse_points)
         # 联合扰动默认两对：腔尺寸配缝角、阴极配电压（按物理角色取名，不写死参数名）；jointPerturbation 关了不加
         pairs = []
         if self.joint_perturbation:
@@ -1010,15 +1476,23 @@ class ColdBO:
         if self.warm_last:
             offered = min(self.hybrid_random, max(self.warm_reserve, offered))
         first_warm = self.hybrid_random - offered if self.warm_last else 0
+        # 先保留原本可用的铺开槽位。建议点不能抢占另一个槽位或增加网格预算。
+        slots = {}
+        for k, x in enumerate(design):
+            key = self._point_key(self._snap(x))
+            if key not in seen:
+                slots.setdefault(key, k)
 
         def take(k):
             """第 k 个铺开槽位上的点。建议点槽位上放着建议点就用它，它和前面已列的点重复时换回这个槽位的铺开点；
             换回来的也重复就没有点（返回 None）。"""
+            if slots.get(self._point_key(self._snap(design[k]))) != k:
+                return None
             is_warm = first_warm <= k < first_warm + offered
             if is_warm and k - first_warm < len(self.warm_points):
                 x = self._snap(np.clip(np.asarray(self.warm_points[k - first_warm], dtype=float), 0.0, 1.0))
                 label = "开局建议"
-                if self._point_key(x) in seen:
+                if self._point_key(x) in seen or slots.get(self._point_key(x), k) != k:
                     x = self._snap(design[k])
                     label = "铺开"
             else:
@@ -1045,9 +1519,9 @@ class ColdBO:
         initial = self.initial
         return count < len(initial) and bool(initial[count].get("warm_slot"))
 
-    @staticmethod
-    def new_state():
-        return {"records": [], "pending": None, "radius": 0.35, "successes": 0, "failures": 0, "restart": False,
+    @classmethod
+    def new_state(cls):
+        return {"records": [], "pending": None, "radius": cls.RADIUS, "successes": 0, "failures": 0, "restart": False,
                 "sessions_failed": 0}
 
     def best(self, records):
@@ -1062,9 +1536,10 @@ class ColdBO:
         return np.array(nearest["x"]) if nearest else self.anchor
 
     ALIVE_SHARE = 0.05
+    NEAR_CENTERS = 3      # 限制一轮内分摊候选池的中心数，主中心在内
     RADIUS = 0.35          # 主搜索的信赖域半径：固定，不随成败变
     # 卡住后换中心（会话）：
-    #   stall       连续多少个 GP 步没刷新最佳可行点算卡住
+    #   stall       连续多少个有完整读数的 GP 步没取得进展算卡住
     #   steps       一场会话围着中心走几步
     #   radius      以被挡的高价值点为中心时会话的半径（真机接力验证过的取值）
     #   jumpRadius  以大模型换片区的落点为中心时会话的半径。刚落到的片区里 GP 预测偏低、专挑方框边上的点，
@@ -1085,33 +1560,45 @@ class ColdBO:
     BOOTSTRAP = 24
     STABLE = 0.8
 
+    def _frequency_rows(self, records):
+        """频率模型用的记录：按频率模型的准入结论取，与频率约束模型同一份（无效峰不进，
+        带外真实竞争模照进）。没有频率指标时是空列表。"""
+        if self.frequency is None:
+            return []
+        return self._admission_rows(records, keys=[f"constraint:{self.frequency}"])[
+            f"constraint:{self.frequency}"]["rows"]
+
+    def _slope_ready(self, rows):
+        """用和准入账本相同的参数网格计数，复测保留在训练集中。"""
+        return len(rows) >= MIN_SLOPE_SAMPLES and len(
+            {self._point_key(r["x"]) for r in rows}) >= MIN_SLOPE_SAMPLES
+
     def frequency_moves(self, records, x, step=0.01, at=None):
         """“频率怎么动”：用引擎选点时的频率 GP，对记录重采样 BOOTSTRAP 次各拟合一个，取中位数——在 x 处对各变量的斜率
         （每参数单位的频率读数变化，电压用 kV）、沿每个坐标轴的频率变化曲线，以及 x 的频率不达标时，单独动某个方向稳定的
         变量、改到哪里频率到带边 / 带中心。at 是 x 处的实测频率（不给就用 GP 的预测）。
-        模块 1 的拉进带靠它决定改哪个旋钮、改到哪；只用本次运行的记录，幅度只是量级参考。
-        没有频率带约束或有频率读数的点不足 6 个时返回 None。"""
+        模块 1 还沿稳定方向试联合小步，按实际参数精度复核。复用记录与本次记录共同准入一次。
+        缺少频率带约束或有效设计数不足 MIN_SLOPE_SAMPLES 时返回 None。"""
         band = next((b for b in self.limits if b.metric == self.frequency), None) if self.frequency is not None else None
         if band is None:
             return None
-        rows = [r for r in records if (r.get("constraints") or {}).get(self.frequency) is not None]
-        if len(rows) < 6:
+        rows = self._frequency_rows(records)
+        if not self._slope_ready(rows):
             return None
         X, y = np.array([r["x"] for r in rows]), np.array([r["constraints"][self.frequency] for r in rows])
         x = np.clip(np.asarray(x, dtype=float), 0.0, 1.0)
         grid = np.linspace(0.0, 1.0, 401)
-        here = np.argmin(np.abs(grid[None, :] - x[:, None]), axis=1)                  # x 在网格上的位置（每个变量一格）
         axes = np.repeat(x[None, :], len(grid) * len(x), axis=0)
         for i in range(len(x)):
             axes[i * len(grid):(i + 1) * len(grid), i] = grid
+        axes = self._snap(axes)  # 按实际可提交的坐标预测，避免带边取整后落回带外
         grads, curves = [], []
         full = gp(X, y, alpha=self.gp_alpha)
-        for resampled in self._resampled_frequency_models(rows, full):
+        models = self._resampled_frequency_models(rows, full, admitted=True)
+        for resampled in models:
             grads.append(gradient(resampled, x, step))
             curves.append(np.asarray(resampled.predict(axes)).reshape(len(x), len(grid)) - float(resampled.predict(x[None, :])[0]))
         grad = np.median(np.array(grads), axis=0) if grads else gradient(full, x, step)
-        curve = (np.median(np.array(curves), axis=0) if curves
-                 else np.asarray(full.predict(axes)).reshape(len(x), len(grid)) - float(full.predict(x[None, :])[0]))
         stability = {n: (float(np.mean(np.sign(np.array(grads)[:, i]) == np.sign(grad[i]))) if grads else 0.0)
                      for i, n in enumerate(self.names)}
         span = np.array([w / 1e3 if n == self.roles["voltage"] else w for n, w in zip(self.names, self.width)])
@@ -1119,28 +1606,99 @@ class ColdBO:
         side = -1 if predicted > band.high else (1 if predicted < band.low else 0)       # 要抬频 +1、降频 −1、已在带内 0
         edges = [v for v in (band.low, band.high) if isfinite(v)]
         levels = sorted(edges + [(band.low + band.high) / 2] * (len(edges) == 2), key=lambda v: abs(v - predicted))
-        moves = {}
-        if side:
+        moves, repairs = {}, []
+        if side and curves:
+            seen = {self._point_key(r["x"]) for r in records}
+            seen.add(self._point_key(x))
+            shifts = np.array(curves)
+            joint_direction = np.zeros_like(x)
             for i, name in enumerate(self.names):
                 if abs(grad[i]) < self.discernible or stability.get(name, 0.0) < self.STABLE:
                     continue
                 direction = 1 if grad[i] * side > 0 else -1                                # 抬频时斜率为正的变量要增大
-                order = range(here[i] + 1, len(grid)) if direction > 0 else range(here[i] - 1, -1, -1)
-                order = [k for k in order if (grid[k] - x[i]) * direction > 0]            # 从现在的值往框边扫
-                if not order:
+                axis = axes[i * len(grid):(i + 1) * len(grid)]
+                order = np.flatnonzero((axis[:, i] - x[i]) * direction > 0)[::direction]   # 从现在的值往框边扫
+                if not len(order):
                     continue
-                prediction = predicted + curve[i][order]
+                joint_direction[i] = grad[i] * side
+                points, prediction, delta = self._frequency_curve(
+                    x, predicted, axis[order], shifts[:, i, order], side, levels, models)
+                repairs.extend(self._rank_repair(x, points, prediction, delta, side, band, seen))
                 reach, start = [], 0
                 for level in levels:                                                      # 由近到远，各记第一次到达的位置
                     hit = np.nonzero((prediction[start:] - level) * side >= 0)[0]
                     if not len(hit):
                         break
                     start += int(hit[0])
-                    reach.append((float(self.low[i] + self.width[i] * grid[order[start]]), float(level)))
+                    reach.append((self.physical(points[start])[name], float(level)))
                 moves[name] = {"up": direction > 0, "reach": reach,
-                               "edge": (float(self.low[i] + self.width[i] * grid[order[-1]]), float(prediction[-1]))}
+                               "edge": (self.physical(points[-1])[name], float(prediction[-1]))}
+            if np.count_nonzero(joint_direction) >= 2:
+                points = self._joint_frequency_path(x, joint_direction, grid)
+                if len(points):
+                    # 联合点按完整模型复核，避免把有交互作用的几条单轴响应直接相加。
+                    delta = np.array([m.predict(points) - m.predict(x[None, :])[0] for m in models])
+                    points, prediction, delta = self._frequency_curve(x, predicted, points, delta, side, levels, models)
+                    repairs.extend(self._rank_repair(x, points, prediction, delta, side, band, seen))
         return {"points": len(rows), "predicted": predicted, "slopes": dict(zip(self.names, (grad / span).tolist())),
-                "effect": dict(zip(self.names, np.abs(grad).tolist())), "stability": stability, "moves": moves}
+                "effect": dict(zip(self.names, np.abs(grad).tolist())), "stability": stability, "moves": moves,
+                "repairs": [proposal for _, proposal in sorted(repairs, key=lambda item: item[0])]}
+
+    def _joint_frequency_path(self, x, direction, grid):
+        """给定一阶频移，归一化欧氏距离最短的有界位移为 clip(λ·方向)。
+        达到范围或局部步长上限的轴停下，其余轴继续，沿折线等距取样。"""
+        active = direction != 0
+        room = np.minimum(np.where(direction > 0, 1.0 - x, x), self.LOCK_REACH)
+        turns = np.unique(np.r_[0.0, room[active] / np.abs(direction[active])])
+        path = np.clip(turns[:, None] * direction, -room, room)
+        length = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
+        scale = np.interp(grid[1:] * length[-1], length, turns)
+        points = self._snap(x + np.clip(scale[:, None] * direction, -room, room))
+        distance = np.abs(points - x)
+        local = np.max(distance, axis=1) <= self.LOCK_REACH + np.finfo(float).eps
+        joint = np.count_nonzero(distance > 0, axis=1) >= 2
+        points = points[local & joint]
+        # 保留从近到远的次序，参数递减时也能定位首次跨带。
+        _, first = np.unique(points, return_index=True, axis=0)
+        return points[np.sort(first)]
+
+    def _frequency_curve(self, x, at, points, delta, side, levels, models):
+        """若一次采样跨过整个窄带，只在首次跨越处补测一个模型点。插值只定位，频移仍用原模型复核。"""
+        prediction = at + np.median(delta, axis=0)
+        if len(levels) != 3:
+            return points, prediction, delta
+        entry, center, exit_level = levels
+        beyond = np.flatnonzero((prediction - exit_level) * side > 0)
+        if not len(beyond):
+            return points, prediction, delta
+        k = beyond[0]
+        previous = prediction[k - 1] if k else at
+        if (previous - entry) * side >= 0:
+            return points, prediction, delta
+        start = points[k - 1] if k else x
+        fraction = (center - previous) / (prediction[k] - previous)
+        probe = self._snap(start + fraction * (points[k] - start))
+        if self._point_key(probe) in (self._point_key(start), self._point_key(points[k])):
+            return points, prediction, delta
+        pair = np.array([x, probe])
+        change = np.array([np.diff(m.predict(pair))[0] for m in models])
+        return (np.insert(points, k, probe, axis=0), np.insert(prediction, k, at + np.median(change)),
+                np.insert(delta, k, change, axis=1))
+
+    def _rank_repair(self, x, points, predicted, delta, side, band, seen):
+        """每条路径只保留一个尚未实测、频移方向稳定的入带点。先看能否达到中心，再取最小步长。"""
+        stable = np.mean(delta * side > 0, axis=0) >= self.STABLE
+        valid = stable & (predicted >= band.low) & (predicted <= band.high)
+        goal = (band.low + band.high) / 2 if isfinite(band.low) and isfinite(band.high) else (
+            band.low if isfinite(band.low) else band.high)
+        distance = np.linalg.norm(points - x, axis=1)
+        short = (predicted - goal) * side < 0
+        for i in np.lexsort((distance, short, ~valid)):
+            if not valid[i]:
+                break
+            if self._point_key(points[i]) not in seen:
+                yield (short[i], distance[i]), {"x": points[i].tolist(), "predicted_frequency": float(predicted[i])}
+                break
 
     # ---- 模块 1（进带）、锚定预测、模块 2（锁频投影）：含义和默认值见 __init__ 里的说明 ----
 
@@ -1150,82 +1708,110 @@ class ColdBO:
     BAND_RUN = 3              # 进带模块最多连走这么多步，然后让常规搜索走一步（来回过冲时不至于把搜索步全占掉）
     LOCK_REACH = 0.2          # 锁频投影一步最多挪多远（归一化）：更远的局部梯度不可信
 
+    BAND_ATTEMPTS = 2         # 同一起点最多提交原方案和一个不同坐标的备选
+    BAND_REFRESH = 2          # 上次无可走方案或已取得读数后，积累新频率数据再评估
+
     def _band_step(self, state):
-        """进带模块：还没有可行点时，按“离带最近的点”的状态走一步——活点拉进带，死点救活。
-        每个出发点只轮一次（走不动的也算轮过）。走不了就返回 None，照常选点。"""
+        """未找到可行解时，按优先级试算几个起点。每轮只提交一个未算过的坐标。"""
         records = state["records"]
         if not (self.band["pullIn"] or (self.band["rescue"] and self._rescue_ready())) or self.best(records) is not None:
             return None
-        run = 0
-        for r in reversed(records):
-            if not r.get("band"):
+        if len(records) >= self.BAND_RUN and all(r.get("band") for r in records[-self.BAND_RUN:]):
+            return None
+        skipped = []
+        seen = {self._point_key(r["x"]) for r in records}
+        for _ in range(self.NEAR_CENTERS):
+            kind, target = self._band_target(state)
+            if target is None:
                 break
-            run += 1
-        if run >= self.BAND_RUN:
-            return None
-        kind, target = self._band_target(state)
-        if target is None:
-            return None
-        state.setdefault("band_tried", []).append(target["index"])
-        if kind == "pullIn":
-            x, note = self._pull_in(records, target, next(b for b in self.limits if b.metric == self.frequency))
-        else:
-            x, note = self._rescue(target)
-        if x is None:
-            return None
-        return self._point(x, "search", self.BAND_LABELS[kind], strategy="进带", model="—",
-                           radius=state["radius"], restart=state["restart"], band={"kind": kind, "from": target["index"], **note})
+            state.setdefault("band_tried", []).append(target["index"])
+            if kind == "pullIn":
+                x, note = self._pull_in(records, target, next(b for b in self.limits if b.metric == self.frequency))
+            else:
+                x, note = self._rescue(target)
+            if x is None or self._point_key(x) in seen:
+                skipped.append(target["index"])
+                continue
+            return self._point(x, "search", self.BAND_LABELS[kind], strategy="进带", model="—",
+                               radius=state["radius"], restart=state["restart"],
+                               band={"kind": kind, "from": target["index"], **note},
+                               **({"band_skipped": skipped} if skipped else {}))
+        return None
 
     def _band_target(self, state):
-        """这一步从谁出发：(类型, 记录)。可拉的活点优先，其次可救的死点；各取峰离带最近的；轮过的不算
-        （轮过的 = state["band_tried"]，加上记录里进带模块用过的出发点——接力重建状态时只看得出后者）。"""
+        """优先只差频率的活点。试算无解不消耗仿真名额，求解失败可立即换方案。"""
         records = state["records"]
         bound = next(b for b in self.limits if b.metric == self.frequency)
-        tried = (set(state.get("band_tried") or [])
-                 | {r["band"]["from"] for r in records if r.get("band")}
-                 | {idx for r in records for idx in (r.get("band_skipped") or [])})
+        reserved = set(state.get("band_tried") or [])
+        attempts = {}
+        fresh = 0
+        for record in reversed(records):
+            measured = self._measured(record)
+            if measured:
+                fresh += 1
+            if fresh < self.BAND_REFRESH:
+                reserved.update(record.get("band_skipped") or [])
+            note = record.get("band")
+            if not note:
+                continue
+            source = note["from"]
+            attempts[source] = attempts.get(source, 0) + 1
+            if (note["kind"] == "rescue" or attempts[source] >= self.BAND_ATTEMPTS
+                    or (measured and fresh < self.BAND_REFRESH)):
+                reserved.add(source)
         living = {id(r) for r in self._living(records)}
         rescue = self.sign > 0 and self.band["rescue"] and self._rescue_ready()
-        best = {"pullIn": None, "rescue": None}
-        for r in records:
-            f = (r.get("constraints") or {}).get(self.frequency)
-            if f is None or r.get("error") or r["index"] in tried:
+        choices = []
+        for item in self._constraint_ranking(records):
+            r = item.record
+            if r["index"] in reserved:
                 continue
-            gap = bound.violation(f)
+            gap = bound.violation(r["constraints"][self.frequency])
             if id(r) in living:
                 if not self.band["pullIn"] or not 0 < gap <= self.band["reach"]:
-                    continue                      # 活点已在带内：交给常规搜索去调别的指标
+                    continue
                 kind = "pullIn"
+                priority = (0, len(item.blocked) > 1, item.distance, attempts.get(r["index"], 0), gap)
             elif rescue and gap <= self.band["reach"] and (r.get("band") or {}).get("kind") != "rescue":
-                kind = "rescue"                 # 救活出来的点不再当救活的出发点：再救也是同一个设计，白占一次机会
+                kind = "rescue"
+                priority = (1, gap, item.distance)
             else:
                 continue
-            if best[kind] is None or gap < best[kind][0]:
-                best[kind] = (gap, r)
-        for kind in ("pullIn", "rescue"):
-            if best[kind] is not None:
-                return kind, best[kind][1]
-        return None, None
+            choices.append((priority, kind, r))
+        if not choices:
+            return None, None
+        _, kind, target = min(choices, key=lambda entry: entry[0])
+        return kind, target
 
     def _pull_in(self, records, target, bound):
-        """从活着的近带点出发的一步拉进带：只动一个频率旋钮（方向稳定、影响最大的），改到锚定预测的带中心。
-        位移来自 frequency_moves 的轴向曲线（锚点实测 + 重采样 GP 的差），只是量级参考。"""
-        moves = self.frequency_moves(records, target["x"], at=target["constraints"][self.frequency])
-        goal = (bound.low + bound.high) / 2 if isfinite(bound.low) and isfinite(bound.high) else (
-            bound.low if isfinite(bound.low) else bound.high)
-        # 每个旋钮单独改，第一次到达带边 / 带中心的位置（有的旋钮改到头也到不了带边，reach 是空的）
-        options = [(level == goal, -abs(level - goal), moves["effect"][name], name, position)
-                   for name, move in (moves or {}).get("moves", {}).items() for position, level in move["reach"]]
-        if not options:
-            return None, {}                           # 没有哪个旋钮单独改得进带：照常选点
-        _, _, _, name, position = max(options)
-        i = self.names.index(name)
-        x = np.array(target["x"], dtype=float)
-        x[i] = (position - self.low[i]) / self.width[i]
-        x = self._snap(np.clip(x, 0.0, 1.0))
-        if self._point_key(x) == self._point_key(target["x"]):
+        """从实测近带点出发，重试时优先换一组旋钮。保留主变量字段兼容旧版记录。"""
+        if not self.band["pullIn"]:
             return None, {}
-        return x, {"variable": name, "position": float(position)}
+        info = self.frequency_moves(records, target["x"], at=target["constraints"][self.frequency])
+        origin = self._point_key(target["x"])
+        used = set()
+        for record in records:
+            note = record.get("band") or {}
+            if note.get("kind") == "pullIn" and note.get("from") == target["index"]:
+                used.add(frozenset(note.get("positions") or [note.get("variable")]))
+        fallback = None, {}
+        for proposal in (info or {}).get("repairs", []):
+            if bound.violation(proposal["predicted_frequency"]) > 0:
+                continue
+            x = np.array(proposal["x"])
+            changed = [i for i, key in enumerate(self._point_key(x)) if key != origin[i]]
+            if not changed:
+                continue
+            params = self.physical(x)
+            positions = {self.names[i]: params[self.names[i]] for i in changed}
+            name = self.names[max(changed, key=lambda i: abs(x[i] - target["x"][i]))]
+            result = x, {"variable": name, "position": positions[name], "positions": positions,
+                         "predicted_frequency": proposal["predicted_frequency"]}
+            if frozenset(positions) not in used:
+                return result
+            if fallback[0] is None:
+                fallback = result
+        return fallback
 
     def _rescue(self, target):
         """救活死在带内（或贴着带边）的点：几何不动，阴极改成手册 σ = a − b / N 对应的半径，
@@ -1257,24 +1843,33 @@ class ColdBO:
             return None, {}
         return x, {"cathode_radius": float(cathode), "voltage": self.physical(x)[self.roles["voltage"]]}
 
-    def _resampled_frequency_models(self, records, full=None):
-        """为拉进带、锁频和锚定频移重采样。不同坐标不足 6 个不估计局部斜率。"""
-        rows = [r for r in records if r["constraints"][self.frequency] is not None]
-        if len(rows) < 6:
+    def _resampled_frequency_models(self, records, full=None, *, admitted=False):
+        """已准入的母集已经包含历史读数，不能再次加入或按坐标删掉真正的复测。"""
+        rows = records if admitted else self._frequency_rows(records)
+        if not self.BOOTSTRAP or not self._slope_ready(rows):
             return []
         X = np.array([r["x"] for r in rows])
         y = np.array([r["constraints"][self.frequency] for r in rows])
         # 重采样反复抽中同一条记录不代表真实复测。只用抽样前的频率数据估计一次。
-        if len(np.unique(X, axis=0)) < 6 or not self.BOOTSTRAP:
-            return []
+        keys = [self._point_key(x) for x in X]
         alpha = (full if full is not None else gp(X, y, alpha=self.gp_alpha)).alpha
         rng = np.random.default_rng(self.seed)
         models = []
         for _ in range(self.BOOTSTRAP):
             pick = rng.integers(0, len(rows), len(rows))
-            if len({tuple(x) for x in X[pick]}) >= 6:
+            if len({keys[i] for i in pick}) >= MIN_SLOPE_SAMPLES:
                 models.append(gp(X[pick], y[pick], alpha=alpha))
         return models
+
+    def _frequency_mean(self, records, rows, model, points, mu, resampled, *, with_slope=False):
+        """选点与单点预测使用同一份频率准入、重采样与锚定规则。"""
+        if (with_slope or self.anchor_radius is not None) and not resampled:
+            resampled = self._resampled_frequency_models(rows, model, admitted=True)
+        if self.anchor_radius is None:
+            return mu, resampled, None
+        mark = {}
+        scored = self._anchored_frequency(records, points, mu, resampled, mark, admitted_rows=rows)
+        return scored, resampled, set(mark.get("near", ()))
 
     def _slope_at(self, models, x):
         """重采样频率 GP 在 x 处的梯度（归一化坐标，取中位数），以及各变量“方向稳定、对频率有可辨影响”的掩码。"""
@@ -1296,18 +1891,20 @@ class ColdBO:
     def is_alive(self, record, records):
         return any(r is record for r in self._living(records))
 
-    def _anchors(self, records):
-        """可以做锚的记录：活着、有频率读数、谱干净（杂模比在限内）。"""
+    def _anchors(self, records, admitted_rows=None):
+        """本次运行的活点中，只有通过频率准入且杂模比在限内的读数可作锚。"""
+        rows = self._frequency_rows(records) if admitted_rows is None else admitted_rows
+        allowed = {id(r) for r in rows}
         side = next((b for b in self.limits if b.metric == f"{self.frequency}_side_ratio"), None)
-        return [r for r in self._living(records) if not r.get("error") and r["constraints"].get(self.frequency) is not None
+        return [r for r in self._living(records) if id(r) in allowed
                 and (side is None or (r["constraints"].get(side.metric) is not None
                                       and side.violation(r["constraints"][side.metric]) == 0))]
 
-    def _anchored_frequency(self, records, points, fallback, models, mark=None):
+    def _anchored_frequency(self, records, points, fallback, models, mark=None, *, admitted_rows=None):
         """锚定预测（只管频率）：points 里离某个锚（切比雪夫距离）不超过 anchor_radius 的，预测 = 锚点实测频率 +
         重采样 GP 的“该点 − 锚点”差的中位数；其余保持 fallback。离线验证见 reports/TRUST_CENTER_OFFLINE_20261204.md 9.4、9.5。
         mark 是个字典时，把用了锚定预测的候选点序号记在 mark["near"] 里（给选点审计用）。"""
-        anchors = self._anchors(records)
+        anchors = self._anchors(records, admitted_rows)
         if not anchors or not models:
             return fallback
         x0 = np.array([r["x"] for r in anchors])
@@ -1337,8 +1934,8 @@ class ColdBO:
         bound = next(b for b in self.limits if b.metric == self.frequency)
         if not (isfinite(bound.low) and isfinite(bound.high)):
             return pool, labels, resampled
-        rows = [r for r in records if r["constraints"][self.frequency] is not None]
-        if len(rows) < 6:
+        rows = self._frequency_rows(records)
+        if not self._slope_ready(rows):
             return pool, labels, resampled
         margin = min(self.lock_margin, (bound.high - bound.low) / 4)
         low, high = bound.low + margin, bound.high - margin
@@ -1351,7 +1948,7 @@ class ColdBO:
             return pool, labels, resampled
         kept, keys = [], set()
         if not resampled:
-            resampled = self._resampled_frequency_models(records, model)
+            resampled = self._resampled_frequency_models(rows, model, admitted=True)
         if resampled:
             at = self._center(records) if center is None else np.asarray(center, dtype=float)
             slope, relevant = self._slope_at(resampled, at)
@@ -1369,7 +1966,7 @@ class ColdBO:
                         projected = self._snap(projected)
                     again = np.asarray(model.predict(projected), dtype=float)
                     if self.anchor_radius is not None:
-                        again = self._anchored_frequency(records, projected, again, resampled)
+                        again = self._anchored_frequency(records, projected, again, resampled, admitted_rows=rows)
                     for x in projected[(again >= low) & (again <= high)]:
                         key = self._point_key(x)
                         if key not in seen and key not in keys:
@@ -1427,10 +2024,11 @@ class ColdBO:
         """下一步要不要请 LLM 给换片区的落点：卡住了、没有进行中的会话、手头又没有现成的事——有被挡的高价值点就在选点时
         直接围着它开会话；还没有可行点时，进带模块有可拉、可救的近带点就先走它（一次仿真，不调大模型）。
         调 LLM 的是任务运行器。"""
-        step = len(state["records"]) - len(self.initial) + 1
+        step = sum(r.get("phase") == "search" for r in self.own_records(state)) + 1
         tried = state.get("challengers_tried") or []
         return (self.trust["challengers"] and state.get("challenger") is None and not state["restart"]
                 and state["failures"] >= self.challenger["stall"] and 1 <= step <= self.search_calls
+                and self._measured(state["records"][-1])
                 and not any(r["index"] not in tried for r, _ in self.blocked_high_value(state["records"]))
                 and not self.band_ready(state))
 
@@ -1466,28 +2064,100 @@ class ColdBO:
                     and (band is None or (frequency is not None and band.violation(frequency) == 0)))
 
     def _land(self, state, observation):
-        """LLM 换片区的落点回来了：起振、在带内就以它为中心开会话，不然算一场没换成的。"""
+        """起振、在带内才开会话。落点已推进首个可行解时，即使仍在带外也不记失败。"""
+        progressed = observation.get("progress", {}).get("kind") in {"nearer", "single_constraint", "first_feasible"}
         if self.landing_ok(observation, state["records"]):
             state["challenger"] = self._session(observation, "llm", [], state["records"])
-        else:
+            if progressed:
+                state["challenger"]["progressed"] = True
+        elif not progressed:
             self._session_failed(state)
 
     def _close_challenger(self, state, session):
         """会话结束。期间刷新了最佳可行点的，计数在刷新的那一步已经清零；没刷新算一场没换成的。"""
         state.pop("challenger", None)
+        if session.get("progressed"):
+            return
         best = self.best(state["records"])
         if best is None or not (session["best_before"] is None
                                 or self._improved(best["objective"], session["best_before"])):
             self._session_failed(state)
 
-    def _nearest_constraints(self, records):
+    def _measured(self, record):
+        """波动超限的读数仍可比较约束，但缺目标、缺约束或未完成的求解不能参与比较。"""
+        if record.get("error") or record.get("status") in {"solve_error", "interrupted", "unavailable"}:
+            return False
+        measured = record.get("constraints") or {}
+        return ((self._value(record) is not None or number(record.get("objective")) is not None)
+                and all(number(measured.get(b.metric)) is not None for b in self.limits))
+
+    def _carrier_counted_as_side_peak(self, bound, readings):
+        """仅排序去重。主峰在杂模统计窗外时，分子和分母都是主峰，无法区分真实杂模。"""
+        if bound.metric != bound.parent + "_side_ratio" or readings[bound.metric] != 1.0:
+            return False
+        from .evaluator import outside_peak_window
+        target = self.targets[bound.parent]
+        return outside_peak_window(readings[bound.parent], float(target["target_val"]),
+                                   float(target["constraints"]["max_diff"]))
+
+    def _constraint_ranking(self, records):
+        """同一批完整读数共用一套尺度，按相对超限量之和排序。相同时优先未过项较少的点。"""
         if not self.limits:
-            return None
-        complete = [r for r in records if all(r["constraints"][b.metric] is not None for b in self.limits)]
+            return []
+        complete = [r for r in records if self._measured(r)]
         scales = [b.scale([r["constraints"][b.metric] for r in complete]) for b in self.limits]
-        return min(complete, default=None, key=lambda r: sum(
-            b.violation(r["constraints"][b.metric]) / s for b, s in zip(self.limits, scales)
-        ))
+        ranked = []
+        for record in complete:
+            distance, blocked, linked = 0.0, [], []
+            for bound, scale in zip(self.limits, scales):
+                value = record["constraints"][bound.metric]
+                excess = bound.violation(value)
+                if excess > 0:
+                    if self._carrier_counted_as_side_peak(bound, record["constraints"]):
+                        linked.append(bound.metric)
+                        continue
+                    distance += excess / scale
+                    blocked.append((bound.metric, "low" if value < bound.low else "high"))
+            ranked.append(_ConstraintGap(record, distance, tuple(blocked), tuple(linked)))
+        return sorted(ranked, key=lambda item: (item.distance, len(item.blocked)))
+
+    def _nearest_constraints(self, records):
+        ranked = self._constraint_ranking(records)
+        return ranked[0].record if ranked else None
+
+    def _near_candidates(self, records, radius):
+        """保留最近的主中心。其它起点优先只差一项的设计，兼顾不同超限方向和参数区域。"""
+        ranked = self._constraint_ranking(records)
+        if not ranked or not ranked[0].blocked:
+            return []
+        selected = [ranked[0]]
+        near = [g for g in ranked[1:] if g.distance <= 1.0]
+        while near and len(selected) < self.NEAR_CENTERS:
+            signatures = {g.blocked for g in selected}
+            choices = [g for g in near if g.blocked not in signatures or all(
+                np.max(np.abs(np.asarray(g.record["x"]) - other.record["x"])) > radius for other in selected)]
+            if not choices:
+                break
+            selected.append(min(choices, key=lambda g: (len(g.blocked), g.blocked in signatures, g.distance)))
+        return selected
+
+    def _constraint_progress(self, records, observation):
+        """只与本步之前的读数比。相同超限项、相同方向重复出现不算新进展。"""
+        ranked = self._constraint_ranking(records)
+        current = next(g for g in ranked if g.record is observation)
+        previous = [g for g in ranked if g.record is not observation]
+
+        def beats(best):
+            return best is None or (current.distance < best.distance and not isclose(current.distance, best.distance))
+
+        kind = "no_progress"
+        if beats(previous[0] if previous else None):
+            kind = "nearer"
+        elif current.single and beats(next((g for g in previous if g.blocked == current.blocked), None)):
+            kind = "single_constraint"
+        return {"kind": kind, "distance": current.distance,
+                "blocked": [key for key, _ in current.blocked] + list(current.linked),
+                **({"linked_side_ratios": list(current.linked)} if current.linked else {})}
 
     def _sensitivities(self, records, metric, *, origins=None):
         """敏感度（归一化坐标下每个变量走完全量程指标变多少）。记录里有带 axis 标记的轴向扰动点时按它算——现在的混合开局
@@ -1496,7 +2166,10 @@ class ColdBO:
         def response(record):
             return self.metric(record["metrics"], metric)
 
-        base = response(records[0]) if records else None
+        baseline = next((r for r in records if r.get("phase") == "baseline"), None)
+        if baseline is None:
+            baseline = next((r for r in records if r.get("origin") != "reuse"), None)
+        base = response(baseline) if baseline else None
         grads = np.zeros(len(self.names))
         known = []
         for i, name in enumerate(self.names):
@@ -1572,7 +2245,10 @@ class ColdBO:
             tangent = grad - fg * np.dot(fg, grad) / np.dot(fg, fg)
             if np.linalg.norm(tangent) > 1e-10 * np.linalg.norm(grad):
                 dirs.append(tangent)
-        base = self.metric(records[0]["metrics"], self.objective) if records else None
+        baseline = next((r for r in records if r.get("phase") == "baseline"), None)
+        if baseline is None:
+            baseline = next((r for r in records if r.get("origin") != "reuse"), None)
+        base = self.metric(baseline["metrics"], self.objective) if baseline else None
         for r in records:
             if not r.get("pair"):
                 continue
@@ -1605,13 +2281,19 @@ class ColdBO:
             if (value := r["constraints"].get(self.frequency)) is not None
         )
 
-    def _candidate_pool(self, state, center=None, radius=None):
+    def _candidate_pool(self, state, center=None, radius=None, near_indices=None):
         """搜索阶段的候选池：覆盖点（信赖域内，重启后全域）加敏感方向点，去掉已评估的。返回 (pool, labels, 已评估的键)。
         center / radius 给了就用它们（挑战者会话以被挡点为中心），不给按当前中心与信赖域。"""
         records = state["records"]
         session = center is not None
-        center = self._center(records) if center is None else np.asarray(center)
         radius = state["radius"] if radius is None else radius
+        local_radius = min(radius, self.step)
+        near = []
+        if not session and not state["restart"] and self.best(records) is None:
+            near = self._near_candidates(records, local_radius)
+        if near:
+            center = near[0].record["x"]
+        center = self._center(records) if center is None else np.asarray(center)
         lo, hi = (np.zeros(len(self.names)), np.ones(len(self.names))) if state["restart"] and not session else (
             np.maximum(0, center - radius), np.minimum(1, center + radius)
         )
@@ -1628,15 +2310,48 @@ class ColdBO:
             upper_ticks = np.floor(np.nextafter(hi * self.grid_steps, np.inf))
             ticks = np.rint(np.asarray(candidates) * self.grid_steps)
             candidates = np.clip(ticks, lower_ticks, upper_ticks) / self.grid_steps
+        local_sources = {}
+        if len(near) > 1:
+            # 保留前半池覆盖主信赖域，后半池按起点分配。各自按本地网格取整，
+            # 避免把异地候选裁回主中心；总候选数、仿真预算和后续采集打分不变。
+            start = len(coverage) // 2
+            for gap, points in zip(near, np.array_split(coverage[start:], len(near))):
+                origin = np.asarray(gap.record["x"])
+                offsets = 2 * points - 1
+                delta = offsets * local_radius
+                if self.grid_steps is not None:
+                    # 允许在信赖域内至少试一格；粗精度下的小扰动可能全部舍入回原点。
+                    reach = np.minimum(np.maximum(local_radius * self.grid_steps, 1),
+                                       radius * self.grid_steps)
+                    ticks = np.floor(np.nextafter(reach, np.inf))
+                    delta = np.clip(np.rint(offsets * reach), -ticks, ticks) / self.grid_steps
+                candidates[start:start + len(points)] = self._snap(np.clip(origin + delta, 0, 1))
+                if near_indices is not None:
+                    local_sources.update(dict.fromkeys(range(start, start + len(points)), gap.record.get("index")))
+                start += len(points)
         evaluated = {self._point_key(r["x"]) for r in records}
         seen_keys = evaluated.copy()
         pool, labels = [], []
-        for x, label in zip(candidates, sources):
+        for i, (x, label) in enumerate(zip(candidates, sources)):
             key = self._point_key(x)
             if key not in seen_keys:
                 pool.append(x)
                 labels.append(label)
                 seen_keys.add(key)
+                if i in local_sources and local_sources[i] not in near_indices:
+                    near_indices.append(local_sources[i])
+        if not pool and self.grid_steps is not None and state["restart"] and not session:
+            # 全域抽样仍可能错过最后几个空格。逐格反解序号，最多检查已测数加一格。
+            sizes = [int(n) + 1 for n in self.grid_steps]
+            for cell in range(min(prod(sizes), len(evaluated) + 1)):
+                coords = []
+                for size in sizes:
+                    cell, tick = divmod(cell, size)
+                    coords.append(tick)
+                if tuple(coords) not in evaluated:
+                    pool.append(np.asarray(coords) / self.grid_steps)
+                    labels.append("覆盖")
+                    break
         return pool, labels, evaluated
 
     def _search(self, state, extra_candidates=(), judge=None, extra_labels=None):
@@ -1652,7 +2367,8 @@ class ColdBO:
         if session is not None:
             center = next(r["x"] for r in records if r["index"] == session["index"])
             radius = self.challenger["jumpRadius"] if session.get("source") == "llm" else self.challenger["radius"]
-        pool, labels, seen = self._candidate_pool(state, center, radius)
+        near_indices = []
+        pool, labels, seen = self._candidate_pool(state, center, radius, near_indices)
         resampled = []                  # 重采样的频率 GP：锁频投影和锚定预测共用，用到才拟合
         # 重启步豁免（lock.restartFree）开着时，重启那一步的候选池是全域的，不砍也不投影
         if len(pool) and self.lock_margin is not None and self.best(records) is not None \
@@ -1681,42 +2397,48 @@ class ColdBO:
         pool = np.asarray(pool)
         seeking_band = self.seeking_band(records)
         log_probabilities = np.zeros(len(pool))
-        frequency_prediction = None
+        frequency_prediction = raw_frequency = None
         frequency_sd = None
         anchored = None                # 用了锚定预测的候选点序号（开着才有），写进选点审计
         scoring_constraints = []
         constraint_info = {}
+        admitted = self._admission_rows(records)      # 每个模型收哪些点，逐点写清为什么
+        fits, skipped = {}, {}                        # 已拟合的模型与各候选点的预测；没拟合的原因
         for b in self.limits:
+            key = f"constraint:{b.metric}"
             if seeking_band and b.metric == f"{self.frequency}_side_ratio":
                 # 全部已观测的载频都在带外时，杂模比里算进了载频本身：先不按它排，等有了带内的证据再说
+                skipped[key] = "全部已观测载频都在带外，杂模比里算进了载频本身，本步不按它排"
                 continue
             scoring_constraints.append(b.metric)
-            rows = [r for r in records if r["constraints"][b.metric] is not None]
-            constraint_info[b.metric] = {"count": len(rows), "alpha": None}
+            report, rows = admitted[key]["report"], admitted[key]["rows"]
+            constraint_info[b.metric] = {"count": report["count"], "alpha": None}
             if not rows:
                 log_probabilities += np.log(0.5)
+                skipped[key] = report["reason"]
                 continue
-            values = [r["constraints"][b.metric] for r in rows]
-            scale = b.scale(values) if isfinite(b.low) and isfinite(b.high) else (
-                max(abs(values[0]), *(abs(v) for v in (b.low, b.high) if isfinite(v))) or 1.0)
-            model = gp([r["x"] for r in rows], values, flat_scale=scale, alpha=self.gp_alpha)
+            model, _ = self._fit_entry(admitted[key]["plan"], rows)
             constraint_info[b.metric].update(alpha=model.alpha, noise_source=model.noise_source_)
             mu, sd = model.predict(pool, return_std=True)
             if b.metric == self.frequency:
-                if self.anchor_radius is not None:
-                    if not resampled:
-                        resampled = self._resampled_frequency_models(records, model)
-                    mark = {}
-                    mu = self._anchored_frequency(records, pool, mu, resampled, mark)
-                    anchored = set(mark.get("near", []))
+                raw_frequency = mu
+                mu, resampled, anchored = self._frequency_mean(records, rows, model, pool, mu, resampled)
                 frequency_prediction, frequency_sd = mu, sd
+            fits[key] = (model, mu, sd)
+            if f"auxiliary:{b.metric}" in admitted:
+                # 锁频投影、拉进带、锚定预测用的是同一份频率模型，准入结论也同一份
+                fits[f"auxiliary:{b.metric}"] = (model, mu, sd)
             log_probabilities += log_interval_probability(mu, np.maximum(sd, np.finfo(float).tiny), b.low, b.high)
         best = self.best(records)
-        rows = [r for r in records if r["objective"] is not None]
+        objective = admitted[f"objective:{self.objective}"]
+        objective_rows = objective["rows"]
         mu = sd = objective_gp = None
-        if rows:
-            objective_gp = gp([r["x"] for r in rows], [r["objective"] for r in rows], alpha=self.gp_alpha)
+        if objective_rows:
+            objective_gp, _ = self._fit_entry(objective["plan"], objective_rows)
             mu, sd = objective_gp.predict(pool, return_std=True)
+            fits[f"objective:{self.objective}"] = (objective_gp, mu, sd)
+        else:
+            skipped[f"objective:{self.objective}"] = objective["report"]["reason"]
         distances = np.min(np.max(np.abs(pool[:, None, :] - np.array([r["x"] for r in records])[None, :, :]), axis=2), axis=1)
         if best and mu is not None:
             sd = np.maximum(sd, np.finfo(float).tiny)
@@ -1737,10 +2459,17 @@ class ColdBO:
         index = int(ranking[-1])
         coverage_index = next((int(i) for i in ranking[::-1] if labels[i] == "覆盖"), None)
 
+        def model_ledger(i):
+            """这一步选点时，每个模型收了多少点、为什么排除、在这个候选点上预测多少。"""
+            return [self._ledger_item(admitted[entry["key"]]["plan"], admitted[entry["key"]]["report"],
+                                      fits.get(entry["key"]), i, skip=skipped.get(entry["key"]),
+                                      raw_frequency=raw_frequency, anchored=anchored)
+                    for entry in self.model_plan()]
+
         def gp_snapshot(i):
-            return {"objective": {"name": self.objective, "count": len(rows),
-                                  "alpha": objective_gp.alpha if rows else None,
-                                  "noise_source": objective_gp.noise_source_ if rows else None,
+            return {"objective": {"name": self.objective, "count": len(objective_rows),
+                                  "alpha": objective_gp.alpha if objective_rows else None,
+                                  "noise_source": objective_gp.noise_source_ if objective_rows else None,
                                   "sd": number(sd[i]) if sd is not None else None},
                     "constraints": constraint_info, "frequency": self.frequency,
                     "frequency_sd": number(frequency_sd[i]) if frequency_sd is not None else None}
@@ -1755,6 +2484,7 @@ class ColdBO:
                 i = int(pos)
                 judge.append({
                     "gp": gp_snapshot(i),
+                    "models": model_ledger(i),
                     "log_score": number(scores[i]), "log_feasible": number(log_probabilities[i]),
                     "feasible_prob": number(float(np.exp(log_probabilities[i]))),
                     "predicted_frequency": number(frequency_prediction[i]) if frequency_prediction is not None else None,
@@ -1780,11 +2510,13 @@ class ColdBO:
         coverage_count = labels.count("覆盖")
         audit = {
             "gp": gp_snapshot(index),
+            "models": model_ledger(index),      # 逐模型准入与这一步的预测（该点被评估之前）
             "coverage_count": coverage_count, "sensitivity_count": len(pool) - coverage_count - extra_added,
             "extra_candidates": extra_added,
             "selected_source": labels[index], "scoring_constraints": scoring_constraints,
             "coverage_choice": describe_choice(coverage_index) if coverage_index is not None else None,
             "selected_choice": describe_choice(index),
+            **({"near_centers": near_indices} if near_indices else {}),
             **({"anchored_candidates": len(anchored)} if anchored is not None else {}),
         }
         if coverage_index is not None:
@@ -1813,10 +2545,11 @@ class ColdBO:
         一次都还没有过就从开局算起。LLM 没给出点、退回了采集函数的那一步不算。"""
         if not self.quota:
             return None
-        step = len(state["records"]) - len(self.initial) + 1
+        own = [r for r in self.own_records(state) if r.get("phase") != "confirmation"]
+        step = len(own) - len(self.initial) + 1
         if not 1 <= step <= self.search_calls:
             return None
-        done = [r["index"] - len(self.initial) for r in state["records"]
+        done = [i - len(self.initial) for i, r in enumerate(own, 1)
                 if r.get("phase") == "search" and (r.get("quota") or {}).get("proposer") == "llm"]
         gap = step - (max(done) if done else 0)
         every = self.quota["every"]
@@ -1850,13 +2583,17 @@ class ColdBO:
     def propose(self, state, forced=None):
         """forced 是 (x, 标签, 名额信息) 时，这一步直接返回名额点（见 forced_point）。
         名额之后、采集函数之前，模块 1 有话要说就先走它（还没有可行点时的拉进带 / 救活）。
-        卡住后请不请 LLM 换片区由任务运行器问 jump_wanted：进带模块走得动时它先走，换片区是最后一招。"""
+        卡住后请不请 LLM 换片区由任务运行器问 jump_wanted：进带模块走得动时它先走，换片区是最后一招。
+        配了历史复验时，同一工程兼容的设计排在最前面先复测（adopt_reuse 给的点表），复测完才走开局点表。"""
         records = state["records"]
-        count = len(records)
+        reused = self.reuse_evaluated(state)
+        if reused < len(self.reuse_points):
+            return self.reuse_points[reused]
+        own = [r for r in records[reused:] if r.get("phase") != "confirmation"]
+        count = len(own)
         if count < len(self.initial):
             return self.initial[count]
-        confirmation = count - len(self.initial) - self.search_calls
-        if confirmation < 0:
+        if count < len(self.initial) + self.search_calls:
             if forced is not None:
                 return self.forced_point(state, forced[0], forced[1], forced[2])
             tried_before = len(state.get("band_tried") or [])
@@ -1868,7 +2605,8 @@ class ColdBO:
                 # 进带模块试过但没走动、退回常规搜索的出发点记进记录里，保证离线从 records 重放时和活运行等价
                 point["band_skipped"] = list(state["band_tried"][tried_before:])
             return point
-        best = self.best(records[:len(self.initial) + self.search_calls])
+        confirmation = len(records) - reused - count - self.prior_confirmations
+        best = self.best(own)
         if best is None or confirmation >= self.confirm_calls:
             return None
         point = np.array(best["x"])
@@ -1888,14 +2626,21 @@ class ColdBO:
     def observe(self, state, proposal, raw, seconds, status=None):
         records = state["records"]
         before = self.best(records)
-        metrics = {} if "error" in raw else {name: value for name, v in raw.items()
-                                            if (value := number(v)) is not None}
+        metrics = {}
+        if "error" not in raw and status not in {"interrupted", "solve_error"}:
+            for name, value in raw.items():
+                # 缺测时保留诊断原因，数值与绘图波形分别处理。
+                if name.endswith(SIGNAL_SUFFIX) and isinstance(value, dict):
+                    metrics[name] = value
+                elif status != "unavailable" and (reading := number(value)) is not None:
+                    metrics[name] = reading
         for name in self.targets:
             if self.metric(raw, name) is None:
                 metrics.pop(name, None)
                 method = self.targets[name].get("extractMethod", "time_mean")
                 for suffix in DERIVED_SUFFIXES.get(method, ()):
-                    metrics.pop(name + suffix, None)
+                    if suffix != SIGNAL_SUFFIX:
+                        metrics.pop(name + suffix, None)
         observation = {
             **proposal, **self.assess(raw, status), "index": len(records) + 1, "seconds": seconds,
             "metrics": metrics,
@@ -1903,37 +2648,53 @@ class ColdBO:
         }
         records.append(observation)
         state["pending"] = None
+        # 本轮预留到此结束，后续重试只看已经落盘的 band / band_skipped。
+        state.pop("band_tried", None)
         if proposal["phase"] == "search":
-            if proposal.get("band"):
-                # 进带模块的步不由信赖域产生：不改成败计数，也不取消排队中的重启。
-                # 但它和 GP 步一样算进展（12-10）：还没有可行点时，它成了离可行最近的点，卡住的计数清零——
-                # 不然刚被拉进带、进带模块一没得做就被判卡住去换片区；直接刷出可行点时连着没换成的场数也清零
-                if before is None and self._nearest_constraints(records) is observation:
-                    state["failures"] = 0
-                    if observation["feasible"]:
-                        state["sessions_failed"] = 0
-                return observation
-            state["restart"] = False
-            improved = observation["feasible"] and (before is None or
-                self._improved(observation["objective"], before["objective"]))
-            if improved:
-                # 刷新了最佳可行点，谁刷的都算（GP、名额点、换片区的落点、会话里的点）：卡住的计数从头来
-                state["failures"] = state["sessions_failed"] = 0
-            if (proposal.get("quota") or {}).get("role") == "jump":
-                self._land(state, observation)  # 换片区的落点：起振且带内就以它为中心开会话，不然算一场没换成的
-                return observation
-            if proposal.get("quota"):
-                return observation       # 名额点不由信赖域产生，也不计卡住的计数
-            session = state.get("challenger")
-            if proposal.get("challenger") and session is not None:
-                # 会话里的点不计成败；步数用完就结束，以被挡点为中心的会话中途刷出更好的可行点也结束
-                session["left"] -= 1
-                if session["left"] <= 0 or (session.get("source") != "llm" and improved):
-                    self._close_challenger(state, session)
-                return observation
-            self._count(state, improved or (before is None and not observation["feasible"]
-                                             and self._nearest_constraints(records) is observation))
+            self._observe_search(state, observation, before)
+            observation["progress"]["failures"] = state["failures"]
         return observation
+
+    def _observe_search(self, state, observation, before):
+        # 已有解后的挑战者会话只需判断能否胜过当前解。某一项已实测越界就能判负，
+        # 即使其它项不全也应消费会话步数，避免卡在同一中心。主搜索停滞计数不增加。
+        rejected_in_session = (before is not None and observation.get("challenger")
+                               and observation["status"] == "infeasible"
+                               and any(b.violation(v) > 0 for b in self.limits
+                                       if (v := observation["constraints"].get(b.metric)) is not None))
+        if not rejected_in_session and not self._measured(observation):
+            # 保留尝试和耗时，不计策略失败，不消费待重启标志或挑战者会话的有效步。
+            observation["progress"] = {"kind": "unmeasured"}
+            return
+        improved = observation["feasible"] and (before is None or
+            self._improved(observation["objective"], before["objective"]))
+        if improved:
+            observation["progress"] = {"kind": "first_feasible" if before is None else "improved"}
+            state["sessions_failed"] = 0
+        elif before is None and self.limits:
+            observation["progress"] = self._constraint_progress(state["records"], observation)
+        else:
+            observation["progress"] = {"kind": "no_progress"}
+        hit = observation["progress"]["kind"] != "no_progress"
+        session = state.get("challenger")
+        if hit:
+            state["failures"] = 0
+            if before is None and session is not None:
+                session["progressed"] = True
+        if observation.get("band"):
+            return  # 进带不改信赖域和排队中的重启
+        state["restart"] = False
+        if (observation.get("quota") or {}).get("role") == "jump":
+            self._land(state, observation)
+            return
+        if observation.get("quota"):
+            return
+        if observation.get("challenger") and session is not None:
+            session["left"] -= 1
+            if session["left"] <= 0 or (session.get("source") != "llm" and improved):
+                self._close_challenger(state, session)
+            return
+        self._count(state, hit)
 
     def _improved(self, current, previous):
         return self.sign * (current - previous) > 1e-8 * abs(previous)

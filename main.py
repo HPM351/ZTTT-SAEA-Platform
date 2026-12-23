@@ -18,6 +18,7 @@ _bootstrap_cli_mode()
 
 import io
 import asyncio
+from functools import partial
 from weakref import WeakValueDictionary
 import hashlib
 import json
@@ -38,7 +39,7 @@ from PIL import Image
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from project_config import (
     get_addons_status,
     get_configs_dir,
@@ -60,7 +61,7 @@ from engine.api_settings import (
 )
 from engine.api_chat_docs import chat_docs_router
 from engine import api_wechat
-from database import SessionLocal, Task, Generation, Individual
+from database import SessionLocal, Task, Generation, Individual, Checkpoint
 from schemas import OptimizationConfig
 from engine.task_saea import run_optimization_task
 from engine.bo_cold import COLD_BO_TYPES, ColdBO, validate_cst_targets, required_number
@@ -68,10 +69,12 @@ from engine.task_bo import ARCHIVE_ROOT, run_cold_bo_task, validate_resume
 from engine.checkpoint_manager import load_checkpoint
 from engine.precheck import advisor as precheck_advisor, run as run_precheck, validate_precheck, with_saved_roles
 from engine import home_summary, llm_store
+from engine import task_extend
 from typing import Dict, Any, List, Optional
 from engine.task_sweep import run_sweep_task
 from engine.job_files import project_revision, check_project_revision, check_resume_project
 from engine.task_runtime import get_running_task_id, guard_task_start, task_status_flags, worker_is_paused
+from engine.task_runtime import run_guarded, runner_active
 from fastapi import Query
 
 
@@ -1041,6 +1044,11 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
                             or required_number(t.get("reference_scale", 1), "参考尺度") <= 0
                             or required_number(t.get("weight", 1), "权重") < 0):
                         raise ValueError(f"{t['name']} 需填结果路径、正参考尺度及非负权重")
+                from engine.task_reuse import batch_dataset_history
+                with SessionLocal() as db:
+                    observations = batch_dataset_history(config_dict, db)
+                if observations:
+                    config_dict["bo_imports"] = observations
             except (TypeError, ValueError, AttributeError) as exc:
                 return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
         if cold_bo:
@@ -1053,6 +1061,15 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
                 with_saved_roles(config_dict, ARCHIVE_ROOT)
                 policy = ColdBO(config_dict)
                 policy.validate_grid_budget()
+                from engine import task_reuse
+                try:
+                    history = await asyncio.to_thread(task_reuse.plan, policy, factory=SessionLocal)
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception("启动前无法读取可复用历史")
+                    history = task_reuse.blank(policy, "未读取到历史，未安排复验")
+                policy.adopt_reuse(history)
+                config_dict["bo_reuse_plan"] = policy.reuse_report
                 config_dict["bo_total_calls"] = policy.max_calls
             except (TypeError, ValueError) as exc:
                 return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
@@ -1084,7 +1101,7 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
         print(f"收到优化任务: {config.taskName} | 分配 ID: {task_id}")
 
         # 将核心计算任务扔给后台执行
-        background_tasks.add_task(runner, task_id, config_dict, manager.begin_run(task_id), loop, task_status_flags)
+        background_tasks.add_task(partial(run_guarded, runner), task_id, config_dict, manager.begin_run(task_id), loop, task_status_flags)
 
         return {"status": "success", "task_id": task_id, "message": "引擎指令已下发...",
                 "total_gen": config_dict.get("bo_total_calls", config.algo.nGen)}
@@ -1125,7 +1142,7 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
             return Response(status_code=404, content="任务不存在")
 
         # 3. 重置状态
-        if task.status in {"running", "stopping", "completed"} or task_status_flags.get(task_id) in {"running", "stopping"}:
+        if runner_active(task_id) or task.status in {"running", "stopping", "completed"} or task_status_flags.get(task_id) in {"running", "stopping"}:
             db.close()
             return JSONResponse(status_code=409, content={"status": "error", "message": "运行中、正在停止或已完成的任务不能从断点续跑"})
 
@@ -1152,7 +1169,7 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
         print(f"恢复优化任务: {task_name} | ID: {task_id} | 从 gen={ckpt['gen']+1} 继续")
 
         runner = run_cold_bo_task if ckpt["algo_type"] in COLD_BO_TYPES else run_optimization_task
-        background_tasks.add_task(runner, task_id, config_dict, manager.begin_run(task_id), loop, task_status_flags,
+        background_tasks.add_task(partial(run_guarded, runner), task_id, config_dict, manager.begin_run(task_id), loop, task_status_flags,
                                   resume_revision=resume_revision)
 
         # 逐点选点的 BO 按点号说，按批的 GA / PSO 按代说（断点里记的是已经做完几个，接着跑的是下一个）
@@ -1166,6 +1183,114 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
         }
     except Exception as e:
         return Response(status_code=500, content=f"恢复失败: {str(e)}")
+
+
+# ==========================================
+# 已完成任务追加点数或代数（见 engine/task_extend.py）
+# ==========================================
+class ExtendRequest(BaseModel):
+    """追加多少：正整数。逐点任务是点数，按批的任务是代数。"""
+    extra: int = Field(gt=0, le=1000)
+
+
+def _extend_targets(task_id: str, plan_out=None):
+    """这个任务的记录与配置。任务不存在返回 (None, None)。"""
+    db = SessionLocal()
+    try:
+        task = db.get(Task, task_id)
+        return (task_extend.availability(db, task, plan_out=plan_out), task) if task else (None, None)
+    finally:
+        db.close()
+
+
+@app.get("/api/extend_optimization/{task_id}")
+@guard_task_start
+def extend_availability(task_id: str):
+    """已完成任务能不能追加、按什么单位、原预算与已完成多少、接着算是精确恢复还是安全继承。只读。"""
+    report, task = _extend_targets(task_id)
+    if task is None:
+        return JSONResponse(status_code=404, content={"status": "error", "message": "任务不存在"})
+    return report
+
+
+@app.post("/api/extend_optimization/{task_id}")
+@guard_task_start
+async def extend_optimization(task_id: str, request: ExtendRequest, background_tasks: BackgroundTasks):
+    """给跑完的任务追加点数或代数：改的是这个任务自己的预算，原记录一条不动，新的从第 N+1 个接着算。
+
+    与断点续跑同一套生命周期：独占名额、沿用原任务 ID 和原配置、完成后重新写完成快照。"""
+    try:
+        inherited = {}
+        report, task = _extend_targets(task_id, inherited)
+        if task is None:
+            return JSONResponse(status_code=404, content={"status": "error", "message": "任务不存在"})
+        running_task_id = get_running_task_id(exclude_task_id=task_id)
+        if running_task_id:
+            return JSONResponse(status_code=409, content={
+                "status": "error", "task_id": running_task_id,
+                "message": f"任务 {running_task_id} 仍在运行，请先停止并等待其安全退出"})
+        if not report["extendable"]:
+            return JSONResponse(status_code=409, content={
+                "status": "error", "task_id": task_id, "message": report["reason"] or "这个任务不能追加"})
+
+        loop = asyncio.get_running_loop()
+        extra = int(request.extra)
+        config_dict = task_extend.extend_config(task.config_json, extra, resume=report["resume"],
+                                                note=report["resume_note"], completed=report["completed"])
+        kind = config_dict["algo"]["type"]
+        cold_bo = kind in COLD_BO_TYPES
+        if cold_bo:
+            config_dict.update(inherited)
+            config_dict["bo_prior_confirmations"] = report["confirmations"]
+        try:
+            validate_cst_targets(config_dict["targetsList"])
+            if cold_bo:
+                if not os.path.isfile(config_dict["cstPath"]) or not config_dict["cstPath"].lower().endswith(".cst"):
+                    raise ValueError("请选择存在的 .cst 项目文件")
+                policy = ColdBO(config_dict)
+                # 追加的选点也要在固定精度网格里放得下：放不下就说清还差几个坐标
+                policy.validate_grid_budget()
+                if policy.reuse_report is not None:
+                    config_dict["bo_reuse_plan"] = policy.reuse_report
+                config_dict["bo_total_calls"] = policy.max_calls
+                new_total = policy.max_calls
+            else:
+                new_total = task_extend.total_calls(config_dict, kind)
+        except (TypeError, ValueError, KeyError) as exc:
+            return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
+
+        ckpt = load_checkpoint(task_id) or {}
+        try:
+            resume_revision = await asyncio.to_thread(check_resume_project, config_dict, ckpt, task_id,
+                                                      ARCHIVE_ROOT if cold_bo else None)
+        except (TypeError, ValueError, KeyError, AttributeError, OSError) as exc:
+            return JSONResponse(status_code=409, content={"status": "error", "message": str(exc)})
+
+        with SessionLocal.begin() as db:
+            changed = db.query(Task).filter(Task.id == task_id, Task.status == "completed").update(
+                {"status": "running", "config_json": config_dict})
+            if changed != 1:
+                return JSONResponse(status_code=409, content={"status": "error", "message": "任务状态已改变，请刷新"})
+            checkpoint = db.get(Checkpoint, task_id)
+            if checkpoint is not None:
+                checkpoint.finished = False
+        task_status_flags[task_id] = "running"
+        print(f"追加优化任务: {task.name} | ID: {task_id} | 追加 {extra} {report['unit']}"
+              f"（{report['budget']} → {config_dict['algo']['nGen']}）")
+        runner = run_cold_bo_task if cold_bo else run_optimization_task
+        background_tasks.add_task(partial(run_guarded, runner), task_id, config_dict, manager.begin_run(task_id), loop,
+                                  task_status_flags, resume_revision=resume_revision)
+        return {
+            "status": "success", "task_id": task_id, "task_name": task.name, "unit": report["unit"],
+            "added": extra, "budget": report["budget"], "new_budget": config_dict["algo"]["nGen"],
+            "total": report["total"], "new_total": new_total, "resume": report["resume"],
+            "resume_note": report["resume_note"],
+            "message": (f"任务 [{task.name}] 已追加 {extra} {report['unit']}，"
+                        f"从第 {report['completed'] + 1} {report['unit']}接着算"
+                        + (f"（{report['resume_note']}）" if report["resume_note"] else "")),
+        }
+    except Exception as e:
+        return Response(status_code=500, content=f"追加失败: {str(e)}")
 
 
 # ==========================================
@@ -1482,7 +1607,9 @@ def _llm_folder(task_id: str):
 
 
 def _read_review(path):
-    """复盘报告文件：旧路径存的是报告 JSON；代理路径存的是 {agent_reply, tool_calls}，只留回复和用过的工具名。"""
+    """复盘报告文件：旧路径存的是报告 JSON；代理路径存的是 {agent_reply, tool_calls}，只留回复和用过的工具名。
+    facts_check 是两份报告共有的“对照事实清单核出来的”条目（engine/review_facts.py），代理路径转成中文键，
+    旧路径原样带着，检查台的“任务记录”抽屉和数据中心因此看的是同一份结论。"""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (ValueError, OSError):
@@ -1490,7 +1617,12 @@ def _read_review(path):
     if isinstance(data, dict) and "agent_reply" in data:
         tools = [str(call.get("tool")) for call in data.get("tool_calls") or [] if isinstance(call, dict)]
         text = str(data.get("agent_reply") or "")
-        return {"复盘报告": text, "用过的工具": tools}, text
+        payload = {"复盘报告": text, "用过的工具": tools}
+        notes = [str(note.get("text")) for note in data.get("facts_check") or []
+                 if isinstance(note, dict) and note.get("text")]
+        if notes:
+            payload["对照事实核对"] = notes
+        return payload, text
     summary = str(data.get("summary") or "") if isinstance(data, dict) else ""
     return data, summary
 

@@ -23,6 +23,48 @@ test("invalid batch scores, confirmations and sweep placeholders cannot become c
   assert.equal(analyzePoint(sweep, { id: "sweep_test" }, [sweep]).isTopChampion, false);
 });
 
+test("point analysis distinguishes joint tuning, constraint progress and recovery from measured failure", async () => {
+  const { analyzePoint } = await import(
+    pathToFileURL(path.join(__dirname, "../src/utils/boPointAnalysis.js")).href
+  );
+  const report = bo => analyzePoint({ is_valid: false, metrics_json: { _bo: { phase: "search", ...bo } } },
+    { id: "sim_test", config_json: { algo: { type: "BO-COLD" } } });
+  const moved = report({
+    status: "infeasible",
+    band: { kind: "pullIn", from: 3, variable: "x", position: 1.234567,
+      positions: { x: 1.234567, y: 0, z: -4.2 }, predicted_frequency: 5.8 },
+    band_skipped: [5, 8],
+    progress: { kind: "single_constraint", distance: 0.2, blocked: ["功率_fluc_rel"], failures: 0 },
+    retry_log: [{ stage: "postprocessing" }, { stage: "result_read", target: "效率" }],
+  });
+  const detail = moved.strategyImpacts.find(s => s.key === "band").detail;
+  assert.ok(detail.includes("从第 3 点出发，把 x 改到 1.234567、y 改到 0、z 改到 -4.2"));
+  assert.equal(detail.split("x 改到").length, 2);
+  assert.ok(detail.includes("预测频率为 5.8"));
+  assert.ok(detail.includes("第 5、8 点"));
+  assert.deepEqual(Object.fromEntries(moved.stepRows), {
+    本步进展: "仅一项超限的设计取得进展", 归一化总超限量: "0.2", 未通过项: "功率 波动（相对）",
+    停滞计数: 0, 自动恢复记录: "继续等待后处理 → 重读本次结果（效率）",
+  });
+  assert.equal(moved.errorText, null);
+  const failed = report({ status: "solve_error", error: "CST error", failure_kind: "license",
+    progress: { kind: "unmeasured", failures: 2 } });
+  assert.equal(failed.errorText, "CST error");
+  assert.deepEqual(Object.fromEntries(failed.stepRows), {
+    本步进展: "测量不完整，不计入停滞", 停滞计数: 2, 失败原因: "许可证异常",
+  });
+  assert.deepEqual(report({ status: "feasible" }).stepRows, []);
+  const linked = report({ status: "infeasible", progress: { kind: "nearer", distance: 0.05,
+    blocked: ["频率", "频率_side_ratio"], linked_side_ratios: ["频率_side_ratio"] } });
+  assert.match(Object.fromEntries(linked.stepRows).超限量说明, /含主峰本身.*合并计分.*逐项检查/);
+  const closer = report({ status: "infeasible", selection_audit: { near_centers: [4, 11, 6] },
+    progress: { kind: "nearer", failures: 0, distance: 0.00601234 } });
+  assert.deepEqual(Object.fromEntries(closer.stepRows), {
+    候选池的近可行起点: "第 4 点、第 11 点、第 6 点", 本步进展: "总超限量降低",
+    归一化总超限量: "0.00601234", 停滞计数: 0,
+  });
+});
+
 test("objective and displayed score skip blank result paths, preserving pathless legacy tasks", async () => {
   const { coldBoObjective, trueScore } = await import(
     pathToFileURL(path.join(__dirname, "../src/utils/boScore.js")).href
@@ -34,6 +76,162 @@ test("objective and displayed score skip blank result paths, preserving pathless
   assert.equal(trueScore(-3, config), 3);
   config.targetsList.forEach(t => delete t.path);
   assert.equal(coldBoObjective(config).name, "效率");
+});
+
+test("point drawer reads the per-point signal diagnosis and leaves old records blank", async () => {
+  const { analyzePoint, signalRows, signalSummary } = await import(
+    pathToFileURL(path.join(__dirname, "../src/utils/boPointAnalysis.js")).href
+  );
+  const diagnosis = {
+    kind: "anomalous_peak", label: "异常主峰",
+    reasons: ["次峰幅度达到主峰的 95%，只凭幅度分不出主峰"], advice: [], samples: 1600,
+    unit: { time: "CST 原单位", value: "GHz" },
+    peaks: { main: 5.75, in_band: true, ambiguous: true },
+    window: { enabled: true, start: 8, covers: true }, drift: { verdict: "drifting" },
+  };
+  const row = { id: 9, is_valid: true, score: 1, metrics_json: {
+    频率: 5.75, 频率_side_ratio: 0.02, 频率_signal: diagnosis, 功率: 1.2 } };
+  const analysis = analyzePoint(row, { id: "sim_test", config_json: { algo: { type: "BO-COLD" } } });
+  assert.deepEqual(analysis.signals, [{
+    name: "频率", kind: "anomalous_peak", label: "异常主峰",
+    head: "异常主峰 · 主峰 5.75（频谱原单位）",
+    note: "次峰幅度达到主峰的 95%，只凭幅度分不出主峰",
+    detail: "异常主峰 · 主峰 5.75（频谱原单位）；统计窗落在稳态区间内；后段漂移；"
+      + "依据：次峰幅度达到主峰的 95%，只凭幅度分不出主峰",
+  }]);
+  // 诊断是附加读数，不冒充测量值
+  assert.deepEqual(analysis.measuredMetrics.map(item => item.name), ["频率", "功率"]);
+  // 旧记录与频谱路径没有这一项时不补默认值
+  assert.deepEqual(signalRows({ 频率: 5.75 }), []);
+  assert.equal(signalSummary(null), null);
+  const weak = signalRows({ 功率_signal: { kind: "weak", reasons: [], advice: ["换更大激励再判"] } });
+  assert.deepEqual(weak, [{ name: "功率", kind: "weak", label: "弱信号", head: "弱信号", note: "换更大激励再判",
+    detail: "弱信号；建议：换更大激励再判" }]);
+  assert.equal(signalSummary({ kind: "steady_something" }).label, "steady_something");
+});
+
+test("DataCenter drawer renders the signal verdict next to the step rows", () => {
+  const src = fs.readFileSync(path.join(__dirname, "../src/views/DataCenter.vue"), "utf8");
+  assert.ok(src.includes("currentPointAnalysis.signals"), "signal rows rendered in the drawer");
+  assert.ok(src.includes("信号诊断 ·"), "signal rows are labelled");
+});
+
+test("point analysis shows which points each model took and what it predicted at this one", async () => {
+  const { analyzePoint, modelRows, pointModels, MODEL_CAUSE_LABELS } = await import(
+    pathToFileURL(path.join(__dirname, "../src/utils/boPointAnalysis.js")).href
+  );
+  const models = [{
+    key: "objective:功率", kind: "objective", role: "主目标", metric: "功率", target: "功率",
+    direction: "maximize", unit: "GW", unit_declared: true, quantity: "power", extract: "time_mean",
+    reliability: "mean", used_by: ["主目标"], count: 2, total: 3, training: [1, 3],
+    excluded: [{ index: 2, cause: "unreliable", reason: "主峰幅度只有频谱中位幅度的 3.1 倍，均值不可靠" }],
+    duplicates: [], notes: [], scale: null, slope_ready: false, slope_reason: null,
+    predicted: 1.4, sd: 0.2, probability: null, noise_source: "likelihood", alpha: 1.49e-08, reason: null,
+  }, {
+    key: "constraint:频率", kind: "constraint", role: "约束", metric: "频率", direction: "interval",
+    unit: "GHz", unit_declared: true, quantity: "frequency", extract: "freq_peak", reliability: "peak",
+    used_by: ["频率定频约束"], count: 0, total: 3, training: [],
+    excluded: [{ index: 1, cause: "status", reason: "求解失败" },
+      { index: 3, cause: "missing", reason: "频率 没有读数" }],
+    duplicates: [{ index: 2, reason: "与第 1 点同一设计" }], notes: [], scale: null,
+    slope_ready: false, slope_reason: null, predicted: null, sd: null, probability: null,
+    noise_source: null, alpha: null, reason: "没有可拟合的样本",
+  }];
+  const row = {
+    id: 9, is_valid: true, score: 1,
+    metrics_json: { 功率: 1.4, 频率: 5.8, _bo: { phase: "search", selection_audit: { models } } },
+  };
+  const analysis = analyzePoint(row, { id: "sim_test", config_json: { algo: { type: "BO-COLD" } } });
+  assert.equal(analysis.models.length, 2);
+  assert.equal(analysis.models[0].label, "主目标·功率（GW）");
+  assert.equal(analysis.models[0].head, "训练样本 2 / 3 点 · 排除 信号不可信 1");
+  assert.equal(analysis.models[0].directionLabel, "越大越好");
+  assert.ok(analysis.models[0].detail.includes("入模第 1、3 点"));
+  assert.ok(analysis.models[0].detail.includes("第 2 点未入模：信号不可信（主峰幅度只有频谱中位幅度的 3.1 倍，均值不可靠）"));
+  assert.ok(analysis.models[0].detail.includes("这个点上模型预测 1.4 GW ± 0.2"));
+  assert.equal(analysis.models[0].prediction.text, "1.4 GW ± 0.2");
+  assert.equal(analysis.models[0].unavailable, null);
+  // 同一个点在别的模型里可能一个样本都没有：预测是预测，实测是实测
+  assert.deepEqual(analysis.models[1].kept, []);
+  assert.equal(analysis.models[1].label, "约束·频率（GHz）");
+  assert.equal(analysis.models[1].directionLabel, "落进区间");
+  assert.equal(analysis.models[1].prediction, null);
+  assert.ok(analysis.models[1].detail.includes("这一点都没入模"));
+  assert.ok(analysis.models[1].detail.includes("第 1 点未入模：求解未完成（求解失败）"));
+  assert.ok(analysis.models[1].detail.includes("第 3 点未入模：读数缺失（频率 没有读数）"));
+  assert.ok(analysis.models[1].detail.includes("第 2 点是同一设计的复测（与第 1 点同一设计）"));
+  assert.ok(analysis.models[1].detail.includes("这个点上没有预测：没有可拟合的样本"));
+  assert.equal(analysis.models[1].head, "训练样本 0 / 3 点 · 排除 求解未完成 1、读数缺失 1");
+  assert.equal(MODEL_CAUSE_LABELS.duplicate, "同一设计的复测");
+  // 名额点的准入记在 GP 裁判记录里；旧记录两项都没有，读回是空
+  assert.deepEqual(modelRows(undefined), []);
+  assert.deepEqual(pointModels({}), []);
+  assert.deepEqual(pointModels({ phase: "search" }), []);
+  assert.equal(pointModels({ selection_audit: { gp_judge: { models } } }).length, 2);
+  assert.equal(analysis.measuredMetrics.map(item => item.name).join(","), "功率,频率");
+});
+
+test("DataCenter drawer and the CstOpt point detail both render the per-model admission", () => {
+  const drawer = fs.readFileSync(path.join(__dirname, "../src/views/DataCenter.vue"), "utf8");
+  assert.ok(drawer.includes("currentPointAnalysis.models"), "per-model rows rendered in the drawer");
+  assert.ok(drawer.includes("逐模型准入 ·"), "per-model rows are labelled");
+  const detail = fs.readFileSync(path.join(__dirname, "../src/views/CstOpt.vue"), "utf8");
+  assert.ok(detail.includes("pointModels(bo)"), "point detail reads the per-model admission");
+  assert.ok(detail.includes("逐模型准入与预测（这一步的模型）"), "point detail section is labelled");
+});
+
+test("the drawer and the point detail explain a reused design from another task", async () => {
+  const { analyzePoint, boStepRows, REUSE_CAUSE_LABELS, BO_PHASE_LABELS } = await import(
+    pathToFileURL(path.join(__dirname, "../src/utils/boPointAnalysis.js")).href
+  );
+  assert.equal(BO_PHASE_LABELS.reuse, "历史复验");
+  assert.equal(REUSE_CAUSE_LABELS.duplicate, "同一设计已复用");
+  const row = {
+    id: 3, is_valid: true, score: 1.05,
+    metrics_json: { 功率: 1.05, 频率: 5.76, _bo: {
+      phase: "reuse", label: "历史复验", status: "feasible", seconds: 12.5,
+      reuse: { source: "sim_old", source_index: 6,
+        previous: { status: "feasible", label: "测试点", score: 1.0, constraints: { 频率: 5.76 } } } } },
+  };
+  const analysis = analyzePoint(row, { id: "sim_new", config_json: { algo: { type: "BO-COLD" } } });
+  assert.equal(analysis.roleBadge, "历史复验点");
+  const rows = Object.fromEntries(analysis.stepRows);
+  assert.equal(rows["历史复用"], "取自同一工程的历史任务 sim_old 第 6 点，按当前口径重判后复验");
+  assert.equal(rows["上次的判定"], "达标");
+  assert.equal(rows["上次的来历"], "测试点");
+  assert.equal(rows["上次的得分"], 1);
+  assert.ok(rows["上次记下的约束读数"].includes("频率 5.76"));
+  // 旧记录没有这一项：不补默认值
+  assert.deepEqual(boStepRows({ phase: "search" }), []);
+  assert.deepEqual(boStepRows({ phase: "reuse", reuse: null }), []);
+});
+
+test("model admission keeps the H numbers of reused observations", async () => {
+  const { modelRows } = await import(
+    pathToFileURL(path.join(__dirname, "../src/utils/boPointAnalysis.js")).href
+  );
+  const rows = modelRows([{
+    key: "objective:功率", kind: "objective", role: "主目标", metric: "功率", direction: "maximize",
+    unit: "GW", count: 1, total: 2, training: ["H6", 3],
+    excluded: [{ index: "H2", cause: "not_usable", reason: "主目标判据未过" }],
+    duplicates: [{ index: 3, reason: "与第 H6 点是同一设计" }],
+    predicted: null, reason: "样本不足",
+  }]);
+  assert.deepEqual(rows[0].kept, ["H6", "3"]);
+  assert.equal(rows[0].excluded[0].index, "H2");
+  assert.ok(rows[0].detail.includes("入模第 H6、3 点"));
+  assert.ok(rows[0].detail.includes("第 H2 点未入模：不满足本模型判据（主目标判据未过）"));
+  assert.ok(rows[0].detail.includes("第 3 点是同一设计的复测（与第 H6 点是同一设计）"));
+});
+
+test("CstOpt exposes the reuse switch and counts it in the simulation budget", () => {
+  const src = fs.readFileSync(path.join(__dirname, "../src/views/CstOpt.vue"), "utf8");
+  assert.ok(src.includes("config.algo.bo.reuse.enabled"), "reuse switch in the advanced settings");
+  assert.ok(src.includes("config.algo.bo.reuse.verify"), "re-verification count in the advanced settings");
+  assert.ok(src.includes("coldBoReuseBudget"), "the budget counts re-verification points");
+  assert.ok(src.includes("历史复验 {{ coldBoReuseBudget }}"), "the budget breakdown names them");
+  const drawer = fs.readFileSync(path.join(__dirname, "../src/views/DataCenter.vue"), "utf8");
+  assert.ok(drawer.includes("currentPointAnalysis.stepRows"), "step rows rendered in the drawer");
 });
 
 test("CstOpt puts algorithm before targets in both sidebar and workspace tabs", () => {
@@ -238,7 +436,7 @@ test("boPointAnalysis accurately explains point roles and enabled strategy impac
   assert.equal(jumpReport.roleBadge, "换片区落点 · 第 1 次");
   const jumpImpact = jumpReport.strategyImpacts.find((s) => s.key === "llm");
   assert.equal(jumpImpact?.name, "LLM 助手 · 换片区");
-  assert.ok(jumpImpact?.detail.includes("连续 4 个常规步没刷新最佳"));
+  assert.ok(jumpImpact?.detail.includes("连续 4 个常规步未取得进展"));
   const jumpLock = jumpReport.strategyImpacts.find((s) => s.key === "lock");
   assert.ok(jumpLock?.detail.includes("换片区的落点"));
   assert.equal(jumpReport.strategyImpacts.find((s) => s.key === "gp_trust")?.tag, "辅助评估");

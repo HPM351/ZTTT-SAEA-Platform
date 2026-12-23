@@ -9,6 +9,7 @@
 export const BO_PHASE_LABELS = {
   baseline: "基准点",
   sensitivity: "开局设计",
+  reuse: "历史复验",
   search: "逐点选点",
   confirmation: "复核验证",
 };
@@ -24,6 +25,211 @@ export const BO_STATUS_META = {
 // 模块 1 的“死点救活”12-12 起在界面上叫“起振修复”。记录里存的标签没改（以前的点都是“救活”），
 // 页面上显示点的来历时过一遍这里
 export const boLabelDisplay = (label) => (String(label ?? "").trim() === "救活" ? "起振修复" : label || "");
+
+// positions 记录按参数精度取值后的实际参数。旧存档只写了一个 variable / position。
+export function bandDetail(band) {
+  const start = band.from != null ? `从第 ${band.from} 点出发，` : "";
+  if (band.kind !== "pullIn") {
+    if (band.cathode_radius == null || band.voltage == null) return start + "尝试起振修复";
+    return start + `阴极改成 ${band.cathode_radius} mm、电压改成 ${band.voltage / 1e3} kV`;
+  }
+  const moves = Object.entries(band.positions || {}).filter(([, value]) => Number.isFinite(value));
+  if (!moves.length && band.variable && band.position != null) moves.push([band.variable, band.position]);
+  if (!moves.length) return start + "尝试拉进带";
+  return start + "把 " + moves.map(([name, value]) => `${name} 改到 ${value}`).join("、");
+}
+
+const FAILURE_LABELS = {
+  license: "许可证异常", postprocessing_timeout: "后处理超时", start: "求解器启动失败",
+  busy: "无法确认求解器空闲", solver_timeout: "求解超时", result_open: "结果文件打开失败",
+  result_read: "结果读取失败", solver: "求解失败",
+};
+const RETRY_LABELS = {
+  postprocessing: "继续等待后处理", result_open: "重新打开结果文件",
+  result_read: "重读本次结果", start: "尝试重开工程并重新启动求解",
+};
+const PROGRESS_LABELS = {
+  nearer: "总超限量降低", single_constraint: "仅一项超限的设计取得进展",
+  first_feasible: "首次全部达标", improved: "刷新最佳可行点",
+  no_progress: "未取得进展", unmeasured: "测量不完整，不计入停滞",
+};
+
+// 逐点信号诊断：后端 engine/signal_diagnosis.py 判定后随读数存成 <指标>_signal。
+// 中文口径与后端 KIND_LABELS / DRIFT_LABELS 一一对应；旧记录没有这一项，读回时不补默认值。
+export const SIGNAL_KIND_LABELS = {
+  oscillating: "有效振荡", weak: "弱信号", anomalous_peak: "异常主峰",
+  flat: "无振荡（读数恒定）", monotone: "无往复（单调变化）", unknown: "资料不足",
+};
+export const SIGNAL_DRIFT_LABELS = { steady: "平稳", drifting: "后段漂移", unstable: "后段失稳" };
+
+// 一条诊断的一行摘要。reasons / advice 是后端的依据与建议，第一条优先展示。
+// detail 是把能读的都摊开的一整句，供点详情用；head 只报判定与主峰。
+export function signalSummary(report) {
+  if (!report || typeof report !== "object") return null;
+  const label = SIGNAL_KIND_LABELS[report.kind] || report.kind || "未记录";
+  const peak = report.peaks?.main;
+  const head = Number.isFinite(Number(peak))
+    ? `${label} · 主峰 ${fmtNum(peak, 4)}（频谱原单位）`
+    : label;
+  const note = (Array.isArray(report.reasons) && report.reasons[0])
+    || (Array.isArray(report.advice) && report.advice[0]) || null;
+  const parts = [head];
+  if (report.onset?.time != null) parts.push(`起振 ${fmtNum(report.onset.time, 4)}（${report.unit?.time || "CST 原单位"}）`);
+  else if (report.onset?.reason) parts.push(`起振：${report.onset.reason}`);
+  if (report.steady?.start != null && report.steady?.end != null) {
+    parts.push(`稳态 ${fmtNum(report.steady.start, 4)}–${fmtNum(report.steady.end, 4)}`);
+  }
+  if (report.window?.covers === true) parts.push("统计窗落在稳态区间内");
+  else if (report.window?.covers === false) parts.push("统计窗没有落在稳态区间内");
+  if (SIGNAL_DRIFT_LABELS[report.drift?.verdict]) parts.push(SIGNAL_DRIFT_LABELS[report.drift.verdict]);
+  if (report.advice?.[0]) parts.push(`建议：${report.advice[0]}`);
+  if (note && !parts.some((part) => part.includes(note))) parts.push(`依据：${note}`);
+  return { kind: report.kind ?? null, label, head, note: note || null, detail: parts.join("；") };
+}
+
+// 这个点所有带诊断的读数。键名以 _signal 结尾，前缀就是指标名。
+export function signalRows(metrics) {
+  return Object.entries(metrics || {})
+    .filter(([key, value]) => key.endsWith("_signal") && value && typeof value === "object")
+    .map(([key, report]) => ({ name: key.slice(0, -"_signal".length), ...signalSummary(report) }))
+    .filter((item) => item.label);
+}
+
+// 逐模型准入与逐点预测：后端 engine/bo_cold.py 的 model_plan / admission / _ledger_item 存进
+// selection_audit.models，每个模型一条，键是 "<模型类型>:<指标>"。方向、单位、排除原因都由后端定，
+// 这里只翻中文；旧记录没有这一项，读回时不补默认值。
+export const MODEL_KIND_LABELS = { objective: "主目标", constraint: "约束", auxiliary: "辅助模型" };
+export const MODEL_DIRECTION_LABELS = {
+  maximize: "越大越好", minimize: "越小越好", interval: "落进区间",
+  upper: "不超过上限", lower: "不低于下限", gradient: "往带内调（梯度）",
+};
+export const MODEL_CAUSE_LABELS = {
+  status: "求解未完成", missing: "读数缺失", unreliable: "信号不可信",
+  not_usable: "不满足本模型判据", duplicate: "同一设计的复测",
+};
+export const MODEL_STATUS_CAUSES = { solve_error: "求解失败", interrupted: "运行中断", unavailable: "指标缺失" };
+
+// 同一工程改了目标之后复用历史观测：后端 engine/task_reuse.py 重判，排进开局的点带 origin="reuse"
+// 与来源（_bo.reuse）。中文口径与后端的 REUSE_CAUSES / VERDICT_LABELS 一一对应；旧记录没有这一项，不补默认值。
+export const REUSE_CAUSE_LABELS = {
+  project: "工程不同", variables: "变量或边界不兼容", units: "指标口径不同",
+  objective: "主目标不可重算", data: "源数据不足", failed: "那次求解没跑完", duplicate: "同一设计已复用",
+};
+export const REUSE_STATUS_LABELS = { feasible: "达标", infeasible: "未达标", unavailable: "指标缺失" };
+
+// 逐模型准入里的点号：本次运行的是数字，复用来的历史观测是 H<源任务点号>（engine/task_reuse.observations）。
+// 两种都要读得出来，不能把 H 开头的点号当成空值丢掉。
+const pointNumber = (value) => (value == null || value === "" ? "?" : String(value));
+
+// 这个点的来历与状态：复用点写清是哪一次任务里的第几点、上一次被判成什么。
+export function reuseRows(bo) {
+  const reuse = bo?.reuse;
+  if (!reuse || typeof reuse !== "object") return [];
+  const before = (typeof reuse.previous === "object" && reuse.previous) || {};
+  const from = `${reuse.source ?? "？"} 第 ${pointNumber(reuse.source_index)} 点`;
+  return [
+    ["历史复用", `取自同一工程的历史任务 ${from}，按当前口径重判后复验`],
+    before.status && ["上次的判定", REUSE_STATUS_LABELS[before.status] || before.status],
+    before.label && ["上次的来历", boLabelDisplay(before.label)],
+    Number.isFinite(Number(before.score)) && ["上次的得分", before.score],
+    Object.keys(before.constraints || {}).length && ["上次记下的约束读数",
+      Object.entries(before.constraints).map(([metric, value]) => `${formatConstraintMetricLabel(metric)} ${value}`)
+        .join("、")],
+  ].filter(Boolean);
+}
+
+const modelLabel = (item) => {
+  const role = MODEL_KIND_LABELS[item?.kind] || item?.role || item?.kind || "模型";
+  const unit = item?.unit ? `（${item.unit}）` : "";
+  return `${role}·${formatConstraintMetricLabel(String(item?.metric ?? "").trim())}${unit}`;
+};
+
+// null 与缺失都要认出来：Number(null) 是 0，会让「没有预测」看起来像预测了 0。
+const numeric = (value) => (value != null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : null);
+
+// 一个模型在这个点上的准入结论。kept / excluded 是「这个点被评估之前」的点号，
+// prediction 是当时的预测（原量纲），不是实测。
+export function modelRows(models) {
+  if (!Array.isArray(models) || !models.length) return [];
+  return models.map((item) => {
+    const label = modelLabel(item);
+    const direction = MODEL_DIRECTION_LABELS[item?.direction] || item?.direction || null;
+    const list = (name) => (Array.isArray(item?.[name]) ? item[name] : []);
+    const kept = list("training").map(pointNumber);
+    const excluded = list("excluded").map((entry) => ({
+      index: pointNumber(entry?.index),
+      cause: entry?.cause ?? null,
+      causeLabel: MODEL_CAUSE_LABELS[entry?.cause] || entry?.cause || "原因未记录",
+      reason: entry?.reason ?? null,
+    }));
+    const duplicates = list("duplicates").map((entry) => ({
+      index: pointNumber(entry?.index), reason: entry?.reason ?? null,
+    }));
+    const counts = {};
+    for (const entry of excluded) counts[entry.causeLabel] = (counts[entry.causeLabel] || 0) + 1;
+    const head = `训练样本 ${numeric(item?.count) ?? "--"} / ${numeric(item?.total) ?? "--"} 点`
+      + (Object.keys(counts).length
+        ? ` · 排除 ${Object.entries(counts).map(([cause, total]) => `${cause} ${total}`).join("、")}` : "");
+    const parts = [`${label} · ${direction || "方向未记录"}`,
+      kept.length ? `入模第 ${kept.join("、")} 点` : "这一点都没入模"];
+    for (const entry of excluded) {
+      parts.push(`第 ${entry.index} 点未入模：${entry.causeLabel}${entry.reason ? `（${entry.reason}）` : ""}`);
+    }
+    for (const entry of duplicates) {
+      parts.push(`第 ${entry.index} 点是同一设计的复测${entry.reason ? `（${entry.reason}）` : ""}`);
+    }
+    const value = numeric(item?.predicted);
+    let prediction = null;
+    if (value !== null) {
+      const unit = item?.unit ? ` ${item.unit}` : "";
+      const sd = numeric(item?.sd);
+      const spread = sd === null ? "" : ` ± ${fmtNum(sd, 3)}`;
+      prediction = { value, text: `${fmtNum(value, 5)}${unit}${spread}` };
+      parts.push(`这个点上模型预测 ${fmtNum(value, 5)}${unit}${spread}（当时的模型，不含这个点的实测）`);
+    } else {
+      parts.push(`这个点上没有预测：${item?.reason || "该模型没有可拟合的样本"}`);
+    }
+    return {
+      key: item?.key ?? null, kind: item?.kind ?? null, role: item?.role ?? null, metric: item?.metric ?? null,
+      label, head, detail: parts.join("；"), kept, excluded, duplicates, prediction,
+      unavailable: value === null ? (item?.reason ?? "该模型没有可拟合的样本") : null,
+      direction: item?.direction ?? null, directionLabel: direction, unit: item?.unit ?? null,
+      unitDeclared: item?.unit_declared ?? null, slopeReady: item?.slope_ready ?? null,
+    };
+  });
+}
+
+// 一个点的逐模型记录：常规选点记在审计上，名额点与换片区记在 GP 裁判记录里。
+export function pointModels(bo) {
+  const audit = bo?.selection_audit || {};
+  return modelRows(audit.models || audit.gp_judge?.models);
+}
+
+export function boStepRows(bo) {
+  const rows = [];
+  // 复用来的点：来历与上一次的判定排在最前（同一工程改目标后重判再复验）
+  rows.push(...reuseRows(bo));
+  const centers = bo?.selection_audit?.near_centers;
+  if (Array.isArray(centers) && centers.length) rows.push(["候选池的近可行起点", centers.map(index => `第 ${index} 点`).join("、")]);
+  const progress = bo?.progress;
+  if (progress?.kind) rows.push(["本步进展", PROGRESS_LABELS[progress.kind] || progress.kind]);
+  if (Number.isFinite(progress?.distance)) rows.push(["归一化总超限量", fmtNum(progress.distance, 6)]);
+  if (Array.isArray(progress?.blocked) && progress.blocked.length) {
+    rows.push(["未通过项", progress.blocked.map(formatConstraintMetricLabel).join("、")]);
+  }
+  if (Array.isArray(progress?.linked_side_ratios) && progress.linked_side_ratios.length) {
+    const names = progress.linked_side_ratios.map(formatConstraintMetricLabel).join("、");
+    rows.push(["超限量说明", `${names}含主峰本身，排序时与频偏合并计分，达标仍逐项检查`]);
+  }
+  if (Number.isInteger(progress?.failures)) rows.push(["停滞计数", progress.failures]);
+  if (bo?.failure_kind) rows.push(["失败原因", FAILURE_LABELS[bo.failure_kind] || bo.failure_kind]);
+  if (Array.isArray(bo?.retry_log)) {
+    const actions = bo.retry_log.filter(item => item?.stage).map(({ stage, target, retry_error }) =>
+      (RETRY_LABELS[stage] || stage) + (target ? `（${target}）` : "") + (retry_error ? "未成功" : ""));
+    if (actions.length) rows.push(["自动恢复记录", actions.join(" → ")]);
+  }
+  return rows;
+}
 
 const QUOTA_ROLE_LABELS = {
   explore: "探索",
@@ -127,6 +333,14 @@ function describePointRole(bo, algoType) {
       roleNote: "本轮优化的参考起点，用来标定初始性能与后续进带/扰动方向。",
     };
   }
+  if (phase === "reuse") {
+    const from = bo.reuse?.source ? `${bo.reuse.source} 第 ${pointNumber(bo.reuse.source_index)} 点` : "同一工程的历史任务";
+    return {
+      roleBadge: "历史复验点",
+      roleNote: `同一工程改了目标之后重判仍可用的设计（原始读数取自 ${from}），排进开局之前重测一遍；`
+        + "旧分数、旧预测和失败记录都不当成本次的观测。",
+    };
+  }
   if (phase === "confirmation") {
     const targetRef = bo.candidate_index != null ? `第 ${bo.candidate_index} 点` : "当前最优候选";
     // 电压是优化变量时 3 次复算里有两次是交叉验证（同 engine/bo_cold.py 的 propose）：结构和电压各留一样、各换一样
@@ -164,7 +378,7 @@ function describePointRole(bo, algoType) {
     if (isJumpPoint(quota)) {
       return {
         roleBadge: `换片区落点 · 第 ${quota.attempt ?? "?"} 次`,
-        roleNote: `连续 ${quota.stuck ?? "?"} 个常规步没刷新最佳，大模型给的新片区的点；起振并且在带内就以它为中心开一场会话。`,
+        roleNote: `连续 ${quota.stuck ?? "?"} 个常规步未取得进展，大模型提出了这个新片区的点。起振并且在带内就以它为中心开一场会话。`,
       };
     }
     const qRole = QUOTA_ROLE_LABELS[quota.role] || quota.role || "建议";
@@ -178,8 +392,8 @@ function describePointRole(bo, algoType) {
     return {
       roleBadge: isPullIn ? "进带 · 拉入点" : "进带 · 起振修复点",
       roleNote: isPullIn
-        ? "由「尽快进带」模块直接生成，将接近目标频带的活点沿敏感变量往频带内拉入。"
-        : "由「尽快进带」模块直接生成，通过调整阴极与电压让频带附近的死点重新起振。",
+        ? "由「尽快进带」模块直接生成，尝试把接近目标频带的活点调回带内。是否达标以实测结果为准。"
+        : "由「尽快进带」模块直接生成，调整阴极与电压，尝试让频带附近的死点重新起振。",
     };
   }
   if (bo.challenger) {
@@ -226,7 +440,7 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
   if (llmEnabled || isQuotaPoint(quota) || label.includes("LLM")) {
     if (isQuotaPoint(quota)) {
       const parts = [isJumpPoint(quota)
-        ? `本点是卡住后大模型换片区的落点（第 ${quota.attempt ?? "?"} 次，之前连续 ${quota.stuck ?? "?"} 个常规步没刷新最佳${quota.ordinal ? `，同时是第 ${quota.ordinal} 个搜索名额` : ""}），直接决定本步仿真坐标。`
+        ? `本点是卡住后大模型换片区的落点（第 ${quota.attempt ?? "?"} 次，之前连续 ${quota.stuck ?? "?"} 个常规步未取得进展${quota.ordinal ? `，同时是第 ${quota.ordinal} 个搜索名额` : ""}），直接决定本步仿真坐标。`
         : `本点占用第 ${quota.ordinal} 个搜索名额（提议者：${quota.proposer === "llm" ? "大模型" : quota.proposer || "大模型"}，定位：${QUOTA_ROLE_LABELS[quota.role] || quota.role || "建议"}），直接决定本步仿真坐标。`];
       if (quota.item?.reason) {
         parts.push(`理由：${quota.item.reason}`);
@@ -280,17 +494,16 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
   // 2. 模块 1 · 尽快进带
   const bandEnabled = Boolean(boCfg?.band?.enabled || bo.band || bo.band_skipped?.length);
   if (bandEnabled) {
+    const skipped = bo.band_skipped?.length ? `本步从第 ${bo.band_skipped.join("、")} 点出发时，未找到新的进带方案。` : "";
     if (bo.band) {
-      const desc =
-        bo.band.kind === "pullIn"
-          ? `直接生成本点（拉进带）：从第 ${bo.band.from} 点出发，将变量 ${bo.band.variable} 调整至 ${fmtNum(bo.band.position)} 以拉回目标频带。`
-          : `直接生成本点（起振修复）：从第 ${bo.band.from} 点出发，将阴极调整至 ${fmtNum(bo.band.cathode_radius)} mm、电压调整至 ${fmtNum(Number(bo.band.voltage) / 1e3)} kV 尝试起振。`;
+      const prediction = Number.isFinite(bo.band.predicted_frequency)
+        ? `选点时的预测频率为 ${fmtNum(bo.band.predicted_frequency, 6)}。` : "";
       impacts.push({
         key: "band",
         name: "模块 1 · 尽快进带",
         level: "primary",
         tag: "主导本点",
-        detail: desc,
+        detail: `${bandDetail(bo.band)}。${prediction}${skipped}`,
       });
     } else if (bo.band_skipped?.length) {
       impacts.push({
@@ -298,7 +511,7 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
         name: "模块 1 · 尽快进带",
         level: "active",
         tag: "尝试后跳过",
-        detail: `本步尝试从第 ${bo.band_skipped.join("、")} 点出发进带，但未找到可移动的新位置，转交后续选点流程。`,
+        detail: skipped + "本点由后续选点流程生成。",
       });
     } else {
       impacts.push({
@@ -622,7 +835,7 @@ export function analyzePoint(row, task, allIndividuals = []) {
 
   // Display metrics (clean user-facing metrics without internal keys)
   const measuredMetrics = Object.entries(metrics)
-    .filter(([k]) => k !== "_bo" && !k.includes("_fluc") && !k.includes("_side_ratio"))
+    .filter(([k]) => k !== "_bo" && !k.includes("_fluc") && !k.includes("_side_ratio") && !k.endsWith("_signal"))
     .map(([k, v]) => ({
       name: k,
       value: fmtNum(v, 4),
@@ -639,6 +852,9 @@ export function analyzePoint(row, task, allIndividuals = []) {
     phaseLabel,
     roleBadge: roleInfo.roleBadge,
     roleNote: roleInfo.roleNote,
+    stepRows: boStepRows(bo),
+    signals: signalRows(metrics),
+    models: pointModels(bo),
     statusLabel: statusMeta.label,
     statusType: statusMeta.type,
     summaryLine: summaryBits.join(" · "),

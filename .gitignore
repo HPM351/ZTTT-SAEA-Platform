@@ -70,6 +70,7 @@ configs/*.tmp
 *.import_tmp
 logs/
 addons/
+/.cargo/config.toml
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
 desktop/src-tauri/staging/

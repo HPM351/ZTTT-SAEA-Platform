@@ -74,7 +74,7 @@ class TaskWorkflowTests(unittest.TestCase):
     def config(self, kind):
         config = {
             "taskName": "测试 " + kind, "cstPath": str(self.source),
-            "env": {"stableTime": 3.0, "useStableTime": False},
+            "env": {"stableTime": 3.0, "useStableTime": kind != "sweep"},
             "targetsList": [{"name": "value", "path": "synthetic", "mode": "maximize",
                              "weight": 1, "reference_scale": 10}],
         }
@@ -186,6 +186,8 @@ class TaskWorkflowTests(unittest.TestCase):
             invalid = [{"paramsList": []}, {"targetsList": []}, {"cstPath": "  "}]
             if kind == "SAEA-GA":
                 invalid.append({"algo": {**self.config(kind)["algo"], "nGen": 0}})
+                invalid.extend({"env": env} for env in ({}, {"stableTime": None},
+                                                         {"stableTime": 3, "useStableTime": False}))
             for change in invalid:
                 with self.subTest(kind=kind, change=change):
                     response = self.client.post(route, json={**self.config(kind), **change})
@@ -345,7 +347,10 @@ class TaskWorkflowTests(unittest.TestCase):
                 ])
                 self.assertEqual(history["all_data_pool"]["2"]["1"]["value_curve"]["y"][-1],
                                  rows[4]["metrics_json"]["value"])
-                self.assertEqual(self.client.post(f"/api/resume_optimization/{task_id}").status_code, 404)
+                # SAEA-GA 跑完留下的是完成快照（追加要点数或代数时照它接着算），不再是可续跑的断点；
+                # PSO / BO 从来不存断点，仍然没有可恢复的东西
+                self.assertEqual(self.client.post(f"/api/resume_optimization/{task_id}").status_code,
+                                 409 if kind == "SAEA-GA" else 404)
 
     def test_exclusive_worker_stop_and_resume_mid_generation(self):
         entered, release = Event(), Event()

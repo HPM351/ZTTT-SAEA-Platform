@@ -143,6 +143,67 @@ class PointWorkflowTests(unittest.TestCase):
         self.assertEqual((row["目标预测"], row["指标_cost"], row["可行点的cost"]), (4, 2, 2))
         self.assertGreater(row["目标预测标准差"], 0)
 
+    def test_a_finished_point_task_leaves_its_diagnosis_and_ledger_read_back_everywhere(self):
+        """跑完的逐点任务：信号诊断与逐模型准入写进记录，推送、数据库回读、导出和归档读的是同一份。"""
+        from engine.signal_diagnosis import TIME_UNIT, unknown_report
+        self.payload["algo"]["nGen"] = 2
+        self.payload["algo"]["bo"].update(confirmationCount=0)
+        self.solver.side_effect = [{"cost": None},
+                                   {"cost": 4, "cost_signal": {**unknown_report(), "kind": "weak", "label": "弱信号",
+                                                               "snr": 3.1}},
+                                   {"cost": 2, "cost_signal": {**unknown_report(), "kind": "oscillating",
+                                                               "label": "稳态振荡"}},
+                                   {"cost": 1.5, "cost_signal": {**unknown_report(), "kind": "oscillating",
+                                                                 "label": "稳态振荡"}}]
+        sent = []
+
+        async def capture(message, task_id):
+            sent.append(json.loads(message))
+
+        with patch.object(main.manager, "begin_run", return_value=SimpleNamespace(send_to_task=capture)):
+            task_id = self.start(expected=4)
+        rows = self.rows(task_id)
+        self.assertEqual([r["metrics_json"]["_bo"]["phase"] for r in rows],
+                         ["baseline", "sensitivity", "search", "search"])
+        # 没跑出来的那一点不补诊断；跑出来的按原单位记
+        self.assertNotIn("cost_signal", rows[0]["metrics_json"])
+        self.assertEqual(rows[1]["metrics_json"]["cost_signal"]["kind"], "weak")
+        # 时间轴写记录自己的单位；这个任务没声明读数单位，值一栏就空着，不拿默认单位补
+        self.assertEqual(rows[1]["metrics_json"]["cost_signal"]["unit"]["time"], TIME_UNIT)
+        self.assertIsNone(rows[1]["metrics_json"]["cost_signal"]["unit"]["value"])
+        self.assertEqual(rows[2]["metrics_json"]["cost_signal"]["label"], "稳态振荡")
+        # 逐模型准入：读数缺失与弱信号都点名，训练集只收可信的点
+        ledger = {item["key"]: item
+                  for item in rows[-1]["metrics_json"]["_bo"]["selection_audit"]["models"]}
+        objective = ledger["objective:cost"]
+        self.assertEqual([(entry["index"], entry["cause"]) for entry in objective["excluded"]],
+                         [(1, "missing"), (2, "unreliable")])
+        self.assertIn("3.1", objective["excluded"][1]["reason"])
+        self.assertEqual(objective["training"], [3])
+        self.assertEqual((objective["count"], objective["total"]), (1, 3))
+        # 推送里的遥测与记录同源：旧记录没有这两项时也不写默认值
+        telemetry = [message["telemetry"] for message in sent if isinstance(message.get("telemetry"), dict)]
+        pushed = [(key, value) for item in telemetry for key, value in item.items() if isinstance(value, str)]
+        self.assertTrue(any("弱信号" in value for key, value in pushed))
+        self.assertTrue(any(key == "信号状态" and value.startswith("cost：弱信号") for key, value in pushed))
+        self.assertTrue(any(key == "模型准入" and "主目标·cost 入模 1/3 点" in value
+                            and "读数缺失 1" in value and "信号不可信 1" in value for key, value in pushed))
+        self.assertTrue(any(key == "模型预测" and value.startswith("cost ") for key, value in pushed))
+        # 数据中心导出：同一份准入写成一格
+        from io import BytesIO
+        from openpyxl import load_workbook
+        book = load_workbook(BytesIO(self.client.get(f"/api/tasks/{task_id}/export").content), read_only=True)
+        self.addCleanup(book.close)
+        sheet = list(book.active.values)
+        row = dict(zip(sheet[0], sheet[-1]))
+        self.assertEqual(row["逐模型准入"], "cost 1/3 点（读数缺失 1、信号不可信 1）")
+        # 归档：summary.json 带逐模型准入与复用结论，旧任务没有这些键也不会被补上
+        summary = json.loads((self.archive / task_id / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["key"] for item in summary["models"]], ["objective:cost"])
+        self.assertEqual(summary["extensions"], [])
+        self.assertTrue(summary["reuse"]["enabled"])
+        self.assertEqual(summary["reuse"]["candidates"], [])
+
     def test_resume_rejects_rebound_variable_before_state_changes(self):
         self.solver.side_effect = InterruptedError("fixture")
         task_id = self.start()
@@ -355,7 +416,9 @@ class PointWorkflowTests(unittest.TestCase):
         self.assertEqual(self.solver.call_count, 3)
         with self.sessions() as db:
             self.assertEqual(db.get(Task, task_id).status, "completed")
-            self.assertIsNone(db.get(Checkpoint, task_id))
+            # 跑完不删断点：留成完成快照（追加时照它接着算），gen 就是做完的点数
+            snapshot = db.get(Checkpoint, task_id)
+            self.assertEqual((snapshot.gen, bool(snapshot.finished)), (3, True))
 
     def test_precheck_report_is_attached_once_to_both_readers(self):
         self.options["llmAssist"] = {"enabled": True, "precheck": True, "report": False}

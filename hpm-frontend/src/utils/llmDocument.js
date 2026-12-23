@@ -368,6 +368,26 @@ export function toolTrace(meta) {
   return steps;
 }
 
+// ====== 复盘的核对结论 ======
+// engine/review_facts.check 的 kind：对不上的点号、判定、最优点、数值、上下限、物理角色、参数名、机理证据、前后矛盾
+const FACTS_CHECK_LABELS = {
+  point: "对不上的点号", verdict: "判定", best: "最优点", number: "数值",
+  bound: "上下限", role: "物理角色", name: "参数名", mechanism: "机理证据", contradiction: "前后矛盾",
+};
+
+/** 这条调用对照事实清单核出来的条目（meta.facts_check）：kind 认不出来就归“核对”，正文为空的不列。
+ *  旧记录里也可能只存了一串文字，照样列得出来。没有就是空数组。 */
+export function factsCheck(meta) {
+  const notes = Array.isArray(meta?.facts_check) ? meta.facts_check : [];
+  return notes
+    .map((note) => {
+      const kind = String(note?.kind ?? "");
+      const text = String(note?.text ?? (typeof note === "string" ? note : "")).trim();
+      return { kind, text, label: FACTS_CHECK_LABELS[kind] || "核对" };
+    })
+    .filter((note) => note.text);
+}
+
 /** 一段正文：JSON 回复拆成卡片（structured），其余切成块。 */
 export function buildDocument(text, { structured = false } = {}) {
   const source = String(text ?? "");

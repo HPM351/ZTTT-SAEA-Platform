@@ -44,6 +44,27 @@
                   :disabled="isRunning || isLoadingHistory || displayedTaskId !== config.selectedHistoryTask"
                   @click="resumeTask"
                 >从断点续跑</n-button>
+                <!-- 选中一个跑完的任务后出现：按它当时的配置再加几个点（几代），只在原来那条线上续算 -->
+                <div v-if="extendableTask" class="extend-row">
+                  <n-input-number
+                    v-model:value="extendCount"
+                    size="tiny"
+                    :min="1"
+                    :max="1000"
+                    :step="1"
+                    class="extend-count"
+                    :disabled="isRunning || isResuming || isExtending"
+                  />
+                  <n-button
+                    size="tiny"
+                    type="info"
+                    secondary
+                    class="resume-btn"
+                    :loading="isExtending"
+                    :disabled="isRunning || isResuming || isExtending"
+                    @click="extendOptimization"
+                  >{{ extendActionLabel }}</n-button>
+                </div>
               </div>
               <n-select
                 v-model:value="config.selectedHistoryTask"
@@ -55,6 +76,9 @@
               />
               <span v-if="resumableTask" class="field-hint">
                 这个任务没有跑完，续跑按它当时的配置从断点接着算。
+              </span>
+              <span v-else-if="extendableTask" class="field-hint">
+                {{ extendHint }}
               </span>
             </div>
 
@@ -138,10 +162,25 @@
               <span class="config-launch-index">03</span>
               <span class="config-launch-copy">
                 <b>演化寻优目标</b>
-                <span>{{ config.targetsList.length }} 个目标 · 评分、约束与提取规则</span>
+                <span>{{ config.targetsList.length }} 个目标 · {{ config.env.stableTime == null ? "待填写起振时间" : "统计起点 " + config.env.stableTime }}</span>
               </span>
               <span class="config-launch-action">配置 →</span>
             </button>
+            <template v-if="isColdBo || config.algo.type === 'BO'">
+              <button type="button" class="config-launch-card"
+                :disabled="isRunning || configBusy || prechecking"
+                @click="datasetImport.open()">
+                <span class="config-launch-index"><n-icon :size="18"><Database /></n-icon></span>
+                <span class="config-launch-copy">
+                  <b>导入 CST 数据集</b>
+                  <span>读取配套结果目录 · {{ config.algo.bo.reuse.enabled ? '已开启历史复用' : '历史复用已关闭' }}</span>
+                </span>
+                <span class="config-launch-action">预览 →</span>
+              </button>
+              <CstDatasetImport ref="datasetImport" :config="config" :build-payload="buildConfigPayload"
+                :disabled="isRunning || configBusy || prechecking" :error-text="errorText"
+                @configure="openConfigWorkspace" @imported="fetchHistoryTasks" />
+            </template>
           </div>
 
           <n-drawer
@@ -386,7 +425,7 @@
                     <span>真实 CST 仿真上限</span>
                     <b class="tabular-nums">{{ coldBoBudget }}</b>
                     <span>次</span>
-                    <span class="budget-breakdown">（开局 {{ coldBoInitialBudget }} · 逐点选点 {{ config.algo.nGen }} · 末尾复算 {{ config.algo.bo.confirmationCount ?? BO_CONFIRM_COUNT }}）</span>
+                    <span class="budget-breakdown">（历史复验 {{ coldBoReuseBudget }} · 开局 {{ coldBoInitialBudget }} · 逐点选点 {{ config.algo.nGen }} · 末尾复算 {{ config.algo.bo.confirmationCount ?? BO_CONFIRM_COUNT }}）</span>
                   </template>
                   <template v-else>
                     <span>预计总共将调用 CST 仿真</span>
@@ -395,6 +434,13 @@
                   </template>
                 </div>
 
+                <div class="switch-row" v-if="config.algo.type === 'BO'">
+                  <span class="switch-copy">
+                    <b>复用同一工程的 CST 导入数据</b>
+                    <span>在左侧导入已有结果。启动时自动筛选兼容样本，不额外占用仿真次数。</span>
+                  </span>
+                  <n-switch v-model:value="config.algo.bo.reuse.enabled" />
+                </div>
                 <template v-if="isColdBo">
                   <n-alert type="info" :bordered="false">
                     常规搜索先找可行点，有可行点后按约束 EI 优化主目标。名额、进带和换片区的点有各自的选点规则。
@@ -502,7 +548,7 @@
                       <div class="switch-row is-sub">
                         <span class="switch-copy">
                           <b>拉进带</b>
-                          <span>从接近目标频带的点出发，沿估计的调频方向移动。</span>
+                          <span>优先从仅频率超限的近带点出发，可单独或联合调整变量。</span>
                         </span>
                         <n-switch v-model:value="config.algo.bo.band.pullIn" />
                       </div>
@@ -550,7 +596,7 @@
                     <div class="switch-row">
                       <span class="switch-copy">
                         <b>挑战者<button type="button" class="switch-guide" @click="openGuide('challenger')">图解</button></b>
-                        <span>连续 4 个常规步没刷新最佳时换中心搜几步：有“读数更高但差一点就可行”的点就围着它，没有就请大模型换片区</span>
+                        <span>连续 4 个常规步未取得进展时尝试换中心。首次达标前，进一步接近可行也算进展。测量不完整的步不计入停滞。</span>
                       </span>
                       <n-switch v-model:value="config.algo.bo.trust.challengers" />
                     </div>
@@ -662,6 +708,21 @@
                           <n-input-number v-model:value="config.algo.bo.confirmationCount" clearable
                             :min="0" :max="3" :precision="0" placeholder="3" />
                         </n-form-item>
+                      </n-gi>
+                      <n-gi>
+                        <n-form-item label="复用同一工程的历史设计">
+                          <n-switch v-model:value="config.algo.bo.reuse.enabled" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.reuse.enabled">
+                        <n-form-item label="其中重测几个设计（0 = 只重判）">
+                          <n-input-number v-model:value="config.algo.bo.reuse.verify" clearable
+                            :step="1" placeholder="0 到 12 的整数" />
+                        </n-form-item>
+                      </n-gi>
+                      <n-gi v-if="config.algo.bo.reuse.enabled" :span="2">
+                        <div class="switch-note">改了目标、容差或取值范围之后，同一份工程的历史任务和导入数据集按当前口径重新判定（不重算分数、不改旧任务），
+                          可用的点交给模型；“重测”才是新增的真实仿真，排在开局设计之前，占上面那个仿真上限。找不到可用的历史数据时按原样开跑。</div>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.llmAssist.enabled">
                         <n-form-item label="LLM 开局设计数">
@@ -1059,36 +1120,27 @@
                   label-align="left"
                   :label-width="236"
                   class="env-item"
+                  required
                 >
                   <template #label>
-                    稳态起点（原时间轴单位）
+                    起振时间（统计起点）
                     <n-tooltip trigger="hover">
                       <template #trigger>
                         <n-icon size="14" class="help-tip-icon"><HelpCircle /></n-icon>
                       </template>
-                      若时间轴以 ns 计，填 20 表示只用 20 ns 之后的数据。非时域仿真可关闭此项。
+                      单位与 CST 原始时间轴相同。若以 ns 计，填 20 就只统计 20 ns 之后的时域样本。
                     </n-tooltip>
                   </template>
-                  <n-input-group class="env-control">
-                    <n-button
-                      :type="
-                        config.env.useStableTime ? 'primary' : 'default'
-                      "
-                      @click="
-                        config.env.useStableTime = !config.env.useStableTime
-                      "
-                    >
-                      {{
-                        config.env.useStableTime ? "提取: 开" : "提取: 关"
-                      }}
-                    </n-button>
+                  <div class="env-control">
                     <n-input-number
                       v-model:value="config.env.stableTime"
-                      :step="1.0"
-                      :disabled="!config.env.useStableTime"
-                      style="flex: 1"
+                      :min="0"
+                      :step="1"
+                      placeholder="必填，按 CST 原时间轴单位填写"
+                      :input-props="{ 'aria-label': '起振时间（统计起点）', 'aria-required': 'true' }"
                     />
-                  </n-input-group>
+                    <p class="window-hint">仅统计所填时刻之后的时域样本，系统不会自动移窗或给起振快慢打分。请留意慢起振的设计，起点过早可能拉低平均功率、放大波动，过晚则会缩短有效统计时段。</p>
+                  </div>
                 </n-form-item>
                 <n-form-item label-placement="left" label-align="left" :label-width="236" class="env-item">
                   <template #label>
@@ -1126,7 +1178,13 @@
                 :targets="config.targetsList" :scored="!isColdBo"
                 :disabled="isRunning || configBusy || prechecking"
                 @add="addTarget"
-              />
+              >
+                <template #path-picker="{ draft }">
+                  <CstResultPicker v-if="isColdBo || config.algo.type === 'BO'" :key="draft.quantity"
+                    :path="config.cstPath" :disabled="isRunning || configBusy || prechecking"
+                    :error-text="errorText" @select="draft.path = $event" />
+                </template>
+              </CstTargetBuilder>
               <transition-group
                 name="list-anim"
                 tag="div"
@@ -1172,6 +1230,9 @@
                           v-model:value="target.path"
                           placeholder="CST 结果树路径 (例如: Tables\1D Results\EFF)"
                         />
+                        <CstResultPicker v-if="isColdBo || config.algo.type === 'BO'"
+                          :path="config.cstPath" :disabled="isRunning || configBusy || prechecking"
+                          :error-text="errorText" @select="target.path = $event" />
                       </n-input-group>
                     </n-gi>
 
@@ -2074,6 +2135,7 @@ import {
 } from "vue";
 import {
   FileText,
+  Database,
   FolderOpen,
   HelpCircle,
   Maximize,
@@ -2091,9 +2153,11 @@ import { waveformSeries } from "../utils/waveformSeries";
 import { controlFromSnapshot, controlLabels, setIslandControl } from "../utils/taskControl";
 import axios from "axios";
 import AIPanel from "@/components/AIPanel.vue";
-import { boLabelDisplay, gpTrainingRows } from "@/utils/boPointAnalysis";
+import { bandDetail, boLabelDisplay, boStepRows, gpTrainingRows, pointModels, signalRows } from "@/utils/boPointAnalysis";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
 import CstTargetBuilder from "../components/CstTargetBuilder.vue";
+import CstDatasetImport from "../components/CstDatasetImport.vue";
+import CstResultPicker from "../components/CstResultPicker.vue";
 import { editMeasurement, quantities, unitOptions } from "../utils/cstTargets";
 
 const OPT_MODE_OPTIONS = [
@@ -2234,6 +2298,7 @@ const stopOptimization = async () => {
 const isDarkMode = inject("globalTheme", ref(true));
 const islandState = inject("islandState");
 const configWorkspaceVisible = ref(false);
+const datasetImport = ref(null);
 const configWorkspaceTab = ref("variables");
 const openConfigWorkspace = (tab) => {
   configWorkspaceTab.value = tab;
@@ -2278,6 +2343,8 @@ const defaultBo = () => ({
   parameterDecimals: null,
   discernible: null, // 留空 = 带宽的 1/3
   jointPerturbation: true, // 开局带不带基准点附近的联合扰动点；关了是纯铺开（基准 + 铺开点）
+  // 同一工程改了目标之后复用历史观测：只读重判不占预算，复验点数才是新增的真实仿真（0 = 不新增）
+  reuse: { enabled: true, verify: 0 },
   // 前端·基本：模块开关（默认值按清洗清单）
   band: { enabled: true, pullIn: true, rescue: false, reach: null, ratio: 1.05, sigma: [0.85, 3.83] }, // reach 留空 = 按带宽
   // margin 留空 = 带宽的 1/8；softOn 关 = 硬砍，开着时 soft 留空 = 半个带宽；restartFree 关 = 重启步照常锁频
@@ -2324,6 +2391,14 @@ const normalizeBo = (saved, legacy = saved != null) => {
   if (Number.isFinite(stored.gpAlpha)) bo.gpAlpha = stored.gpAlpha;
   // 旧存档里没有这一项 = 带联合扰动点（引擎的默认值）
   if (typeof stored.jointPerturbation === "boolean") bo.jointPerturbation = stored.jointPerturbation;
+  // 历史复用：旧存档里没有这一节（引擎默认开、复验 0 点），合并不出问题时按界面形状留着
+  const reuse = typeof stored.reuse === "object" && stored.reuse !== null ? stored.reuse : null;
+  if (reuse) {
+    bo.reuse.enabled = reuse.enabled ?? true;
+    if (reuse.verify != null && (!Number.isInteger(reuse.verify) || reuse.verify < 0 || reuse.verify > 12))
+      throw new RangeError("历史复验点数必须为 0 到 12 的整数，请检查导入配置");
+    bo.reuse.verify = reuse.verify ?? 0;
+  }
   const asObject = (value) => (typeof value === "object" && value !== null ? value : null);
   const band = asObject(stored.band);
   if (band) Object.assign(bo.band, band, { enabled: band.enabled ?? true });
@@ -2390,6 +2465,11 @@ const sanitizeBo = (bo) => {
   bo.trust.margin = num(bo.trust.margin, null);
   bo.trust.steps = positive(bo.trust.steps, null);
   bo.discernible = optionalNumber(bo.discernible);
+  // 与后端共用 0 到 12 的整数范围。
+  bo.reuse.enabled = bo.reuse.enabled !== false;
+  bo.reuse.verify ??= 0;
+  if (!Number.isInteger(bo.reuse.verify) || bo.reuse.verify < 0 || bo.reuse.verify > 12)
+    throw new RangeError("历史复验点数必须为 0 到 12 的整数");
   bo.anchor.radius = optionalNumber(bo.anchor.radius);
   // 腔数：只收不小于 2 的偶数（引擎的要求），别的按留空（从工程结构里读）
   bo.cavities = Number.isInteger(bo.cavities) && bo.cavities >= 2 && bo.cavities % 2 === 0 ? bo.cavities : null;
@@ -2441,9 +2521,11 @@ const buildConfigPayload = () => {
   if (!isColdBo.value || bo.confirmationCount == null || bo.confirmationCount === 3) delete bo.confirmationCount;
   if (!isColdBo.value) {
     delete bo.roleMode;
-    for (const key of ["band", "lock", "trust", "anchor", "roles", "cavities", "customRoles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "jointPerturbation"]) {
+    for (const key of ["band", "lock", "trust", "anchor", "roles", "cavities", "customRoles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "jointPerturbation", "reuse"]) {
       delete bo[key];
     }
+    if (payload.algo.type === "BO" && config.algo.bo.reuse?.enabled === false)
+      bo.reuse = { enabled: false, verify: 0 };
     return payload;
   }
   // 物理：工作比约束关了就是 false；名额靠“有没有 quota”判断，LLM 总开关关了就不带
@@ -2500,6 +2582,9 @@ const buildConfigPayload = () => {
   // 联合扰动：开着（引擎的默认值）不带，关了才带 false
   if (src.jointPerturbation === false) bo.jointPerturbation = false;
   else delete bo.jointPerturbation;
+  // 历史复用：开着且不复验（引擎的默认值）不带，关了或要新增复验才带
+  if (!src.reuse.enabled || src.reuse.verify > 0) bo.reuse = { enabled: src.reuse.enabled, verify: src.reuse.verify };
+  else delete bo.reuse;
   if (src.anchor.radius == null) delete bo.anchor;
   else bo.anchor = { radius: src.anchor.radius };
   // 手动选回默认名也要发给后端，否则该工程上次确认的映射会重新生效。
@@ -2539,7 +2624,7 @@ const blankOptimization = () => ({
   targetsList: [],
   env: {
     useStableTime: true,
-    stableTime: 20.0,
+    stableTime: null,
     solverTimeout: 1800,
     pollInterval: 15,
   },
@@ -2793,7 +2878,11 @@ const coldBoInitialBudget = computed(() => {
       .reduce((sum, [a, b]) => sum + [-1, 1].filter((direction) => boJointKept(a, b, direction)).length, 0);
   return 1 + (config.algo.bo?.hybridRandom ?? 10) + joint;
 });
-const coldBoBudget = computed(() => coldBoInitialBudget.value +
+// 历史复验：同一工程改目标之后重测的点数（bo.reuse.verify）。默认 0 = 只重判不新增仿真。
+// 界面上的预算和引擎的 max_calls 同口径：复验点排在开局之前，也是真实仿真
+const coldBoReuseBudget = computed(() => (config.algo.bo?.reuse?.enabled === false ? 0
+  : (config.algo.bo?.reuse?.verify ?? 0)));
+const coldBoBudget = computed(() => coldBoReuseBudget.value + coldBoInitialBudget.value +
   (config.algo.nGen || 0) + (config.algo.bo?.confirmationCount ?? BO_CONFIRM_COUNT));
 const totalGen = computed(() => isColdBo.value ? (runtimeTotal.value || coldBoBudget.value) : config.algo.nGen);
 // 状态条上显示的步数。接力任务的点号接着上一次往下编（例如 31 到 43），而总预算是本次的步数，
@@ -2950,7 +3039,12 @@ const applyProjectConfig = (saved, path, keepBo = false) => {
   config.roleHints = [];
   config.selectedHistoryPath = path || null;
   config.taskName = saved.taskName || blank.taskName;
-  config.env = { ...blank.env, ...saved.env };
+  // 旧任务关闭截取时输入框中的数字从未生效，不能替用户把它当成新任务的统计起点。
+  const start = saved.env?.stableTime;
+  config.env = {
+    ...blank.env, ...saved.env, useStableTime: true,
+    stableTime: saved.env?.useStableTime !== false && Number.isFinite(start) && start >= 0 ? start : null,
+  };
   config.algo = blank.algo;
   applySavedAlgo(saved.algo);
   if (keepBo) chooseOptimizer("BO-COLD");
@@ -3171,12 +3265,20 @@ const readFromCST = async () => {
   }
 };
 
-// ====== 修改：真正的保存配置逻辑 ======
+const checkStableTime = () => {
+  const start = config.env?.stableTime;
+  if (Number.isFinite(start) && start >= 0) return true;
+  openConfigWorkspace("targets");
+  message.warning("请在“目标与环境”中填写起振时间，按 CST 原时间轴单位输入非负数。");
+  return false;
+};
+
 const saveConfig = async () => {
   if (!config.cstPath) {
     message.warning("请先填写 CST 路径再保存！");
     return;
   }
+  if (!checkStableTime()) return;
   try {
     const path = config.cstPath;
     const res = await axios.post(`${API_BASE}/save_config`, buildConfigPayload());
@@ -3219,7 +3321,7 @@ const currentGen = ref(0);
 
 // BO 阶段指示器：按当前这个点记录的阶段（基准、开局设计、选点、复核）。
 // 点号在接力任务里是接着上一次往下编的，所以“第几个”按记录里数，不用点号减。
-const BO_PHASE_LABELS = { baseline: "基准点", sensitivity: "开局设计", search: "逐点选点", confirmation: "复核验证" };
+const BO_PHASE_LABELS = { reuse: "历史复验", baseline: "基准点", sensitivity: "开局设计", search: "逐点选点", confirmation: "复核验证" };
 const pointBo = (gen) => scatterDataArrayRaw.find(
   (item) => Number(item.gen) === Number(gen),
 )?.metrics?._bo;
@@ -3248,7 +3350,9 @@ const boPhaseDetail = computed(() => {
     // 选点步一共有几个：跑完的任务直接数记录（接力任务的配置里写的是原任务的步数，对不上）；
     // 还在跑的按配置算，已经跑过的步数比它多时以记录为准
     const done = countPhaseUpTo("search", Infinity);
-    const planned = Math.max(config.algo.nGen || 0, runtimeTotal.value - initial - (config.algo.bo?.confirmationCount ?? BO_CONFIRM_COUNT));
+    const recorded = countPhaseUpTo("reuse", Infinity) + countPhaseUpTo("confirmation", Infinity);
+    const planned = config.algo.nGen || Math.max(0, runtimeTotal.value - initial - recorded
+      - (config.algo.bo?.confirmationCount ?? BO_CONFIRM_COUNT));
     const total = historyTasks.value.find((t) => t.id === displayedTaskId.value)?.status === "completed"
       ? done
       : Math.max(done, planned);
@@ -3331,9 +3435,10 @@ const selectLatestColdBoPoint = () => {
   }
 };
 
-const inspectedBO = computed(() => scatterDataArrayRaw.find(
+const inspectedMetrics = computed(() => scatterDataArrayRaw.find(
   (item) => Number(item.gen) === Number(inspectGen.value) && Number(item.ind) === Number(inspectInd.value),
-)?.metrics?._bo);
+)?.metrics);
+const inspectedBO = computed(() => inspectedMetrics.value?._bo);
 const inspectedSource = computed(() => boSourceShort(inspectedBO.value?.label));
 const inspectedParams = computed(() => {
   if (
@@ -3936,7 +4041,8 @@ let unsubscribeCstDrop = null;
 onMounted(async () => {
   // 从“BO”入口进来：直接切到混合 BO
   if (route.query.bo === "online") chooseOptimizer("BO-COLD");
-  fetchHistoryTasks();
+  const history = fetchHistoryTasks();
+  if (route.query.dataset) loadDatasetConfig(route.query.dataset, history);
   fetchLlmOptions();
   sortVariables();
   initCharts();
@@ -4185,10 +4291,50 @@ const fetchHistoryTasks = async () => {
       if (isResumable(t)) parts[0] = "可续跑";
       return { value: t.id, label: parts.filter(Boolean).join(" · ") };
     });
-    historyPathOptions.value = [...new Set(historyTasks.value.map((t) => t.cst_path).filter(Boolean))]
+    const datasets = list.filter(t => t?.status === "imported");
+    historyPathOptions.value = [...new Set([...historyTasks.value, ...datasets].map((t) => t.cst_path).filter(Boolean))]
       .map((p) => ({ value: p, label: p }));
+    return datasets;
   } catch (err) {
     console.error("获取历史任务失败", err);
+  }
+};
+
+// 数据集没有任务断点。从数据库带回配置时沿用原始工程摘要，校验通过才允许载入。
+const loadDatasetConfig = async (id, history) => {
+  const request = ++configRequest;
+  const before = JSON.stringify(config);
+  const stale = () => request !== configRequest || isPageUnmounting || isRunning.value ||
+    JSON.stringify(config) !== before;
+  projectLoading.value = true;
+  try {
+    const datasets = await history;
+    if (stale()) return;
+    const source = datasets?.find(t => t.id === id);
+    const saved = source?.config_json;
+    if (!saved?.cstDataset || !saved.projectRevision || !saved.cstPath ||
+        projectPathKey(saved.cstPath) !== projectPathKey(source.cst_path) ||
+        !["BO", "BO-COLD", "BO-ONLINE"].includes(saved.algo?.type)) {
+      message.warning("找不到这份数据集或缺少 BO 工程信息，请在数据库核对。");
+      return;
+    }
+    const { data } = await axios.post(`${API_BASE}/load_config`, {
+      cstPath: saved.cstPath, configType: "optimization",
+    });
+    if (stale()) return;
+    if (!data.projectRevision || data.projectRevision !== saved.projectRevision) {
+      message.warning("当前 CST 工程缺失或已变化，未载入数据集配置。请核对源工程。");
+      return;
+    }
+    applyProjectConfig(saved, saved.cstPath);
+    config.algo.bo.reuse.enabled = true;
+    sortVariables();
+    fetchModelPreview();
+    message.success("已带入「" + source.name + "」的 BO 配置并开启历史复用，请核对后启动。");
+  } catch (err) {
+    if (!stale()) message.error(errorText(err, "无法读取数据集配置，请核对源工程。"));
+  } finally {
+    if (request === configRequest) projectLoading.value = false;
   }
 };
 
@@ -4299,13 +4445,120 @@ const loadHistoricalTask = async (taskId) => {
 };
 
 // ====== 从断点续跑：左栏选中的任务停在半路、还留着断点时出现 ======
-// 跑完的任务断点已经删了；正在跑的（或在别处跑的）谈不上续跑
+// 跑完的任务留的是完成快照（不是可续跑的断点），谈不上续跑；正在跑的或在别处跑的也一样
 const isResumable = (task) => !!task.has_checkpoint && !["running", "stopping", "completed"].includes(task.status);
 const isResuming = ref(false);
 const isLoadingHistory = ref(false);
 const resumableTask = computed(() => historyTasks.value.find(
   (t) => t.id === config.selectedHistoryTask && isResumable(t),
 ) || null);
+// ====== 追加：跑完的任务再加几个点 / 几代 ======
+// 跑完的任务留下的是完成快照（has_checkpoint 仍然只指可续跑的断点），能不能追加、原预算是多少由后端说
+const isExtendable = (task) => !!task.can_extend && task.status === "completed";
+const isExtending = ref(false);
+const extendCount = ref(1);
+const extendPlan = ref(null);
+const extendableTask = computed(() => historyTasks.value.find(
+  (t) => t.id === config.selectedHistoryTask && isExtendable(t),
+) || null);
+// 单位跟着任务的算法走：逐点任务是点，按批任务是代
+const extendUnit = computed(() => {
+  const unit = extendPlan.value?.unit || extendableTask.value?.extend_unit;
+  return unit === "代" ? "代" : "点";
+});
+const extendActionLabel = computed(() => {
+  const count = Number.isInteger(extendCount.value) && extendCount.value > 0 ? extendCount.value : 1;
+  return `追加 ${count} ${extendUnit.value}`;
+});
+// 「预算」在两种任务里不是同一个东西：逐点任务的 nGen 是逐点选点次数（总调用还要加复验、开局与复算），
+// 按批任务的 nGen 就是代数（总调用还要乘种群数）。照页面自己的叫法写，免得「已完成 42 点、原预算 24 点」看着矛盾。
+const extendBudgetWord = computed(() => (extendUnit.value === "点" ? "逐点选点预算" : "迭代代数预算"));
+const extendHint = computed(() => {
+  const plan = extendPlan.value;
+  const task = extendableTask.value;
+  if (!task) return "";
+  const unit = extendUnit.value;
+  const budget = Number(plan?.budget ?? 0);
+  const word = extendBudgetWord.value;
+  const added = Number.isInteger(extendCount.value) && extendCount.value > 0 ? extendCount.value : 0;
+  const resume = plan?.resume === "precise" ? "按完成时的状态精确续算"
+    : plan?.resume === "inherited" ? `按任务库里的记录继承（${plan.resume_note || "搜索状态回到默认"}）`
+      : "从零重新算";
+  if (!plan || plan.reason) {
+    return `这个任务已经跑完：${plan?.reason || "正在核对能不能追加"}`;
+  }
+  const confirms = Number(plan.new_confirmation_limit ?? 0);
+  const extra = confirms ? `，另有最多 ${confirms} 次复核，原有 ${plan.confirmations ?? 0} 次复核保留` : "";
+  const total = Number(plan.completed ?? 0) + added + confirms;
+  return `已完成 ${plan.completed ?? 0} ${unit}，${word} ${budget} ${unit}，追加 ${added} ${unit} 后${word} ${budget + added} ${unit}${extra}，`
+    + `${unit === "代" ? "总计" : "总调用最多"} ${total} ${unit}，${resume}。`;
+});
+// 可用条件与预算：选中一个跑完的任务后读一次，读不到就只说「正在核对」
+const loadExtendPlan = async (task) => {
+  extendPlan.value = null;
+  if (!task || !isExtendable(task)) return;
+  try {
+    const res = await axios.get(`${API_BASE}/extend_optimization/${encodeURIComponent(task.id)}`);
+    if (extendableTask.value?.id === task.id) extendPlan.value = res.data || null;
+  } catch {
+    extendPlan.value = null;        // 读不到就不编预算，只留「正在核对」
+  }
+};
+watch(extendableTask, (task) => {
+  extendCount.value = 1;
+  loadExtendPlan(task);
+}, { immediate: true });
+
+const extendOptimization = async () => {
+  const task = extendableTask.value;
+  if (!task || displayedTaskId.value !== task.id || isRunning.value || isExtending.value) return;
+  const count = Number.isInteger(extendCount.value) ? extendCount.value : 0;
+  if (count < 1) {
+    message.error(`至少追加 1 ${extendUnit.value}`);
+    return;
+  }
+  isExtending.value = true;
+  try {
+    const res = await axios.post(`${API_BASE}/extend_optimization/${task.id}`, { extra: count });
+    if (res.data.status !== "success") throw new Error(res.data.message || "追加没有启动");
+    autoTrackLatest.value = true;
+    isRunning.value = true;
+    pauseState.value = "none";
+    currentTaskId.value = task.id;
+    displayedTaskId.value = task.id;
+    if (isColdBo.value) {
+      selectLatestColdBoPoint();
+      updateInspectorChart();
+    }
+    if (islandState) {
+      Object.assign(islandState.CstOpt, {
+        isRunning: true, taskId: task.id,
+        progress: Math.round((doneSteps.value / (totalGen.value || 1)) * 100),
+        taskName: config.taskName || task.name, filePath: config.cstPath,
+      });
+    }
+    // 原结果原样留着，日志里写清这次加了多少、新预算是多少
+    logs.value.push(`[SYSTEM] ${res.data.message || "已追加"}`);
+    if (extendPlan.value) {
+      const word = extendBudgetWord.value;
+      logs.value.push(`[SYSTEM] ${word} ${extendPlan.value.budget} ${extendUnit.value}，`
+        + `新${word} ${res.data.new_budget ?? 0} ${extendUnit.value}，`
+        + `总调用 ${res.data.total ?? 0} → ${res.data.new_total ?? 0}`);
+    }
+    scrollToBottom();
+    connectWebSocket(task.id);
+    extendPlan.value = null;
+    fetchHistoryTasks();
+  } catch (e) {
+    const detail = typeof e.response?.data === "string"
+      ? e.response.data
+      : e.response?.data?.message || e.message;
+    message.error(`追加失败: ${detail}`);
+  } finally {
+    isExtending.value = false;
+  }
+};
+
 const resumeTask = async () => {
   const task = resumableTask.value;
   if (!task || displayedTaskId.value !== task.id || isRunning.value || isResuming.value) return;
@@ -4505,7 +4758,7 @@ const boConstraintLabel = (metric) => metric
   .replace(/_fluc_abs$/, " 波动（绝对）")
   .replace(/_side_ratio$/, " 杂模比（小数）")
   .replace(/_is_extremum$/, " 是不是极值点（1 是）");
-const pointDetailModel = (bo, index, paramNames) => {
+const pointDetailModel = (bo, index, paramNames, metrics) => {
   if (!bo) return null;
   // 空值不列（后端没存这项）
   const section = (entries) => Object.fromEntries(
@@ -4529,12 +4782,12 @@ const pointDetailModel = (bo, index, paramNames) => {
     bo.challenger && ["挑战者", bo.challenger.source === "llm"
       ? `以第 ${bo.challenger.index} 点为中心（大模型换片区的落点，主目标读数 ${bo.challenger.objective}）`
       : `以第 ${bo.challenger.index} 点为中心（那个点的主目标读数 ${bo.challenger.objective}）`],
-    band && ["进带", band.kind === "pullIn"
-      ? `从第 ${band.from} 点出发，把 ${band.variable} 改到 ${band.position}`
-      : `从第 ${band.from} 点出发，阴极改成 ${band.cathode_radius} mm、电压改成 ${band.voltage / 1e3} kV`],
-    bo.band_skipped?.length && ["进带模块试过、没走动的出发点", bo.band_skipped.map((i) => `第 ${i} 点`).join("、")],
+    band && ["进带", bandDetail(band)],
+    ["调频时的预测频率", band?.predicted_frequency],
+    bo.band_skipped?.length && ["本步未生成进带方案的起点", bo.band_skipped.map((i) => `第 ${i} 点`).join("、")],
+    ...boStepRows(bo),
     quota.ordinal || quota.role === "jump" ? [quota.role === "jump" ? "换片区" : "名额", quota.role === "jump"
-      ? `第 ${quota.attempt} 次 · 连续 ${quota.stuck} 步没刷新最佳${quota.ordinal ? ` · 同时是第 ${quota.ordinal} 个名额` : ""}`
+      ? `第 ${quota.attempt} 次 · 连续 ${quota.stuck} 个常规步未取得进展${quota.ordinal ? ` · 同时是第 ${quota.ordinal} 个名额` : ""}`
       : `第 ${quota.ordinal} 个 · ${quota.proposer === "llm" ? "大模型" : quota.proposer || "大模型"}${quota.role ? ` · ${quotaRoleLabels[quota.role] || quota.role}` : ""}`] : null,
     bo.pair && ["联合扰动的两个变量", bo.pair.map((i) => paramNames?.[i] ?? i).join(" / ")],
     bo.candidate_index != null && ["复算的是", `第 ${bo.candidate_index} 点`],
@@ -4587,13 +4840,24 @@ const pointDetailModel = (bo, index, paramNames) => {
     model["大模型这一步给出的"] = Object.fromEntries(Object.entries(quota.item)
       .map(([key, value]) => [RECORD_KEY_LABELS[key] || key, value]));
   }
+  // 逐点信号诊断：后端 engine/signal_diagnosis.py 随读数存成 <指标>_signal。旧记录没有这一项，不补默认值。
+  const signals = signalRows(metrics);
+  if (signals.length) {
+    model["信号诊断（这一点的实测信号）"] = Object.fromEntries(signals.map((item) => [item.name, item.detail]));
+  }
+  // 逐模型准入与预测：每个模型自己筛训练样本，预测来自这个点被评估之前的模型。旧记录没有这一项。
+  const models = pointModels(bo);
+  if (models.length) {
+    model["逐模型准入与预测（这一步的模型）"] = Object.fromEntries(models.map((item) => [item.label, item.detail]));
+  }
   return model;
 };
 const pointDetailVisible = ref(false);
 const pointDetailTitle = computed(() => (inspectedBO.value ? `第 ${inspectGen.value} 点的详情` : "点详情"));
 const pointDetailRows = computed(() => {
   const rows = [];
-  const model = pointDetailModel(inspectedBO.value, inspectGen.value, Object.keys(inspectedParams.value || {}));
+  const model = pointDetailModel(inspectedBO.value, inspectGen.value, Object.keys(inspectedParams.value || {}),
+    inspectedMetrics.value);
   if (model) flattenRecord(model, null, 0, rows);
   return rows;
 });
@@ -5258,6 +5522,8 @@ const boGridIssue = ({ paramsList, algo }) => {
 // 在体检发起外部调用前检查输入。后端仍负责验证整个任务。
 const boConfigurationIssue = ({ paramsList, targetsList, algo }) => {
   const bo = algo.bo;
+  const verify = bo.reuse?.verify ?? 0;
+  if (!Number.isInteger(verify) || verify < 0 || verify > 12) return "历史复验点数必须为 0 到 12 的整数";
   if (bo.gpAlpha != null && (!Number.isFinite(bo.gpAlpha) || bo.gpAlpha < Math.sqrt(Number.EPSILON))) {
     return "GP 噪声方差比须不小于数值稳定下限（约 1.49×10⁻⁸），留空为自动估计。";
   }
@@ -5313,6 +5579,7 @@ const startOptimization = async () => {
     return;
   }
   if (configBusy.value) return;
+  if (!checkStableTime()) return;
   const timing = config.env || {};
   if (["solverTimeout", "pollInterval"].some(key =>
     key in timing && (!Number.isFinite(timing[key]) || timing[key] <= 0))) {
@@ -6090,6 +6357,11 @@ watch(isDarkMode, () => {
   box-shadow: var(--ctl-pressed);
 }
 
+.config-launch-card:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
 .config-launch-card:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
@@ -6721,6 +6993,13 @@ watch(isDarkMode, () => {
   max-width: 440px;
 }
 
+.window-hint {
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+}
+
 /* 同一格子里上下叠着的两个字段之间也要隔开 */
 .config-workspace-surface :deep(.n-form-item + .n-form-item) {
   margin-top: 16px;
@@ -7187,6 +7466,19 @@ watch(isDarkMode, () => {
 
 .resume-btn {
   flex-shrink: 0;
+}
+
+/* 追加一行的数量框：和按钮同高，宽度按最少几位数字，不挤掉字段名 */
+.extend-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.extend-count {
+  width: 92px;
+  flex: 0 0 92px;
 }
 
 /* 暂停按钮：和“强制终止”同高同圆角，宽度固定不跟着拉伸 */

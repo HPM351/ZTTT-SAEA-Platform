@@ -84,6 +84,15 @@
       transition: color 80ms linear;
     }
 
+    .upgrade-status {
+      position: absolute;
+      bottom: 18px;
+      left: 26px;
+      z-index: 4;
+      color: var(--ink);
+      font-size: 13px;
+    }
+
     /* Full-card scan SVG using RhineLabUI 1920x1080 center (960, 540) */
     .scan-layer {
       position: absolute;
@@ -253,6 +262,7 @@
       </svg>
 
       <div id="wordmark" class="wordmark">HPM-OPT Lab</div>
+      <div id="upgradeStatus" class="upgrade-status" role="status" hidden>正在备份并升级数据库，请勿关闭软件。</div>
 
       <!-- RhineLabUI exact scan-to-orbit concentric ring choreography -->
       <div id="scanLayer" class="scan-layer">
@@ -470,6 +480,7 @@
     const els = {
       card: document.getElementById("card"),
       wordmark: document.getElementById("wordmark"),
+      upgradeStatus: document.getElementById("upgradeStatus"),
       scanLayer: document.getElementById("scanLayer"),
       scanGroup: document.getElementById("scanGroup"),
       pOuter: document.getElementById("pOuter"),
@@ -663,6 +674,7 @@
     // Rust IPC hooks
     // =========================================================================
     window.__HPM_SPLASH_SET__ = function (_pct, _code, _label) {
+      els.upgradeStatus.hidden = _label !== "BACKUP_DATABASE";
       // Keep error hidden if retrying
       if (mode === "error") {
         els.errorOverlay.classList.remove("is-visible");
@@ -686,6 +698,7 @@
     };
 
     window.__HPM_SPLASH_ERROR__ = function (message) {
+      els.upgradeStatus.hidden = true;
       mode = "error";
       els.errorMsg.textContent = String(message || "本地引擎未能正常启动，请查看日志。");
       els.errorOverlay.classList.add("is-visible");

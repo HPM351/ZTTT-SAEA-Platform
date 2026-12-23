@@ -948,7 +948,7 @@
               <div v-if="desktopWindow" class="toggle-item">
                 <div>
                   <div class="toggle-title">启动时自动检查更新</div>
-                  <div class="toggle-sub">发现新版时提示下载。优先提供适用于当前版本的补丁，没有匹配补丁时可下载完整安装包。</div>
+                  <div class="toggle-sub">启动后在后台检查，发现新版时弹窗提醒。确认后才会下载。下载中断可重试续传，整包可直接覆盖原安装目录。</div>
                 </div>
                 <n-switch v-model:value="form.desktop.auto_check_update" />
               </div>
@@ -968,7 +968,7 @@
                   <n-button
                     secondary
                     :loading="checkingUpdate"
-                    :disabled="installingUpdate"
+                    :disabled="installingUpdate || checkingUpdate"
                     @click="checkForUpdates"
                   >
                     立即检查更新
@@ -983,7 +983,7 @@
             <div v-if="desktopWindow && updateResult" class="update-result-box" :class="{ 'is-has-update': updateResult.has_update, 'is-err': updateResult.status === 'error' }">
               <div class="update-result-head">
                 <span class="update-result-title">
-                  {{ updateResult.message }}
+                  {{ updateResult.message }}{{ updateResult.cached ? "（1 分钟内已检查）" : "" }}
                 </span>
                 <n-tag v-if="updateResult.source_label" size="tiny" round :bordered="false">
                   {{ updateResult.fallback_used ? `${updateResult.source_label}（自动回退）` : updateResult.source_label }}
@@ -1293,13 +1293,13 @@ const updateSourceOptions = computed(() => {
 });
 
 const checkForUpdates = async () => {
+  if (checkingUpdate.value || installingUpdate.value) return;
   const source = form.desktop.update_url || DEFAULT_GITHUB_UPDATE_URL;
   checkingUpdate.value = true;
   try {
     const res = await axios.post("/api/desktop/check_update", {
-      update_url: source,
-      allow_fallback: true,
-    });
+      update_url: source, allow_fallback: true, reuse_recent: true,
+    }, { timeout: 6500 });
     if (source !== (form.desktop.update_url || DEFAULT_GITHUB_UPDATE_URL)) return;
     updateResult.value = res.data;
     if (res.data.status === "success") {

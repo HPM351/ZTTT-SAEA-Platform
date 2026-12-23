@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from fnmatch import fnmatchcase
 import hashlib
+import http.client
 import json
 import os
 import re
 import stat
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -107,6 +111,48 @@ def describe_source(url: str) -> Dict[str, str]:
     }
 
 
+class _FeedProxy(urllib.request.ProxyHandler):
+    """For public HTTPS feeds, match Windows proxy exceptions against the requested host.
+
+    CPython 3.10's registry proxy handler does blocking forward and reverse DNS even
+    when the proxy resolves the host. Keep the normal handler for other proxy types.
+    """
+
+    def __init__(self, proxies, overrides):
+        super().__init__(proxies)
+        self.exceptions = [s.strip().lower() for s in overrides.split(";") if s.strip()]
+
+    def proxy_open(self, req, proxy, kind):
+        parsed = urllib.parse.urlsplit(proxy)
+        host = urllib.parse.urlsplit(req.full_url).hostname or ""
+        if (kind != "https" or parsed.scheme != "http" or not parsed.netloc or parsed.username is not None
+                or not (host in {"github.com", "gitee.com"}
+                        or host.endswith((".githubusercontent.com", ".github.com", ".gitee.com")))):
+            return super().proxy_open(req, proxy, kind)
+        if any((rule == "<local>" and "." not in host) or fnmatchcase(host, rule)
+               or fnmatchcase(req.host.lower(), rule) for rule in self.exceptions):
+            return None
+        req.set_proxy(parsed.netloc, parsed.scheme)
+        return None
+
+
+def _feed_opener(url):
+    if (os.name != "nt" or not (url in _OFFICIAL_RELEASES or url.startswith(GITEE_RELEASES_PAGE + "/download/"))
+            or urllib.request.getproxies_environment()):
+        return urllib.request.urlopen
+    proxies = urllib.request.getproxies()
+    if not proxies.get("https"):
+        return urllib.request.urlopen
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as key:
+            overrides = winreg.QueryValueEx(key, "ProxyOverride")[0]
+    except OSError:
+        return urllib.request.urlopen
+    return urllib.request.build_opener(_FeedProxy(proxies, str(overrides))).open
+
+
 def _http_get_bytes(url: str, timeout: float = 10.0, user_agent: str = "HPM-OPT-Lab-Updater") -> bytes:
     req = urllib.request.Request(
         url,
@@ -116,7 +162,7 @@ def _http_get_bytes(url: str, timeout: float = 10.0, user_agent: str = "HPM-OPT-
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _feed_opener(url)(req, timeout=timeout) as resp:
         data = resp.read(2 * 1024 * 1024 + 1)
         if len(data) > 2 * 1024 * 1024:
             raise ValueError("更新清单过大。")
@@ -275,13 +321,32 @@ def fetch_release_manifest(
     current_version: str = "0.5.1",
     timeout: float = 10.0,
     fetcher=None,
+    *,
+    check_only=False,
 ) -> Dict[str, Any]:
-    http_fetch = fetcher or (lambda u, t: _http_get_bytes(u, timeout=t, user_agent=f"HPM-OPT-Lab/{current_version}"))
+    fetch = fetcher or (lambda u, t: _http_get_bytes(u, timeout=t, user_agent=f"HPM-OPT-Lab/{current_version}"))
+    deadline = time.monotonic() + timeout
+
+    def http_fetch(target, seconds):
+        if check_only:
+            # Allow the Gitee parser to report a new tag even when its optional
+            # attachment is unavailable. Without a signed manifest installation stays off.
+            reserve = 0.25 if target != url else 0
+            seconds = min(seconds, deadline - time.monotonic() - reserve)
+            if seconds <= 0:
+                raise TimeoutError("检查更新超时")
+        return fetch(target, seconds)
+
     raw = http_fetch(url, timeout)
     try:
         payload = json.loads(raw.decode("utf-8-sig"))
     except Exception as exc:
         raise ValueError(f"更新源返回的不是有效 JSON：{exc}") from exc
+    if check_only and url == GITEE_UPDATE_URL and isinstance(payload, dict) and "version" not in payload:
+        version = normalize_version_text(payload.get("tag_name"))
+        if _VERSION_RE.fullmatch(version) and not is_newer_version(version, current_version):
+            # No patch or checksum is needed for a version we cannot install.
+            payload = {**payload, "assets": []}
     return parse_manifest_payload(payload, url, fetcher=http_fetch)
 
 
@@ -326,68 +391,104 @@ def _signed_asset(manifest: Dict[str, Any], current: str, source_url: str, kind:
     return {"filename": filename, "download_url": url, "sha256": digest, "size": size, "signature": signature}
 
 
+# One check can involve DNS, redirects and multiple Gitee assets. Socket timeouts alone
+# do not bound the wait. A shared, bounded pool lets a slow connection finish off the UI path.
+_FEED_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="update-feed")
+_FALLBACK_AFTER = 0.55
+
+
+def _update_info(current_version, candidate_url, manifest, is_fallback):
+    latest_ver = manifest.get("version") or ""
+    has_update = is_newer_version(latest_ver, current_version)
+    current = normalize_version_text(current_version)
+    patch = _signed_asset(manifest, current, candidate_url, "patch")
+    full = _signed_asset(manifest, current, candidate_url, "full")
+    selected = patch or full or manifest
+    return {
+        "status": "success",
+        "current_version": normalize_version_text(current_version),
+        "latest_version": latest_ver,
+        "has_update": has_update,
+        "notes": manifest.get("notes") or "",
+        "pub_date": manifest.get("pub_date") or "",
+        "kind": "patch" if patch else "full",
+        "can_install": bool(patch or full),
+        "download_url": selected.get("download_url") or "",
+        "sha256": selected.get("sha256") or "",
+        "size": selected.get("size"),
+        "full_size": manifest.get("size"),
+        "full_sha256": full["sha256"] if full else "",
+        "source_id": manifest.get("source_id") or "github",
+        "source_label": manifest.get("source_label") or "GitHub 官方源",
+        "source_url": candidate_url,
+        "release_page_url": manifest.get("release_page_url") or GITHUB_RELEASES_PAGE,
+        "fallback_used": is_fallback,
+        "message": (
+            f"发现新版本 v{latest_ver}"
+            if has_update
+            else f"当前已是最新版本（v{normalize_version_text(current_version)}）"
+        ),
+    }
+
+
 def check_for_update(
     current_version: str,
     preferred_url: Optional[str] = None,
     allow_fallback: bool = True,
-    timeout: float = 8.0,
+    timeout: float = 4.5,
     fetcher=None,
 ) -> Dict[str, Any]:
-    """Check preferred update source; automatically fall back from GitHub to Gitee when unreachable."""
-    primary_url = (preferred_url or "").strip() or GITHUB_UPDATE_URL
-    attempts: List[Tuple[str, bool]] = [(primary_url, False)]
+    """Give the selected source a head start. Only default GitHub permits a mirror."""
+    primary = (preferred_url or "").strip() or GITHUB_UPDATE_URL
+    if primary.rstrip("/") in _OFFICIAL_RELEASES:
+        primary = primary.rstrip("/")
+    mirror = allow_fallback and primary == GITHUB_UPDATE_URL
+    started = time.monotonic()
+    deadline = started + timeout
+    errors = []
 
-    if allow_fallback and primary_url.rstrip("/") == GITHUB_UPDATE_URL.rstrip("/"):
-        attempts.append((GITEE_UPDATE_URL, True))
+    def load(url):
+        manifest = fetch_release_manifest(url, current_version, timeout=deadline - time.monotonic(),
+                                          fetcher=fetcher, check_only=True)
+        version = manifest.get("version", "")
+        if not version or not _SEMVER_RE.match(version):
+            raise ValueError("更新清单的版本号无效")
+        return _update_info(current_version, url, manifest, url != primary)
 
-    errors: List[str] = []
-    for candidate_url, is_fallback in attempts:
-        try:
-            manifest = fetch_release_manifest(
-                candidate_url,
-                current_version=current_version,
-                timeout=timeout,
-                fetcher=fetcher,
-            )
-            latest_ver = manifest.get("version") or ""
-            has_update = is_newer_version(latest_ver, current_version)
-            current = normalize_version_text(current_version)
-            patch = _signed_asset(manifest, current, candidate_url, "patch")
-            full = _signed_asset(manifest, current, candidate_url, "full")
-            selected = patch or full or manifest
-            return {
-                "status": "success",
-                "current_version": normalize_version_text(current_version),
-                "latest_version": latest_ver,
-                "has_update": has_update,
-                "notes": manifest.get("notes") or "",
-                "pub_date": manifest.get("pub_date") or "",
-                "kind": "patch" if patch else "full",
-                "can_install": bool(patch or full),
-                "download_url": selected.get("download_url") or "",
-                "sha256": selected.get("sha256") or "",
-                "size": selected.get("size"),
-                "full_size": manifest.get("size"),
-                "full_sha256": full["sha256"] if full else "",
-                "source_id": manifest.get("source_id") or "github",
-                "source_label": manifest.get("source_label") or "GitHub 官方源",
-                "source_url": candidate_url,
-                "release_page_url": manifest.get("release_page_url") or GITHUB_RELEASES_PAGE,
-                "fallback_used": is_fallback,
-                "message": (
-                    f"发现新版本 v{latest_ver}"
-                    if has_update
-                    else f"当前已是最新版本（v{normalize_version_text(current_version)}）"
-                ),
-            }
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                errors.append(f"{describe_source(candidate_url)['short_label']} 尚未发布任何 Release（HTTP 404）")
-            else:
-                errors.append(f"{describe_source(candidate_url)['short_label']} 请求失败（HTTP {exc.code}）")
-        except Exception as exc:
-            errors.append(f"{describe_source(candidate_url)['short_label']} 连接失败：{exc}")
-
+    pending = {_FEED_POOL.submit(load, primary): primary}
+    alternative = None
+    try:
+        while pending or mirror:
+            now = time.monotonic()
+            if now >= deadline:
+                errors.append("检查更新超时，请稍后重试或切换更新源")
+                break
+            if mirror and (not pending or now - started >= _FALLBACK_AFTER):
+                pending[_FEED_POOL.submit(load, GITEE_UPDATE_URL)] = GITEE_UPDATE_URL
+                mirror = False
+            until = min(deadline, started + _FALLBACK_AFTER) if mirror else deadline
+            done, _ = wait(pending, timeout=until - now, return_when=FIRST_COMPLETED)
+            for future in sorted(done, key=lambda f: pending[f] != primary):
+                url = pending.pop(future)
+                label = describe_source(url)["short_label"]
+                try:
+                    info = future.result()
+                except urllib.error.HTTPError as exc:
+                    errors.append(f"{label} 尚未发布任何 Release（HTTP 404）" if exc.code == 404
+                                  else f"{label} 请求失败（HTTP {exc.code}）")
+                except Exception as exc:
+                    errors.append(f"{label} 连接失败：{exc}")
+                else:
+                    if url == primary or info["has_update"] or not pending:
+                        return info
+                    # A mirror can lag a release. Don't let a negative answer hide a
+                    # newer primary version that arrives within the check deadline.
+                    alternative = info
+    finally:
+        for future in pending:
+            future.cancel()
+    if alternative:
+        return alternative
     return {
         "status": "error",
         "current_version": normalize_version_text(current_version),
@@ -396,6 +497,150 @@ def check_for_update(
         "fallback_used": False,
         "message": "；".join(errors) if errors else "检查更新失败，请检查网络或切换更新源。",
     }
+
+
+def _plain_file(path: Path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("更新包路径必须是普通文件，不能是链接。")
+    return info
+
+
+def _partial_path(folder: Path, asset: dict) -> Path:
+    # The same URL can be reused. Never mix bytes from different builds or mirrors.
+    identity = f'{asset["download_url"]}\n{asset["size"]}\n{asset["sha256"]}'
+    return folder / ("hpm-" + hashlib.sha256(identity.encode()).hexdigest() + ".part")
+
+
+def _matches_asset(part, asset: dict) -> bool:
+    if part.seek(0, os.SEEK_END) != asset["size"]:
+        return False
+    part.seek(0)
+    digest = hashlib.sha256()
+    while chunk := part.read(256 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest() == asset["sha256"]
+
+
+class _RestartDownload(Exception):
+    """The server could not supply the requested suffix."""
+
+
+class _InterruptedDownload(Exception):
+    """Transport failure. Preserve the partial file for the next request."""
+
+
+def _fetch_suffix(part, asset: dict, current: str, timeout: float):
+    start = part.seek(0, os.SEEK_END)
+    size = asset["size"]
+    headers = {"User-Agent": f"HPM-OPT-Lab/{current}", "Accept-Encoding": "identity"}
+    if start:
+        headers["Range"] = f"bytes={start}-"
+    request = urllib.request.Request(asset["download_url"], headers=headers)
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if start and exc.code == 416:
+            raise _RestartDownload from exc
+        if exc.code in (408, 500, 502, 503, 504):
+            raise _InterruptedDownload from exc
+        raise
+    except (OSError, http.client.HTTPException) as exc:
+        raise _InterruptedDownload from exc
+
+    with response:
+        if urllib.parse.urlsplit(response.geturl()).scheme != "https":
+            raise ValueError("安装包下载地址必须使用 HTTPS 协议。")
+        status = getattr(response, "status", 200)
+        meta = getattr(response, "headers", {})
+        if status == 416 and start:
+            raise _RestartDownload
+        if status == 206 and start:
+            expected = f"bytes {start}-{size - 1}/{size}"
+            if meta.get("Content-Range", "").strip().lower() != expected:
+                raise _RestartDownload
+        elif status == 200:
+            # Some mirrors ignore Range. Their body starts at zero, not at our saved offset.
+            start = 0
+            part.seek(0)
+            part.truncate()
+        else:
+            raise ValueError("更新源返回了意外的下载状态，请重新检查更新。")
+        length = meta.get("Content-Length")
+        if ((length is not None and str(length).strip() != str(size - start))
+                or meta.get("Content-Encoding", "identity").lower() != "identity"):
+            if start:
+                raise _RestartDownload
+            raise ValueError("更新包大小或编码与清单不符，请重新检查更新。")
+        while True:
+            try:
+                chunk = response.read(256 * 1024)
+            except (OSError, http.client.HTTPException) as exc:
+                raise _InterruptedDownload from exc
+            if not chunk:
+                # http.client can return EOF instead of IncompleteRead for bounded reads.
+                if part.tell() < size and (length is not None or status == 206):
+                    raise _InterruptedDownload
+                return
+            if part.tell() + len(chunk) > size:
+                raise ValueError("更新包超出清单所示大小，已停止下载。")
+            part.write(chunk)
+
+
+def _complete_download(part, asset: dict, current: str, timeout: float):
+    # A connection may drop before we discover that the mirror rejects Range.
+    # Allow one transport retry and one clean restart, at most three requests in all.
+    retried = restarted = False
+    while True:
+        if part.seek(0, os.SEEK_END) >= asset["size"]:
+            if _matches_asset(part, asset):
+                return
+            part.truncate(0)
+        try:
+            _fetch_suffix(part, asset, current, timeout)
+        except _RestartDownload:
+            part.truncate(0)
+            if restarted:
+                raise ValueError("更新源无法续传，请重试下载。") from None
+            restarted = True
+        except _InterruptedDownload as exc:
+            if retried:
+                raise OSError("下载中断，请检查网络后重试，可从已下载的位置继续。") from exc
+            retried = True
+        else:
+            if not _matches_asset(part, asset):
+                raise ValueError("更新包大小或 SHA256 校验未通过，请重试。")
+            return
+
+
+def _stage_asset(folder: Path, asset: dict, current: str, timeout: float):
+    target = folder / asset["filename"]
+    _plain_file(target)
+    path = _partial_path(folder, asset)
+    previous = _plain_file(path)
+    # Exclusive create for new checkpoints. For existing files, compare the open handle
+    # with lstat before writing or truncating anything in the temporary directory.
+    with path.open("r+b" if previous else "x+b") as part:
+        info = os.fstat(part.fileno())
+        if info.st_nlink != 1 or (previous and not os.path.samestat(previous, info)):
+            raise ValueError("更新临时文件已被替换，请重试。")
+        try:
+            _complete_download(part, asset, current, timeout)
+        except ValueError:
+            part.close()
+            saved = _plain_file(path)
+            if saved and os.path.samestat(info, saved):
+                path.unlink(missing_ok=True)
+            raise
+    saved = _plain_file(path)
+    if not saved or not os.path.samestat(info, saved):
+        raise ValueError("更新临时文件已被替换，请重试。")
+    path.replace(target)
 
 
 def download_update(
@@ -423,26 +668,7 @@ def download_update(
     target_dir.mkdir(parents=True, exist_ok=True)
     if target_dir.is_symlink() or getattr(target_dir.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise ValueError("更新临时目录不能是链接。")
-    req = urllib.request.Request(asset["download_url"], headers={"User-Agent": f"HPM-OPT-Lab/{current}"})
-    hasher = hashlib.sha256()
-    total = 0
-    part = tempfile.NamedTemporaryFile(dir=target_dir, suffix=".part", delete=False)
-    part_path = Path(part.name)
-    try:
-        with part, urllib.request.urlopen(req, timeout=timeout) as resp:
-            if urllib.parse.urlsplit(resp.geturl()).scheme != "https":
-                raise ValueError("安装包下载地址必须使用 HTTPS 协议。")
-            while chunk := resp.read(256 * 1024):
-                total += len(chunk)
-                if total > asset["size"]:
-                    raise ValueError("更新包超出清单所示大小，已停止下载。")
-                hasher.update(chunk)
-                part.write(chunk)
-        if total != asset["size"] or hasher.hexdigest() != asset["sha256"]:
-            raise ValueError("更新包大小或 SHA256 校验未通过，请重试。")
-        part_path.replace(target_dir / asset["filename"])
-    finally:
-        part_path.unlink(missing_ok=True)
+    _stage_asset(target_dir, asset, current, timeout)
 
     # No executable path crosses the webview. Rust independently derives the filename,
     # verifies the Ed25519 signature and on-disk digest, then reserves and launches.
