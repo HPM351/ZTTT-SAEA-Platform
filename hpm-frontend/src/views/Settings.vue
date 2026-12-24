@@ -1146,7 +1146,7 @@ const sections = [
 const activeSection = ref("sec-sim");
 const settingsPage = ref(null);
 let sectionObserver;
-let selectedAtEnd = "";
+let scrollAnchor = null;
 
 const loading = ref(false);
 const settingsLoaded = ref(false);
@@ -1806,18 +1806,23 @@ const llmSourceMeta = computed(() => {
   return map[llmKeyMeta.source] || map.none;
 });
 
+const sectionTop = (page, card) =>
+  page.scrollTop + card.getBoundingClientRect().top - page.getBoundingClientRect().top;
+
 const syncSection = () => {
   const page = settingsPage.value;
   if (!page) return;
+  // A user scroll always wins, including when a resize notification is pending.
+  if (scrollAnchor && Math.abs(page.scrollTop - scrollAnchor.position) > 1) scrollAnchor = null;
   const cards = page.querySelectorAll(".settings-content > .settings-card");
   if (!cards.length) return;
   const remaining = page.scrollHeight - page.clientHeight - page.scrollTop;
   if (page.scrollTop > 0 && remaining <= 1) {
     // The last card can be too short to reach the top of the scroll container.
-    activeSection.value = selectedAtEnd || cards[cards.length - 1].id;
+    scrollAnchor ??= { card: null, position: page.scrollTop };
+    activeSection.value = scrollAnchor.card?.id || cards[cards.length - 1].id;
     return;
   }
-  selectedAtEnd = "";
   const readingLine = page.getBoundingClientRect().top + Math.min(page.clientHeight / 4, 144);
   let current = cards[0];
   for (const card of cards) {
@@ -1827,21 +1832,32 @@ const syncSection = () => {
   activeSection.value = current.id;
 };
 
+const syncSectionLayout = () => {
+  const page = settingsPage.value;
+  if (!page) return;
+  // The WeChat preview expands only once it enters the viewport. Recompute
+  // the destination using the new height while the reader is still there.
+  if (scrollAnchor && Math.abs(page.scrollTop - scrollAnchor.position) <= 1) {
+    const card = scrollAnchor.card;
+    page.scrollTop = card ? sectionTop(page, card) : page.scrollHeight;
+    scrollAnchor.position = page.scrollTop;
+  }
+  syncSection();
+};
+
 const scrollToSection = (id) => {
   const page = settingsPage.value;
   const card = page?.querySelector("#" + id);
   if (!card) return;
-  const top = page.scrollTop + card.getBoundingClientRect().top - page.getBoundingClientRect().top;
-  // On a tall screen several links may share the same maximum scroll position.
-  // Keep the chosen link there only until the user scrolls away.
-  selectedAtEnd = "";
-  if (top >= page.scrollHeight - page.clientHeight - 1 && id !== sections[sections.length - 1].id) {
-    selectedAtEnd = id;
-    page.scrollTop = page.scrollHeight;
+  const top = sectionTop(page, card);
+  scrollAnchor = null;
+  if (id === "sec-desktop" || top >= page.scrollHeight - page.clientHeight - 1) {
+    page.scrollTop = top;
+    scrollAnchor = { card, position: page.scrollTop };
+    syncSection();
   } else {
     page.scrollTo({ top, behavior: "smooth" });
   }
-  syncSection();
 };
 
 const switchTheme = (nextDark) => {
@@ -2278,7 +2294,7 @@ const saveAllSettings = async () => {
 
 onMounted(() => {
   const page = settingsPage.value;
-  sectionObserver = new ResizeObserver(syncSection);
+  sectionObserver = new ResizeObserver(syncSectionLayout);
   sectionObserver.observe(page);
   sectionObserver.observe(page.querySelector(".settings-container"));
   page.querySelectorAll(".settings-content > .settings-card").forEach(card => sectionObserver.observe(card));
@@ -2289,6 +2305,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   sectionObserver?.disconnect();
+  scrollAnchor = null;
   window.removeEventListener("hpm-addons-changed", refreshAddons);
 });
 </script>

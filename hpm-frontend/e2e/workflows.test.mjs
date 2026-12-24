@@ -190,13 +190,63 @@ flow('11 设置导航跟随内部滚动、点击与卡片高度变化', async pa
   await page.addInitScript(() => { window.__TAURI_INTERNALS__ = { invoke: async () => true }; });
   await page.route('**/api/desktop/check_update', route =>
     route.fulfill({ json: { status: 'success', has_update: false } }));
+  const commands = [
+    ['progress', '进度', '算到哪了', '当前任务、已完成量和运行阶段'],
+    ['best', '最优结果'], ['params', '最优参数'], ['trend', '收敛趋势'], ['time', '运行时间'],
+    ['recent', '最近任务'], ['last', '上次任务'], ['system', '电脑状态'], ['help', '帮助'],
+  ].map(([id, label, example = label, description = label]) => ({ id, label, example, description }));
   await page.route('**/api/wechat/status', route =>
-    route.fulfill({ json: { status: 'success', state: 'idle', bound: false, commands: [] } }));
-  await action(page, 'settings', () => page.reload(), 'GET');
+    route.fulfill({ json: { state: 'idle', bound: false, saved: false, can_save: true, commands } }));
+  const reply = ['混合 BO 测试任务', '已完成 4 / 10', '状态 运行中', '当前阶段 优化',
+    '已用时间 8 分钟', '最近记录 4', '可行点 2', '任务预览结束'].join('\n');
+  let previewReady;
+  await page.route('**/api/wechat/preview?*', async route => {
+    await previewReady;
+    await route.fulfill({ json: { text: reply } });
+  });
+  const aligned = id => page.waitForFunction(sectionId => {
+    const el = document.querySelector('.settings-page');
+    const offset = document.getElementById(sectionId).getBoundingClientRect().top - el.getBoundingClientRect().top;
+    return Math.abs(Math.min(offset, el.scrollHeight - el.clientHeight - el.scrollTop)) <= 1;
+  }, id);
+  for (const manual of [false, true]) {
+    let release;
+    previewReady = new Promise(resolve => { release = resolve; });
+    await action(page, 'settings', () => page.reload(), 'GET');
+    await scroller.evaluate(el => { el.scrollTop = 0; });
+    await current('sec-sim');
+    await button(nav, '外观与桌面更新').click();
+    const wechat = page.locator('#sec-wechat');
+    try {
+      await visible(wechat.locator('.reply[aria-busy=true]'));
+      await aligned('sec-desktop');
+      await current('sec-desktop');
+      if (manual) {
+        await page.mouse.move(940, 400);
+        await page.mouse.wheel(0, await scroller.evaluate(el => Math.round(
+          el.querySelector('#sec-wechat').getBoundingClientRect().top - el.getBoundingClientRect().top - 16)));
+        await current('sec-wechat');
+      }
+      const before = await wechat.evaluate(el => ({ height: el.offsetHeight, y: el.closest('.settings-page').scrollTop }));
+      release();
+      await visible(wechat.locator('.reply').filter({ hasText: '任务预览结束' }));
+      assert.ok(await wechat.evaluate(el => el.offsetHeight) > before.height, '预览必须实际撑高卡片');
+      if (!manual) {
+        await aligned('sec-desktop');
+        await current('sec-desktop');
+      } else {
+        // Allow the layout observer and its queued update to run before checking cancellation.
+        await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+        assert.ok(Math.abs(await scroller.evaluate(el => el.scrollTop) - before.y) <= 1);
+        await current('sec-wechat');
+      }
+    } finally {
+      release();
+    }
+  }
   await button(nav, '微信只读助手').click();
+  await aligned('sec-wechat');
   await current('sec-wechat');
-  await button(nav, '外观与桌面更新').click();
-  await current('sec-desktop');
   await page.mouse.move(940, 400);
   await page.mouse.wheel(0, -await scroller.evaluate(el => el.scrollHeight));
   await current('sec-sim');

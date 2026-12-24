@@ -37,7 +37,7 @@
 - **工作流不往 Gitee 传安装包**：GitHub 的机器传到 Gitee 不到 0.8 Mbps，12-15 和 12-16 两次都超时，所以刚发完时下载页只有 GitHub 链接。发版后在本机运行下面这条命令补镜像：
 
   ```powershell
-  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 0.9.1
+  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 0.9.2
   ```
 
   它从 GitHub 下载发布的安装包、补丁和清单，核对签名和文件后用本机 Git 保存的 Gitee 登录上传。也可以用环境变量 `GITEE_TOKEN` 指定令牌。上传后逐个匿名下载并比对，通过后才更新 `site` 分支。手工在 Gitee 网页上传过时，加 `--page-only` 只核对和生成下载页。之后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。
@@ -50,7 +50,7 @@
 
 ```powershell
 .\desktop\build_release.ps1 -PatchFrom 0.7.5,0.7.4 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\local-test
-.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 0.9.1 --require-signature
+.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 0.9.2 --require-signature
 ```
 
 - [生成脚本](../tools/build_patches.py)从缓存或 GitHub 读取历史安装包并验证。0.7.1 至 0.7.3 使用已核对的正式版 SHA256，后续版本同时验证签名。按解包后的实际文件比较，包括 Python 依赖和前端分块。体积达到完整包 70% 的补丁会被略过。下载时按来源、大小和内容摘要区分断点，服务器不支持 Range 时从头下载。
