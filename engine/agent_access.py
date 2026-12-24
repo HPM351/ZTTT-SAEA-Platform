@@ -94,13 +94,15 @@ def _snapshot(path, dest, project):
 
 def _probe(runtime, project=None, ref=None, *, history_db=None):
     """Perform the actual stdio handshake. Never execute a command from a client-edited file."""
-    args = [runtime["python"], "-I", "-B", "-X", "utf8", runtime["server"]]
-    args.extend(["--project", str(project)] if project else ["--workspace"])
-    args.extend(["--engine-python", runtime["engine_python"]])
+    from tools.bo_mcp.make_client import launch_args
+    options = ["--project", str(project)] if project else ["--workspace"]
+    if runtime["mode"] != "desktop":
+        options.extend(["--engine-python", runtime["engine_python"]])
     if history_db:
-        args.extend(["--history-db", str(history_db)])
+        options.extend(["--history-db", str(history_db)])
     if ref:
-        args.extend(["--reference", str(ref)])
+        options.extend(["--reference", str(ref)])
+    args = [runtime["python"], *launch_args(runtime, options)]
     env = dict(os.environ, PYTHONUTF8="1")
     with subprocess.Popen(args, cwd=Path(runtime["server"]).parent, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
@@ -192,6 +194,8 @@ def _action(request, generate):
                     result["tasks"] = _snapshot(database.DB_PATH, history, project)
                 kit = client.generate(project, ref, history, root / "client", history_db=live)
                 result.update(id=token, directory=str(kit), exports=str(kit / "exports"),
+                              install_prompt=client.install_prompt(kit, workspace=project is None,
+                                                                  history=bool(live or history)),
                               codex=(kit / "codex.toml").read_text(encoding="utf8"),
                               mcp=(kit / "mcp.json").read_text(encoding="utf8"))
             except Exception:

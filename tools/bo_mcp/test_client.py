@@ -109,7 +109,7 @@ class ClientTests(unittest.TestCase):
 
     def test_desktop_uses_only_bundled_interpreter_sdk_and_skill(self):
         self.assertEqual(client.runtime_info()["mode"], "source")
-        package = self.out / "安装版"
+        package = self.out / "HPM-OPT Lab"
         app = package / "app/tools/bo_mcp"
         python = package / "runtime/python.exe"
         for name in ("server.py", "worker.py", "draft.py", "desktop_server.py", "CLIENT.md",
@@ -129,17 +129,30 @@ class ClientTests(unittest.TestCase):
             generic = read_toml(workspace / "codex.toml")
             self.assertEqual(generic["command"], python.as_posix())
             self.assertEqual(generic["args"][4:], [
-                (app / "desktop_server.py").as_posix(), "--workspace", "--engine-python", python.as_posix(),
-                "--history-db", self.db.as_posix(), "--export-dir", (workspace / "exports").as_posix()])
+                "-m", "tools.bo_mcp.desktop_server", "--workspace",
+                "--history-db", self.db.as_uri(), "--export-dir", (workspace / "exports").as_uri()])
+            self.assertEqual(" ".join(generic["args"]).split(), generic["args"])
+            self.assertEqual(Path(desktop_server.decode_argument(generic["args"][-3])), self.db)
+            self.assertEqual(Path(desktop_server.decode_argument(generic["args"][-1])), workspace / "exports")
             self.assertTrue((workspace / client.SKILL / "references/cases.md").is_file())
         cfg = json.loads((kit / "mcp.json").read_text(encoding="utf-8"))["mcpServers"][client.SERVICE]
         self.assertEqual(cfg, read_toml(kit / "codex.toml"))
         self.assertEqual(cfg["command"], python.as_posix())
-        self.assertEqual(cfg["args"][4], (app / "desktop_server.py").as_posix())
-        self.assertEqual(cfg["args"][cfg["args"].index("--engine-python") + 1], python.as_posix())
+        self.assertEqual(cfg["args"][4:7], ["-m", "tools.bo_mcp.desktop_server", "--project"])
+        self.assertNotIn("--engine-python", cfg["args"])
+        self.assertEqual(" ".join(cfg["args"]).split(), cfg["args"])
+        self.assertEqual(Path(desktop_server.decode_argument(cfg["args"][7])), self.project)
         self.assertTrue((kit / client.SKILL / "references/cases.md").is_file())
         self.assertFalse(any(".venv" in arg for arg in cfg["args"]))
         self.assertEqual(set(cfg), {"command", "args"})
+
+    def test_desktop_paths_preserve_literal_percent_and_reject_network_uris(self):
+        path = self.out / "历史 100%20 #1.db"
+        self.assertEqual(Path(desktop_server.decode_argument(path.as_uri())), path)
+        self.assertEqual(desktop_server.decode_argument(str(path)), str(path))
+        for url in ("file://host/share/data", "file:////host/share/data", "file:///a%00b"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                desktop_server.decode_argument(url)
 
     def test_desktop_selected_cst_survives_external_launch_and_workspace_change(self):
         install = self.out / "安装版"

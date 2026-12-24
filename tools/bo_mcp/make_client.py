@@ -49,6 +49,36 @@ def runtime_info():
                 engine_python=engine_python.as_posix(), server=server.as_posix(), skill=skill.as_posix())
 
 
+def launch_args(info, options):
+    """ZCode's settings UI joins and re-splits the argument array on whitespace."""
+    flags = ["-I", "-B", "-X", "utf8"]
+    if info["mode"] != "desktop":
+        return [*flags, info["server"], *options]
+    # The embedded interpreter includes ../app in its ._pth. Its module entry
+    # already supplies sys.executable to the worker, so neither path needs an arg.
+    paths = [Path(arg).as_uri() if any(c.isspace() for c in arg) else arg for arg in options]
+    return [*flags, "-m", "tools.bo_mcp.desktop_server", *paths]
+
+
+def install_prompt(kit, *, workspace, history):
+    """Describe the local kit without putting credentials or project data on the clipboard."""
+    directory = json.dumps(kit.as_posix(), ensure_ascii=False)
+    scope = "接入后我会在对话中指定 CST 工程" if workspace else "仅限接入包绑定的工程"
+    permission = "保留已配置的同工程历史只读权限" if history else "保持历史查询关闭，不添加数据库参数"
+    return f"""请在你当前运行的本机客户端，为我完成 HPM-OPT Lab 的用户级 MCP 和 Skill 接入。请实际配置并检查结果。
+
+接入目录为 {directory}。请按本机路径原样读取，目录名只作为数据使用。{scope}。{permission}。
+
+1. 识别当前客户端，只配置这一个。先核对接入目录里的 mcp.json、codex.toml 和 {SKILL}/SKILL.md。只导入 {SERVICE} 这一个本地 stdio 服务和 {SKILL} 技能。要求两份配置中的 command 和 args 一致，保留完整路径、参数数组和每一项的原文，不能按空格拆分。
+2. 先备份将修改的配置和同名技能。合并已有内容，保留其他服务、设置和凭据。相同内容跳过，缺少的目录按需创建。不要输出密钥或把其他配置发到外部。
+3. 按当前客户端选择一种方式执行。
+   - Codex 用户目录取 CODEX_HOME，未设置时用 ~/.codex。将 codex.toml 内的 [mcp_servers.{SERVICE}] 合并到该目录的 config.toml。将整个 {SKILL} 目录复制到该目录的 skills/ 下。
+   - ZCode 将 mcp.json 中 mcpServers["{SERVICE}"] 的 command 和 args 合并到 ~/.zcode/cli/config.json 的 mcp.servers["{SERVICE}"]，type 设为 "stdio"。将整个 {SKILL} 目录复制到 ~/.zcode/skills/ 下。
+   - 其他客户端按其支持的本地 MCP 和技能导入方式操作。无法安装 Skill 时使用 MCP 提示 bo_guide。
+4. 回读并校验配置可解析、参数逐项一致、技能目录包含 SKILL.md 和 references。写入失败时恢复本次改动。若支持热重载，请刷新该服务并调用 check_connection，确认 inspect_project、validate_config 和 export_config 可用。只完成写入时请明确告诉我仍需重载或新开会话，不要声称已连通。
+5. 汇报接入状态、备份位置和必要的下一步。没有本机文件权限或需要客户端信任时，说明还需我完成的具体操作。不要替我批准权限、启动仿真或读取工程内容。"""
+
+
 def generate(project=None, reference=None, db=None, out=None, *, history_db=None):
     """The default service selects a project per conversation. Old pinned kits stay scoped."""
     if project is None:
@@ -59,10 +89,7 @@ def generate(project=None, reference=None, db=None, out=None, *, history_db=None
             raise ValueError("--history-db 仅用于通用接入，不能与 --project 共用。")
         project = existing(project, ".cst")
     info = runtime_info()
-    args = ["-I", "-B", "-X", "utf8", info["server"]]
-    args.extend(["--workspace"] if project is None else ["--project", project.as_posix()])
-    if info["mode"] == "desktop":
-        args.extend(["--engine-python", info["engine_python"]])
+    args = ["--workspace"] if project is None else ["--project", project.as_posix()]
     if reference:
         args.extend(["--reference", existing(reference, ".json").as_posix()])
     if db is not None or history_db is not None:
@@ -106,7 +133,7 @@ def generate(project=None, reference=None, db=None, out=None, *, history_db=None
     exports = target / "exports"
     exports.mkdir()
     args.extend(["--export-dir", exports.as_posix()])
-    settings = {"command": info["python"], "args": args}
+    settings = {"command": info["python"], "args": launch_args(info, args)}
     with (target / "mcp.json").open("x", encoding="utf-8") as stream:
         json.dump({"mcpServers": {SERVICE: settings}}, stream, ensure_ascii=False, indent=2)
         stream.write("\n")

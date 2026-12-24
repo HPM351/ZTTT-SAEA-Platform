@@ -152,6 +152,56 @@ flow('02 设置写入临时目录、刷新后读取、切换主题', async page 
   await visible(page.locator('[aria-label="深色主题"][aria-pressed="true"]'));
 });
 
+flow('11 设置导航跟随内部滚动、点击与卡片高度变化', async page => {
+  await action(page, 'settings', () => page.goto(origin + '/settings'), 'GET');
+  const scroller = page.locator('.settings-page');
+  const nav = page.locator('.settings-nav');
+  const current = id => visible(nav.locator(`.is-active[aria-current="location"][aria-controls="${id}"]`));
+  await current('sec-sim');
+  await page.mouse.move(940, 400);
+  await page.mouse.wheel(0, await page.locator('#sec-sim').evaluate(el => el.offsetHeight + 160));
+  await current('sec-storage');
+  assert.equal(await page.evaluate(() => window.scrollY), 0);
+  await button(nav, '前端 AI 助手').click();
+  await page.waitForFunction(() => Math.abs(document.querySelector('#sec-chat-llm').getBoundingClientRect().top
+    - document.querySelector('.settings-page').getBoundingClientRect().top) <= 1);
+  await current('sec-chat-llm');
+
+  // Simulate a section expanding after loading, without relying on a scroll event.
+  await scroller.evaluate(el => {
+    el.style.overflowAnchor = 'none';
+    el.querySelector('#sec-llm').style.paddingBottom = '400px';
+  });
+  await current('sec-llm');
+  await scroller.evaluate(el => { el.querySelector('#sec-llm').style.paddingBottom = ''; });
+  await current('sec-chat-llm');
+
+  await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await current('sec-desktop');
+  await button(nav, '可选功能组件').click();
+  await current('sec-addons');
+  await button(nav, '界面外观').click();
+  await current('sec-desktop');
+  await scroller.evaluate(el => { el.scrollTop = 0; });
+  await current('sec-sim');
+  assert.equal(await nav.locator('.is-active').count(), 1);
+
+  // Desktop has a different list of cards and a taller final section.
+  await page.addInitScript(() => { window.__TAURI_INTERNALS__ = { invoke: async () => true }; });
+  await page.route('**/api/desktop/check_update', route =>
+    route.fulfill({ json: { status: 'success', has_update: false } }));
+  await page.route('**/api/wechat/status', route =>
+    route.fulfill({ json: { status: 'success', state: 'idle', bound: false, commands: [] } }));
+  await action(page, 'settings', () => page.reload(), 'GET');
+  await button(nav, '微信只读助手').click();
+  await current('sec-wechat');
+  await button(nav, '外观与桌面更新').click();
+  await current('sec-desktop');
+  await page.mouse.move(940, 400);
+  await page.mouse.wheel(0, -await scroller.evaluate(el => el.scrollHeight));
+  await current('sec-sim');
+});
+
 for (const [kind, path, label, start, api, count] of [
   ['sweep', 'cst-sweep', '03 扫参配置、启动、推送、落库', '启动网格扫参', 'start_sweep', 3],
   ['optimization', 'cst-opt', '04 优化配置、启动、推送、落库', '启动联合优化', 'start_optimization', 8],

@@ -9,15 +9,23 @@ const file = new URL("../src/components/BoAgentAccess.vue", import.meta.url);
 const { descriptor } = parse(readFileSync(file, "utf8"), { filename: file.pathname });
 const { content } = compileScript(descriptor, { id: "access", inlineTemplate: true });
 const js = content.replace(/from ['"]vue['"]/g, 'from "' + import.meta.resolve("vue") + '"')
-  .replace("import axios from 'axios';", "export const axios = {};")
-  .replace("import { useMessage } from 'naive-ui';", "const useMessage = () => ({});");
-const { default: Access, axios } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
+  .replace("import axios from 'axios';", "export const axios = {}, navigator = {};")
+  .replace("import { useMessage } from 'naive-ui';", "const useMessage = () => ({ success() {} });");
+const { default: Access, axios, navigator } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
+const installButton = "生成并复制 Agent 接入提示词";
+const installPrompt = "接入 hpm-bo-draft\n请读取本机目录 D:/安装 目录/kit，并核对 MCP 和 Skill。";
 
 function fixture() {
-  const requests = [];
+  const requests = [], copied = [];
+  navigator.clipboard = { async writeText(text) { copied.push(text); } };
   axios.post = async (path, body) => {
     requests.push([path, body]);
-    return { data: { workspace: true, tools: 14, history: body.history, directory: "agent-kit" } };
+    const data = { workspace: true, tools: 14, history: body.history };
+    if (path.endsWith("/generate")) {
+      data.directory = "agent-kit";
+      data.install_prompt = installPrompt + (body.history ? "已授权历史" : "不读取历史");
+    }
+    return { data };
   };
   const render = Access.setup({});
   async function view() {
@@ -33,8 +41,53 @@ function fixture() {
     const html = await renderToString(app);
     return { html, controls, history: controls["允许只读查询同工程的历史记录"] };
   }
-  return { view, requests };
+  return { view, requests, copied };
 }
+
+test("一键准备本机接入并复制后端提示词，试用指令与接入分开", async () => {
+  const { view, requests, copied } = fixture();
+  const click = async (label) => (await view()).controls[label].onClick();
+  await click(installButton);
+  assert.deepEqual(requests, [["/api/settings/bo-agent/generate", { history: true }]]);
+  assert.deepEqual(copied, [installPrompt + "已授权历史"]);
+  assert.match((await view()).html, /接入提示词已复制/);
+  await click(installButton);
+  assert.equal(requests.length, 1, "重复复制不应创建多份接入配置");
+  await click("复制试用指令");
+  assert.match(copied.at(-1), /inspect_project/);
+  assert.doesNotMatch(copied.at(-1), /安装 目录/);
+});
+
+test("剪贴板受限时展示完整文本，撤销历史授权后重新生成", async () => {
+  const { view, requests, copied } = fixture();
+  navigator.clipboard = undefined;
+  await (await view()).controls[installButton].onClick();
+  const denied = await view();
+  assert.ok(denied.html.includes(installPrompt + "已授权历史"));
+  assert.match(denied.html, /textarea[^>]*readonly/);
+  assert.doesNotMatch(denied.html, /提示词已复制/);
+  denied.history["onUpdate:checked"](false);
+  await nextTick();
+  const changed = await view();
+  assert.doesNotMatch(changed.html, /已授权历史|安装 目录|agent-kit/);
+  navigator.clipboard = { async writeText(text) { copied.push(text); } };
+  await changed.controls[installButton].onClick();
+  assert.deepEqual(copied, [installPrompt + "不读取历史"]);
+  assert.deepEqual(requests.at(-1), ["/api/settings/bo-agent/generate", { history: false }]);
+});
+
+test("连接失败或后端未提供接入提示词时不写入剪贴板，仍允许手动配置", async () => {
+  const { view, copied } = fixture();
+  axios.post = async () => { throw new Error("连接失败"); };
+  await (await view()).controls[installButton].onClick();
+  assert.match((await view()).html, /连接失败/);
+  axios.post = async () => ({ data: { tools: 12, directory: "agent-kit" } });
+  await (await view()).controls[installButton].onClick();
+  const fallback = await view();
+  assert.match(fallback.html, /未生成接入提示词/);
+  assert.ok(fallback.controls["复制 ZCode / MCP JSON"]);
+  assert.deepEqual(copied, []);
+});
 
 test("MCP 连接检测和接入配置生成无需指定工程或参考文件", async () => {
   const { view, requests } = fixture();

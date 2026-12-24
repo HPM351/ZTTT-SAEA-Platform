@@ -260,7 +260,9 @@ def smoke_bo_agent(data):
     put(model / "Parameters.json", b'{"parameters":[{"name":"radius","expr":"10"}]}')
     kit = generate(out=data / "agent-kit", history_db=data / "saea_data.db")
     entry = json.loads((kit / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["hpm-bo-draft"]
-    if (entry["command"] != runtime["python"] or runtime["server"] not in entry["args"]
+    if (entry["command"] != runtime["python"]
+            or entry["args"][:6] != ["-I", "-B", "-X", "utf8", "-m", "tools.bo_mcp.desktop_server"]
+            or " ".join(entry["args"]).split() != entry["args"]
             or "--workspace" not in entry["args"] or "--project" in entry["args"]
             or "--history-db" not in entry["args"]
             or not (kit / "hpm-bo-optimization/references/cases.md").is_file()):

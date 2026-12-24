@@ -13,6 +13,19 @@ def _local(value):
     return None
 
 
+def decode_argument(arg):
+    """Only generated local file URIs need decoding. Leave old kits untouched."""
+    if not arg.startswith("file://"):
+        return arg
+    from urllib.request import url2pathname
+    if not arg.startswith("file:///") or arg.startswith("file:////"):
+        raise ValueError("需要本机文件路径。")
+    path = url2pathname(arg[len("file://"):])
+    if not _local(path):
+        raise ValueError("需要本机绝对路径。")
+    return path
+
+
 def worker_environment(env):
     """The probe and an outside agent can both have unrelated credentials in their environment."""
     keys = {
@@ -68,7 +81,8 @@ def main():
     sys.path[:0] = [str(here), str(sdk)]
     site.addsitedir(str(sdk))
     from server import create_server, options
-    # A connection probe may omit the source-checkout engine override.
+    sys.argv[1:] = [decode_argument(arg) for arg in sys.argv[1:]]
+    # Older kits explicitly supplied the interpreter. New kits use this runtime.
     if "--engine-python" not in sys.argv[1:]:
         sys.argv.extend(["--engine-python", sys.executable])
     create_server(options()).run(transport="stdio")

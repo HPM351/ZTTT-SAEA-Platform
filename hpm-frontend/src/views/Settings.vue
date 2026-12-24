@@ -1,5 +1,5 @@
 <template>
-  <div class="settings-page">
+  <div ref="settingsPage" class="settings-page" @scroll.passive="syncSection">
     <div class="settings-container">
       <!-- 顶部标题栏 -->
       <header class="page-head">
@@ -57,6 +57,8 @@
             type="button"
             class="sec-nav-btn"
             :class="{ 'is-active': activeSection === sec.id }"
+            :aria-controls="sec.id"
+            :aria-current="activeSection === sec.id ? 'location' : undefined"
             @click="scrollToSection(sec.id)"
           >
             <component :is="sec.icon" :size="16" :stroke-width="1.8" aria-hidden="true" />
@@ -1142,6 +1144,9 @@ const sections = [
   { id: "sec-desktop", label: desktopWindow ? "外观与桌面更新" : "界面外观", icon: Monitor },
 ];
 const activeSection = ref("sec-sim");
+const settingsPage = ref(null);
+let sectionObserver;
+let selectedAtEnd = "";
 
 const loading = ref(false);
 const settingsLoaded = ref(false);
@@ -1801,12 +1806,42 @@ const llmSourceMeta = computed(() => {
   return map[llmKeyMeta.source] || map.none;
 });
 
-const scrollToSection = (id) => {
-  activeSection.value = id;
-  const el = document.getElementById(id);
-  if (el) {
-    el.scrollIntoView({ behavior: "smooth", block: "start" });
+const syncSection = () => {
+  const page = settingsPage.value;
+  if (!page) return;
+  const cards = page.querySelectorAll(".settings-content > .settings-card");
+  if (!cards.length) return;
+  const remaining = page.scrollHeight - page.clientHeight - page.scrollTop;
+  if (page.scrollTop > 0 && remaining <= 1) {
+    // The last card can be too short to reach the top of the scroll container.
+    activeSection.value = selectedAtEnd || cards[cards.length - 1].id;
+    return;
   }
+  selectedAtEnd = "";
+  const readingLine = page.getBoundingClientRect().top + Math.min(page.clientHeight / 4, 144);
+  let current = cards[0];
+  for (const card of cards) {
+    if (card.getBoundingClientRect().top > readingLine) break;
+    current = card;
+  }
+  activeSection.value = current.id;
+};
+
+const scrollToSection = (id) => {
+  const page = settingsPage.value;
+  const card = page?.querySelector("#" + id);
+  if (!card) return;
+  const top = page.scrollTop + card.getBoundingClientRect().top - page.getBoundingClientRect().top;
+  // On a tall screen several links may share the same maximum scroll position.
+  // Keep the chosen link there only until the user scrolls away.
+  selectedAtEnd = "";
+  if (top >= page.scrollHeight - page.clientHeight - 1 && id !== sections[sections.length - 1].id) {
+    selectedAtEnd = id;
+    page.scrollTop = page.scrollHeight;
+  } else {
+    page.scrollTo({ top, behavior: "smooth" });
+  }
+  syncSection();
 };
 
 const switchTheme = (nextDark) => {
@@ -2242,11 +2277,18 @@ const saveAllSettings = async () => {
 };
 
 onMounted(() => {
+  const page = settingsPage.value;
+  sectionObserver = new ResizeObserver(syncSection);
+  sectionObserver.observe(page);
+  sectionObserver.observe(page.querySelector(".settings-container"));
+  page.querySelectorAll(".settings-content > .settings-card").forEach(card => sectionObserver.observe(card));
+  syncSection();
   fetchSettings();
   window.addEventListener("hpm-addons-changed", refreshAddons);
 });
 
 onBeforeUnmount(() => {
+  sectionObserver?.disconnect();
   window.removeEventListener("hpm-addons-changed", refreshAddons);
 });
 </script>

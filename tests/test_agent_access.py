@@ -93,8 +93,8 @@ class AgentAccessTests(unittest.TestCase):
                          ("desktop", 1, 2, ["fixture"]))
         args, options = self.launch.call_args
         python = (self.runtime / "python.exe").as_posix()
-        self.assertEqual(args[0], [python, "-I", "-B", "-X", "utf8", (self.here / "desktop_server.py").as_posix(),
-                                   "--project", str(self.project), "--engine-python", python,
+        self.assertEqual(args[0], [python, "-I", "-B", "-X", "utf8", "-m", "tools.bo_mcp.desktop_server",
+                                   "--project", self.project.as_uri(),
                                    "--reference", str(self.ref)])
         self.assertEqual(Path(options["cwd"]), self.here)
         self.assertFalse(options.get("shell"))
@@ -133,6 +133,18 @@ class AgentAccessTests(unittest.TestCase):
             self.assertTrue(result["workspace"])
             self.assertEqual(result["history"], enabled)
             self.assertNotIn("project", result)
+            prompt = result["install_prompt"]
+            self.assertIn(Path(result["directory"]).as_posix(), prompt)
+            self.assertIn("同工程历史只读权限" if enabled else "保持历史查询关闭", prompt)
+            self.assertNotIn(self.db.name, prompt)
+            self.assertNotIn(self.project.name, prompt)
+            self.assertIn("check_connection", prompt)
+            self.assertIn("备份", prompt)
+            self.assertIn("[mcp_servers.hpm-bo-draft]", prompt)
+            self.assertIn('mcp.servers["hpm-bo-draft"]', prompt)
+            self.assertIn("~/.zcode/skills/", prompt)
+            self.assertIn("hpm-bo-optimization", prompt)
+            self.assertIn("不能按空格拆分", prompt)
             args = json.loads(result["mcp"])["mcpServers"][make_client.SERVICE]["args"]
             for flags in (self.launch.call_args.args[0], args):
                 self.assertIn("--workspace", flags)
@@ -181,11 +193,15 @@ class AgentAccessTests(unittest.TestCase):
         folder = self.data / "bo-mcp-clients" / result["id"] / "client"
         self.assertEqual(Path(result["directory"]), folder)
         self.assertEqual(Path(result["exports"]), folder / "exports")
+        self.assertIn("仅限接入包绑定的工程", result["install_prompt"])
+        self.assertIn("保持历史查询关闭", result["install_prompt"])
+        self.assertNotIn(self.project.name, result["install_prompt"])
         self.assertEqual(list((folder / "exports").iterdir()), [])
         self.assertEqual((folder / "codex.toml").read_text(encoding="utf8"), result["codex"])
         self.assertEqual((folder / "mcp.json").read_text(encoding="utf8"), result["mcp"])
         args = json.loads(result["mcp"])["mcpServers"][make_client.SERVICE]["args"]
-        self.assertEqual(args[-2:], ["--export-dir", (folder / "exports").as_posix()])
+        self.assertEqual(args[-2:], ["--export-dir", (folder / "exports").as_uri()])
+        self.assertEqual(" ".join(args).split(), args)
         self.assertNotIn("--db", args)
         self.assertNotIn("--reference", args)
         self.assertFalse(self.db.exists())
@@ -231,7 +247,7 @@ class AgentAccessTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 4)
         dest = Path(result["directory"]).parent / "history.db"
         args = json.loads(result["mcp"])["mcpServers"][make_client.SERVICE]["args"]
-        self.assertEqual(Path(args[args.index("--db")+1]), dest)
+        self.assertEqual(args[args.index("--db")+1], dest.as_uri())
         self.assertNotIn(b"PRIVATE", dest.read_bytes())
         with closing(sqlite3.connect(dest.as_uri()+"?mode=ro&immutable=1", uri=True)) as snap:
             self.assertEqual({r[0] for r in snap.execute("SELECT name FROM sqlite_master WHERE type='table'")},
