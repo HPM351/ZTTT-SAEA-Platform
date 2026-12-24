@@ -302,8 +302,8 @@ db.close()
         latest = json.loads((installer.parent / "latest.json").read_text(encoding="utf-8-sig"))
         patches = {entry["from_version"]: installer.parent / name
                    for name, entry in release_assets(latest, version).items() if "from_version" in entry}
-        if version == "0.8.0" and test_bases and set(patches) != {f"0.7.{i}" for i in range(1, 6)}:
-            raise RuntimeError("0.8.0 must include all five signed patch paths")
+        if test_bases and set(patches) != set(test_bases):
+            raise RuntimeError(f"{version} patch sources differ from release plan: expected {sorted(test_bases)}, got {sorted(patches)}")
         for baseline in dict.fromkeys([*test_bases, *patches]):
             patch_name(baseline, version)
             for package in ([patches[baseline], None] if baseline in patches else [None]):

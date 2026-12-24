@@ -37,20 +37,20 @@
 - **工作流不往 Gitee 传安装包**：GitHub 的机器传到 Gitee 不到 0.8 Mbps，12-15 和 12-16 两次都超时，所以刚发完时下载页只有 GitHub 链接。发版后在本机运行下面这条命令补镜像：
 
   ```powershell
-  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 0.8.0
+  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 0.8.1
   ```
 
   它从 GitHub 下载发布的安装包、补丁和清单，核对签名和文件后用本机 Git 保存的 Gitee 登录上传。也可以用环境变量 `GITEE_TOKEN` 指定令牌。上传后逐个匿名下载并比对，通过后才更新 `site` 分支。手工在 Gitee 网页上传过时，加 `--page-only` 只核对和生成下载页。之后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。
 
 ## 增量更新与签名
 
-从 0.8.0 开始，发布流程取最近五个不低于 0.7.1 的正式版本，分别制作直达补丁。0.8.0 在发布前检查五个补丁都存在，并在临时 Windows 环境对每个旧版本分别执行补丁安装和整包覆盖，检查历史任务、配置、组件、程序备份和升级后的启动。首次发布需要在 GitHub Actions 配置仓库密钥 `HPM_UPDATE_SIGNING_KEY`。值是 Ed25519 私钥原始 32 字节的 Base64 文本。只将对应的公钥提交到 `desktop/src-tauri/update-public-key.txt`。私钥要在仓库外加密备份。旧客户端内置的公钥不变，替换密钥会使它们拒绝后续更新。
+从 0.8.0 开始，发布流程取最近五个不低于 0.7.1 的正式版本，分别制作直达补丁。发布前检查所有指定来源版本的补丁都存在，并在临时 Windows 环境对每个旧版本分别执行补丁安装和整包覆盖，检查历史任务、配置、组件、程序备份和升级后的启动。首次发布需要在 GitHub Actions 配置仓库密钥 `HPM_UPDATE_SIGNING_KEY`。值是 Ed25519 私钥原始 32 字节的 Base64 文本。只将对应的公钥提交到 `desktop/src-tauri/update-public-key.txt`。私钥要在仓库外加密备份。旧客户端内置的公钥不变，替换密钥会使它们拒绝后续更新。
 
 本地打包使用 7-Zip、Windows 自带的 .NET Framework 4.x 编译器和装有 `cryptography` 的 Python。将 7z.exe 加入 PATH 或用 `-SevenZip` 指定路径。本地签名优先从同名环境变量读取私钥，未指定时读取当前用户的 `~\.hpm-opt-release\update-ed25519.key`。构建机只从密钥环境变量读取。示例命令在仓库根目录运行。
 
 ```powershell
 .\desktop\build_release.ps1 -PatchFrom 0.7.5,0.7.4 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\local-test
-.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 0.8.0 --require-signature
+.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 0.8.1 --require-signature
 ```
 
 - [生成脚本](../tools/build_patches.py)从缓存或 GitHub 读取历史安装包并验证。0.7.1 至 0.7.3 使用已核对的正式版 SHA256，后续版本同时验证签名。按解包后的实际文件比较，包括 Python 依赖和前端分块。体积达到完整包 70% 的补丁会被略过。下载时按来源、大小和内容摘要区分断点，服务器不支持 Range 时从头下载。

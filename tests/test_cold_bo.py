@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 import main
 from database import Base, Checkpoint, Individual, Task, Waveform
 from engine.bo_cold import ColdBO, gp, log_interval_probability
-from engine.cst_wrapper import _file_timestamp, _run_completed, run_single_simulation
+from engine.cst_wrapper import _file_timestamp, _run_completed, _verified_pic_run_id, run_single_simulation
 from engine.evaluator import analyze_time_spectrum
 from engine import task_bo
 from engine.tube_describe import v_bh
@@ -116,6 +116,36 @@ class ColdBOPolicyTests(unittest.TestCase):
         modeler.add_to_history.assert_not_called()
         modeler.DeleteResults.assert_not_called()
 
+    def test_pic_missing_notice_requires_all_requested_templates_in_last_run(self):
+        project = Mock()
+        project.get_messages.return_value = [{"type": "WARNING", "text": "2 warnings occurred."}]
+        targets = [r"Tables\1D Results\Eff", r"Tables\1D Results\FFT"]
+        start = "Template based post-processing started at: 16:27:26\n"
+        end = "Template based post-processing finished at: 16:27:28\n"
+        eff = "  Evaluating 'Eff': 0.19 s\n"
+        fft = "  Evaluating 'FFT': 0.059 s\n"
+        with TemporaryDirectory() as folder:
+            d = Path(folder)
+            (d / "Model.log").write_text(
+                "solver finished successfully. More...\nCreating parametric 1D results for Run ID 2\n",
+                encoding="utf-8")
+            (d / "simulation_overview.json").write_text("".join(
+                json.dumps({"solver_runs_and_tasks": {"solver_run": {
+                    "return_code": 1, "solver_used": "PD Particle in Cell", "opt_par_run_id": n}}})
+                for n in (1, 2)), encoding="utf-8")
+            before = dict.fromkeys(("Model.log", "Postprocessing.log", "simulation_overview.json"))
+            old = start + eff + fft + end
+            for latest, expected in [
+                (start + eff + fft + end, 2),
+                (start + fft + end, None),
+                (start + eff + fft, None),
+                (start + eff + "  Evaluating 'FFT': failed\n" + end, None),
+                (start + eff + fft + "16:27:27 *** Error *** missing result\n" + end, None),
+            ]:
+                with self.subTest(latest=latest):
+                    (d / "Postprocessing.log").write_text(old + latest, encoding="utf-8")
+                    self.assertEqual(_verified_pic_run_id(project, d, before, targets), expected)
+
     def test_generic_pic_api_error_requires_fresh_completed_results(self):
         path = r"Tables\\1D Results\\Power"
         target = {"name": "Power", "path": path, "multiplier": 1e-9}
@@ -123,6 +153,18 @@ class ColdBOPolicyTests(unittest.TestCase):
         cases = {
             "complete": None,
             "multiple_runs": None,
+            "pic_completed_without_notice": None,
+            "no_notice_no_id": generic_error,
+            "no_notice_wrong_id": generic_error,
+            "no_notice_wrong_solver": generic_error,
+            "no_notice_error": generic_error,
+            "no_notice_pp_error": generic_error,
+            "no_notice_incomplete": generic_error,
+            "no_notice_bad_code": generic_error,
+            "no_notice_missing_path": "缺少本轮结果路径",
+            "no_notice_wrong_parameters": "Run ID 1 的参数与本次提交不一致",
+            "no_notice_wrong_curve": "结果路径或运行编号不一致",
+            "no_notice_wrong_curve_parameters": "结果的参数与本次运行不一致",
             "stale": generic_error,
             "missing_template_log": generic_error,
             "real_error": generic_error,
@@ -146,24 +188,41 @@ class ColdBOPolicyTests(unittest.TestCase):
                 project.get_messages.return_value = [
                     {"type": "INFO", "text": "Successfully finished Secondary Quantity Evaluation."},
                 ]
-                if case == "real_error":
+                no_notice = case.startswith("no_notice_") or case == "pic_completed_without_notice"
+                if no_notice:
+                    project.get_messages.return_value = [
+                        {"type": "INFO", "text": "Maximum excitation signal time simulated, solver finished successfully. More..."},
+                        {"type": "WARNING", "text": "2 warnings occurred."},
+                    ]
+                if case in {"real_error", "no_notice_error"}:
                     project.get_messages.return_value.append(
                         {"type": "ERROR", "text": "No valid mesh available. Please check."},
                     )
 
                 def write_native_results():
-                    (result_dir / "Model.log").write_text("PIC solver finished successfully", encoding="utf-8")
+                    log = "PIC solver finished successfully"
+                    if no_notice and case != "no_notice_no_id":
+                        log += "\nCreating parametric 1D results for Run ID " + ("11" if case == "no_notice_wrong_id" else str(run_id))
+                    (result_dir / "Model.log").write_text(log, encoding="utf-8")
                     overviews = [
                         {"solver_runs_and_tasks": {"solver_run": {"opt_par_run_id": i, "return_code": 1}}}
                         for i in range(1, run_id + 1)
                     ]
+                    if no_notice:
+                        run = overviews[-1]["solver_runs_and_tasks"]["solver_run"]
+                        run["solver_used"] = "Other" if case == "no_notice_wrong_solver" else "PD Particle in Cell"
+                        if case == "no_notice_bad_code":
+                            run["return_code"] = 0
                     (result_dir / "simulation_overview.json").write_text(
                         "\n".join(json.dumps(overview) for overview in overviews), encoding="utf-8",
                     )
                     if case != "missing_template_log":
-                        (result_dir / "Postprocessing.log").write_text(
-                            "Template based post-processing finished at: 19:25:32", encoding="utf-8",
-                        )
+                        pp = "  Evaluating 'Power': 0.19 s\n" if no_notice else ""
+                        if case == "no_notice_pp_error":
+                            pp += "*** ERROR *** invalid template\n"
+                        if case != "no_notice_incomplete":
+                            pp += "Template based post-processing finished at: 19:25:32"
+                        (result_dir / "Postprocessing.log").write_text(pp, encoding="utf-8")
 
                 if case == "stale":
                     write_native_results()
@@ -173,10 +232,15 @@ class ColdBOPolicyTests(unittest.TestCase):
                 cst_results = SimpleNamespace(ProjectFile=Mock())
                 tree = cst_results.ProjectFile.return_value.get_3d.return_value
                 tree.get_parameter_combination.side_effect = [
-                    {"Va": 500000}, {"Va": 480000 if case == "wrong_parameters" else 500000},
+                    {"Va": 500000}, {"Va": 480000 if case.endswith("wrong_parameters") else 500000},
                 ]
-                tree.get_run_ids.return_value = [0] if case == "missing_run_result" else list(range(run_id + 1))
+                tree.get_run_ids.return_value = ([0] if case in {"missing_run_result", "no_notice_missing_path"}
+                                                else list(range(run_id + 1)))
                 curve = tree.get_result_item.return_value
+                curve.run_id = 0 if case == "no_notice_wrong_curve" else run_id
+                curve.treepath = path
+                curve.get_parameter_combination.return_value = {
+                    "Va": 490000 if case == "no_notice_wrong_curve_parameters" else 500000}
                 curve.get_xdata.return_value = np.arange(61)
                 curve.get_ydata.return_value = np.full(61, 1.4e9)
 
@@ -189,10 +253,12 @@ class ColdBOPolicyTests(unittest.TestCase):
                 if expected_error is None:
                     self.assertAlmostEqual(result["Power"], 1.4)
                     tree.get_run_ids.assert_called_once_with(path)
+                    tree.get_result_item.assert_called_once_with(path, run_id)
                     self.assertEqual([call.args[0] for call in tree.get_parameter_combination.call_args_list], [0, run_id])
                 else:
                     self.assertIn(expected_error, result["error"])
-                    tree.get_result_item.assert_not_called()
+                    if not case.startswith("no_notice_wrong_curve"):
+                        tree.get_result_item.assert_not_called()
 
     def test_cst_historical_run_cannot_supply_current_parameters(self):
         for saved_voltage in (498000, 500000):

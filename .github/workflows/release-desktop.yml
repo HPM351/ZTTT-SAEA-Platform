@@ -166,7 +166,7 @@ jobs:
           }
           @('files<<FILES') + $files + @('FILES') | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           $patchGuide = if ($patchNotes) {
-            "### 已安装旧版`n先结束任务并备份工作区，从托盘选择「彻底退出」，再运行与当前版本对应的补丁。0.7.1 至 0.7.3 请手动选择补丁。其他版本或补丁不适用时，可用完整安装包覆盖原目录，无需卸载。`n" + ($patchNotes -join "`n")
+            "### 已安装旧版`n先结束任务并备份工作区，从托盘选择「彻底退出」，再运行与当前版本对应的补丁。旧版如不支持应用内补丁，请从下方选择与已安装版本对应的补丁。版本未列出或补丁不适用时，可用完整安装包覆盖原目录，无需卸载。`n" + ($patchNotes -join "`n")
           } else { "" }
           $body = @"
           ## HPM-OPT Lab $tag（Windows x64）

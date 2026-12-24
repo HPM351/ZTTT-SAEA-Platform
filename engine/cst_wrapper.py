@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import os
 import json
+import re
 import traceback
 
 import numpy as np
@@ -157,21 +158,33 @@ def _file_timestamp(path):
         return None
 
 
-def _verified_pic_run_id(project, result_dir, previous_writes):
+def _verified_pic_run_id(project, result_dir, previous_writes, target_paths):
     """Corroborate the generic PIC API error with this run's native artifacts."""
+    def reject(reason):
+        _log(f"  [CST] PIC 结果复核未通过：{reason}")
+        return None
+
     try:
         for name, before in previous_writes.items():
             after = _file_timestamp(result_dir / name)
             if after is None or (before is not None and after <= before):
-                return None
+                return reject(f"{name} 缺失或未更新")
 
-        log = (result_dir / "Model.log").read_text(encoding="utf-8", errors="replace").lower()
-        if "solver finished successfully" not in log or "*** error ***" in log:
-            return None
+        model_log = (result_dir / "Model.log").read_text(encoding="utf-8", errors="replace").lower()
+        if "solver finished successfully" not in model_log or "*** error ***" in model_log:
+            return reject("Model.log 缺少正常完成记录或含有错误")
+        evaluated = set()
         if "Postprocessing.log" in previous_writes:
-            log = (result_dir / "Postprocessing.log").read_text(encoding="utf-8", errors="replace")
-            if "Template based post-processing finished at:" not in log:
-                return None
+            post_log = (result_dir / "Postprocessing.log").read_text(encoding="utf-8", errors="replace")
+            # 文件可能保留上一次的完成行，只能采用最后一轮后处理的记录。
+            latest = post_log.rpartition("Template based post-processing started at:")[2]
+            section, finished, _ = latest.partition("Template based post-processing finished at:")
+            if not finished:
+                return reject("后处理未记录完成")
+            if re.search(r"(?im)(?:^\s*|\*+\s*|:\s*)(?:error|fatal|failed|aborted)\b", latest):
+                return reject("后处理日志含有错误")
+            evaluated = {name.casefold() for name in re.findall(
+                r"(?im)^[ \t]*Evaluating[ \t]+'(.+)'[ \t]*:[ \t]*\d+(?:[.,]\d+)?[ \t]*s[ \t]*$", section)}
 
         # CST appends a separate JSON document for each saved parametric run.
         decoder = json.JSONDecoder()
@@ -182,17 +195,29 @@ def _verified_pic_run_id(project, result_dir, previous_writes):
             remaining = remaining[end:].lstrip()
         run = overview["solver_runs_and_tasks"]["solver_run"]
         run_id = run["opt_par_run_id"]
-        if run["return_code"] != 1 or type(run_id) is not int or run_id <= 0:
-            return None
+        if type(run["return_code"]) is not int or run["return_code"] != 1 or type(run_id) is not int or run_id <= 0:
+            return reject("求解返回码或 Run ID 无效")
         messages = project.get_messages()
-        if any(message["type"] == "ERROR" for message in messages):
-            return None
+        if any(str(message["type"]).upper() in {"ERROR", "FATAL"} for message in messages):
+            return reject("CST 消息窗口存在错误")
+        ids = re.findall(r"creating parametric 1d results for run id\s+(\d+)\b", model_log)
+        if ids and int(ids[-1]) != run_id:
+            return reject("Model.log 与 simulation_overview.json 的 Run ID 冲突")
         if not any(message["text"] == "Successfully finished Secondary Quantity Evaluation."
                    for message in messages):
-            return None
+            # CST 2024.5 的 PIC 可以完成模板后处理却不发送该通知。
+            # 要求本轮两份原生记录明确指向同一 Run，且模板确实求值并完成。
+            # 后续仍须验证当前及编号 Run 的参数与每条目标路径。
+            templates = {p.replace("/", "\\").rsplit("\\", 1)[-1].casefold() for p in target_paths
+                         if p.replace("/", "\\").casefold().startswith("tables\\")}
+            if not (ids and run.get("solver_used") == "PD Particle in Cell" and templates):
+                return reject("无二次量完成通知，且缺少同一 Run 的 PIC 及模板求值记录")
+            if templates - evaluated:
+                return reject("本轮未完成目标模板：" + "、".join(sorted(templates - evaluated)))
+            _log(f"  [CST] 缺少二次量完成通知，使用本轮 PIC Run ID {run_id} 和模板完成日志交叉验证")
         return run_id
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        return None
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        return reject(f"{type(exc).__name__}：{exc}")
 
 
 def _run_completed(result_dir, previous_writes):
@@ -232,6 +257,46 @@ def _scaled(value, multiplier):
         return None
     result = float(value) * multiplier
     return result if isfinite(result) else None
+
+
+def _run_parameters(values, required):
+    params = {}
+    for name, value in values.items():
+        if isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if isfinite(number):
+            params[name] = number
+    missing = sorted(required - params.keys())
+    if missing:
+        raise ValueError("本次运行缺少有效参数：" + "、".join(missing))
+    return params
+
+
+class RunResults:
+    """给通用指标提取器提供单次运行视图。仅缓存这一次的结果，严禁退回 Run 0。"""
+
+    def __init__(self, tree, run_id, required):
+        self.tree = tree
+        self.run_id = run_id
+        self.params = _run_parameters(tree.get_parameter_combination(run_id), required)
+        self.items = {}
+
+    def get_3d(self):
+        return self
+
+    def get_result_item(self, path):
+        if path not in self.items:
+            item = self.tree.get_result_item(path, self.run_id)
+            if item.run_id != self.run_id or item.treepath != path:
+                raise ValueError(f"结果路径或运行编号不一致：{path}")
+            if _run_parameters(item.get_parameter_combination(), self.params.keys()) != self.params:
+                raise ValueError(f"结果的参数与本次运行不一致：{path}")
+            self.items[path] = item
+        return self.items[path]
 
 
 def _extract_target(res, cfg, stable_time, *, raise_read_errors=False):
@@ -620,7 +685,8 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
         _log(f"  [CST] 等待 {result_wait}s 让结果写入磁盘...")
         time.sleep(result_wait)
 
-        verified_run_id = _verified_pic_run_id(project, native_dir, previous_writes) if verify_pic else None
+        verified_run_id = (_verified_pic_run_id(project, native_dir, previous_writes, target_paths)
+                           if verify_pic else None)
         if verify_pic and verified_run_id is None:
             raise RuntimeError(solver_message)
 
@@ -657,21 +723,25 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             raise RuntimeError(f"无法打开 CST 结果文件 (已重试 3 次): {cst_path}")
         if fresh:
             tree = _read_once_more(res.get_3d, retry_log, stop_requested)
-            checked_runs = [0] if param_dict else []
-            if verified_run_id is not None and param_dict:
-                checked_runs.append(verified_run_id)
-            for run_id in checked_runs:
-                current = _read_once_more(lambda: tree.get_parameter_combination(run_id), retry_log, stop_requested)
+            def check_parameters(current, label):
                 mismatched = [name for name, value in param_dict.items()
                               if name not in current or not isclose(current[name], value, rel_tol=1e-10)]
                 if mismatched:
-                    label = "当前 Run" if run_id == 0 else f"Run ID {run_id}"
                     raise RuntimeError(f"CST {label} 的参数与本次提交不一致：{', '.join(mismatched)}")
+
+            if param_dict:
+                current = _read_once_more(lambda: tree.get_parameter_combination(0), retry_log, stop_requested)
+                check_parameters(current, "当前 Run")
             if verified_run_id is not None:
+                # 与外部导入共用同一套编号结果视图，避免通过复核后又回退至 Run 0。
+                res = _read_once_more(lambda: RunResults(tree, verified_run_id, param_dict.keys()),
+                                      retry_log, stop_requested)
+                check_parameters(res.params, f"Run ID {verified_run_id}")
                 for path in target_paths:
                     ids = _read_once_more(lambda: tree.get_run_ids(path), retry_log, stop_requested)
                     if not {0, verified_run_id}.issubset(ids):
                         raise RuntimeError(f"CST Run ID {verified_run_id} 缺少本轮结果路径 {path}")
+                    _read_once_more(lambda: res.get_result_item(path), retry_log, stop_requested)
                 _log(f"  [CST] 接口报告通用错误，已核对本轮 PIC 完成记录、Run ID {verified_run_id} 和输出路径")
 
         # 6. 每个结果路径独立处理，不用占位零冒充本轮实测。

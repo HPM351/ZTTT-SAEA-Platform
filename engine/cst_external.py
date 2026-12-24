@@ -4,7 +4,7 @@ import json
 from math import isfinite
 from pathlib import Path
 
-from .cst_wrapper import _extract_target
+from .cst_wrapper import RunResults, _extract_target
 from .tube_describe import PROJECT_FILES, _packed_entries
 
 
@@ -62,48 +62,8 @@ def cst_result_paths(cst_path):
     return _tree_and_paths(project)[1]
 
 
-def _parameters(values, required):
-    params = {}
-    for name, value in values.items():
-        if isinstance(value, bool):
-            continue
-        try:
-            number = float(value)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if isfinite(number):
-            params[name] = number
-    missing = sorted(required - params.keys())
-    if missing:
-        raise ValueError("本次运行缺少有效参数：" + "、".join(missing))
-    return params
-
-
-class _RunResults:
-    """给通用指标提取器提供单次运行视图。仅缓存这一次的结果，严禁退回 Run 0。"""
-
-    def __init__(self, tree, run_id, required):
-        self.tree = tree
-        self.run_id = run_id
-        self.params = _parameters(tree.get_parameter_combination(run_id), required)
-        self.items = {}
-
-    def get_3d(self):
-        return self
-
-    def get_result_item(self, path):
-        if path not in self.items:
-            item = self.tree.get_result_item(path, self.run_id)
-            if item.run_id != self.run_id or item.treepath != path:
-                raise ValueError(f"结果路径或运行编号不一致：{path}")
-            if _parameters(item.get_parameter_combination(), self.params.keys()) != self.params:
-                raise ValueError(f"结果的参数与本次运行不一致：{path}")
-            self.items[path] = item
-        return self.items[path]
-
-
 def _read_run(tree, run_id, required, targets, start):
-    view = _RunResults(tree, run_id, required)
+    view = RunResults(tree, run_id, required)
     metrics = {}
     for target in targets:
         name = target["name"]
