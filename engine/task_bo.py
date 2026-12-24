@@ -13,7 +13,7 @@ from time import monotonic, sleep
 import numpy as np
 
 from database import Checkpoint, Generation, Individual, SessionLocal, Task, Waveform
-from . import llm_hooks, llm_store, lawlib, precheck, review_facts, tube_describe
+from . import bo_first_run, llm_hooks, llm_store, lawlib, precheck, review_facts, tube_describe
 from .bo_cold import ColdBO, MODEL_CAUSE_LABELS, NOISE_SOURCES, metric_label, number
 from .cst_wrapper import _license_error, run_single_simulation
 from .job_files import remove_working_project, working_project, remember_work_revision
@@ -55,6 +55,7 @@ def _bo_binding(policy):
         binding["reuse"] = options["reuse"]
     return {"source": cfg["cstPath"], "parameters": cfg["paramsList"],
             **({"projectRevision": cfg["projectRevision"]} if cfg.get("projectRevision") else {}),
+            **({"verifyBaseline": True} if cfg.get("bo_verify_baseline") else {}),
             **({"roleMode": options["roleMode"]} if options.get("roleMode") else {}),
             **({"gpAlpha": policy.gp_alpha} if policy.gp_alpha is not None else {}),
             "targets": cfg["targetsList"], "env": cfg.get("env"),
@@ -172,6 +173,34 @@ def _persist_proposal(task_id, policy, state):
         _write_checkpoint(db, task_id, policy, state)
 
 
+def repair_baseline(db, task, checkpoint, corrected, raw):
+    """原子接纳重读出的第一点。调用者在同一事务中将任务切换为运行中。"""
+    state = validate_resume(ColdBO(task.config_json), checkpoint)
+    original = state["records"][0]
+    policy = ColdBO(corrected)
+    opening = state.get("opening_plan")
+    if opening:
+        policy._initial = opening["points"]
+        policy.warm_last, policy.warm_reserve = opening["warm_last"], opening["warm_reserve"]
+    if corrected["targetsList"] != task.config_json["targetsList"]:
+        # 变更路径后，旧目标的入模资格不再成立。至少保留原搜索名额，绝不增加复验次数。
+        verify = len((task.config_json.get("bo_reuse_plan") or {}).get("verify") or [])
+        policy.adopt_reuse(reuse_plan(policy, db=db, exclude=task.id, verify=verify))
+        if policy.max_calls > task.config_json["bo_total_calls"]:
+            raise ValueError("更正后的计划会超过原仿真预算，已保留断点")
+        corrected.update(bo_reuse_plan=policy.reuse_report, bo_total_calls=policy.max_calls)
+        state["reuse"] = policy.reuse_report
+    state["records"] = []
+    review = state.pop("baseline_review")
+    point = {**policy.initial[0], "retry_log": [*(original.get("retry_log") or []),
+             {"stage": "baseline_read", "run_id": review["run_id"],
+              "previous": {t["name"]: t["path"] for t in review["targets"]}}]}
+    _record_attempt(task.id, policy, state, point, raw, original["seconds"], repair_db=db)
+    row = db.get(Checkpoint, task.id)
+    row.state_json = {**row.state_json, "work_revision": checkpoint["work_revision"]}
+    task.config_json = corrected
+
+
 # 记录里能从 _bo 审计带回来的键（选点策略、模型、审计、进带、名额、会话、停滞与失败分类）。
 # 带不回来的只有采集函数那一次的取值：事后重排候选池用不到它。
 _REBUILT_KEYS = ("strategy", "model", "feasibility", "prediction", "radius", "restart", "band",
@@ -278,10 +307,11 @@ def validate_point_history(db, task, checkpoint):
                            ("phase", "constraints", "feasible", "objective", "metrics", "origin"))):
                 raise ValueError(f"第 {rebuilt_row['index']} 点的快照与原始观测不一致")
     prefix = policy.reuse_evaluated(rebuilt)
+    own = policy.own_records(rebuilt)
     opening = sum(r["phase"] in {"baseline", "sensitivity"} for r in rows)
-    if (not opening or rows[prefix]["phase"] != "baseline"
-            or any(r["phase"] != "sensitivity" for r in rows[prefix + 1:prefix + opening])
-            or any(r["phase"] not in {"search", "confirmation"} for r in rows[prefix + opening:])):
+    if (not opening or not own or own[0]["phase"] != "baseline"
+            or any(r["phase"] != "sensitivity" for r in own[1:opening])
+            or any(r["phase"] not in {"search", "confirmation"} for r in own[opening:])):
         raise ValueError("历史复验或开局阶段不完整")
     if checkpoint is not None:
         initial = state.get("opening_plan")
@@ -292,7 +322,9 @@ def validate_point_history(db, task, checkpoint):
     # 旧版只在断点记录复验申请数，实际执行的前缀才是可继承的计划。
     plan = policy.reuse_report or (state.get("reuse") if checkpoint is not None else None) or {}
     selected = [{key: r.get(key) for key in ("source", "source_index", "previous", "x")}
-                for r in rows[:prefix]]
+                for r in rows if r.get("origin") == "reuse"]
+    if len(selected) != prefix:
+        raise ValueError("历史复验的顺序与任务进度不一致")
     if any(not r["source"] or r["source_index"] is None for r in selected):
         raise ValueError("历史复验缺少来源任务或点号")
     if plan.get("frozen"):
@@ -380,7 +412,7 @@ def prepare_reuse(task_id, policy, state, emit):
     return note
 
 
-def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None):
+def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None, *, repair_db=None):
     observed = policy.observe(state, proposal, raw, seconds, status)
     if observed["status"] == "solve_error":
         observed["failure_kind"] = _failure_kind(raw)
@@ -419,16 +451,28 @@ def _record_attempt(task_id, policy, state, proposal, raw, seconds, status=None)
                                    "source_index": observed.get("source_index")}
         if observed.get("previous") is not None:
             metrics["_bo"]["reuse"]["previous"] = observed["previous"]
-    with SessionLocal.begin() as db:
-        individual = Individual(task_id=task_id, gen_index=index, ind_index=1, params_json=parameters,
-                                score=score, metrics_json=metrics, is_valid=observed["feasible"])
-        db.add(individual)
+    with (SessionLocal.begin() if repair_db is None else nullcontext(repair_db)) as db:
+        if repair_db is None:
+            individual = Individual(task_id=task_id, gen_index=index, ind_index=1, params_json=parameters)
+            generation = Generation(task_id=task_id, gen_index=index)
+            db.add_all([individual, generation])
+        else:
+            # 与更正后的配置和断点在同一事务内原位更新，不增加一条求解记录。
+            individual = db.query(Individual).filter_by(task_id=task_id).one_or_none()
+            generation = db.query(Generation).filter_by(task_id=task_id).one_or_none()
+            if (individual is None or generation is None or individual.gen_index != 1 or generation.gen_index != 1
+                    or individual.ind_index != 1
+                    or index != 1 or proposal["phase"] != "baseline" or individual.params_json != parameters
+                    or individual.metrics_json.get("_bo", {}).get("phase") != "baseline"):
+                raise ValueError("待核验基准与任务记录不符，已保留断点")
+            db.query(Waveform).filter_by(individual_id=individual.id).delete(synchronize_session=False)
+        individual.score, individual.metrics_json, individual.is_valid = score, metrics, observed["feasible"]
+        generation.best_metrics_json = best_metrics
+        generation.best_score = policy.sign * best["objective"] if best else None
         if curves:
             db.flush()
             db.add(Waveform(individual_id=individual.id, task_id=task_id, gen_index=index,
                             ind_index=1, waves_json=curves))
-        db.add(Generation(task_id=task_id, gen_index=index, best_metrics_json=best_metrics,
-                          best_score=policy.sign * best["objective"] if best else None))
         _write_checkpoint(db, task_id, policy, state)
 
     result_label = STATUSES[observed["status"]]
@@ -939,16 +983,23 @@ def quota_proposal(policy, state, advisor, inrun_cfg, emit=None):
 
 
 def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor=None, reopen=None,
-                    deferred_warm=None, inrun_cfg=None):
+                    deferred_warm=None, inrun_cfg=None, work=None):
     """Stop between attempts or at the CST interrupt, preserving a single row per attempt.
     deferred_warm：可调用，基准点落地后请 LLM 给开局建议点；没有就跳过。
     inrun_cfg：名额的 LLM 提议者用的提示词上下文（管型节、规律、思考预算）。"""
+    if state.get("baseline_review"):
+        return "stopped"
     pending = state["pending"]
     if pending is not None:
         emit(_record_attempt(task_id, policy, state, pending, {"error": "上次运行在仿真提交后退出"},
                              0, "interrupted"))
     consecutive_errors = 0
+    limit = (policy.config["algo"].get("bo") or {}).get("maxCalls")
     while not is_stopping():
+        # 角色补全或延迟开局可能重建点表。按已提交的真实点兜底，复验、失败和复核都占用上限。
+        if limit is not None and len(state["records"]) >= limit:
+            logger.info("[%s] 已达到用户锁定的 %d 次仿真上限", task_id, limit)
+            return "completed"
         # 软暂停：点间隙等待用户/Agent 指令（CST 保持打开，state 可被 agent 工具实时修改）
         _pause_file = ARCHIVE_ROOT / task_id / "pause_requested"
         if _pause_file.exists():
@@ -1032,13 +1083,23 @@ def execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping, advisor
             emit(_record_attempt(task_id, policy, state, proposal, interrupted,
                                  monotonic() - start, "interrupted"))
             return "stopped"
+        first = (proposal["phase"] == "baseline" and policy.config.get("bo_verify_baseline")
+                 and not state["records"])
+        if first:
+            review = bo_first_run.capture(policy, raw, work or policy.config["cstPath"])
+            if review:
+                state["baseline_review"] = review
         emit(_record_attempt(task_id, policy, state, proposal, raw, monotonic() - start))
+        if state.get("baseline_review"):
+            return "stopped"
         if is_stopping():
             return "stopped"
         if "error" in raw:
             reason = _STOP_REASONS.get(_failure_kind(raw))
             if reason:
                 raise RuntimeError(f"{reason}。已保存断点。原始错误：{raw['error']}")
+            if first:
+                raise RuntimeError(f"首次基准未能完成求解，已停止后续仿真。{raw['error']}")
         consecutive_errors = consecutive_errors + 1 if "error" in raw else 0
         if consecutive_errors >= 2:
             raise RuntimeError(f"CST 连续两次求解失败，已保存断点。最近一次错误为 {raw['error']}")
@@ -1160,8 +1221,9 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags, 
             def evaluate(parameters):
                 if is_stopping():
                     raise InterruptedError("User stopped the task manually.")
+                first_check = bool(config_dict.get("bo_verify_baseline") and not state["records"])
                 return run_single_simulation(holder["project"], parameters, list(policy.targets.values()),
-                                             cfg, str(work), holder["env"])
+                                             {**cfg, "verifyBaseline": first_check}, str(work), holder["env"])
 
             def reopen_project():
                 _require_idle_for_reopen(holder["project"].model3d)
@@ -1240,10 +1302,10 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags, 
                     return run_deferred_warm_start(policy, state, advisor, warm_cfg, task_id, emit)
             status = execute_cold_bo(task_id, policy, state, evaluate, emit, is_stopping,
                                      advisor=advisor, reopen=reopen_project,
-                                     deferred_warm=deferred_warm, inrun_cfg=inrun_cfg)
+                                     deferred_warm=deferred_warm, inrun_cfg=inrun_cfg, work=work)
             best = policy.best(state["records"])
             if status == "stopped":
-                message = "BO 已停止，断点已保存"
+                message = (state.get("baseline_review") or {}).get("message", "BO 已停止，断点已保存")
             elif best:
                 message = f"已完成 {len(state['records'])} 次尝试。当前已实算最优达标点为第 {best['index']} 点"
             else:
@@ -1289,11 +1351,14 @@ def run_cold_bo_task(task_id, config_dict, ws_manager, loop, task_status_flags, 
                 db.query(Checkpoint).filter(Checkpoint.task_id == task_id).delete()
         task_status_flags[task_id] = status
         payload = {"type": "finish" if status == "completed" else status, "message": message}
+        review = (state or {}).get("baseline_review")
+        if review and status == "stopped":
+            payload["baseline_review"] = bo_first_run.public_review(review)
         if status == "completed":
             payload["total_gen"] = len(state["records"])
         emit(payload)
         # LLM-5 复盘与机制报告：任务终态后运行，产物落归档目录，不阻塞任务状态
-        if status in {"completed", "stopped"}:
+        if status in {"completed", "stopped"} and not review:
             try:
                 closing_review(task_id, policy, state, advisor, llm_cfg, folder, emit)
             except Exception:  # noqa: BLE001 红线：复盘只是报告，写不出来也不能从收尾里抛出去

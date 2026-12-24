@@ -1,0 +1,148 @@
+"""Generate a desktop or checkout client kit. Never edits an agent profile."""
+
+import argparse
+import json
+import os
+import stat
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SERVICE = "hpm-bo-draft"
+SKILL = "hpm-bo-optimization"
+
+
+def local_path(raw):
+    path = Path(raw).expanduser()
+    if path.as_posix().startswith("//"):
+        raise ValueError("请选择本机路径。")
+    path = path.resolve()
+    if path.as_posix().startswith("//"):
+        raise ValueError("请选择本机路径。")
+    return path
+
+
+def existing(raw, suffix=None):
+    path = local_path(raw)
+    if not path.is_file() or (suffix and path.suffix.lower() != suffix):
+        raise ValueError(f"请检查本机{suffix or ''}文件 {path}")
+    return path
+
+
+def runtime_info():
+    """Resolve trusted installation paths without loading the SDK in the application."""
+    root = HERE.parents[1]
+    runtime = root.parent / "runtime"
+    desktop = root.name.lower() == "app" and runtime.is_dir()
+    server = existing(HERE / "server.py")
+    skill = existing(HERE / "skills" / SKILL / "SKILL.md").parent
+    if desktop:
+        python = engine_python = existing(runtime / "python.exe")
+        existing(runtime / "bo-mcp/mcp/__init__.py")
+        existing(HERE / "worker.py")
+        existing(HERE / "draft.py")
+        server = existing(HERE / "desktop_server.py")
+    else:
+        python = existing(HERE / ".venv/Scripts/python.exe")
+        engine_python = existing(root / ".venv/Scripts/python.exe")
+    return dict(mode="desktop" if desktop else "source", python=python.as_posix(),
+                engine_python=engine_python.as_posix(), server=server.as_posix(), skill=skill.as_posix())
+
+
+def generate(project=None, reference=None, db=None, out=None, *, history_db=None):
+    """The default service selects a project per conversation. Old pinned kits stay scoped."""
+    if project is None:
+        if reference is not None or db is not None:
+            raise ValueError("通用接入请在对话中指定参考配置。--reference 和 --db 只适用于 --project。")
+    else:
+        if history_db is not None:
+            raise ValueError("--history-db 仅用于通用接入，不能与 --project 共用。")
+        project = existing(project, ".cst")
+    info = runtime_info()
+    args = ["-I", "-B", "-X", "utf8", info["server"]]
+    args.extend(["--workspace"] if project is None else ["--project", project.as_posix()])
+    if info["mode"] == "desktop":
+        args.extend(["--engine-python", info["engine_python"]])
+    if reference:
+        args.extend(["--reference", existing(reference, ".json").as_posix()])
+    if db is not None or history_db is not None:
+        live = history_db is not None
+        database = existing(history_db if live else db)
+        with database.open("rb") as stream:
+            if stream.read(16) != b"SQLite format 3\0":
+                raise ValueError("请选择有效的 SQLite 数据库。")
+        if not live:
+            for suffix in ("-journal", "-wal"):
+                log = Path(str(database) + suffix)
+                if log.exists() and log.stat().st_size:
+                    raise ValueError("存在未写回的数据库日志，请改用已关闭的一致备份。")
+        args.extend(["--history-db" if live else "--db", database.as_posix()])
+
+    skill = HERE / "skills" / SKILL
+    files = {Path("CLIENT.md"): existing(HERE / "CLIENT.md")}
+    # Check for links before traversing directories, including Windows junctions.
+    for base, dirs, names in os.walk(skill):
+        if "__pycache__" in dirs:
+            dirs.remove("__pycache__")
+        for name in dirs + names:
+            path = Path(base) / name
+            if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError(f"Skill 中包含链接，请先核对 {path}")
+            if path.is_file() and path.suffix != ".pyc":
+                files[path.relative_to(skill.parent)] = path
+
+    destination = (Path(os.getenv("LOCALAPPDATA") or Path.home()) / "HPM_Opt"
+                   if info["mode"] == "desktop" else HERE.parents[1] / "backups")
+    label = project.stem if project else "workspace"
+    target = local_path(out or destination / "bo-mcp-clients"
+                        / f"{label}-{datetime.now():%Y%m%d-%H%M%S-%f}")
+    if target.is_relative_to(skill.resolve()):
+        raise ValueError("请将接入配置保存到 Skill 目录以外。")
+    try:
+        target.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        raise ValueError(f"已有同名文件或目录，请另选新目录 {target}") from None
+
+    exports = target / "exports"
+    exports.mkdir()
+    args.extend(["--export-dir", exports.as_posix()])
+    settings = {"command": info["python"], "args": args}
+    with (target / "mcp.json").open("x", encoding="utf-8") as stream:
+        json.dump({"mcpServers": {SERVICE: settings}}, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+    with (target / "codex.toml").open("x", encoding="utf-8") as stream:
+        stream.write(f"[mcp_servers.{SERVICE}]\n")
+        for key, value in settings.items():
+            stream.write(f"{key} = {json.dumps(value, ensure_ascii=False)}\n")
+    for relative, source in files.items():
+        dest = target / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("xb") as stream:
+            stream.write(source.read_bytes())
+    return target
+
+
+def main():
+    parser = argparse.ArgumentParser(description="生成 HPM BO 的 MCP 配置和 Skill 副本。默认接入一次，随后在对话中指定 CST 工程。",
+                                     allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--workspace", action="store_true", help="通用接入，允许在对话中指定不同本机工程（默认）")
+    mode.add_argument("--project", help="旧版单工程模式，仅允许指定的 .cst 工程")
+    parser.add_argument("--history-db", help="通用接入时可选，只读查询本机软件数据库的已提交历史")
+    parser.add_argument("--reference", help="仅限单工程模式，同工程参考配置 JSON")
+    parser.add_argument("--db", help="仅限单工程模式，已关闭的 SQLite 历史库备份")
+    parser.add_argument("--out", help="将要创建的新目录，不能与已有目录同名")
+    args = parser.parse_args()
+    try:
+        target = generate(args.project, args.reference, args.db, args.out, history_db=args.history_db)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"生成失败。{error}\n")
+    print(f"已生成接入配置，未改动客户端。请阅读 {target / 'CLIENT.md'}")
+    if not args.project:
+        print("接入后可直接在对话中指定本机 .cst 文件。只向可信客户端提供此配置。")
+        if not args.history_db:
+            print("未授权历史查询。如需使用历史，请在软件设置页生成接入配置。")
+
+
+if __name__ == "__main__":
+    main()

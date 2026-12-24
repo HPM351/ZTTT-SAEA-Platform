@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
+import { createHash } from 'node:crypto';
 
 const { HPM_TEST_ORIGIN: origin, HPM_TEST_ROOT: root, HPM_TEST_REPORT: report } = process.env;
 assert.match(origin || '', /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -200,6 +201,171 @@ for (const [kind, path, label, start, api, count] of [
     }
   });
 }
+
+flow('10 混合 BO 三模式、只读核验、导入撤销与预算往返', async page => {
+  const cstPath = join(root, 'sample.cst');
+  const projectRevision = createHash('sha256').update(readFileSync(cstPath)).digest('hex');
+  const draft = { cstPath, projectRevision, taskName: 'browser-bo', env: { stableTime: 0, useStableTime: true, solverTimeout: 7200 },
+    paramsList: [{ id:'x', name:'x', val:1, min:1, max:3, opt:true }],
+    targetsList: [{ id:'v', name:'value', path:'result', mode:'maximize', multiplier:1,
+      reference_scale:1, weight:1, extractMethod:'time_mean' }],
+    algo: { type:'BO-COLD', nGen:1, nPop:10, bo:{ roleMode:'project', objective:'value',
+      hybridRandom:1, jointPerturbation:false, maxCalls:3, confirmationCount:0,
+      physics:{workingRatio:false}, band:{enabled:false,rescue:false}, lock:{enabled:false}, reuse:{enabled:false} } } };
+  const writes = [];
+  page.on('request', req => {
+    if (/\/(start_optimization|save_config|precheck)$/.test(req.url())) writes.push(req.url());
+  });
+  // 合成工程没有 CST SDK 或结果目录。路径下拉框用空树，核验仍由真实后端返回待确认。
+  await page.route('**/api/cst_datasets/paths', route => route.fulfill({json:{status:'success',paths:[]}}));
+  await page.goto(origin + '/cst-opt?bo=online&editor=bo');
+  const simple = page.getByTestId('bo-simple-setup');
+  await visible(simple);
+  const arrangement = simple.locator('section').last();
+  const llm = arrangement.locator('.n-switch[aria-label="LLM 助手"]');
+  const reuse = arrangement.locator('.n-switch[aria-label="复用同一工程的历史设计"]');
+  const cap = simple.getByLabel('总仿真次数上限',{exact:true});
+  assert.equal(await arrangement.locator('.n-switch').count(), 2);
+  await visible(text(arrangement, '利用已有数据提升仿真效率。'));
+  assert.equal(await llm.getAttribute('aria-checked'), 'true');
+  assert.equal(await reuse.getAttribute('aria-checked'), 'true');
+  // 没有可配对的变量时，开局为基准点 + 12 个铺开点，计划次数不直接写成上限。
+  const summary = page.locator('.bo-summary');
+  // 文字操作不套用实体按钮的立体背景、阴影和伪元素描边。
+  for (const link of [button(simple,'自定义目标及约束 →'), button(summary,'前往完全模式核对 →'),
+    button(simple,'按当前计划锁定 46 次'),button(simple,'自行配置选点策略 · 转到完全模式')]) {
+    await visible(link);
+    assert.deepEqual(await link.evaluate(el => {
+      const css=getComputedStyle(el);
+      return [css.backgroundImage, css.boxShadow, getComputedStyle(el,'::after').content];
+    }), ['none','none','none']);
+  }
+  assert.notEqual(await button(simple,'提高功率').evaluate(el=>getComputedStyle(el).boxShadow),'none');
+  for (const phase of ['开局 13','搜索 30','历史复验 0','末尾复算 3','预计最多 46 次']) await visible(text(summary,phase));
+  assert.equal(await cap.inputValue(), '');
+  await button(simple,'按当前计划锁定 46 次').click();
+  assert.equal(await cap.inputValue(), '46');
+  await visible(text(summary, '总仿真次数上限 46 次'));
+  assert.equal(await simple.getByLabel('起振时间（统计起点）', {exact:true}).getAttribute('placeholder'), '填写正整数');
+  const band = simple.locator('.band .n-switch');
+  const limit = simple.locator('.limits .n-switch');
+  assert.equal(await band.getAttribute('aria-checked'),'true');
+  await button(page,'提高效率').click();
+  assert.equal(await simple.locator('.editor .n-auto-complete input').inputValue(),'Tables\\1D Results\\EFF');
+  assert.equal(await limit.getAttribute('aria-checked'),'true');
+  assert.equal(await simple.getByLabel('波动上限',{exact:true}).inputValue(),'5');
+  await button(simple,'取消').click();
+  await button(page, '导入 JSON').click();
+  await page.locator('.draft textarea').fill(JSON.stringify({status:'ready_for_review',config:draft}));
+  const checked = await action(page,'bo/preview',()=>button(page,'核验并比较').click());
+  assert.equal(checked.status, 'review', JSON.stringify(checked.errors));
+  assert.equal(checked.budget.upper_bound, 3);
+  await page.locator('.draft .n-checkbox').click();
+  await button(page,'填入页面').click();
+  assert.equal(await cap.inputValue(), '3');
+  assert.equal(await llm.getAttribute('aria-checked'), 'false');
+  assert.equal(await reuse.getAttribute('aria-checked'), 'false');
+  assert.equal(await band.getAttribute('aria-checked'),'false');
+  assert.equal(await limit.getAttribute('aria-checked'),'false');
+  await limit.click();
+  await simple.getByLabel('波动上限',{exact:true}).fill('10');
+  await simple.getByLabel('波动上限',{exact:true}).press('Tab');
+  await band.click();
+  await simple.getByLabel('中心频率',{exact:true}).fill('3');
+  await simple.getByLabel('允许偏差',{exact:true}).fill('0.1');
+  await simple.getByLabel('允许偏差',{exact:true}).press('Tab');
+  await band.click();
+  await band.click();
+  assert.equal(await simple.getByLabel('允许偏差',{exact:true}).inputValue(),'0.1');
+  await band.click();
+  await cap.fill('8');
+  await cap.press('Tab');
+  await visible(text(summary,'搜索 6'));
+  await llm.click();
+  assert.equal(await llm.getAttribute('aria-checked'), 'true');
+  for (const name of ['标准模式','完全模式','简易模式']) {
+    await page.getByRole('radio',{name,exact:true}).click();
+    if (name !== '简易模式') {
+      if (name === '标准模式') await visible(text(page, '开跑前体检').first());
+      await page.locator('.config-workspace-drawer').getByText('目标与环境',{exact:true}).click();
+      const env = page.locator('.config-workspace-drawer .env-panel');
+      await visible(env);
+      assert.doesNotMatch(await env.innerText(),/单次求解超时/);
+      assert.match(await env.innerText(),/求解状态轮询间隔/);
+    }
+  }
+  assert.equal(await llm.getAttribute('aria-checked'), 'true');
+  assert.equal(await cap.inputValue(), '8');
+  async function exportedDraft() {
+    const [download] = await Promise.all([page.waitForEvent('download'), button(page,'导出 JSON').click()]);
+    return JSON.parse(readFileSync(await download.path(),'utf8'));
+  }
+  const out = await exportedDraft();
+  assert.equal(out.projectRevision,projectRevision);
+  assert.equal(out.algo.bo.maxCalls,8);
+  assert.equal(out.algo.nGen,6);
+  assert.equal(out.env.stableTime,0);
+  assert.equal(out.env.solverTimeout,7200);
+  assert.equal(out.algo.bo.llmAssist.enabled,true);
+  assert.equal(out.algo.bo.llmAssist.precheck,true);
+  assert.equal(out.algo.bo.llmAssist.report,true);
+  assert.equal(out.algo.bo.llmAssist.warmStart.count,1);
+  assert.equal(out.algo.bo.llmAssist.warmStart.afterSpread,undefined);
+  assert.equal(out.algo.bo.physics.quota,undefined);
+  assert.equal(out.algo.bo.reuse.enabled,false);
+  assert.equal(out.algo.bo.parameterDecimals,null);
+  assert.equal(out.targetsList[0].name,'value');
+  assert.equal(out.targetsList.length,1);
+  assert.equal(out.targetsList[0].constraints.enable,true);
+  assert.equal(out.targetsList[0].constraints.max_fluc,10);
+  assert.equal(out.targetsList[0].constraints.fluc_type,'relative');
+  // 普通 value 不配对。切换功率与效率时始终只有一个主目标和一个公用阈值输入框。
+  const threshold = simple.getByLabel('波动上限',{exact:true});
+  const paths = { power:'Tables\\1D Results\\Power', efficiency:'Tables\\1D Results\\EFF' };
+  for (const [label,main,other,pct] of [['功率','power','efficiency',10],['效率','efficiency','power',7]]) {
+    await button(simple,'设置'+label).click();
+    await button(simple,'替换主目标').click();
+    assert.equal(await threshold.count(),1);
+    await threshold.fill(String(pct));
+    await threshold.press('Tab');
+    const paired = await exportedDraft();
+    assert.equal(paired.targetsList.length,2);
+    for (const [quantity,mode] of [[main,'maximize'],[other,'constraint_only']]) {
+      const target = paired.targetsList.find(t=>t.quantity===quantity);
+      assert.ok(target,quantity);
+      assert.equal(target.mode,mode);
+      assert.equal(target.path,paths[quantity]);
+      assert.equal(target.extractMethod,'time_mean');
+      assert.equal(target.constraints.enable,true);
+      assert.equal(target.constraints.fluc_type,'relative');
+      assert.equal(target.constraints.max_fluc,pct);
+      if (quantity===main) assert.equal(paired.algo.bo.objective,target.name);
+    }
+  }
+  // 其他模式共用同一份配置，只改主目标阈值，另一条时域曲线跟随，仍无独立名额。
+  await button(simple,'更换路径').click();
+  assert.equal(await simple.getByLabel('波动检查结果路径').inputValue(),paths.power);
+  await button(simple,'完成').click();
+  await page.getByRole('radio',{name:'标准模式',exact:true}).click();
+  const drawer = page.locator('.config-workspace-drawer');
+  await drawer.getByText('目标与环境',{exact:true}).click();
+  const primaryLimit = drawer.locator('.hard-constraint-cell--fluc input');
+  await visible(primaryLimit);
+  await primaryLimit.fill('7.5');
+  await primaryLimit.press('Tab');
+  await visible(drawer.getByText(/与主目标共用相对波动上限 7\.5%/));
+  await page.getByRole('radio',{name:'完全模式',exact:true}).click();
+  assert.deepEqual((await exportedDraft()).targetsList.map(t=>t.constraints.max_fluc),[7.5,7.5]);
+  await page.getByRole('radio',{name:'简易模式',exact:true}).click();
+  assert.equal(await threshold.inputValue(),'7.5');
+  await button(page,'撤销导入').click();
+  await visible(page.getByPlaceholder('选择或粘贴 .cst 工程路径'));
+  assert.equal(await page.getByPlaceholder('选择或粘贴 .cst 工程路径').inputValue(),'');
+  assert.equal(await cap.inputValue(),'46');
+  assert.equal(await llm.getAttribute('aria-checked'),'true');
+  assert.equal(await reuse.getAttribute('aria-checked'),'true');
+  assert.deepEqual(writes,[]);
+});
 
 flow('05 导入文档、助手流式回复、保存和移除', async page => {
   await taskPage(page);

@@ -186,6 +186,13 @@ import site
     $pipCommon = @("install", "--no-compile", "--no-cache-dir", "--no-warn-script-location")
     Install-PipPackages "requirements-desktop.txt" ($pipCommon + @("-r", (Join-Path $work "requirements-desktop.txt")))
 
+    # Keep MCP's independently resolved SDK out of Lib/site-packages and python*._pth.
+    # Only the stdio process adds this directory. Solver and API continue using the desktop pins.
+    $sdkPackages = Join-Path $StagingRuntimeDir "bo-mcp"
+    $sdkRequirements = Join-Path $work "tools\bo_mcp\requirements.txt"
+    Install-PipPackages "BO MCP SDK" ($pipCommon + @("--target", $sdkPackages, "--only-binary=:all:",
+        "--no-warn-conflicts", "-r", $sdkRequirements))
+
     # 选装的 PyTorch（requirements-addons-nn.txt 钉的 torch 2.11.0）要求 setuptools<82，get-pip 装进来的是最新版。
     # 组件目录排在运行时后面、盖不过它，不降的话第一次启动时 PyTorch 装不上；改了 torch 的版本就同步改这里（12-13）
     Install-PipPackages "setuptools<82 for the PyTorch add-on" ($pipCommon + @("setuptools<82"))

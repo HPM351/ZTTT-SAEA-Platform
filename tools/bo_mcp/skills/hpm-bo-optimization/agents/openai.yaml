@@ -1,0 +1,4 @@
+interface:
+  display_name: "HPM 混合 BO 配置助手"
+  short_description: "按授权 CST 工程选择优化策略，分步核验并交付可导入的混合 BO 配置"
+  default_prompt: "请用 $hpm-bo-optimization 根据我授权的 CST 工程和目标生成可导入的混合 BO 配置及依据，不运行求解。"

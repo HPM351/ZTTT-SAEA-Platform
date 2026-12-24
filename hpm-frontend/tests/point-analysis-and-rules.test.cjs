@@ -229,7 +229,9 @@ test("CstOpt exposes the reuse switch and counts it in the simulation budget", (
   assert.ok(src.includes("config.algo.bo.reuse.enabled"), "reuse switch in the advanced settings");
   assert.ok(src.includes("config.algo.bo.reuse.verify"), "re-verification count in the advanced settings");
   assert.ok(src.includes("coldBoReuseBudget"), "the budget counts re-verification points");
-  assert.ok(src.includes("历史复验 {{ coldBoReuseBudget }}"), "the budget breakdown names them");
+  const summary = fs.readFileSync(path.join(__dirname, "../src/components/BoPlanSummary.vue"), "utf8");
+  assert.ok(src.includes('<BoPlanSummary :plan="plan"'), "each editor mode uses the same budget summary");
+  assert.ok(summary.includes("历史复验 {{ plan.budget.verify_requested }}"), "the budget breakdown names reserved verifications");
   const drawer = fs.readFileSync(path.join(__dirname, "../src/views/DataCenter.vue"), "utf8");
   assert.ok(drawer.includes("currentPointAnalysis.stepRows"), "step rows rendered in the drawer");
 });

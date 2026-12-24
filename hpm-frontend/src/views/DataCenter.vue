@@ -631,6 +631,7 @@
         </n-empty>
       </div>
     </div>
+    <BoBaselineDialog ref="baselineDialog" :busy="!!resumingTaskId" @submit="resumeBaseline" />
     <AIPanel
       v-if="!isDataset"
       :visible="aiPanelVisible"
@@ -659,6 +660,7 @@ import {
   ChevronRight,
 } from "lucide-vue-next";
 import AIPanel from "../components/AIPanel.vue";
+import BoBaselineDialog from "../components/BoBaselineDialog.vue";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
 import LlmDocument from "../components/LlmDocument.vue";
 import LlmJsonCards from "../components/LlmJsonCards.vue";
@@ -1053,20 +1055,41 @@ const extendTask = async (task) => {
   }
 };
 
-const resumeTask = async (task) => {
+const baselineDialog = ref(null);
+const resumeBaseline = (id, paths) => {
+  const task = tasks.value.find(item => item.id === id);
+  if (!task || !isResumable(task)) {
+    baselineDialog.value?.fail("任务状态已变化，请刷新列表后重试。");
+    return;
+  }
+  return resumeTask(task, paths);
+};
+const resumeTask = async (task, paths = null) => {
   if (!isResumable(task) || resumingTaskId.value) return;
   const { signal } = workspaceRequests;
   resumingTaskId.value = task.id;
   try {
-    const res = await axios.post(`${API_BASE}/resume_optimization/${encodeURIComponent(task.id)}`, null, { signal });
+    const id = encodeURIComponent(task.id);
+    if (paths === null && task.id.startsWith("sim_")) {
+      const { data } = await axios.get(`${API_BASE}/bo/baseline_review/${id}`, { signal });
+      if (signal.aborted) return;
+      if (data?.baseline_review) {
+        baselineDialog.value?.open(task.id, data.baseline_review);
+        return;
+      }
+    }
+    const res = await axios.post(`${API_BASE}/resume_optimization/${id}`, paths === null ? null : { paths }, { signal });
     if (signal.aborted) return;
     if (res.data?.status !== "success") throw new Error(res.data?.message || "后台未确认恢复");
+    if (paths !== null) baselineDialog.value?.close();
     message.success(res.data.message || `[${task.name}] 已恢复运行`);
     await fetchTasks();
   } catch (e) {
     if (signal.aborted) return;
     const body = e.response?.data;
-    message.error(`恢复失败：${(typeof body === "string" ? body : body?.message || body?.detail) || e.message}`);
+    const reason = (typeof body === "string" ? body : body?.message || body?.detail) || e.message;
+    if (paths !== null) baselineDialog.value?.fail(reason);
+    else message.error(`恢复失败：${reason}`);
   } finally {
     if (!signal.aborted) resumingTaskId.value = null;
   }
@@ -1528,6 +1551,7 @@ watch(
 
 const onWorkspaceChanged = () => {
   workspaceRequests.abort();
+  baselineDialog.value?.close();
   workspaceRequests = new AbortController();
   exportingTaskId.value = resumingTaskId.value = null;
   aiPanelVisible.value = false;

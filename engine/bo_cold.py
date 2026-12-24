@@ -134,6 +134,45 @@ def _validate_quantity(target):
         raise ValueError(f"{name} 的倍率与 {source} 到 {display} 的单位换算不一致")
 
 
+def validate_fluctuation_pair(targets, algo=None):
+    """简易模式的第二条时域曲线只提供相对波动约束，不能参与计分或自动选为主目标。"""
+    paired = [t for t in targets if isinstance(t, dict) and t.get("mode") == "constraint_only"]
+    if not paired:
+        return
+    if not algo or algo.get("type") not in COLD_BO_TYPES:
+        raise ValueError("只有逐点 BO 支持只检查波动的指标")
+    if len(paired) != 1:
+        raise ValueError("只检查波动的指标只能有一项")
+    companion = paired[0]
+    objective = (algo.get("bo") or {}).get("objective")
+    primary = next((t for t in targets if t.get("name") == objective
+                    and t.get("mode") in {"maximize", "minimize"}), None)
+    if not primary:
+        raise ValueError("配对检查波动时，请明确指定最大化或最小化的 BO 主目标")
+    if primary.get("quantity") and primary.get("quantity") == companion.get("quantity"):
+        raise ValueError("配对检查波动需要分别读取功率和效率")
+    paths = set()
+    maxima = []
+    for t in (primary, companion):
+        path = t.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError(f"{t['name']} 缺少 CST 结果路径")
+        paths.add(path.strip().replace("/", "\\").casefold())
+        limits = t.get("constraints") or {}
+        if (t.get("extractMethod", "time_mean") != "time_mean" or not isinstance(limits, dict)
+                or limits.get("enable") is not True or limits.get("fluc_type", "relative") != "relative"
+                or limits.get("max_fluc") is None):
+            raise ValueError(f"{t['name']} 需要使用时域均值并启用相对波动上限")
+        maxima.append(required_number(limits["max_fluc"], t["name"] + "波动上限"))
+    if len(paths) != 2:
+        raise ValueError("功率和效率的 CST 结果路径不能相同")
+    if maxima[0] != maxima[1]:
+        raise ValueError("功率和效率的相对波动上限须一致")
+    if any(companion["constraints"].get(k) is not None
+           for k in ("min", "max", "max_diff", "max_side_ratio", "max_side_ratio_B")):
+        raise ValueError("只检查波动的指标不能设置其他约束")
+
+
 def validate_cst_targets(targets, *, require_paths=False):
     """纯策略可接自定义观测，CST 路径只接受实际实现的提取规则。"""
     validate_target_names(targets)
@@ -366,9 +405,10 @@ class ColdBO:
 
         targets = config.get("targetsList") or []
         validate_target_names(targets)
+        validate_fluctuation_pair(targets, config["algo"])
         self.targets = {}
         for t in targets:
-            if t.get("mode", "maximize") not in {"maximize", "minimize", "display_only", "target"}:
+            if t.get("mode", "maximize") not in {"maximize", "minimize", "display_only", "target", "constraint_only"}:
                 raise ValueError(f"{t['name']} 的目标模式无效")
             if (t.get("extractMethod") in FREQUENCY_METHODS
                     and t.get("sourceFrequencyUnit", "GHz") not in SOURCE_TO_GHZ):
@@ -931,16 +971,22 @@ class ColdBO:
         return points
 
     def reuse_evaluated(self, state):
-        """排在前面的历史复验点里有几条已经评估完。它们不占开局、搜索和复核的名额（见 own_records）。"""
+        """无结果的新工程先核实基准，旧流程仍将复验排在基准前。"""
         rows = (state or {}).get("records") or []
-        done = 0
+        start = int(bool(rows) and rows[0].get("phase") == "baseline"
+                    and bool(self.config.get("bo_verify_baseline")))
+        done = start
         while done < len(rows) and rows[done].get("origin") == "reuse":
             done += 1
-        return done
+        return done - start
 
     def own_records(self, state):
-        """本次运行自己评估的记录（不含排在最前面的历史复验点）。"""
-        return ((state or {}).get("records") or [])[self.reuse_evaluated(state):]
+        """本次运行自己评估的记录（不含历史复验点）。"""
+        rows = (state or {}).get("records") or []
+        n = self.reuse_evaluated(state)
+        if n and rows[0].get("phase") == "baseline":
+            return [rows[0], *rows[n + 1:]]
+        return rows[n:]
 
     def rebuild_initial(self):
         """按当前的 warm_points 重建初始点表并重算预算，返回 (重建前的点数, 重建后的点数)。
@@ -2584,12 +2630,14 @@ class ColdBO:
         """forced 是 (x, 标签, 名额信息) 时，这一步直接返回名额点（见 forced_point）。
         名额之后、采集函数之前，模块 1 有话要说就先走它（还没有可行点时的拉进带 / 救活）。
         卡住后请不请 LLM 换片区由任务运行器问 jump_wanted：进带模块走得动时它先走，换片区是最后一招。
-        配了历史复验时，同一工程兼容的设计排在最前面先复测（adopt_reuse 给的点表），复测完才走开局点表。"""
+        首次核验必须在所有复验之前，其他任务仍按原顺序先复验再开局。"""
         records = state["records"]
+        if not records and self.config.get("bo_verify_baseline"):
+            return self.initial[0]
         reused = self.reuse_evaluated(state)
         if reused < len(self.reuse_points):
             return self.reuse_points[reused]
-        own = [r for r in records[reused:] if r.get("phase") != "confirmation"]
+        own = [r for r in self.own_records(state) if r.get("phase") != "confirmation"]
         count = len(own)
         if count < len(self.initial):
             return self.initial[count]

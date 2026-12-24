@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from engine.cst_external import cst_result_paths, read_cst_runs
+from engine.cst_external import cst_result_paths, preview_cst_results, read_cst_runs
 
 
 POWER = r"Tables\1D Results\Power"
@@ -69,6 +69,19 @@ class CstExternalTests(unittest.TestCase):
                 {"name": "频率", "path": FREQ, "extractMethod": "freq_peak"},
             ],
         }
+
+    def test_preview_only_samples_one_common_saved_run_if_requested(self):
+        targets = self.config["targetsList"]
+        paths = preview_cst_results(self.config, targets)
+        self.assertEqual(paths["runs_checked"], 0)
+        self.assertFalse(self.tree.calls)
+        self.tree.ids[FREQ].remove(2)
+        result = preview_cst_results(self.config, targets, sample_result=True)
+        self.assertEqual(result["sample_run_id"], 3)
+        self.assertEqual(self.tree.calls, [(POWER, 3), (FREQ, 3)])
+        self.tree.ids[FREQ] = [1]
+        with self.assertRaisesRegex(ValueError, "找不到"):
+            preview_cst_results(self.config, targets, sample_result=True)
 
     def test_scan_and_extract_by_run_with_fixed_window(self):
         self.assertEqual(cst_result_paths(self.path), [POWER, FREQ])

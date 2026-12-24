@@ -24,12 +24,15 @@ const ref = value => ({ value });
 const copy = value => JSON.parse(JSON.stringify(value));
 function optimization(post) {
   const page = handlers("CstOpt", [
-    "DEFAULT_ROLES", "boRoleValue", "setBoRole", "defaultBo", "sanitizeBo", "normalizeBo", "applySavedAlgo", "buildConfigPayload",
+    "DEFAULT_ROLES", "boRoleValue", "setBoRole", "defaultBo", "sanitizeBo", "normalizeBo", "applySavedAlgo", "buildConfigPayload", "editorFor", "canUseDraft",
     "invalidateProjectRequests", "chooseOptimizer", "syncPath", "blankOptimization", "generateId", "projectPathKey", "applyProjectConfig", "isBoFrequencyTarget", "boGridIssue", "boConfigurationIssue",
     "renameTarget", "latestByAttempt", "historyInspectionPoint", "openConfigWorkspace", "checkStableTime", "saveConfig", "tryLoadConfig", "applyPrecheckRoles", "precheckBeforeStart", "errorText", "startOptimization",
   ], {
     configWorkspaceVisible: ref(false), configWorkspaceTab: ref("variables"),
-    config: { cstPath: "A.cst", env: { stableTime: 20 }, algo: { type: "BO-COLD" }, paramsList: [{ id: "x", name: "x", opt: true, max: 5 }],
+    boMode: ref("standard"), importBackup: ref(null), validating: ref(false), draftBusy: ref(false), simpleForm: ref(null), pendingEdit: () => false,
+    plan: { run: async () => ({ status: "ok", warnings: [], project: { revision: "a".repeat(64) } }) },
+    dialog: { warning: ({ onPositiveClick }) => onPositiveClick() },
+    config: { taskName: "预检测试", cstPath: "A.cst", env: { stableTime: 20 }, algo: { type: "BO-COLD" }, paramsList: [{ id: "x", name: "x", opt: true, max: 5 }],
       targetsList: [{ name: "value", path: "results", mode: "maximize" }] },
     projectLoading: ref(false), configBusy: ref(false), boundProject: "A.cst", activeWaveTab: ref(""),
     variablesLoading: ref(false), variableRequest: 0, historyRequest: 0, isLoadingHistory: ref(false),
@@ -46,6 +49,30 @@ function optimization(post) {
   return page;
 }
 
+test("收起简易面板后仍要确认预算，未核验通过不能启动", async () => {
+  const calls = [];
+  const page = optimization(async url => calls.push(url));
+  page.boMode.value = "simple";
+  await page.startOptimization();
+  assert.equal(page.configWorkspaceVisible.value, true);
+  page.plan.maxCalls = 3;
+  page.plan.run = async () => ({ status: "blocked", errors: ["工程已变更"] });
+  await page.startOptimization();
+  assert.equal(page.validating.value, false);
+  assert.deepEqual(calls, []);
+});
+
+test("有警告时取消启动或确认过程中切换工程都不能提交", async () => {
+  const calls = [];
+  const page = optimization(async url => calls.push(url));
+  page.plan.run = async () => ({ status: "review", warnings: ["无结果树"], project: { revision: "a".repeat(64) } });
+  page.dialog.warning = d => d.onAfterLeave();
+  await page.startOptimization();
+  page.dialog.warning = d => { page.config.cstPath = "B.cst"; d.onPositiveClick(); };
+  await page.startOptimization();
+  assert.deepEqual(calls, []);
+});
+
 async function delayedPrecheck(edit) {
   let finish;
   const requests = [];
@@ -56,6 +83,8 @@ async function delayedPrecheck(edit) {
   });
   page.config.algo.bo.llmAssist.enabled = true;
   const pending = page.startOptimization();
+  // 只读核验与费用确认都完成后才会进入原有预检。
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(requests[0].url, "/api/precheck");
   edit(page.config);
   finish({ data: { precheck: { state: "passed", precheckId: "a".repeat(32), roles: [{ role: "voltage", name: "x" }] } } });
@@ -97,7 +126,9 @@ async function roundTrip(precision) {
   page.config.algo.bo.parameterDecimals = precision === 2 ? null : 2;
   await page.tryLoadConfig(page.config.cstPath);
   assert.equal(page.config.algo.bo.parameterDecimals, precision);
-  assert.equal(page.buildConfigPayload().algo.bo.parameterDecimals, precision);
+  const submitted = page.buildConfigPayload().algo.bo;
+  assert.equal(submitted.parameterDecimals, precision);
+  assert.deepEqual(copy(submitted), saved.algo.bo);
 }
 test("保留两位小数的设置能保存、重载和再次提交", () => roundTrip(2));
 
@@ -222,8 +253,8 @@ test("切换同名异路径工程隔离变量、旧角色、目标和迟到的�
   assert.deepEqual(copy(page.config.targetsList), []);
   assert.deepEqual(copy(page.config.algo.bo.roles), {});
   assert.equal(page.config.algo.bo.cavities, null);
-  assert.equal(page.config.algo.bo.band.rescue, false);
-  assert.equal(page.config.algo.bo.physics.workingRatio.enabled, false);
+  assert.equal(page.config.algo.bo.band.rescue, true);
+  assert.equal(page.config.algo.bo.physics.workingRatio.enabled, true);
   delayed["D:/two/tube.cst"]({ data: { status: "success", config: { taskName: "new", cstPath: "d:/two/tube.cst" } } });
   delayed["D:/one/tube.cst"]({ data: { status: "success", config: { taskName: "stale" } } });
   await new Promise(resolve => setImmediate(resolve));
@@ -231,14 +262,16 @@ test("切换同名异路径工程隔离变量、旧角色、目标和迟到的�
   assert.equal(page.projectLoading.value, false);
 });
 
-test("新 BO 保留细小变量的原精度，显式两位网格不足两个点时拦截", () => {
+test("新 BO 默认保留两位小数，细小变量不足两个网格点时拦截，关闭后保留原精度", () => {
   const page = optimization();
   const config = page.config;
   Object.assign(config.paramsList[0], { min: 0.00001, max: 0.00003, val: 0.00002 });
+  assert.equal(page.buildConfigPayload().algo.bo.parameterDecimals, 2);
+  assert.match(page.boConfigurationIssue(config), /不足两个网格点/);
+  config.algo.bo.parameterDecimals = null;
   assert.equal(page.buildConfigPayload().algo.bo.parameterDecimals, null);
   assert.equal(page.boConfigurationIssue(config), "");
   config.algo.bo.parameterDecimals = 2;
-  assert.match(page.boConfigurationIssue(config), /不足两个网格点/);
   Object.assign(config.paramsList[0], { min: 0.28, max: 0.29 });
   assert.equal(page.boConfigurationIssue(config), "");
 });

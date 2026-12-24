@@ -324,11 +324,33 @@
     opacity var(--dur-fast) var(--ease-out);
 }
 
-.n-button:not(.n-button--disabled):not(.n-input-group .n-button):active {
+/* Naive UI omits the wave element only on text buttons. Borderless buttons can
+   still be raised keys. Text actions keep their own flat surface in all states. */
+.n-button:not(:has(> .n-base-wave)):not(.n-input-number .n-button) {
+  min-height: 24px;
+  border-radius: 4px;
+  line-height: 1.45;
+}
+
+.n-button.n-button--primary-type:not(:has(> .n-base-wave)):not(.n-button--disabled) {
+  color: var(--accent-primary);
+}
+
+.n-button:not(:has(> .n-base-wave)):not(.n-button--disabled):hover .n-button__content {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.n-button:not(:has(> .n-base-wave)):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.n-button:where(:has(> .n-base-wave)):not(.n-button--disabled):not(.n-input-group .n-button):active {
   transform: scale(0.98);
 }
 
-.n-button:where(.n-button--small-type, .n-button--tiny-type):not(.n-button--disabled):not(.n-input-group .n-button):active {
+.n-button:where(:has(> .n-base-wave)):where(.n-button--small-type, .n-button--tiny-type):not(.n-button--disabled):not(.n-input-group .n-button):active {
   transform: scale(0.96);
 }
 
@@ -341,7 +363,7 @@
 }
 
 /* :where keeps this rule's specificity low, so a page can give one button a glow of its own */
-.n-button.n-button--primary-type:where(:not(.n-button--secondary):not(.n-button--dashed):not(.n-input-group .n-button)) {
+.n-button:where(:has(> .n-base-wave)).n-button--primary-type:where(:not(.n-button--secondary):not(.n-button--dashed):not(.n-input-group .n-button)) {
   box-shadow: var(--ctl-shadow) !important;
 }
 
@@ -457,7 +479,7 @@
    two-sided light, and the edge in place of the ring. Soft (secondary) buttons state
    their size and their group exclusion outside :where, so that these rules win over the
    shared one above. */
-:is(.light-mode, .dark-mode) .n-button.n-button--default-type:where(:not(.n-button--small-type):not(.n-button--tiny-type):not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button)),
+:is(.light-mode, .dark-mode) .n-button:where(:has(> .n-base-wave)).n-button--default-type:where(:not(.n-button--small-type):not(.n-button--tiny-type):not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button)),
 :is(.light-mode, .dark-mode) .n-button.n-button--secondary:where(:not(.n-button--small-type):not(.n-button--tiny-type)):not(.n-input-group .n-button):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled)) {
   box-shadow: var(--ctl-shadow) !important;
 }
@@ -466,13 +488,13 @@
   border-color: transparent !important;
 }
 
-:is(.light-mode, .dark-mode) .n-button.n-button--default-type.n-button--disabled:where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-input-group .n-button)) {
+:is(.light-mode, .dark-mode) .n-button:where(:has(> .n-base-wave)).n-button--default-type.n-button--disabled:where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-input-group .n-button)) {
   background-color: var(--surface-subtle) !important;
   box-shadow: inset 0 0 0 1px var(--ctl-ring) !important;
 }
 
 /* Pressing a long raised button pushes it in */
-:is(.light-mode, .dark-mode) .n-button.n-button--default-type:where(:not(.n-button--small-type):not(.n-button--tiny-type):not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button)):active,
+:is(.light-mode, .dark-mode) .n-button:where(:has(> .n-base-wave)).n-button--default-type:where(:not(.n-button--small-type):not(.n-button--tiny-type):not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button)):active,
 :is(.light-mode, .dark-mode) .n-button.n-button--secondary:where(:not(.n-button--small-type):not(.n-button--tiny-type)):not(.n-input-group .n-button):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled)):active {
   box-shadow: var(--ctl-pressed) !important;
 }
@@ -483,7 +505,7 @@
    look. The second selector restates the first for soft buttons, because the shared
    rule above would otherwise win over it. Long and large buttons do not get this face;
    on them it reads as a smear. */
-:is(.light-mode, .dark-mode) .n-button:where(.n-button--small-type, .n-button--tiny-type):where(.n-button--default-type, .n-button--secondary, :not(:has(> .n-button__border))):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button)),
+:is(.light-mode, .dark-mode) .n-button:where(:has(> .n-base-wave)):where(.n-button--small-type, .n-button--tiny-type):where(.n-button--default-type, .n-button--secondary, :not(:has(> .n-button__border))):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button)),
 :is(.light-mode, .dark-mode) .n-button.n-button--secondary:where(.n-button--small-type, .n-button--tiny-type):not(.n-input-group .n-button):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled)) {
   background-image: var(--ctl-key-sheen);
   box-shadow: var(--ctl-key-shadow) !important;
@@ -492,24 +514,24 @@
 /* Hovering a small raised button lifts the same key a little higher (in the dark the
    hover shadow is the resting shadow, so nothing changes there) */
 @media (hover: hover) {
-  :is(.light-mode, .dark-mode) .n-button:where(.n-button--small-type, .n-button--tiny-type):where(.n-button--default-type, .n-button--secondary, :not(:has(> .n-button__border))):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button)):hover,
+  :is(.light-mode, .dark-mode) .n-button:where(:has(> .n-base-wave)):where(.n-button--small-type, .n-button--tiny-type):where(.n-button--default-type, .n-button--secondary, :not(:has(> .n-button__border))):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button)):hover,
   :is(.light-mode, .dark-mode) .n-button.n-button--secondary:where(.n-button--small-type, .n-button--tiny-type):not(.n-input-group .n-button):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled)):hover {
     box-shadow: var(--ctl-key-hover-shadow) !important;
   }
 }
 
 /* Pressing a small raised button pushes it in */
-.n-button.n-button--small-type:where(:not(.n-button--disabled):not(.n-button--ghost):not(.n-button--dashed):not(.n-input-group .n-button)):active,
-.n-button.n-button--tiny-type:where(:not(.n-button--disabled):not(.n-button--ghost):not(.n-button--dashed):not(.n-input-group .n-button)):active,
+.n-button:where(:has(> .n-base-wave)).n-button--small-type:where(:not(.n-button--disabled):not(.n-button--ghost):not(.n-button--dashed):not(.n-input-group .n-button)):active,
+.n-button:where(:has(> .n-base-wave)).n-button--tiny-type:where(:not(.n-button--disabled):not(.n-button--ghost):not(.n-button--dashed):not(.n-input-group .n-button)):active,
 :is(.light-mode, .dark-mode) .n-button.n-button--secondary:where(.n-button--small-type, .n-button--tiny-type):not(.n-input-group .n-button):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled)):active {
   box-shadow: var(--ctl-pressed) !important;
 }
 
 /* The edge on buttons, on a free pseudo-element of the button itself */
 @supports ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
-  :is(.light-mode, .dark-mode) .n-button.n-button--default-type:where(:not(.n-button--small-type):not(.n-button--tiny-type):not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button))::after,
+  :is(.light-mode, .dark-mode) .n-button:where(:has(> .n-base-wave)).n-button--default-type:where(:not(.n-button--small-type):not(.n-button--tiny-type):not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button))::after,
   :is(.light-mode, .dark-mode) .n-button.n-button--secondary:where(:not(.n-button--small-type):not(.n-button--tiny-type)):not(.n-input-group .n-button):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled))::after,
-  :is(.light-mode, .dark-mode) .n-button:where(.n-button--small-type, .n-button--tiny-type):where(.n-button--default-type, .n-button--secondary, :not(:has(> .n-button__border))):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button))::after {
+  :is(.light-mode, .dark-mode) .n-button:where(:has(> .n-base-wave)):where(.n-button--small-type, .n-button--tiny-type):where(.n-button--default-type, .n-button--secondary, :not(:has(> .n-button__border))):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button))::after {
     content: "";
     position: absolute;
     inset: 0;
@@ -527,7 +549,7 @@
     mask-composite: exclude;
   }
 
-  :is(.light-mode, .dark-mode) .n-button:where(.n-button--small-type, .n-button--tiny-type):where(.n-button--default-type, .n-button--secondary, :not(:has(> .n-button__border))):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button))::after {
+  :is(.light-mode, .dark-mode) .n-button:where(:has(> .n-base-wave)):where(.n-button--small-type, .n-button--tiny-type):where(.n-button--default-type, .n-button--secondary, :not(:has(> .n-button__border))):where(:not(.n-button--ghost):not(.n-button--dashed):not(.n-button--disabled):not(.n-input-group .n-button))::after {
     background: var(--ctl-key-edge);
   }
 }

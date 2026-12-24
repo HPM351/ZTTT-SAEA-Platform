@@ -90,6 +90,24 @@ class PointWorkflowTests(unittest.TestCase):
     def rows(self, task_id):
         return self.request("GET", f"tasks/{task_id}/individuals")["individuals"]
 
+    def existing_results(self):
+        """模拟启动前已有可读结果树，允许新的个别设计点出现缺测。"""
+        folder = self.source.with_suffix("") / "Result"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "Model.log").write_text("synthetic", encoding="utf-8")
+        # 通过正式抽查逻辑，模拟同一个 Run 的参数、时间轴和读数。
+        params = {p["name"]: p["val"] for p in self.payload["paramsList"]}
+        tree = SimpleNamespace(
+            get_tree_items=lambda: ["synthetic"], get_all_run_ids=lambda: [1],
+            get_run_ids=lambda name: [1] if name == "synthetic" else [],
+            get_parameter_combination=lambda run: params,
+            get_result_item=lambda name, run: SimpleNamespace(
+                run_id=run, treepath=name, get_xdata=lambda: list(range(20)),
+                get_ydata=lambda: [2.] * 20, get_parameter_combination=lambda: params))
+        project = patch("engine.cst_external._open_project", return_value=SimpleNamespace(get_3d=lambda: tree))
+        project.start()
+        self.addCleanup(project.stop)
+
     def test_bad_parameters_and_absent_objectives_create_no_task(self):
         for changed in ({"paramsList": [self.variable("x"), self.variable("x")]},
                         {"paramsList": [{**self.variable("x"), "val": 2}]},
@@ -103,6 +121,7 @@ class PointWorkflowTests(unittest.TestCase):
         self.solver.assert_not_called()
 
     def test_minimum_and_missing_value_agree_across_history_and_archive(self):
+        self.existing_results()
         self.options.update(confirmationCount=1, parameterDecimals=2)
         self.payload["env"].update(solverTimeout=7200, pollInterval=4)
         self.solver.side_effect = [{"cost": None}, {"cost": 4}, {"cost": 2}, {"cost": 2}]
@@ -128,6 +147,7 @@ class PointWorkflowTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), b"source")
 
     def test_export_keeps_gp_training_counts_separate_from_measured_results(self):
+        self.existing_results()
         from io import BytesIO
         from openpyxl import load_workbook
         self.payload["targetsList"][0]["constraints"] = {"enable": True, "max": 8}
@@ -145,6 +165,7 @@ class PointWorkflowTests(unittest.TestCase):
 
     def test_a_finished_point_task_leaves_its_diagnosis_and_ledger_read_back_everywhere(self):
         """跑完的逐点任务：信号诊断与逐模型准入写进记录，推送、数据库回读、导出和归档读的是同一份。"""
+        self.existing_results()
         from engine.signal_diagnosis import TIME_UNIT, unknown_report
         self.payload["algo"]["nGen"] = 2
         self.payload["algo"]["bo"].update(confirmationCount=0)

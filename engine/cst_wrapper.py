@@ -158,7 +158,40 @@ def _file_timestamp(path):
         return None
 
 
-def _verified_pic_run_id(project, result_dir, previous_writes, target_paths):
+def _last_solver_run(result_dir):
+    # CST 为每个参数点追加一个独立 JSON 文档。
+    decoder = json.JSONDecoder()
+    remaining = (result_dir / "simulation_overview.json").read_text(encoding="utf-8-sig").lstrip()
+    overview = {}
+    while remaining:
+        overview, end = decoder.raw_decode(remaining)
+        remaining = remaining[end:].lstrip()
+    return overview["solver_runs_and_tasks"]["solver_run"]
+
+
+def _saved_baseline_id(result_dir, previous_writes):
+    """正常完成的 PIC 首点可能不保留 Run 0。只记本轮两份新日志能互证的持久 Run ID。"""
+    try:
+        for name in ("Model.log", "simulation_overview.json"):
+            before = previous_writes.get(name)
+            after = _file_timestamp(result_dir / name)
+            if after is None or (before is not None and after <= before):
+                return None
+        log = (result_dir / "Model.log").read_text(encoding="utf-8", errors="replace").lower()
+        if "solver finished successfully" not in log or "*** error ***" in log:
+            return None
+        ids = re.findall(r"creating parametric 1d results for run id\s+(\d+)\b", log)
+        run = _last_solver_run(result_dir)
+        run_id = run["opt_par_run_id"]
+        if (ids and type(run_id) is int and run_id > 0 and int(ids[-1]) == run_id
+                and type(run["return_code"]) is int and run["return_code"] == 1):
+            return run_id
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _verified_pic_run_id(project, result_dir, previous_writes, target_paths, *, baseline=None):
     """Corroborate the generic PIC API error with this run's native artifacts."""
     def reject(reason):
         _log(f"  [CST] PIC 结果复核未通过：{reason}")
@@ -186,14 +219,7 @@ def _verified_pic_run_id(project, result_dir, previous_writes, target_paths):
             evaluated = {name.casefold() for name in re.findall(
                 r"(?im)^[ \t]*Evaluating[ \t]+'(.+)'[ \t]*:[ \t]*\d+(?:[.,]\d+)?[ \t]*s[ \t]*$", section)}
 
-        # CST appends a separate JSON document for each saved parametric run.
-        decoder = json.JSONDecoder()
-        remaining = (result_dir / "simulation_overview.json").read_text(encoding="utf-8-sig").lstrip()
-        overview = {}
-        while remaining:
-            overview, end = decoder.raw_decode(remaining)
-            remaining = remaining[end:].lstrip()
-        run = overview["solver_runs_and_tasks"]["solver_run"]
+        run = _last_solver_run(result_dir)
         run_id = run["opt_par_run_id"]
         if type(run["return_code"]) is not int or run["return_code"] != 1 or type(run_id) is not int or run_id <= 0:
             return reject("求解返回码或 Run ID 无效")
@@ -212,6 +238,9 @@ def _verified_pic_run_id(project, result_dir, previous_writes, target_paths):
                          if p.replace("/", "\\").casefold().startswith("tables\\")}
             if not (ids and run.get("solver_used") == "PD Particle in Cell" and templates):
                 return reject("无二次量完成通知，且缺少同一 Run 的 PIC 及模板求值记录")
+            if baseline is not None:
+                # 保留原有的证据门槛。即使路径填错，也能在已完成的这一轮上修正后重新核对。
+                baseline.update(run_id=run_id, evaluated=sorted(evaluated))
             if templates - evaluated:
                 return reject("本轮未完成目标模板：" + "、".join(sorted(templates - evaluated)))
             _log(f"  [CST] 缺少二次量完成通知，使用本轮 PIC Run ID {run_id} 和模板完成日志交叉验证")
@@ -240,13 +269,7 @@ def _run_completed(result_dir, previous_writes):
         after = _file_timestamp(result_dir / name)
         if before is not None and (after is None or after <= before):
             return False
-        decoder = json.JSONDecoder()
-        remaining = (result_dir / name).read_text(encoding="utf-8-sig").lstrip()
-        overview = {}
-        while remaining:
-            overview, end = decoder.raw_decode(remaining)
-            remaining = remaining[end:].lstrip()
-        return overview["solver_runs_and_tasks"]["solver_run"]["return_code"] == 1
+        return _last_solver_run(result_dir)["return_code"] == 1
     except (OSError, ValueError, TypeError, KeyError):
         return None
 
@@ -685,8 +708,20 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
         _log(f"  [CST] 等待 {result_wait}s 让结果写入磁盘...")
         time.sleep(result_wait)
 
-        verified_run_id = (_verified_pic_run_id(project, native_dir, previous_writes, target_paths)
-                           if verify_pic else None)
+        baseline = {} if fresh and env_cfg.get("verifyBaseline") else None
+        if verify_pic:
+            verified_run_id = _verified_pic_run_id(project, native_dir, previous_writes, target_paths,
+                                                   baseline=baseline)
+        else:
+            verified_run_id = None
+        if baseline is not None and (not verify_pic or verified_run_id is not None or baseline):
+            # 仅在求解已正常保存（或 PIC 有本轮完成依据）后允许在该 Run 上重读。
+            baseline.setdefault("run_id", verified_run_id or 0)
+            if not verify_pic and native_dir is not None:
+                saved_run = _saved_baseline_id(native_dir, previous_writes)
+                if saved_run is not None:
+                    baseline.update(run_id=saved_run, saved_pic=True)
+            metrics.setdefault("_bo", {})["baseline"] = baseline
         if verify_pic and verified_run_id is None:
             raise RuntimeError(solver_message)
 
@@ -760,6 +795,8 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             except Exception as exc:
                 if fresh and _license_error(exc):
                     raise
+                if baseline is not None:
+                    baseline.setdefault("read_errors", {})[name] = str(exc)[:240]
                 _log(f"⚠️ 指标 [{name}] 提取失败，记录为缺失。原因: {exc}")
                 metrics[name] = None
                 continue

@@ -17,6 +17,9 @@ UI = ROOT / "hpm-frontend"
 def stage(dst, rust=False):
     # Deliberately omit .env, user settings, databases, project configs and model weights.
     for pattern in ("*.py", "VERSION", "engine/*.py", "tools/*.py", "tools/bo_replay/*.py",
+                    "tools/bo_mcp/*.py", "tools/bo_mcp/*.json", "tools/bo_mcp/*.txt",
+                    "tools/bo_mcp/*.md", "tools/bo_mcp/*.ps1", "tools/bo_mcp/*.cmd",
+                    "tools/bo_mcp/skills/**/*.md", "tools/bo_mcp/skills/**/*.yaml",
                     "tools/bo_replay/fixtures/**/*.json", "tools/download_page/*.html",
                     "tests/*.py", "tests/IsolatedRegistryPatchHost.cs",
                     "docs/bo_replay/*.md", "docs/bo_replay/*.json", "docs/bo_replay/out*/summary.json",
@@ -31,7 +34,7 @@ def stage(dst, rust=False):
                     "requirements-desktop.txt", "requirements-addons-*.txt", "desktop/build_release.ps1",
                     "knowledge/lawlib.seed.db", "hpm-frontend/src/**/*.vue",
                     "hpm-frontend/src/**/*.js", "hpm-frontend/src/**/*.css",
-                    "hpm-frontend/tests/*.cjs"):
+                    "hpm-frontend/tests/*.cjs", "hpm-frontend/tests/*.mjs"):
         for source in ROOT.glob(pattern):
             if source.name == "auto_gen_deps.py":
                 continue

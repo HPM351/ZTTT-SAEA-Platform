@@ -143,10 +143,40 @@ test("sweep loader rejects stale A-B-A variable replies and mismatched project r
   assert.equal(page.warnings[1], "replaced");
 });
 
+test("archive resume honors the baseline checkpoint and submits only the corrected paths", async () => {
+  const task = { id: "sim_a", has_checkpoint: true, status: "stopped" };
+  const events = [], posts = [];
+  const page = loadHandlers("DataCenter", ["isResumable", "resumeTask", "resumeBaseline"], {
+    API_BASE: "/api", workspaceRequests: new AbortController(), tasks: ref([task]), resumingTaskId: ref(null),
+    baselineDialog: ref({ open: id => events.push(id), close: () => events.push("closed"), fail: msg => events.push(msg) }),
+    message: { success() {}, error: msg => assert.fail(msg) }, fetchTasks() {},
+    axios: {
+      get: async url => {
+        assert.equal(url, "/api/bo/baseline_review/sim_a");
+        return { data: { baseline_review: { targets: [] } } };
+      },
+      post: async (url, data) => {
+        assert.equal(url, "/api/resume_optimization/sim_a");
+        posts.push(JSON.parse(JSON.stringify(data)));
+        if (posts.length === 1) throw { response: { data: { detail: "请重试" } } };
+        return { data: { status: "success" } };
+      },
+    },
+  });
+  await page.resumeTask(task);
+  assert.deepEqual(events, ["sim_a"]);
+  assert.equal(posts.length, 0);
+  await page.resumeBaseline(task.id, {});
+  await page.resumeBaseline(task.id, { P: "new" });
+  assert.deepEqual(events, ["sim_a", "请重试", "closed"]);
+  assert.deepEqual(posts, [{ paths: {} }, { paths: { P: "new" } }]);
+});
+
 test("a workspace switch drops the archive selection and does not open a matching id from the old URL", async () => {
   const pending = [], replacements = [];
   const page = loadHandlers("DataCenter", ["onWorkspaceChanged", "fetchTasks", "selectTask"], {
     route: { query: { taskId: "same", filter: "all" } }, router: { replace: value => replacements.push(value) },
+    baselineDialog: ref(null),
     workspaceRequests: new AbortController(), taskListRequest: null, taskListLoading: ref(false), taskListError: ref(""),
     consumedRouteTaskId: "", tasks: ref([{ id: "same" }]), aiPanelVisible: ref(true), exportingTaskId: ref("same"), resumingTaskId: ref(null),
     selectedTaskId: ref("same"), selectedTask: ref({ id: "same" }), activeMainTab: ref("data"), taskFilter: ref("all"),
@@ -252,11 +282,14 @@ test("stored BO switches load into the page's shape whatever their age", () => {
   const page = loadHandlers("CstOpt", ["defaultBo", "normalizeBo", "sanitizeBo"], {});
   const fresh = page.defaultBo();
   assert.equal(fresh.band.enabled && fresh.lock.enabled && fresh.trust.challengers, true);
-  assert.deepEqual([fresh.band.pullIn, fresh.band.rescue, fresh.physics.workingRatio.enabled], [true, false, false]);
+  assert.deepEqual([fresh.band.pullIn, fresh.band.rescue, fresh.physics.workingRatio.enabled], [true, true, true]);
   const legacy = page.normalizeBo({});
   assert.deepEqual([legacy.band.pullIn, legacy.band.rescue, legacy.physics.workingRatio.enabled], [true, true, true]);
-  assert.equal(fresh.llmAssist.enabled, false);
-  // 纯铺开的开关默认开着（引擎的默认值）；敏感度来源默认不带
+  assert.deepEqual([legacy.hybridRandom, legacy.trust.margin, legacy.parameterDecimals, legacy.llmAssist.enabled], [10, null, null, false]);
+  assert.deepEqual([fresh.hybridRandom, fresh.trust.margin, fresh.parameterDecimals, fresh.llmAssist.enabled], [12, 15, 2, true]);
+  assert.deepEqual(snapshot(fresh.reuse), { enabled: true, verify: 0 });
+  assert.equal(fresh.llmAssist.warmStart.control, false);
+  // 联合扰动开着，默认不带敏感度来源。
   assert.equal(fresh.jointPerturbation, true);
   assert.equal(fresh.llmAssist.warmStart.sensitivitiesFrom, null);
   // a run from before the cleaning: sub-switches written separately, backend-fixed keys still present
@@ -291,8 +324,10 @@ test("stored BO switches load into the page's shape whatever their age", () => {
   // the sensitivity source chosen for a run comes back with its stored config
   const sourced = page.normalizeBo({ llmAssist: { enabled: true, warmStart: { count: 4, sensitivitiesFrom: "sim_ax" } } });
   assert.equal(sourced.llmAssist.warmStart.sensitivitiesFrom, "sim_ax");
-  // the "LLM designs after the spread points" switch is off unless the stored config says true
-  assert.equal(fresh.llmAssist.warmStart.afterSpread, false);
+  // A legacy assistant-only setting must not silently opt into quota steps or reorder its opening.
+  const llmOnly = page.normalizeBo({ llmAssist: { enabled: true } });
+  assert.deepEqual([llmOnly.llmAssist.enabled, llmOnly.physics.quota.enabled, llmOnly.llmAssist.warmStart.afterSpread], [true, false, false]);
+  assert.equal(fresh.llmAssist.warmStart.afterSpread, true);
   assert.equal(sourced.llmAssist.warmStart.afterSpread, false);
   assert.equal(page.normalizeBo({ llmAssist: { enabled: true, warmStart: { count: 4, afterSpread: true } } }).llmAssist.warmStart.afterSpread, true);
   // a GA or PSO run stores an empty BO section: that is "no settings", not an error
@@ -305,9 +340,12 @@ test("loading another optimiser's stored config leaves the BO section at its def
   const page = loadHandlers("CstOpt", ["defaultBo", "normalizeBo", "sanitizeBo", "applySavedAlgo"], { config });
   page.applySavedAlgo({ type: "SAEA-GA", nPop: 20, nGen: 50, ga: { pc: 0.9 }, pso: null, bo: null });
   assert.deepEqual([config.algo.type, config.algo.nPop, config.algo.nGen, config.algo.ga.pc, config.algo.pso.w], ["SAEA-GA", 20, 50, 0.9, 0.8]);
-  assert.deepEqual([config.algo.bo.band.enabled, config.algo.bo.llmAssist.enabled], [true, false]);
+  assert.deepEqual(snapshot(config.algo.bo), snapshot(page.defaultBo()));
+  page.applySavedAlgo({ type: "BO-COLD", nGen: 18 });
+  assert.deepEqual([config.algo.nGen, config.algo.bo.hybridRandom, config.algo.bo.llmAssist.enabled], [18, 10, false]);
   page.applySavedAlgo({ type: "BO-ONLINE", nGen: 46, bo: { lock: { margin: 0.02 } } });
   assert.deepEqual([config.algo.type, config.algo.nGen, config.algo.bo.lock.margin], ["BO-COLD", 46, 0.02]);
+  assert.equal(config.algo.bo.llmAssist.enabled, false);
 });
 
 test("the page sends the engine only the keys it reads", () => {
@@ -323,19 +361,22 @@ test("the page sends the engine only the keys it reads", () => {
   for (const key of ["perturbation", "pauseAfterSensitivity", "anchor", "roles", "cavities", "customRoles", "discernible"]) {
     assert.equal(key in bo, false, key);
   }
-  assert.deepEqual(snapshot(bo.band), { enabled: true, pullIn: true, rescue: false, ratio: 1.05, sigma: [0.85, 3.83] });
+  assert.deepEqual(snapshot(bo.band), { enabled: true, pullIn: true, rescue: true, ratio: 1.05, sigma: [0.85, 3.83] });
   assert.deepEqual(snapshot(bo.lock), { enabled: true });
-  assert.deepEqual(snapshot(bo.trust), { challengers: true });
-  assert.deepEqual(snapshot(bo.physics), { workingRatio: false });
-  assert.deepEqual(snapshot(bo.llmAssist), { enabled: false });
-  assert.equal(bo.parameterDecimals, null);
+  assert.deepEqual(snapshot(bo.trust), { challengers: true, margin: 0.15 });
+  assert.deepEqual(snapshot(bo.physics), {
+    workingRatio: { enabled: true, low: 0.9, high: 1.3, throughout: true }, quota: { count: 5, every: 5 },
+  });
+  assert.deepEqual(snapshot(bo.llmAssist), { enabled: true, precheck: true, report: true,
+    warmStart: { count: 4, structure: "geometry", afterSpread: true } });
+  assert.equal(bo.parameterDecimals, 2);
+  assert.equal("reuse" in bo, false);   // reuse enabled, zero verification runs = engine default
   assert.equal("jointPerturbation" in bo, false);   // joint probes on = the engine's default: not sent
   // LLM on with quota and the control-trial firewall; two modules off; a variable renamed on another tube
   Object.assign(config.algo.bo, { band: { enabled: false }, lock: { enabled: false }, anchor: { radius: null } });
   config.algo.bo.roles.voltage = "v_anode";
-  config.algo.bo.llmAssist.enabled = true;
-  config.algo.bo.physics.quota.enabled = true;
   config.algo.bo.llmAssist.warmStart.control = true;
+  config.algo.bo.llmAssist.warmStart.afterSpread = false;
   let sent = page.buildConfigPayload().algo.bo;
   assert.deepEqual(snapshot(sent.band), { enabled: false });
   assert.deepEqual(snapshot(sent.lock), { enabled: false });
@@ -428,10 +469,10 @@ test("the optional BO settings are sent only when changed, in the engine's units
     config, isColdBo: ref(true), llmOptions: ref(llmOptions),
   });
   config.algo.bo = page.defaultBo();
-  // untouched: every optional setting is left out, so the engine uses the numbers it always used
+  // 新策略中挑战者门槛是 15%，其余留空项由引擎决定。
   let sent = page.buildConfigPayload().algo.bo;
   assert.deepEqual(snapshot(sent.lock), { enabled: true });
-  assert.deepEqual(snapshot(sent.trust), { challengers: true });
+  assert.deepEqual(snapshot(sent.trust), { challengers: true, margin: 0.15 });
   assert.equal("discernible" in sent, false);
   // soft limit on with the box left empty: true means "half the band width" to the engine
   Object.assign(config.algo.bo.lock, { softOn: true, soft: null, restartFree: true, margin: 0.02 });
@@ -552,19 +593,25 @@ test("cross-tube references use the server catalog and flag unsupported saved ke
 });
 
 test("the simulation budget shown on the page follows the engine's opening layout", () => {
-  const config = { paramsList: [], algo: { nGen: 24, bo: null } };
-  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "BO_CONFIRM_COUNT", "defaultBo", "boRoleValue", "boJointKept",
-    "coldBoReuseBudget", "coldBoInitialBudget", "coldBoBudget"], {
-    config, computed: computedLike,
+  const config = { paramsList: [], algo: { type: "SAEA-GA", nGen: 50, bo: null } };
+  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "BO_CONFIRM_COUNT", "defaultBo", "normalizeBo", "sanitizeBo", "boRoleValue", "boJointKept",
+    "chooseOptimizer", "coldBoReuseBudget", "coldBoInitialBudget", "coldBoBudget"], {
+    config, computed: computedLike, isColdBo: computedLike(() => config.algo.type === "BO-COLD"), runtimeTotal: ref(0),
   });
   config.algo.bo = page.defaultBo();
+  page.chooseOptimizer("BO-COLD");
+  assert.equal(config.algo.nGen, 30);
+  assert.equal("maxCalls" in config.algo.bo, false);
   const variable = name => ({ name, opt: true });
-  // the 12-cavity tube: both role pairs present, so 1 baseline + 10 spread + 2 pairs x 2
+  // New runs get 12 spread points, 30 search steps and 3 confirmations. Joint probes vary by project.
+  config.paramsList = [variable("x")];
+  assert.deepEqual([page.coldBoInitialBudget.value, page.coldBoBudget.value], [13, 46]);
   config.paramsList = ["anode_cavity_r", "slot_angle", "cathode_r", "Va", "slot_z2", "plug_angle", "anode_cavity_angle"].map(variable);
   assert.equal(page.boRoleValue("voltage"), null);
-  assert.equal(page.coldBoInitialBudget.value, 13);
+  assert.deepEqual([page.coldBoInitialBudget.value, page.coldBoBudget.value], [15, 48]);
   // A saved task predating per-project role mapping still uses its original layout.
-  delete config.algo.bo.roleMode;
+  config.algo.bo = page.normalizeBo({});
+  config.algo.nGen = 24;
   assert.deepEqual(snapshot([page.coldBoInitialBudget.value, page.coldBoBudget.value]), [15, 42]);
   // joint probes switched off: a spread-only opening, baseline + spread points, and the budget follows
   config.algo.bo.jointPerturbation = false;
@@ -638,14 +685,13 @@ test("the phase label counts recorded points, so relay runs that keep numbering 
   const config = { paramsList: ["anode_cavity_r", "slot_angle", "cathode_r", "Va"].map(name => ({ name, opt: true })),
     algo: { nGen: 3, bo: null } };
   const historyTasks = ref([{ id: "sim_relay", status: "completed" }]);
-  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "BO_CONFIRM_COUNT", "BO_PHASE_LABELS", "BO_SOURCE_SHORT", "defaultBo", "boRoleValue", "boJointKept", "coldBoInitialBudget",
+  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "BO_CONFIRM_COUNT", "BO_PHASE_LABELS", "BO_SOURCE_SHORT", "defaultBo", "normalizeBo", "sanitizeBo", "boRoleValue", "boJointKept", "coldBoInitialBudget",
     "pointBo", "countPhaseUpTo", "boPhaseLabel", "boPhaseDetail", "boSourceShort"], {
     ...await boPointAnalysis(),
     config, scatterDataArrayRaw, computed: computedLike, isColdBo: ref(true), currentGen: ref(33), runtimeTotal: ref(13),
     historyTasks, displayedTaskId: ref("sim_relay"),
   });
-  config.algo.bo = page.defaultBo();
-  delete config.algo.bo.roleMode;  // replaying a legacy relay task
+  config.algo.bo = page.normalizeBo({});  // replaying a legacy relay task
   assert.equal(page.boPhaseLabel.value, "逐点选点");
   assert.equal(page.boPhaseDetail.value, "第 3/3 步");
   // a relay run keeps the source task's step count in its config: a finished run goes by its own records
@@ -698,9 +744,9 @@ test("cleared number boxes fall back to the defaults instead of being sent as bl
   bo.llmAssist.warmStart.count = null;
   config.algo.bo = bo;
   const sent = page.buildConfigPayload().algo.bo;
-  assert.deepEqual(snapshot(sent.band), { enabled: true, pullIn: true, rescue: false, ratio: 1.05, sigma: [0.85, 3.83] });
+  assert.deepEqual(snapshot(sent.band), { enabled: true, pullIn: true, rescue: true, ratio: 1.05, sigma: [0.85, 3.83] });
   assert.deepEqual(snapshot(sent.lock), { enabled: true });
-  assert.deepEqual([sent.hybridRandom, sent.seed, sent.llmAssist.warmStart.count], [10, 7, 4]);
+  assert.deepEqual([sent.hybridRandom, sent.seed, sent.llmAssist.warmStart.count], [12, 7, 4]);
   assert.deepEqual(snapshot(sent.physics.workingRatio), { enabled: true, low: 0.9, high: 1.3, throughout: true });
 });
 
@@ -874,10 +920,11 @@ test("the review note appears only when the backend will actually write a review
   config.algo.bo = page.defaultBo();
   for (let i = 0; i < 4; i++) scatterDataArrayRaw.push({ gen: i + 1, ind: 1, metrics: { _bo: { status: "feasible" } } });
   // LLM off: never, whatever the points look like
+  config.algo.bo.llmAssist.enabled = false;
   assert.equal(page.boReviewExpected(), false);
   // LLM on with the review on: only past the opening, and with a point that met every constraint
   config.algo.bo.llmAssist.enabled = true;
-  assert.equal(page.boReviewExpected(), false);                 // four points, the opening takes eleven
+  assert.equal(page.boReviewExpected(), false);                 // four points, the opening takes thirteen
   config.algo.bo.hybridRandom = 1;                              // opening = the baseline + one spread point
   assert.equal(page.boReviewExpected(), true);
   scatterDataArrayRaw.forEach(point => { point.metrics._bo.status = "infeasible"; });
@@ -1041,6 +1088,7 @@ test("the precheck runs before the start only when the engine will use it", asyn
   let reply = { data: { status: "success", precheck: { ...precheckReport(), state: "passed", findings: [] } } };
   page.axios = { post: async (url, payload) => { sent.push([url, payload]); return reply; } };
   // the assistant or the precheck switched off: no request, nothing to say
+  config.algo.bo.llmAssist.enabled = false;
   config.algo.bo.llmAssist.precheck = true;
   assert.deepEqual(snapshot(await page.precheckBeforeStart()), { decision: null, note: "" });
   config.algo.bo.llmAssist.enabled = true;
@@ -1445,18 +1493,20 @@ test("the guide's round budget is the same sum the joint-optimization page shows
     "JOINT_STEP", "DEMO_LHS_COORDS", "DEMO_LLM_COORDS", "openingState", "openingVisual", "overviewState",
     "BUDGET_OPTIONS", "BUDGET_KEYS", "budgetChipX", "budgetState", "budget", "REUSE_OPTIONS", "reuseChipX",
   ], guideBindings(), "components");
-  // 1 baseline + 10 spread + 4 joint points + 24 search steps + up to 3 confirmations, as on the page (15 + 24 + 3)
-  assert.deepEqual(snapshot([page.openingVisual.value.total, page.budget.value.total]), [15, 42]);
+  // 1 baseline + 12 spread (including LLM) + 4 joint points + 30 search + up to 3 confirmations
+  assert.deepEqual(snapshot([page.openingVisual.value.total, page.budget.value.total]), [17, 50]);
   assert.deepEqual(snapshot(page.budget.value.counts),
-    { reuse: 0, baseline: 1, opening: 14, search: 24, confirm: 3 });
+    { reuse: 0, baseline: 1, opening: 16, search: 30, confirm: 3 });
   // the joint points move a tenth of the range, so a baseline sitting on a limit loses one of them
   assert.equal(page.JOINT_STEP, 0.1);
   page.openingState.pinnedEdge = true;
-  assert.deepEqual(snapshot([page.openingVisual.value.jointTotal, page.openingVisual.value.total, page.budget.value.total]), [3, 14, 41]);
+  assert.deepEqual(snapshot([page.openingVisual.value.jointTotal, page.openingVisual.value.total, page.budget.value.total]), [3, 16, 49]);
   page.openingState.pinnedEdge = false;
   page.budgetState.nGen = 15;
-  assert.equal(page.budget.value.total, 33);
+  assert.equal(page.budget.value.total, 35);
   // quota marks show up only when the demo's quota is switched on: every fifth step, at most five
+  assert.equal(page.budget.value.quotaMarks.length, 3);
+  page.overviewState.quotaOn = false;
   assert.deepEqual(snapshot(page.budget.value.quotaMarks), []);
   page.overviewState.quotaOn = true;
   assert.equal(page.budget.value.quotaMarks.length, 3);
@@ -1472,15 +1522,15 @@ test("the guide's round budget is the same sum the joint-optimization page shows
   assert.ok(page.reuseChipX(8) + 56 <= page.budgetChipX(15), "the re-verification chips do not reach the search-step chips");
   page.budgetState.reuse = 4;
   assert.equal(page.budget.value.counts.reuse, 4);
-  assert.equal(page.budget.value.total, 4 + 1 + 14 + 40 + 3);
+  assert.equal(page.budget.value.total, 4 + 1 + 16 + 40 + 3);
   assert.equal(page.budget.value.x.reuse, 18);
   assert.ok(page.budget.value.x.baseline > 18, "the baseline moves right, the re-verification points come first");
   assert.ok(Math.abs(page.budget.value.x.reuse + page.budget.value.w.reuse - page.budget.value.x.baseline) < 1e-9);
-  assert.match(page.budget.value.legend, /^合计 62 次仿真 = 复验 4 \+ 基准 1/);
+  assert.match(page.budget.value.legend, /^合计 64 次仿真 = 复验 4 \+ 基准 1/);
   assert.match(page.budget.value.titles.reuse, /历史复验 4 次：同一工程改目标后重判仍可用的设计，排在开局设计之前重测一遍/);
   // zero re-verification points draw no segment and leave the sum alone
   page.budgetState.reuse = 0;
-  assert.equal(page.budget.value.total, 58);
+  assert.equal(page.budget.value.total, 60);
   assert.equal(page.budget.value.counts.reuse, 0);
   assert.equal(page.budget.value.legend.includes("复验"), false);
   assert.match(page.budget.value.titles.reuse, /只重判不新增仿真/);

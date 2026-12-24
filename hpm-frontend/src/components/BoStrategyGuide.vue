@@ -109,7 +109,7 @@
             <g class="svg-clickable" :class="{ 'is-hit': overviewPath === 'opening', 'is-dim': overviewPath !== 'opening' }" @click="activeModuleId = 'opening'">
               <rect x="192" y="18" width="214" height="54" rx="11" class="node-box" />
               <text x="299" y="40" text-anchor="middle" class="svg-node-title">1. 混合开局设计</text>
-              <text x="299" y="58" text-anchor="middle" class="svg-node-sub">基准 → 铺开 / LLM 建议 → 联合扰动</text>
+              <text x="299" y="58" text-anchor="middle" class="svg-node-sub">基准 → 铺开 → 联合扰动 → LLM</text>
             </g>
 
             <!-- 从开局往下进入搜索循环 -->
@@ -213,7 +213,7 @@
               <text x="541" y="58" text-anchor="middle" class="svg-node-sub">最多 3 次复算 + 机制报告</text>
             </g>
             <line x1="406" y1="45" x2="456" y2="45" class="flow-edge is-dashed-edge" :class="{ 'is-active': overviewPath === 'confirm' }" :marker-end="overviewPath === 'confirm' ? 'url(#arr-active)' : 'url(#arr-muted)'" />
-            <text x="431" y="37" text-anchor="middle" class="svg-tiny">预算用尽</text>
+            <text x="431" y="37" text-anchor="middle" class="svg-tiny">搜索结束</text>
 
             <!-- 整轮预算：复验 + 基准 1 + 开局设计 + 搜索 nGen + 末尾复算 3。点数字换搜索步数，点「复验」换重测点数 -->
             <text x="18" y="340" class="svg-frame-kicker">整轮仿真预算（点数字换搜索步数）</text>
@@ -333,7 +333,7 @@
               <circle :cx="pt.cx" :cy="pt.cy" r="5.5" class="pt-cyan" />
             </g>
 
-            <!-- LLM 开局建议点（顶替前 N 个铺开点） -->
+            <!-- LLM 开局建议点（默认占铺开名额中的最后 N 个） -->
             <g v-for="(pt, idx) in openingVisual.llmPoints" :key="'llm'+idx">
               <polygon :points="diamondPath(pt.cx, pt.cy, 7)" class="pt-amber" />
                 <text
@@ -1088,20 +1088,20 @@
               <text x="42" y="275" class="svg-node-sub">点“启动”后、建任务之前执行；选“回去修改”不创建数据库记录，表单参数完整保留。</text>
             </template>
 
-            <!-- 子模式 2：基准后开局设计 -->
+            <!-- 子模式 2：铺开与联合扰动后的开局建议 -->
             <template v-else-if="llmState.stage === 'warmStart'">
               <rect x="22" y="34" width="144" height="84" rx="12" class="node-box is-primary-tint" />
-              <text x="94" y="64" text-anchor="middle" class="svg-node-title is-primary">第 1 步基准仿真</text>
-              <text x="94" y="84" text-anchor="middle" class="svg-node-sub">拿到本管真实基线</text>
+              <text x="94" y="64" text-anchor="middle" class="svg-node-title is-primary">先仿真基准点</text>
+              <text x="94" y="84" text-anchor="middle" class="svg-node-sub">再铺开、联合扰动</text>
               <text x="94" y="102" text-anchor="middle" class="svg-tiny">（计入本次预算）</text>
 
               <line x1="166" y1="76" x2="198" y2="76" class="flow-edge is-active" marker-end="url(#arr-llm)" />
 
               <rect x="202" y="22" width="214" height="108" rx="12" class="node-box" />
-              <text x="309" y="48" text-anchor="middle" class="svg-node-title">三件套上下文信息包</text>
+              <text x="309" y="48" text-anchor="middle" class="svg-node-title">提供给大模型的资料</text>
               <text x="309" y="69" text-anchor="middle" class="svg-node-sub">① 管型结构与工作比窗口</text>
               <text x="309" y="88" text-anchor="middle" class="svg-node-sub">② 规律库 &amp; 归档方向表</text>
-              <text x="309" y="107" text-anchor="middle" class="svg-node-sub">③ 第 1 步基准仿真指标</text>
+              <text x="309" y="107" text-anchor="middle" class="svg-node-sub">③ 本轮已完成的开局仿真结果</text>
               <text x="309" y="122" text-anchor="middle" class="svg-tiny">（对照时按指定清单提供）</text>
 
               <line x1="416" y1="76" x2="448" y2="76" class="flow-edge is-active" marker-end="url(#arr-llm)" />
@@ -1113,23 +1113,22 @@
               <text x="535" y="113" text-anchor="middle" class="svg-tiny">越界/缺参自动丢弃</text>
 
               <rect x="22" y="160" width="596" height="130" rx="12" class="info-box" />
-              <text x="42" y="188" class="svg-node-title">顶替前 N 个铺开位，重建初始点表（默认 N = 4）</text>
-              <!-- 10 个槽位示意 -->
-              <g v-for="slot in 10" :key="'ws'+slot">
+              <text x="42" y="188" class="svg-node-title">默认 12 个铺开名额中，最后 4 个留给 LLM（基准与联合扰动另计）</text>
+              <g v-for="slot in 12" :key="'ws'+slot">
                 <rect
-                  :x="42 + (slot - 1) * 56"
+                  :x="42 + (slot - 1) * 47"
                   y="206"
-                  width="48"
+                  width="40"
                   height="42"
                   rx="8"
-                  :class="slot <= 4 ? 'slot-amber' : 'slot-cyan'"
+                  :class="slot > 8 ? 'slot-amber' : 'slot-cyan'"
                 />
-                <text :x="66 + (slot - 1) * 56" y="225" text-anchor="middle" class="svg-tiny tabular-nums">#{{ slot + 1 }}</text>
-                <text :x="66 + (slot - 1) * 56" y="241" text-anchor="middle" class="svg-tiny">
-                  {{ slot === 1 ? '保险' : slot <= 4 ? '建议' : 'LHS' }}
+                <text :x="62 + (slot - 1) * 47" y="225" text-anchor="middle" class="svg-tiny tabular-nums">{{ slot }}</text>
+                <text :x="62 + (slot - 1) * 47" y="241" text-anchor="middle" class="svg-tiny">
+                  {{ slot > 8 ? '建议' : '铺开' }}
                 </text>
               </g>
-              <text x="42" y="274" class="svg-node-sub">大模型调用失败时自动退回纯铺开，不耽误任务。</text>
+              <text x="42" y="274" class="svg-node-sub">模型不可用或建议不足时，保留相应的原铺开点，仿真预算不变。</text>
             </template>
 
             <!-- 子模式 3：搜索阶段留名额（互动时间轴） -->
@@ -1138,25 +1137,25 @@
                 搜索阶段步序时间轴（每 {{ llmState.every }} 步留 1 个名额，共 {{ llmState.count }} 个）
               </text>
               <text x="614" y="34" text-anchor="end" class="svg-tiny is-success">
-                {{ llmState.feasibleAt <= 25 ? `假设第 ${llmState.feasibleAt} 步首次找到可行点` : '全程尚无可行点' }}
+                {{ llmState.feasibleAt <= 30 ? `假设第 ${llmState.feasibleAt} 步首次找到可行点` : '全程尚无可行点' }}
               </text>
 
-              <!-- 25 个搜索步格子 (两行：1..13, 14..25) -->
+              <!-- 默认 30 个搜索步，两行各 15 个 -->
               <g v-for="item in quotaTimeline" :key="'q'+item.step">
                 <rect
                   :x="item.x"
                   :y="item.y"
-                  width="41"
+                  width="36"
                   height="46"
                   rx="8"
                   :class="item.isQuota ? `slot-quota-${item.roleKey}` : 'slot-gp'"
                 />
-                <text :x="item.x + 20.5" :y="item.y + 18" text-anchor="middle" class="svg-tiny tabular-nums">S{{ item.step }}</text>
-                <text :x="item.x + 20.5" :y="item.y + 35" text-anchor="middle" class="svg-tiny" :class="item.isQuota ? 'is-bold' : ''">
+                <text :x="item.x + 18" :y="item.y + 18" text-anchor="middle" class="svg-tiny tabular-nums">S{{ item.step }}</text>
+                <text :x="item.x + 18" :y="item.y + 35" text-anchor="middle" class="svg-tiny" :class="item.isQuota ? 'is-bold' : ''">
                   {{ item.isQuota ? item.roleLabel : 'GP' }}
                 </text>
                 <!-- 首次可行点小标记 -->
-                <circle v-if="item.step === llmState.feasibleAt" :cx="item.x + 35" :cy="item.y + 6" r="4.5" class="pt-success" />
+                <circle v-if="item.step === llmState.feasibleAt" :cx="item.x + 30" :cy="item.y + 6" r="4.5" class="pt-success" />
               </g>
 
               <!-- 下方闭环说明：成绩单 + GP 裁判 -->
@@ -1279,7 +1278,7 @@
             <div class="ctrl-toggles">
               <label class="toggle-chip">
                 <n-switch v-model:value="openingState.llmEnabled" size="small" />
-                <span>开启 LLM 开局设计（顶替前 N 个铺开位）</span>
+                <span>开启 LLM 开局设计（占用铺开名额）</span>
               </label>
               <label class="toggle-chip">
                 <n-switch v-model:value="openingState.pinnedEdge" size="small" />
@@ -1662,7 +1661,7 @@ const OVERVIEW_STAGE_OPTIONS = [
   { label: "开局期", value: "opening" },
   { label: "搜索 · 无可行点", value: "search_infeasible" },
   { label: "搜索 · 已有可行点", value: "search_feasible" },
-  { label: "预算用尽", value: "confirm" },
+  { label: "搜索结束", value: "confirm" },
 ];
 const BAND_MODE_OPTIONS = [
   { label: "活点拉进带 (优先)", value: "pullIn" },
@@ -1757,7 +1756,7 @@ const GLOSSARY = {
   "切比雪夫距离": "两个点各参数位移（归一化后）里最大的那一个。",
   "名额": "搜索阶段每隔几步留出的一步：这一步不听采集函数，直接仿真大模型给的设计。",
   "成绩单": "名额建议的预期和仿真对照表，每次问大模型时附上。",
-  "被挡点": "读数比当前最佳可行点高 20% 以上、但被不超过 2 条约束挡住的历史点。换中心会话优先拿它当中心。",
+  "被挡点": "以最大化为例，主目标读数比当前最佳可行点至少高出设定比例，但有 1 至 2 条约束未达标。新建任务的门槛为 15%。",
   "会话": "卡住后换中心搜的一段：以被挡点为中心时半径 0.175，以大模型换片区的落点为中心时半径 0.0875，最多连搜 3 步。",
   "换片区": "最后一招：卡住后手头没有被挡点、进带模块也走不动时，才请大模型给一个新片区的点：离当前最佳和之前的落点都不少于量程的 20%，通过活点筛选并且在带内才围着它开会话。",
   "工作比": "这里指电压幅值与 π 模 Buneman–Hartree 参考电压之比。手册中脉冲工作比指占空比，两者定义不同。",
@@ -1784,16 +1783,19 @@ const strategyModules = [
       text: "流程按引擎代码核对。真机上接力验证过模块 1、模块 2 各一次；挑战者验证过一次，当时的要求是半径缩到 0.175 以下，12-10 起改成连续 4 步没刷新最佳，新条件还没上真机。都是单个种子。",
     },
     points: [
-      "一轮混合 BO 依次是：开跑前体检（可选，不花仿真）→ 开局设计（基准 + 铺开/LLM 建议 + 联合扰动）→ 逐点搜索 → 末尾复算。打开了「复用同一工程的历史设计」时，重判后可用的历史设计排在开局设计之前重测（历史复验），也是真实仿真。",
+      "简易、标准和完全模式共用一套新建策略。已保存的任务按原配置读取。开跑前体检默认开启，不占用 CST 仿真次数。随后依次进行开局设计、逐点搜索和末尾复算。",
+      "「复用同一工程的历史设计」默认开启，只按当前目标和约束重新判断已有数据，复验次数为 0。只有指定重测点数时，选中的历史设计才会排在开局设计之前重测（历史复验）。",
       "搜索期每一步按先后顺序问四件事：这一步是不是 LLM 名额步（卡住后的大模型换片区也算）→ 还没有可行点、模块 1 有没有可拉的点 → 是不是挑战者会话 → 都不是才走常规选点。先问到的先执行。卡住后也是这个先后：进带模块有可拉、可救的点就先走它，走不动才请大模型换片区。",
       "常规搜索的默认半径固定为 0.35。连续 4 个常规步没有进展时尝试换中心。名额点、进带步、会话里的步和测量不完整的步不增加停滞计数。",
-      "仿真预算 = 历史复验 + 基准 1 次 + 开局设计 + nGen 个搜索步 + 末尾复算最多 3 次。名额、进带、挑战者的步都算在 nGen 里。跑完之后再点「追加」改的也是 nGen：逐点任务按点加、按批任务按代加，原记录不动，新点从下一个点号接着算。",
+      "仿真预算 = 历史复验 + 基准 1 次 + 铺开与联合扰动 + 逐点搜索 + 末尾复算。默认搜索 30 步，末尾最多复算 3 次。联合扰动点数随工程变化，合计以页面的仿真计划为准。LLM 建议、进带和挑战者都占用相应阶段的名额。",
+      "简易模式需填写或确认总仿真次数上限。锁定上限后，逐点搜索使用其余阶段分配后剩下的次数。跑完之后再点「追加」，逐点任务按点加、按批任务按代加，原记录不动，新点接着编号。",
       "开关缺前提时（例如没设定值频率目标、没认出电压角色），配置页会写出原因，引擎跳过这个模块照常跑。",
     ],
     terms: ["可行点", "名额", "信赖域", "历史复验", "完成快照"],
     configs: [
       { label: "驱动算法 (Optimizer)", where: "基本", desc: "选“混合 BO”时才有下面这些模块" },
-      { label: "逐点选点次数", where: "基本", desc: "就是 nGen，默认 24；进带、名额、挑战者的步都算在里面，跑完后的「追加」加的也是它" },
+      { label: "总仿真次数上限", where: "基本", desc: "整轮最多新增多少次 CST 仿真，包含开局和末尾复算。重用已有读数不占次数。" },
+      { label: "逐点选点次数", where: "基本", desc: "默认 30 步，包括名额、进带和挑战者。设置总上限后自动分配。" },
       { label: "BO 主目标", where: "基本", desc: "要最大化的指标；留空时优先选名字含“效率”的" },
       { label: "末尾复算次数（0 关闭）", where: "高级设置", desc: "默认上限为 3 次，复算结果单列，不参与搜索最优排名。" },
       { label: "进带与锁频使用的频率目标", where: "基本", desc: "多个频率定值目标时可选择一个作为调频依据。留空使用第一条配置了路径的频率定值目标。" },
@@ -1809,24 +1811,24 @@ const strategyModules = [
     icon: Compass,
     phases: ["open"],
     diagramTitle: "混合开局布点与物理角色配对",
-    diagramSubtitle: "基准点 + 铺开点（LLM 建议顶替其中前 N 个）+ 基准附近的联合扰动",
+    diagramSubtitle: "默认依次仿真基准点、铺开点、联合扰动点和 LLM 开局建议",
     evidence: {
       level: "real",
       text: "开局建议在三种管型上有仿真记录。通过算法筛选不能证明物理起振，联合扰动的独立收益仍需对照试验。",
     },
     points: [
-      "第 1 次仿真固定是基准点；然后铺开点覆盖整个参数范围，开了 LLM 就用它给的开局建议顶掉前 N 个铺开位。高级设置里打开「LLM 开局设计排到铺开点之后」时顺序反过来：先仿真铺开点和联合扰动点，再请 LLM 出开局设计（它看得到这些点的仿真读数），仿真次数和调用次数都不变。",
-      "最后在基准点附近加联合扰动点：按物理角色找两对变量（阳极腔半径 + 缝隙张角、阴极半径 + 电压），一对里的两个往同一个方向一起挪量程的 10%；有一侧挪出上下限的那对就少一个点。",
-      "「参数按 2 位小数取值」打开时，所有点在取整后的网格上取，重复的点只仿一次。",
+      "开局先仿真基准点。默认 12 个铺开名额中，先用 8 个覆盖参数范围，再仿真联合扰动点，最后由 LLM 参考这些结果给出 4 个设计。关闭 LLM 时，12 个名额全部用于普通铺开。",
+      "联合扰动优先按物理角色配对，分别为阳极腔半径与缝隙张角、阴极半径与电压。没有匹配的角色对时，尝试前两个优化变量。每对变量一起向正、负方向移动量程的 10%，贴边时可能少点。只有一个优化变量时没有联合扰动。",
+      "新建任务默认按两位小数网格取值。若某个变量的范围太小，容不下两个网格点，请在完全模式关闭此项或调整范围。",
       "物理角色表同时管联合扰动、起振修复、工作比约束和开局设计；换管子或改变量名时在「物理角色」栏核对。",
     ],
     terms: ["联合扰动"],
     configs: [
-      { label: "铺开点数（开局设计）", where: "高级设置", desc: "默认 10；开局总数 = 基准 1 + 铺开点数 + 联合扰动点数" },
-      { label: "开局加联合扰动点", where: "高级设置", desc: "默认开；关了开局是纯铺开（基准 + 铺开点），搜索阶段也就没有联合扰动给的敏感方向候选" },
+      { label: "铺开点数（开局设计）", where: "高级设置", desc: "默认 12，含 LLM 开局建议。开局总数还需加基准 1 点和联合扰动点。" },
+      { label: "开局加联合扰动点", where: "高级设置", desc: "默认开。关闭后保留基准和铺开名额，搜索阶段不再使用联合扰动提供的敏感方向候选。" },
       { label: "LLM 开局设计数", where: "高级设置", desc: "默认 4，不能超过铺开点数；只在 LLM 助手打开时出现" },
-      { label: "LLM 开局设计排到铺开点之后", where: "高级设置", desc: "默认关；打开后先仿真铺开点和联合扰动点，再请 LLM 出开局设计" },
-      { label: "参数按 2 位小数取值", where: "高级设置", desc: "默认关。开启后每个优化变量的上下限之间须至少包含两个可用网格点。" },
+      { label: "LLM 开局设计排到铺开点之后", where: "高级设置", desc: "默认开。关闭后，LLM 在基准点仿真结束后就给出建议，开局总数不变。" },
+      { label: "参数按 2 位小数取值", where: "高级设置", desc: "默认开。每个优化变量的上下限之间须至少包含两个可用网格点。" },
       { label: "随机种子", where: "高级设置", desc: "默认 7；同一个种子铺开的点相同" },
       { label: "物理角色", where: "基本", desc: "阴极半径、电压、阳极内半径、轴向磁场、阳极腔半径、缝隙张角 6 项，外加腔数和自定义角色，在开关列表下方。角色对应的参数同时是管子参数的来源：固定参数取它的值，优化变量取基准值。自定义角色是自己写的参数说明，只给大模型看" },
     ],
@@ -1857,7 +1859,7 @@ const strategyModules = [
     ],
     terms: ["信赖域", "覆盖点", "敏感方向点", "可行概率", "预期提升", "会话", "GP"],
     configs: [
-      { label: "逐点选点次数", where: "基本", desc: "常规选点的总预算，默认 24 步" },
+      { label: "逐点选点次数", where: "基本", desc: "默认 30 步，常规选点与名额、进带、挑战者共用。" },
       { label: "工作比约束", where: "基本", desc: "窗口外的候选分数乘 0.1" },
       { label: "锚定预测：锚定半径（归一化）", where: "高级设置", desc: "打开后候选的频率预测换成锚定值，可行概率跟着变" },
       { label: "半径和卡住的规则", where: "内置", desc: "默认半径固定 0.35，连续 4 个常规步没有进展算卡住。连续 3 场会话没换来进展就先回到常规搜索。" },
@@ -1866,8 +1868,8 @@ const strategyModules = [
   {
     id: "llm",
     shortTitle: "LLM 助手",
-    badge: "默认关",
-    badgeTone: "amber",
+    badge: "默认开",
+    badgeTone: "success",
     icon: Sparkles,
     phases: ["pre", "open", "search", "close"],
     diagramTitle: "LLM 助手在混合 BO 中的四个介入点",
@@ -1878,21 +1880,21 @@ const strategyModules = [
     },
     points: [
       "① 开跑前体检（不花仿真）：点“启动”之后、建任务之前，大模型认出每个变量的物理角色并做规律绑定，脚本检查半径次序、电压够不够得着工作比窗口、基准值贴不贴边。有发现就弹窗，由你选跳过还是回去修改。",
-      "② 开局设计：第 1 次基准仿真完成后调用，综合管型描述、规律库和方向表、基准仿真给出 N 个开局设计，顶替前 N 个铺开位。提示词里要求其中 1 个是保守的保险设计，这是要求，不是保证。高级设置里可以改成排在铺开点和联合扰动点之后，那时它看到的是这些点的仿真读数。",
-      "③ 搜索名额（默认关）：每隔几个搜索步留 1 步，直接仿真大模型的设计，默认每 5 步 1 个、共 5 个。没有可行点时让它提“修正”，有了可行点后“改进”“探索”轮流要（中间没有换片区时，就是奇数个改进、偶数个探索），每次附上成绩单。超时或越界就退回采集函数。",
+      "② 开局设计默认在普通铺开和联合扰动完成后调用。大模型结合本轮已有仿真、管型描述和可用的归档资料提出 4 个设计，占用 12 个铺开名额中的最后 4 个。提示词要求其中有 1 个保守的保险设计，这是要求，不是保证。",
+      "③ 搜索名额默认开启。每 5 个搜索步留 1 步，最多 5 个名额。没有可行点时请模型提出修正方案，已有可行点时轮流请求改进与探索。建议超时或越界时，改由常规选点。",
       "卡住后的大模型换片区也算一次名额：和周期名额撞在同一步时只问一次，间隔从它重新数。换片区成功（落点通过活点筛选并且在带内）之后的第一个名额不按轮换，按“扎根”问：以刚换到的点为出发点，在那片里找符合约束且主目标更优的设计。",
       "④ 收尾复盘报告：大模型开关和复盘开关都开、跑完了开局、并且有达标点时，任务结束后在后台写复盘，进「任务记录」。",
     ],
     terms: ["名额", "成绩单", "可行点"],
     configs: [
-      { label: "LLM 助手", where: "基本", desc: "总开关，默认关；后端没有配置大模型时界面会提示" },
+      { label: "LLM 助手", where: "基本", desc: "默认开。需要配置可用模型，调用可能产生费用。关闭后跳过体检、开局建议、搜索名额和复盘。" },
       { label: "开跑前体检", where: "子开关", desc: "默认开" },
       { label: "收尾复盘报告", where: "子开关", desc: "默认开" },
-      { label: "搜索阶段留名额", where: "子开关", desc: "默认关" },
+      { label: "搜索阶段留名额", where: "子开关", desc: "默认开，计入逐点搜索次数。" },
       { label: "名额设置", where: "子开关", desc: "共几个、每隔几个搜索步留 1 个；默认 5 个、每 5 步" },
       { label: "名额的思考强度", where: "子开关", desc: "默认高；别的档位这个项目里没验证过" },
       { label: "名额用哪个模型", where: "子开关", desc: "只管名额这一次调用" },
-      { label: "对照试验（不读本管归档）", where: "高级设置", desc: "开局提示不自动带入本管归档或库中规律。仅使用配置里明确指定的规律清单和参考管编号，默认留空。" },
+      { label: "对照试验（不读本管归档）", where: "高级设置", desc: "默认关。开启后，开局提示只使用明确指定的规律清单和参考管编号，不自动带入本管归档或库中规律。历史设计复用由单独的开关控制。" },
       { label: "敏感度来源（先前的敏感度分析任务）", where: "高级设置", desc: "从历史任务里选做过轴向扰动实验的任务：方向表进开局设计和名额的提示词，也给引擎的敏感方向候选用；选错了启动时会提醒" },
     ],
   },
@@ -1917,8 +1919,8 @@ const strategyModules = [
     ],
     terms: ["可行点", "活点", "死点", "带内 / 带外", "重采样"],
     configs: [
-      { label: "模块 1 · 尽快进带", where: "基本", desc: "默认开启拉进带，可单独启用起振修复。" },
-      { label: "起振修复", where: "子开关", desc: "新任务默认关闭。仅在磁控管的 π 模假设、单位和腔数都适用时开启。" },
+      { label: "模块 1 · 尽快进带", where: "基本", desc: "默认开启拉进带和起振修复。需要定值频率目标，且当前还没有可行点。" },
+      { label: "起振修复", where: "子开关", desc: "默认开。仅适用于满足 π 模假设的磁控管，阴极半径和电压都须可调，并能确定阳极内半径、磁场和腔数。请核对单位和物理角色。" },
       { label: "离带多远还算近（同频率目标单位）", where: "高级设置", desc: "留空 = 1 个目标带宽" },
       { label: "对频率的最小可辨影响（同频率目标单位）", where: "高级设置", desc: "留空 = 带宽的 1/3；影响比它还小的变量不当调频旋钮" },
       { label: "起振修复：门槛电压的倍数", where: "高级设置", desc: "默认 1.05" },
@@ -1970,22 +1972,23 @@ const strategyModules = [
     points: [
       "常规搜索总围着“当前最好的可行点”转，容易错过“读数高得多、只差一两条约束”的点，也容易在一片已经走到头的区域里打转。",
       "连续 4 个常规步没有进展时触发。首次达标前，接近可行的进展也能清零计数。测量不完整的步不增加计数。",
-      "中心的来源有两种，现成的优先。历史里有读数比当前最佳高 20% 以上（可改）、被挡的约束不超过 2 条的点，就取其中读数最高、还没试过的当中心，半径 0.175。没有这样的点时，还没有可行点、进带模块有可拉或可救的点就先走它（一次仿真，不调大模型）；进带也走不动，才请大模型给一个换片区的落点，这是最后一招：离当前最佳和之前的落点都不少于量程的 20%，通过活点筛选并且在带内才以它为中心，半径 0.0875。",
+      "以最大化为例，优先选主目标比当前最佳可行点至少高 15%、且最多有两项约束未达标的历史点。在尚未尝试的点中取读数最高的作为中心，半径为 0.175。",
+      "如果尚无可行点，先尝试进带。没有可用中心、进带也走不动时，可请大模型换片区。新落点与当前最佳点和先前落点的距离都须达到量程的 20%。通过活点筛选并且位于带内后，以它为中心在半径 0.0875 内搜索。",
       "会话里最多连搜 3 步（可改），还是 GP 在小方框里选。这几步不计“连续没进步”的数；围着被挡点的会话中途刷出更好的可行点就提前结束。",
       "一场会话没换来更好的可行点，就接着换下一个中心；连着 3 场没换来，计数清零，先让常规搜索走满 4 步再开下一批。主搜索的半径一直是 0.35，刷新最佳后回到新最佳附近做常规搜索。",
     ],
     terms: ["被挡点", "会话", "换片区", "可行点", "信赖域"],
     configs: [
       { label: "挑战者", where: "基本", desc: "默认开" },
-      { label: "当挑战者的门槛", where: "子开关", desc: "读数高百分之几以上、连搜几步；留空 = 20%、3 步" },
+      { label: "当挑战者的门槛", where: "子开关", desc: "新建任务为 15%，手动清空时引擎回退到 20%。默认最多连搜 3 步。" },
       { label: "内置的保护规则", where: "内置", desc: "连续 4 个常规步没有进展才触发、被挡不超过 2 条约束、落点离当前最佳不少于量程 20%、连着 3 场没换来就先走 4 步常规搜索" },
     ],
   },
   {
     id: "workingRatio",
     shortTitle: "工作比约束",
-    badge: "默认关",
-    badgeTone: "default",
+    badge: "默认开",
+    badgeTone: "success",
     icon: Gauge,
     phases: ["search"],
     diagramTitle: "工作比窗口：窗口外的候选降分",
@@ -1996,13 +1999,14 @@ const strategyModules = [
     },
     points: [
       "按候选的几何、磁场、腔数和固定参考频率估算 π 模 Buneman–Hartree 参考电压 V_BH。用外加电压幅值除以它得到名义电压比。",
-      "启用后，默认窗口 [0.9, 1.3] 内分数不变，窗口外分数乘 0.1。",
+      "新建任务默认对整个搜索阶段的候选打分启用工作比约束。需有参考频率（通常取定值频率目标的中心频率）、电压角色、阳极内半径、阴极半径、磁场和腔数。阴极半径和电压也可取固定值。资料不全或单位冲突时跳过此项。",
+      "默认窗口 [0.9, 1.3] 内分数不变，窗口外分数乘 0.1。这个乘子只影响候选排序，不改变已有仿真点的达标判断。",
       "该窗口是可调整的经验偏好。不同管型和工作点的效率分布有差异，单凭工作比无法判断起振、跳模或最优效率。",
       "窗口外分数高的候选仍然可能被选中。默认全程生效，也可以设成只在有可行点之前生效。",
     ],
     terms: ["工作比", "可行点"],
     configs: [
-      { label: "工作比约束", where: "基本", desc: "新任务默认关闭。用于磁控管，需要确认定值频率目标、电压角色、管子参数和单位。" },
+      { label: "工作比约束", where: "基本", desc: "默认开。请确认磁控管 π 模假设适用，并核对参考频率、参数角色、腔数和单位。" },
       { label: "工作比窗口", where: "高级设置", desc: "默认 0.9 至 1.3；开跑前体检也用这个窗口" },
       { label: "工作比约束生效范围", where: "高级设置", desc: "全程（默认）或只在有可行点之前" },
     ],
@@ -2083,7 +2087,7 @@ const overviewState = reactive({
   useLock: true,
   useAnchor: false,
   useWr: true,
-  quotaOn: false,
+  quotaOn: true,
 });
 
 const overviewPath = computed(() => {
@@ -2114,12 +2118,12 @@ const overviewScoringLabel = computed(() => {
 
 // 整轮预算 = 历史复验 + 基准 1 + 开局设计 + 搜索步数 + 末尾复算最多 3，和联合优化页顶上那行算法相同
 // （复验点来自「复用同一工程的历史设计」，排在开局设计之前，同 engine/bo_cold.py 的 max_calls）
-const BUDGET_OPTIONS = [15, 24, 40];
+const BUDGET_OPTIONS = [15, 30, 40];
 const BUDGET_KEYS = ["reuse", "baseline", "opening", "search", "confirm"];
 const REUSE_OPTIONS = [0, 4, 8];
 const budgetChipX = (option) => 466 + BUDGET_OPTIONS.indexOf(option) * 54;
 const reuseChipX = (option) => 288 + REUSE_OPTIONS.indexOf(option) * 60;
-const budgetState = reactive({ nGen: 24, reuse: 0 });
+const budgetState = reactive({ nGen: 30, reuse: 0 });
 
 const budget = computed(() => {
   const counts = {
@@ -2153,22 +2157,22 @@ const budget = computed(() => {
     titles: {
       reuse: counts.reuse
         ? `历史复验 ${counts.reuse} 次：同一工程改目标后重判仍可用的设计，排在开局设计之前重测一遍`
-        : "历史复验 0 次：没有开启复用，或只重判不新增仿真",
+        : "历史复验 0 次，默认开启复用，只重判不新增仿真",
       baseline: "基准点 1 次：先实测，开局建议都以它为参照",
-      opening: `开局设计 ${counts.opening} 次：铺开点（LLM 建议顶替其中前几个）+ 联合扰动`,
+      opening: `开局设计 ${counts.opening} 次，含普通铺开 ${openingVisual.value.lhsPoints.length}、联合扰动 ${openingVisual.value.jointTotal} 和 LLM 建议 ${openingVisual.value.llmPoints.length}`,
       search: `逐点搜索 ${counts.search} 步：名额、进带、挑战者的步都算在里面`,
       confirm: "末尾复算，最多 3 次",
     },
     legend:
       `合计 ${total} 次仿真 = ` + (counts.reuse ? `复验 ${counts.reuse} + ` : "")
       + `基准 1 + 开局设计 ${counts.opening} + 搜索 ${counts.search} + 末尾复算最多 3`
-      + (overviewState.quotaOn && quotaMarks.length ? `；竖线是名额步（每 5 步 1 个）` : ""),
+      + (overviewState.quotaOn && quotaMarks.length ? "。竖线标记 LLM 名额步" : ""),
   };
 });
 
 // 2. 混合开局
 const openingState = reactive({
-  hybridRandom: 10,
+  hybridRandom: 12,
   llmEnabled: true,
   warmCount: 4,
   pinnedEdge: false,
@@ -2389,7 +2393,7 @@ const lockVisual = computed(() => {
 // 5. 挑战者
 const challengerState = reactive({
   step: 2,
-  margin: 20,
+  margin: 15,
   steps: 3,
   outcome: "win",
 });
@@ -2654,10 +2658,10 @@ const openLlmStage = (stage) => {
 const quotaTimeline = computed(() => {
   const list = [];
   let quotaCount = 0;
-  for (let step = 1; step <= 25; step++) {
-    const row = step <= 13 ? 0 : 1;
-    const col = row === 0 ? step - 1 : step - 14;
-    const x = 26 + col * 45.6;
+  for (let step = 1; step <= 30; step++) {
+    const row = step <= 15 ? 0 : 1;
+    const col = (step - 1) % 15;
+    const x = 22 + col * 40;
     const y = 48 + row * 56;
     const isQuota = step % llmState.every === 0 && quotaCount < llmState.count;
     let roleKey = "gp";
@@ -2860,7 +2864,7 @@ const liveOutcome = computed(() => {
         tone: "primary",
         badge: "阶段：开局设计",
         title: "先铺开空间并拿到基准仿真",
-        detail: "开了体检就先做不花仿真的检查；然后按「基准 → 铺开点（LLM 建议顶替前 N 个）→ 联合扰动」把开局设计跑完。",
+        detail: "体检不占仿真次数。默认先仿真基准点，再做普通铺开与联合扰动，最后运行 LLM 提出的开局设计。",
       };
     }
     if (p === "confirm") {
@@ -2868,7 +2872,7 @@ const liveOutcome = computed(() => {
         tone: "success",
         badge: "阶段：收尾复算",
         title: "复算最好的达标点，写复盘",
-        detail: "预算用完后，有达标点就复算最多 3 次（电压是优化变量时含换电压、换结构的交叉验证）；开了复盘就在后台写报告。",
+        detail: "逐点搜索结束后，有达标点时最多复算 3 次，已计入总上限。开启 LLM 和收尾复盘且满足生成条件时，报告在后台生成。",
       };
     }
     if (p === "quota") {
@@ -2911,7 +2915,7 @@ const liveOutcome = computed(() => {
       tone: openingState.pinnedEdge ? "amber" : "primary",
       badge: `开局共 ${v.total} 次仿真`,
       title: openingState.pinnedEdge ? "基准贴边，联合扰动自动少 1 点" : "开局点数与引擎预算一致",
-      detail: `包含 1 个基准点、${v.llmPoints.length} 个 LLM 开局建议、${v.lhsPoints.length} 个铺开点和 ${v.jointTotal} 个联合扰动点。${
+      detail: `包含 1 个基准点、${v.lhsPoints.length} 个普通铺开点、${v.jointTotal} 个联合扰动点和 ${v.llmPoints.length} 个 LLM 开局建议。${
         openingState.pinnedEdge ? "因为阴极基准已贴在上限，往上挪 10% 会出界，引擎跳过那个点。" : "两对变量都各往正、负两个方向挪量程的 10%。"
       }`,
     };
@@ -3089,7 +3093,7 @@ const liveOutcome = computed(() => {
       tone: low ? "danger" : "amber",
       badge: `工作比 ${v.ratio.toFixed(2)} · 窗口外`,
       title: `${low ? "低于参考窗口" : "高于参考窗口"} → 分数乘 0.1`,
-      detail: `V_BH = ${v.vbh.toFixed(1)} kV，工作比 ${v.ratio.toFixed(2)} 在窗口 [0.90, 1.30] 外，分数打一折（对数分减 2.30）。是降分不是淘汰：分数特别高的候选仍可能被选中。`,
+      detail: `V_BH = ${v.vbh.toFixed(1)} kV，工作比 ${v.ratio.toFixed(2)} 在窗口 [${wrState.low.toFixed(2)}, ${wrState.high.toFixed(2)}] 外，分数打一折（对数分减 2.30）。降分后仍有机会被选中。`,
     };
   }
 
@@ -3123,9 +3127,9 @@ const liveOutcome = computed(() => {
   if (llmState.stage === "warmStart") {
     return {
       tone: "amber",
-      badge: "基准仿真完成后调用",
-      title: "结合本管第 1 次仿真给出开局设计",
-      detail: "先跑完基准点再问模型，让建议对着本管的仿真读数；开了「对照试验」就不读本管归档和规律库。",
+      badge: "默认在铺开和联合扰动后调用",
+      title: "结合本轮已有仿真结果给出 4 个开局建议",
+      detail: "建议占用铺开名额。对照试验默认关闭，开启时不自动读取本管归档和规律库。模型不可用时，预留名额仍用于普通铺开。",
     };
   }
   if (llmState.stage === "quota") {
@@ -3133,7 +3137,7 @@ const liveOutcome = computed(() => {
     const seq = picked.map((q) => `S${q.step}（${q.roleLabel}）`).join("、") || "无";
     return {
       tone: "amber",
-      badge: `25 步里 ${picked.length} 个名额`,
+      badge: `${quotaTimeline.value.length} 步里 ${picked.length} 个名额`,
       title: `名额步和角色：${seq}`,
       detail: "没有可行点时固定要「修正」；有了可行点后奇数个要「改进」、偶数个要「探索」，每次附上成绩单。",
     };

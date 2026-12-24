@@ -84,6 +84,7 @@ class ReuseEdgeCases(unittest.TestCase):
 
     def test_effective_plan_and_previous_result_survive_stop_resume_and_append(self):
         case = self.with_history()
+        case.existing_results()  # 已核对结果树的任务，仍按旧顺序先执行复验。
         case.solver.side_effect = [{"cost": 2.}, {"cost": 3.}, InterruptedError("synthetic stop")]
         task = case.start(expected=5)
         restored = case.request("GET", f"get_task_data/{task}")

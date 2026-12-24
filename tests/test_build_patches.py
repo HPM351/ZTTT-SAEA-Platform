@@ -66,6 +66,8 @@ class PatchEngine(unittest.TestCase):
         cls.old = {"app/VERSION": b"0.7.3\n", "app/main.py": b"old", "app/dist/index.html": b"old",
                    "app/dist/obsolete.js": b"old", bp.SHELL: b"old", "runtime/python.exe": b"keep"}
         cls.new = {**cls.old, "app/VERSION": b"0.7.4\n", "app/main.py": b"new", "app/dist/index.html": b"new",
+                   "app/tools/bo_mcp/desktop_server.py": b"entry", "runtime/bo-mcp/mcp/__init__.py": b"sdk",
+                   "app/tools/bo_mcp/skills/hpm-bo-optimization/SKILL.md": b"skill",
                    "app/dist/new.js": b"new", bp.SHELL: b"new"}
         del cls.new["app/dist/obsolete.js"]
         for name, data in (("before", cls.old), ("after", cls.new)):
@@ -97,6 +99,8 @@ class PatchEngine(unittest.TestCase):
     def setUp(self):
         self.install = self.root / self._testMethodName / "安装位置 with space"
         self.personal = {"data/saea_data.db": b"personal", "data/addons/m": b"keep",
+                         "data/bo-mcp-clients/demo/client/mcp.json": b"client",
+                         "data/bo-mcp-clients/demo/history.db": b"snapshot",
                          "addon_selection.json": b"{}", "uninstall.exe": b"old uninstaller"}
         self.write_files(self.install, {**self.old, **self.personal, "mock-registry": b"0.7.3"})
 

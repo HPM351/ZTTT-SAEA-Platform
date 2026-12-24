@@ -121,7 +121,8 @@ for (const sweep of [false, true]) {
     const config = { targetsList: [{ ...old }], algo: { bo: { physics: {} } } };
     const page = handlers(sweep ? "views/CstSweep" : "views/CstOpt",
       sweep ? ["addTarget", "sweepPayload", "blankSweep", "applySweepConfig"] :
-        ["addTarget", "buildConfigPayload", "applyProjectConfig"], {
+        ["addTarget", "buildConfigPayload", "editorFor", "applyProjectConfig"], {
+        importBackup: { value: null },
         config, sweepPathKey: s => s, resetSweepAxes() {}, projectPathKey: s => s, activeWaveTab: {},
         isColdBo: { value: false }, generateId: () => "new", applySavedAlgo() {},
         blankOptimization: () => ({ algo: {} }),

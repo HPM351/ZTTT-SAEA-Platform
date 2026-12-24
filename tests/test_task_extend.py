@@ -125,7 +125,7 @@ class ExtendTests(unittest.TestCase):
         self.client = stack.enter_context(TestClient(main.app))
 
     # ---- 请求与读取 ----
-    def point_task(self, n_gen=1, decimals=None, span=1, confirmations=0, kind="BO-COLD"):
+    def point_task(self, n_gen=1, decimals=None, span=1, confirmations=0, kind="BO-COLD", max_calls=None):
         parameter = {"id": "x", "name": "x", "min": 0, "max": span, "val": span / 2, "opt": True}
         if decimals is not None:
             parameter.update(min=0, max=span, val=span / 2)
@@ -134,6 +134,8 @@ class ExtendTests(unittest.TestCase):
               "physics": {"workingRatio": False}, "trust": {"challengers": False}}
         if decimals is not None:
             bo["parameterDecimals"] = decimals
+        if max_calls is not None:
+            bo["maxCalls"] = max_calls
         payload = {
             "cstPath": str(self.source), "taskName": "逐点追加",
             "env": {"stableTime": 3.0},
@@ -175,6 +177,15 @@ class ExtendTests(unittest.TestCase):
             task["status"] for task in self.client.get("/api/tasks").json() if task["id"] == task_id)
 
     # ---- 用例 ----
+    def test_explicit_extension_updates_locked_budget_including_new_confirmations(self):
+        task_id = self.point_task(confirmations=1, max_calls=4)
+        self.assertEqual(len(self.rows(task_id)), 4)
+        response = self.client.post(f"/api/extend_optimization/{task_id}", json={"extra": 2})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(self.rows(task_id)), 7)
+        with self.sessions() as db:
+            self.assertEqual(db.get(Task, task_id).config_json["algo"]["bo"]["maxCalls"], 7)
+
     def test_extra_search_after_confirmation(self):
         for kind in ("BO-COLD", "BO-ONLINE"):
             with self.subTest(kind=kind):

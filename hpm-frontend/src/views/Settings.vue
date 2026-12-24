@@ -753,6 +753,16 @@
             </div>
           </n-modal>
 
+          <section id="sec-bo-agent" class="settings-card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">外部 Agent 接入</h2>
+                <p class="card-desc">Codex、ZCode 等客户端只需接入一次。换工程时在对话里给出本机 .cst 文件的完整路径即可，也可附上同工程的参考 JSON 路径。Agent 只生成配置，不启动仿真。</p>
+              </div>
+            </div>
+            <BoAgentAccess />
+          </section>
+
           <!-- ==================== 4. 可选功能组件 ==================== -->
           <section id="sec-addons" class="settings-card">
             <div class="card-head">
@@ -1050,6 +1060,7 @@ import {
   MessageCircle,
   MessageSquare,
   Monitor,
+  PlugZap,
   Plus,
   Puzzle,
   RefreshCw,
@@ -1062,6 +1073,7 @@ import { browseDirectory, browseFile, isTauriDesktop } from "../utils/desktopBri
 import { installDesktopUpdate, updateDownloadLabel } from "../utils/desktopUpdate";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
 import WechatAssistant from "../components/WechatAssistant.vue";
+import BoAgentAccess from "../components/BoAgentAccess.vue";
 
 const THEME_MODE_OPTIONS = [
   { label: "浅色模式", value: false },
@@ -1124,6 +1136,7 @@ const sections = [
   { id: "sec-llm", label: "后端 BO 顾问", icon: Bot },
   { id: "sec-chat-llm", label: "前端 AI 助手", icon: MessageSquare },
   { id: "sec-llm-accounts", label: "多厂商模型库", icon: Layers },
+  { id: "sec-bo-agent", label: "外部 Agent 接入", icon: PlugZap },
   { id: "sec-addons", label: "可选功能组件", icon: Puzzle },
   ...(desktopWindow ? [{ id: "sec-wechat", label: "微信只读助手", icon: MessageCircle }] : []),
   { id: "sec-desktop", label: desktopWindow ? "外观与桌面更新" : "界面外观", icon: Monitor },

@@ -1,0 +1,33 @@
+{
+  "revision": "替换为本次 inspect_project 返回的 projectRevision",
+  "task_name": "配置验收示例",
+  "variables": [
+    {"name": "radius", "low": 8, "high": 12, "basis": "示例尺寸范围，实际以用户许可为准"}
+  ],
+  "objective": {
+    "name": "效率 (%)",
+    "quantity": "efficiency",
+    "path": "Tables\\1D Results\\Efficiency",
+    "method": "time_mean",
+    "source_unit": "1",
+    "output_unit": "%",
+    "basis": "示例曲线原值为比例，显示为百分数"
+  },
+  "frequency": {
+    "name": "频率 (GHz)",
+    "path": "Tables\\1D Results\\FFT",
+    "source_unit": "GHz",
+    "ghz": 3.0,
+    "tolerance_ghz": 0.1,
+    "basis": "示例频谱横轴使用 GHz"
+  },
+  "stable_time": 20,
+  "time_unit": "ns",
+  "max_calls": 3,
+  "spread": 1,
+  "confirm": 0,
+  "verify": 0,
+  "history": false,
+  "unresolved": [],
+  "basis": "示例只验收从基准、铺开到第一次搜索的流程。请按实际需求替换以上所有数值及证据。"
+}

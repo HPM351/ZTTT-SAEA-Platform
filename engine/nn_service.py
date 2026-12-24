@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from typing import Dict, List
 
 from database import SessionLocal, Task, NnOnlineLog, Individual, Waveform
-from engine.bo_cold import FREQUENCY_METHODS, number, validate_cst_targets
+from engine.bo_cold import FREQUENCY_METHODS, number, validate_cst_targets, validate_fluctuation_pair
 from engine.job_files import remove_working_project, working_project
 from engine.task_runtime import get_running_task_id, guard_task_start, task_status_flags
 from project_config import (
@@ -226,6 +226,10 @@ def _bind_model_config(config):
     if any(not isinstance(t.get("name"), str) for t in targets):
         raise HTTPException(status_code=422, detail="测量名称必须是文本")
     targets = [t for t in targets if t.get("name") not in labels]
+    try:
+        validate_fluctuation_pair(targets)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     required = [out["name"] for out in outputs if not _classification_output(out)]
     selected = [t.get("name") for t in targets]
     if (any(not isinstance(n, str) or not n.strip() for n in selected)

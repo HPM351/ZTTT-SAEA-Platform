@@ -105,6 +105,17 @@ class SolverRetryTests(unittest.TestCase):
         self.assertEqual(self.tree.get_result_item.call_count, 2)
         self.model.start_solver.assert_called_once()
 
+    def test_first_saved_result_distinguishes_bad_path_from_solver_failure(self):
+        self.tree.get_result_item.side_effect = ValueError("示例中找不到 signal")
+        result = cst_wrapper.run_single_simulation(
+            self.project, {}, [TARGET], {"requireFreshResults": True, "verifyBaseline": True,
+                                         "task_id": "task", "useStableTime": False}, "fake-only.cst")
+        self.assertIsNone(result["Power"])
+        meta = result["_bo"]["baseline"]
+        self.assertEqual(meta["run_id"], 0)
+        self.assertIn("signal", meta["read_errors"]["Power"])
+        self.model.start_solver.assert_called_once()
+
     def test_open_file_retries_keep_the_real_errors(self):
         self.sdk.ProjectFile.side_effect = [PermissionError(f"busy-{i}") for i in range(3)]
         result = self.solve()

@@ -60,16 +60,17 @@ from engine.api_settings import (
     settings_router,
 )
 from engine.api_chat_docs import chat_docs_router
-from engine import api_wechat
+from engine import api_wechat, agent_access
 from database import SessionLocal, Task, Generation, Individual, Checkpoint
-from schemas import OptimizationConfig
+from schemas import BoPreviewRequest, OptimizationConfig
 from engine.task_saea import run_optimization_task
 from engine.bo_cold import COLD_BO_TYPES, ColdBO, validate_cst_targets, required_number
-from engine.task_bo import ARCHIVE_ROOT, run_cold_bo_task, validate_resume
+from engine.task_bo import ARCHIVE_ROOT, repair_baseline, run_cold_bo_task, validate_resume
+from engine import bo_first_run
 from engine.checkpoint_manager import load_checkpoint
-from engine.precheck import advisor as precheck_advisor, run as run_precheck, validate_precheck, with_saved_roles
+from engine.precheck import advisor as precheck_advisor, run as run_precheck
 from engine import home_summary, llm_store
-from engine import task_extend
+from engine import bo_planning, task_extend
 from typing import Dict, Any, List, Optional
 from engine.task_sweep import run_sweep_task
 from engine.job_files import project_revision, check_project_revision, check_resume_project
@@ -305,6 +306,7 @@ app.include_router(data_center_router)
 app.include_router(settings_router)
 app.include_router(chat_docs_router)
 app.include_router(api_wechat.router)
+app.include_router(agent_access.router)
 
 
 @app.on_event("startup")
@@ -974,6 +976,14 @@ def precheck_config(config: OptimizationConfig):
         return {"status": "success", "precheck": {**empty, "reason": f"体检出错：{exc}"}}
 
 
+@app.post("/api/bo/preview")
+def preview_bo(request: BoPreviewRequest):
+    """只读核对逐点 BO 的工程、预算和历史准入，不占用任务名额。"""
+    with SessionLocal() as db:
+        return bo_planning.preview_bo(request.config, request.maxCalls, db=db, run_root=ARCHIVE_ROOT,
+                                     sample_result=request.sampleResult)
+
+
 @app.post("/api/start_optimization")
 @guard_task_start
 async def start_optimization(config: OptimizationConfig, background_tasks: BackgroundTasks):
@@ -981,26 +991,10 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
     接收前端发来的配置，准备启动 SAEA 算法引擎
     """
     try:
-        if not config.cstPath.strip():
-            return JSONResponse(
-                status_code=422,
-                content={"status": "error", "message": "CST 项目路径不能为空"},
-            )
-        if not any(param.opt for param in config.paramsList):
-            return JSONResponse(
-                status_code=422,
-                content={"status": "error", "message": "请至少选择一个优化变量"},
-            )
-        if not config.targetsList:
-            return JSONResponse(
-                status_code=422,
-                content={"status": "error", "message": "请至少配置一个优化目标"},
-            )
-        if config.algo.nPop < 1 or config.algo.nGen < 1:
-            return JSONResponse(
-                status_code=422,
-                content={"status": "error", "message": "种群数量和迭代代数必须大于 0"},
-            )
+        try:
+            bo_planning.validate_request(config)
+        except ValueError as exc:
+            return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
 
         running_task_id = get_running_task_id()
         if running_task_id:
@@ -1053,25 +1047,9 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
                 return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
         if cold_bo:
             try:
-                if not os.path.isfile(config.cstPath) or not config.cstPath.lower().endswith(".cst"):
-                    raise ValueError("请选择存在的 .cst 项目文件")
-                validate_cst_targets(config_dict["targetsList"])
-                # 这根管子上次体检确认过的角色对应表并进来（页面上手动指定的优先）：开局点数和任务里用的是同一份
-                validate_precheck(config_dict, ARCHIVE_ROOT)
-                with_saved_roles(config_dict, ARCHIVE_ROOT)
-                policy = ColdBO(config_dict)
-                policy.validate_grid_budget()
-                from engine import task_reuse
-                try:
-                    history = await asyncio.to_thread(task_reuse.plan, policy, factory=SessionLocal)
-                except Exception:
-                    import logging
-                    logging.getLogger(__name__).exception("启动前无法读取可复用历史")
-                    history = task_reuse.blank(policy, "未读取到历史，未安排复验")
-                policy.adopt_reuse(history)
-                config_dict["bo_reuse_plan"] = policy.reuse_report
-                config_dict["bo_total_calls"] = policy.max_calls
-            except (TypeError, ValueError) as exc:
+                await asyncio.to_thread(bo_planning.prepare_start, config_dict,
+                                        factory=SessionLocal, run_root=ARCHIVE_ROOT)
+            except (TypeError, ValueError, KeyError, AttributeError, OverflowError) as exc:
                 return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
         runner = run_cold_bo_task if cold_bo else run_optimization_task
 
@@ -1109,12 +1087,31 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
         return Response(status_code=500, content=f"Failed to start task: {str(e)}")
 
 
+class BaselineCorrection(BaseModel):
+    """恢复基准时只允许修正未能提取的路径，不接受整份配置。"""
+    model_config = {"extra": "forbid"}
+    paths: Dict[str, str]
+
+
+@app.get("/api/bo/baseline_review/{task_id}")
+def baseline_review(task_id: str):
+    with SessionLocal() as db:
+        row = db.get(Checkpoint, task_id)
+        task = db.get(Task, task_id)
+        review = None
+        if task and row and not row.finished and task.status != "running" and row.algo_type in COLD_BO_TYPES:
+            review = bo_first_run.describe(task.config_json, row.state_json, task_id, ARCHIVE_ROOT)
+    return {"status": "ok", "baseline_review": review}
+
+
 @app.post("/api/resume_optimization/{task_id}")
 @guard_task_start
-async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
+async def resume_optimization(task_id: str, background_tasks: BackgroundTasks,
+                              correction: Optional[BaselineCorrection] = None):
     """
     断点续跑入口：用原始 task_id 重新拉起优化，自动从 checkpoint 恢复
     """
+    db = None
     try:
         running_task_id = get_running_task_id(exclude_task_id=task_id)
         if running_task_id:
@@ -1138,12 +1135,10 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
         db = SessionLocal()
         task = db.query(Task).filter(Task.id == task_id).first()
         if not task:
-            db.close()
             return Response(status_code=404, content="任务不存在")
 
         # 3. 重置状态
         if runner_active(task_id) or task.status in {"running", "stopping", "completed"} or task_status_flags.get(task_id) in {"running", "stopping"}:
-            db.close()
             return JSONResponse(status_code=409, content={"status": "error", "message": "运行中、正在停止或已完成的任务不能从断点续跑"})
 
         config_dict = task.config_json
@@ -1157,12 +1152,19 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
                 validate_resume(ColdBO(config_dict), ckpt)
             resume_revision = await asyncio.to_thread(check_resume_project, config_dict, ckpt, task_id,
                                                       ARCHIVE_ROOT if kind in COLD_BO_TYPES else None)
+            waiting = kind in COLD_BO_TYPES and (ckpt.get("bo_state") or {}).get("baseline_review")
+            if waiting:
+                if correction is None:
+                    raise ValueError(waiting["message"])
+                config_dict, raw = await asyncio.to_thread(
+                    bo_first_run.recheck, config_dict, ckpt, task_id, ARCHIVE_ROOT, correction.paths)
+                repair_baseline(db, task, ckpt, config_dict, raw)
+            elif correction is not None:
+                raise ValueError("此任务没有待修正的基准结果，无法修改路径")
         except (TypeError, ValueError, KeyError, AttributeError, OSError) as exc:
-            db.close()
             return JSONResponse(status_code=409, content={"status": "error", "message": str(exc)})
         db.query(Task).filter(Task.id == task_id).update({"status": "running"})
         db.commit()
-        db.close()
 
         # 4. 用同一个 task_id 重新拉起（load_checkpoint 会匹配）
         task_status_flags[task_id] = "running"
@@ -1183,6 +1185,9 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks):
         }
     except Exception as e:
         return Response(status_code=500, content=f"恢复失败: {str(e)}")
+    finally:
+        if db is not None:
+            db.close()
 
 
 # ==========================================
@@ -1254,6 +1259,10 @@ async def extend_optimization(task_id: str, request: ExtendRequest, background_t
                     config_dict["bo_reuse_plan"] = policy.reuse_report
                 config_dict["bo_total_calls"] = policy.max_calls
                 new_total = policy.max_calls
+                # 仅已完成任务的显式追加允许增加锁定上限，包含这批点结束后的复核。
+                bo = config_dict["algo"].get("bo") or {}
+                if bo.get("maxCalls") is not None:
+                    bo["maxCalls"] = max(bo["maxCalls"], new_total)
             else:
                 new_total = task_extend.total_calls(config_dict, kind)
         except (TypeError, ValueError, KeyError) as exc:

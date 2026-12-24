@@ -57,6 +57,8 @@ class BoConfig(BaseModel):
     gpAlpha: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # 留空按指标估计
     perturbation: float = Field(default=0.10, gt=0, le=0.50)
     confirmationCount: int = Field(default=3, ge=0, le=3)
+    # 逐点 BO 的真实仿真总上限。未锁定时保留旧配置及体检摘要的形状。
+    maxCalls: Optional[int] = Field(default=None, ge=1, strict=True, exclude_if=lambda v: v is None)
     hybridRandom: int = Field(default=10, ge=1)        # 混合开局里铺开点（含开局建议点）的个数
     jointPerturbation: Optional[bool] = None           # 开局带不带基准点附近的联合扰动点；不传 = 带，false 是纯铺开
     physics: Optional[Dict[str, Any]] = None             # workingRatio（工作比约束，默认开）、quota（搜索阶段的 LLM 名额）
@@ -116,3 +118,10 @@ class OptimizationConfig(BaseModel):
     model_config = {
         "extra": "ignore"
     }
+
+
+class BoPreviewRequest(BaseModel):
+    # 配置交给共用入口校验，保证网页和只读 Agent 得到同一份带字段名的错误报告。
+    config: Dict[str, Any]
+    maxCalls: Optional[int] = Field(default=None, strict=True)
+    sampleResult: bool = Field(default=False, strict=True)

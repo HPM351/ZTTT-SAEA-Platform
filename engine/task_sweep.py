@@ -5,7 +5,7 @@ import math
 import os
 import numpy as np
 from database import SessionLocal, Task, Individual, Waveform
-from .bo_cold import required_number, validate_cst_targets
+from .bo_cold import required_number, validate_cst_targets, validate_fluctuation_pair
 from .cst_wrapper import run_single_simulation
 from .error_packager import ErrorPackager
 from .job_files import remove_working_project, working_project
@@ -58,6 +58,7 @@ def validate_sweep_config(config):
     if not isinstance(targets, list) or not targets:
         raise ValueError("请至少配置一个结果指标")
     validate_cst_targets(targets, require_paths=True)
+    validate_fluctuation_pair(targets)
 
 
 def split_results(result, targets):

@@ -45,6 +45,10 @@ def _open_project(cst_path):
         raise ValueError(f"无法读取 CST 工程，请先保存并关闭工程，检查结果目录是否完整：{exc}") from exc
 
 
+class NoSavedResults(ValueError):
+    """工程可读，但尚未生成任何可用曲线。"""
+
+
 def _tree_and_paths(project):
     try:
         tree = project.get_3d()
@@ -52,7 +56,7 @@ def _tree_and_paths(project):
     except Exception as exc:
         raise ValueError(f"无法读取 CST 结果树：{exc}") from exc
     if not paths:
-        raise ValueError("源工程中没有可读取的 0D/1D 结果")
+        raise NoSavedResults("源工程中没有可读取的 0D/1D 结果")
     return tree, paths
 
 
@@ -75,6 +79,29 @@ def _read_run(tree, run_id, required, targets, start):
             raise ValueError(f"{name} 没有可用频谱峰，请核对信号和统计起点")
         metrics.update(extracted)
     return {"run_id": run_id, "params": view.params, "metrics": metrics}
+
+
+def preview_cst_results(config, targets, *, sample_result=False):
+    """核对实际参与策略的路径。显式要求抽查时只读取一条共同的已保存记录。"""
+    selected = {t["path"] for t in targets}
+    if sample_result:
+        project = _open_project(config["cstPath"])
+        tree, paths = _tree_and_paths(project)
+    else:
+        paths = cst_result_paths(config["cstPath"])
+    missing = sorted(selected.difference(paths))
+    result = {"status": "missing" if missing else "ok", "checked": len(selected),
+              "missing": missing, "runs_checked": 0}
+    if not missing and sample_result:
+        ids = set(tree.get_all_run_ids())
+        for path in selected:
+            ids.intersection_update(tree.get_run_ids(path))
+        if not ids:
+            raise ValueError("找不到同时包含所选目标的已保存运行记录")
+        run_id = min(ids, key=lambda i: (i == 0, i))
+        _read_run(tree, run_id, {p["name"] for p in config["paramsList"]}, targets, config["env"]["stableTime"])
+        result.update(sample_run_id=int(run_id), runs_checked=1)
+    return result
 
 
 def read_cst_runs(config):

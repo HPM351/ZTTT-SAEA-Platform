@@ -150,16 +150,18 @@ def setup_causes(cfg, policy):
         return [("project", "源工程不是这一份（路径不同）")]
     old, new = cfg.get("projectRevision") or None, current.get("projectRevision") or None
     causes = []
-    if not old or not new or old != new:
-        causes.append(("project", "工程文件摘要不同，是同一根管子的另一份工程" if old and new
-                       else "有一方没有记录工程摘要，无法确认是同一份工程"))
+    if not old or not new:
+        missing = "历史任务和当前工程均" if not old and not new else "历史任务" if not old else "当前工程"
+        causes.append(("project", missing + "缺少工程摘要，无法确认工程版本一致"))
+    elif old != new:
+        causes.append(("project", "工程文件摘要不同，是同一根管子的另一份工程"))
     params = cfg.get("paramsList") or []
     active = [p for p in params if isinstance(p, dict) and p.get("opt", True)]
     names = [p.get("name") for p in active]
     if set(names) != set(policy.names):
-        causes.append(("variables", "优化变量不同：那边是 "
+        causes.append(("variables", "优化变量不同。历史任务选了 "
                        + ("、".join(str(name) for name in names) or "无")
-                       + "，这边是 " + "、".join(policy.names)))
+                       + "，当前选了 " + "、".join(policy.names)))
     fixed = {}
     for p in params:
         if isinstance(p, dict) and not p.get("opt", True):
@@ -169,14 +171,15 @@ def setup_causes(cfg, policy):
     differs = {k: (fixed[k], policy.fixed[k]) for k in fixed
                if k in policy.fixed and abs(fixed[k] - policy.fixed[k]) > 1e-9}
     unknown = sorted(set(fixed) - set(policy.fixed))
-    if differs or unknown:
-        causes.append(("variables", "固定参数不同：" + ("、".join(
-            f"{k} {a:g}（当前 {b:g}）" for k, (a, b) in differs.items()) or "无")
-            + ("；这边没有的固定参数 " + "、".join(unknown) if unknown else "")))
+    if differs:
+        causes.append(("variables", "固定参数取值不同，" + "、".join(
+            f"{k} 原为 {a:g}（当前 {b:g}）" for k, (a, b) in differs.items())))
+    if unknown:
+        causes.append(("variables", "当前固定参数中缺少 " + "、".join(unknown)))
     bo = (cfg.get("algo") or {}).get("bo") or {}
     options = (current.get("algo") or {}).get("bo") or {}
     if bo.get("roleMode") != options.get("roleMode"):
-        causes.append(("variables", "物理角色的取法不同（只认本工程 / 兼容旧模板）"))
+        causes.append(("variables", "物理角色的识别方式不同（仅用本工程 / 兼容旧模板）"))
     if bool(bo.get("centeredSlot")) != policy.centered_slot:
         causes.append(("variables", "耦合缝是否保持中心不同"))
     if bo.get("cavities") and policy.cavities and bo["cavities"] != policy.cavities:
@@ -188,7 +191,7 @@ def setup_causes(cfg, policy):
     env, now = cfg.get("env") or {}, current.get("env") or {}
     if (env.get("useStableTime", True) != now.get("useStableTime", True)
             or (env.get("useStableTime", True) and env.get("stableTime", 20) != now.get("stableTime", 20))):
-        causes.append(("variables", "稳态窗口（工况）不同"))
+        causes.append(("variables", "起振时间或稳态统计设置不同"))
     if not causes and not _same_setup(cfg, policy):
         causes.append(("variables", "参数联动或评价配置不同"))
     return causes

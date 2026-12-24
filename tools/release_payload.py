@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -19,13 +20,23 @@ CORE = ("main.py", "database.py", "project_config.py", "schemas.py", "VERSION",
         "requirements-addons-nn.txt", "requirements-addons-rag.txt")
 # An unrelated experiment (including a newly tracked script) must not become a release input.
 ENGINE = tuple(f"engine/{name}.py" for name in """
-    __init__ addon_installer api_chat_docs api_data_center api_settings archived_slopes bo_cold
+    __init__ addon_installer agent_access api_chat_docs api_data_center api_settings archived_slopes bo_cold
+    bo_first_run bo_planning
     chat_context chat_docs checkpoint_manager cst_dataset cst_external cst_wrapper db_upgrade desktop_updater error_packager evaluator
     home_summary job_files kb_evidence kb_sources law_catalog lawlib llm_advisor llm_garble llm_hooks llm_store magic_bridge nn_service
     optimization_agent precheck rag_local review_facts signal_diagnosis task_bo task_chat task_extend task_reuse task_runtime task_saea task_sweep
     tube_archive tube_describe api_wechat wechat_ilink wechat_bot wechat_session
     wechat_reports wechat_results
 """.split())
+# Only the stdio server, generator, and reviewed guide. Never package a generated client kit,
+# developer venv, tests, absolute machine-specific paths or example configuration.
+BO_MCP = tuple(f"tools/bo_mcp/{name}" for name in (
+    "make_client.py", "desktop_server.py", "server.py", "worker.py", "draft.py", "CLIENT.md",
+    "skills/hpm-bo-optimization/SKILL.md", "skills/hpm-bo-optimization/agents/openai.yaml",
+    "skills/hpm-bo-optimization/references/strategy.md", "skills/hpm-bo-optimization/references/review.md",
+    "skills/hpm-bo-optimization/references/cases.md",
+))
+BUILD_REQUIREMENTS = ("requirements-desktop.txt", "tools/bo_mcp/requirements.txt")
 MODELS = tuple(name + suffix for name in ("S_Band Six_Cavities", "trihead_magnetron_model")
                for suffix in (".json", "_meta.pth", "_traced.pt"))
 INDEX_FILES = ("data_level0.bin", "header.bin", "length.bin", "link_lists.bin", "index_metadata.pickle")
@@ -120,10 +131,10 @@ def prepare(root, work, skip_frontend=False):
         if SHELL.fullmatch(name) or (not skip_frontend and re.fullmatch(
                 r"hpm-frontend/src/[\w/-]+\.(?:js|css|vue)", name)):
             put(work / name, regular_file(root, name).read_bytes())
-    for name in (*CORE, *ENGINE, "requirements-desktop.txt"):
+    for name in (*CORE, *ENGINE, *BO_MCP, *BUILD_REQUIREMENTS):
         if name not in tracked:
             raise ValueError(f"Untracked release input: {name}")
-        put((work if name == "requirements-desktop.txt" else app) / name, regular_file(root, name).read_bytes())
+        put((work if name in BUILD_REQUIREMENTS else app) / name, regular_file(root, name).read_bytes())
     if not skip_frontend:
         for name in (*FRONTEND, *("public/" + f for f in PUBLIC)):
             name = "hpm-frontend/" + name
@@ -161,7 +172,7 @@ def check_app(app):
     kb = app / "knowledge/kb_data"
     with closing(checked_db(kb / "chroma.sqlite3")) as db:
         [(segment,)] = db.execute("SELECT id FROM segments WHERE scope='VECTOR'").fetchall()
-    expected = set(CORE + ENGINE)
+    expected = set(CORE + ENGINE + BO_MCP)
     expected.update("dist/" + name for name in stage_dist(app / "dist"))
     expected.update("models/" + name for name in MODELS)
     expected.update({"knowledge/lawlib.db", "knowledge/kb_data/chroma.sqlite3"})
@@ -174,6 +185,13 @@ def check_app(app):
 def trim_runtime(runtime):
     """Remove disposable wheel tests, bytecode and launchers that embed local absolute paths."""
     site = runtime / "Lib/site-packages"
+    sdk = runtime / "bo-mcp"
+    # pip --target produces bin/ on Windows. Its launchers contain build machine paths.
+    # Keep the Win32 DLL loader and Job Object APIs needed by mcp.client.stdio.
+    remove = {runtime / "Scripts", *(sdk / p for p in (
+        "bin", "Scripts", "pythonwin", "win32com", "win32comext", "win32/Demos", "win32/scripts",
+        "win32/include", "win32/libs", "win32/test", "jsonschema/tests", "referencing/tests",
+    ))}
     libraries = {"numpy", "pandas", "scipy", "sklearn", "matplotlib", "mpl_toolkits",
                  "setuptools", "pkg_resources", "joblib", "greenlet", "regex", "pyaml", "colorama"}
     for parent, dirs, _ in os.walk(runtime):
@@ -183,10 +201,12 @@ def trim_runtime(runtime):
             path = parent / name
             if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise ValueError(f"Linked directory in embedded runtime: {name}")
-            if (path == runtime / "Scripts" or name == "__pycache__"
+            if (path in remove or name == "__pycache__"
                     or (name in {"tests", "test"} and package and package[0] in libraries)):
                 shutil.rmtree(path)
                 dirs.remove(name)
+    for name in ("PyWin32.chm", "win32/pythonservice.exe"):
+        (sdk / name).unlink(missing_ok=True)
 
 
 def path_markers(*paths):
@@ -219,9 +239,41 @@ def check_files(files, root, work):
                 (".pyc", ".pyo", ".log", ".cst", ".map", ".bak", "-wal", "-shm", "-journal")):
             raise ValueError(f"Unexpected file in release: {file.name}")
         data = file.read_bytes().lower()
-        forbidden = build_paths if hosted and file.is_relative_to(site) else markers
+        wheel = file.is_relative_to(site) or file.is_relative_to(work / APP.parent / "runtime/bo-mcp")
+        forbidden = build_paths if hosted and wheel else markers
         if any(marker in data for marker in forbidden):
             raise ValueError(f"Absolute build path in release: {file.name}")
+
+
+def smoke_bo_agent(data):
+    """Validate the real installed entry point and worker without a solver or a checkout."""
+    from engine.agent_access import _probe
+    from tools.bo_mcp.make_client import generate, runtime_info
+
+    runtime = runtime_info()
+    if runtime["mode"] != "desktop" or Path(runtime["python"]) != Path(sys.executable).resolve():
+        raise RuntimeError("Packaged BO assistant did not select the embedded interpreter")
+    project = data / "MCP smoke.cst"
+    project.write_bytes(b"read-only model fixture")
+    model = project.with_suffix("") / "Model"
+    model.mkdir(parents=True)
+    put(model / "Parameters.json", b'{"parameters":[{"name":"radius","expr":"10"}]}')
+    kit = generate(out=data / "agent-kit", history_db=data / "saea_data.db")
+    entry = json.loads((kit / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["hpm-bo-draft"]
+    if (entry["command"] != runtime["python"] or runtime["server"] not in entry["args"]
+            or "--workspace" not in entry["args"] or "--project" in entry["args"]
+            or "--history-db" not in entry["args"]
+            or not (kit / "hpm-bo-optimization/references/cases.md").is_file()):
+        raise RuntimeError("Packaged BO assistant generated an incomplete client kit")
+    connection = _probe(runtime, history_db=data / "saea_data.db")
+    if not connection["workspace"] or not connection["history"]:
+        raise RuntimeError("Packaged MCP could not connect without a project")
+    result = _probe(runtime, project)
+    if result["parameters"] != 1 or result["tools"] < 10:
+        raise RuntimeError("Packaged BO assistant could not inspect the fixture project")
+    if "mcp" in sys.modules:
+        raise RuntimeError("The MCP SDK leaked into the desktop application")
+    print("Embedded BO assistant and read-only worker OK")
 
 
 def smoke(data, version):
@@ -258,6 +310,7 @@ def smoke(data, version):
             raise RuntimeError("Expected an unbound, idle WeChat assistant on first run")
         if not (data / "knowledge/lawlib.db").is_file():
             raise RuntimeError("First-run law library was not initialized")
+    smoke_bo_agent(data)
     database.engine.dispose()
     print("Embedded desktop startup OK")
 

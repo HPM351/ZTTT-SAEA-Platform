@@ -22,6 +22,15 @@ class PayloadTests(unittest.TestCase):
         self.app = self.work / payload.APP
         self.segment = "6a4d665c-2b0b-443f-8c3b-8a28dfd57c16"
 
+    def test_planning_and_whitelisted_agent_runtime_are_included(self):
+        self.assertIn("engine/bo_planning.py", payload.ENGINE)
+        self.assertIn("engine/agent_access.py", payload.ENGINE)
+        self.assertIn("engine/bo_first_run.py", payload.ENGINE)
+        for file in ("desktop_server.py", "server.py", "worker.py", "make_client.py", "draft.py",
+                     "skills/hpm-bo-optimization/references/cases.md"):
+            self.assertIn("tools/bo_mcp/" + file, payload.BO_MCP)
+        self.assertFalse(any(".venv" in name or name.endswith(".json") for name in payload.BO_MCP))
+
     def snapshot(self, extra_sql=""):
         def db(name, sql):
             path = self.root / name
@@ -59,7 +68,8 @@ class PayloadTests(unittest.TestCase):
 
     def test_packaging_reads_reviewed_data_and_only_allowed_source_files(self):
         blobs = self.snapshot()
-        names = {*payload.CORE, *payload.ENGINE, "requirements-desktop.txt", "engine/local.py",
+        names = {*payload.CORE, *payload.ENGINE, *payload.BO_MCP, *payload.BUILD_REQUIREMENTS, "engine/local.py",
+                 "tools/bo_mcp/exports/BO-private.json", "tools/bo_mcp/skills/hpm-bo-optimization/private.md",
                  "configs/conf_private.json", "engine/.env", "saea_data.db", "desktop/src-tauri/build.rs"}
         for name in names:
             payload.put(self.source / name, b"synthetic")
@@ -72,6 +82,9 @@ class PayloadTests(unittest.TestCase):
         payload.check_app(self.app)
         self.assertEqual((self.app / "models" / payload.MODELS[0]).read_bytes(), b"reviewed")
         self.assertFalse((self.app / "engine/local.py").exists())
+        self.assertTrue((self.app / "tools/bo_mcp/desktop_server.py").is_file())
+        self.assertTrue((self.work / "tools/bo_mcp/requirements.txt").is_file())
+        self.assertFalse((self.app / "tools/bo_mcp/requirements.txt").exists())
         self.assertTrue((self.work / "desktop/src-tauri/build.rs").is_file())
         payload.put(self.app / "knowledge/kb_data/orphan/header.bin", b"stale")
         with self.assertRaisesRegex(ValueError, "unapproved"):
@@ -117,10 +130,16 @@ class PayloadTests(unittest.TestCase):
                     "scipy/stats/tests/data.txt", "fastapi/__pycache__/core.pyc"):
             payload.put(site / rel, b"test")
         payload.put(runtime / "Scripts/pip.exe", b"path-bound")
+        sdk = runtime / "bo-mcp"
+        for name in ("bin/mcp.exe", "win32/test/extra.py", "PyWin32.chm", "win32/pythonservice.exe",
+                     "mcp/__init__.py", "win32/lib/pywin32_bootstrap.py", "pywin32.pth"):
+            payload.put(sdk / name, b"embedded")
         payload.trim_runtime(runtime)
         files = {p.relative_to(site).as_posix() for p in site.rglob("*") if p.is_file()}
         self.assertEqual(files, {"pip/__main__.py", "numpy/testing/__init__.py"})
         self.assertFalse((runtime / "Scripts").exists())
+        self.assertEqual({p.relative_to(sdk).as_posix() for p in sdk.rglob("*") if p.is_file()},
+                         {"mcp/__init__.py", "win32/lib/pywin32_bootstrap.py", "pywin32.pth"})
 
     def test_release_manifests_match_exact_installer_and_decline_stale_files(self):
         version = "1.2.3"
