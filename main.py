@@ -74,6 +74,7 @@ from engine import bo_planning, task_extend
 from typing import Dict, Any, List, Optional
 from engine.task_sweep import run_sweep_task
 from engine.job_files import project_revision, check_project_revision, check_resume_project
+from engine.project_evidence import record_evidence
 from engine.task_runtime import get_running_task_id, guard_task_start, task_status_flags, worker_is_paused
 from engine.task_runtime import run_guarded, runner_active
 from fastapi import Query
@@ -1052,6 +1053,13 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
             except (TypeError, ValueError, KeyError, AttributeError, OverflowError) as exc:
                 return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
         runner = run_cold_bo_task if cold_bo else run_optimization_task
+        # Keep diagnostic evidence out of the precheck hash and the solver input.
+        stored_config = config_dict.copy()
+        if cold_bo or config.algo.type == "BO":
+            try:
+                await asyncio.to_thread(record_evidence, stored_config)
+            except (ValueError, OSError) as exc:
+                return JSONResponse(status_code=409, content={"status": "error", "message": str(exc)})
 
         # 生成唯一任务 ID
         task_id = f"sim_{uuid.uuid4().hex[:12]}"
@@ -1063,7 +1071,7 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
                 id=task_id,
                 name=config.taskName,
                 cst_path=config.cstPath,
-                config_json=config_dict,
+                config_json=stored_config,
                 status="running"
             )
             db.add(new_task)

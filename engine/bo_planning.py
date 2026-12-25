@@ -227,7 +227,7 @@ def _check_project(policy, report, sample_result):
         errors.append("已保存的 CST 结果树中未找到：" + "、".join(results["missing"]))
 
 
-def preview_bo(config, max_calls=None, *, db, run_root=None, sample_result=False):
+def preview_bo(config, max_calls=None, *, db, run_root=None, sample_result=False, auto_cold_start=False):
     """返回只读报告。外部 Agent 传只读 SQLAlchemy Session，传 None 表示不查历史。
 
     有总上限时只在预览副本上反算搜索点，实际启动必须提交确认后的 nGen 和 bo.maxCalls。
@@ -265,8 +265,26 @@ def preview_bo(config, max_calls=None, *, db, run_root=None, sample_result=False
                     precheck.validate_precheck(cfg, run_root)
                 policy = ColdBO(cfg)
         report["budget"] = _budget(policy, max_calls, unknown_history=True)
-        _check_limit(report["budget"])
+        # MCP 可在同一次只读事务里确认零候选后收回预留的复验次数。
+        # 网页和启动流程仍严格核验用户提交的预算，不自动调整策略。
+        resolve_history = auto_cold_start and policy.reuse["enabled"] and db is not None
+        if not resolve_history:
+            _check_limit(report["budget"])
         status = _adopt(policy, db=db)
+        if resolve_history and status == "empty":
+            previous = _history_summary(policy, status)
+            requested = policy.reuse["verify"]
+            cfg["algo"]["bo"]["reuse"] = {"enabled": False, "verify": 0}
+            if max_calls is not None:
+                cfg["algo"]["nGen"] = max(1, max_calls - policy.opening_count - policy.confirm_calls)
+            policy = _policy(cfg, run_root)
+            status = _adopt(policy, db=db)
+            report["cold_start"] = {
+                "reason": "本次核验可复用设计为 0，已关闭本次历史复用和复验，按总上限重新分配搜索次数。",
+                "requested_verify": requested, "screening": previous,
+            }
+        if resolve_history:
+            _check_limit(_budget(policy, max_calls, unknown_history=True))
         unchecked = status in {"unavailable", "not_checked"}
         report["history"] = _history_summary(policy, status)
         report["budget"] = _budget(policy, max_calls, unknown_history=unchecked)

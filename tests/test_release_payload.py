@@ -26,7 +26,9 @@ class PayloadTests(unittest.TestCase):
         self.assertIn("engine/bo_planning.py", payload.ENGINE)
         self.assertIn("engine/agent_access.py", payload.ENGINE)
         self.assertIn("engine/bo_first_run.py", payload.ENGINE)
-        for file in ("desktop_server.py", "server.py", "worker.py", "make_client.py", "draft.py",
+        self.assertIn("engine/project_evidence.py", payload.ENGINE)
+        for file in ("desktop_server.py", "server.py", "worker.py", "make_client.py", "draft.py", "dataset_bridge.py",
+                     "analysis.py", "history_trial.py", "guidance.py", "advice.py", "proposal.py", "draft_store.py", "saved_sessions.py",
                      "skills/hpm-bo-optimization/references/cases.md"):
             self.assertIn("tools/bo_mcp/" + file, payload.BO_MCP)
         self.assertFalse(any(".venv" in name or name.endswith(".json") for name in payload.BO_MCP))

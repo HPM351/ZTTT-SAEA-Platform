@@ -94,6 +94,21 @@ class ClientTests(unittest.TestCase):
                 client.generate(out=self.out, **options)
             self.assertFalse(self.out.exists())
 
+    def test_import_flag_only_for_explicit_workspace_live_database(self):
+        for options in (dict(allow_dataset_import=True), dict(project=self.project, db=self.db, allow_dataset_import=True),
+                        dict(history_db=self.db, allow_dataset_import="false")):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                client.generate(out=self.out, **options)
+            self.assertFalse(self.out.exists())
+        argv = ["make_client.py", "--workspace", "--history-db", str(self.db),
+                "--allow-dataset-import", "--out", str(self.out)]
+        with patch.object(sys, "argv", argv), patch("builtins.print"):
+            client.main()
+        cfg = json.loads((self.out / "mcp.json").read_text(encoding="utf-8"))["mcpServers"][client.SERVICE]
+        self.assertEqual(cfg, read_toml(self.out / "codex.toml"))
+        self.assertEqual(cfg["args"][5:], ["--workspace", "--history-db", self.db.as_posix(),
+                                          "--allow-dataset-import", "--export-dir", (self.out / "exports").as_posix()])
+
     def test_same_local_paths_in_both_formats_and_skill_is_copied(self):
         out = client.generate(self.project, self.ref, self.db, self.out)
         cfg = json.loads((out / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["hpm-bo-draft"]
@@ -135,6 +150,12 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(Path(desktop_server.decode_argument(generic["args"][-3])), self.db)
             self.assertEqual(Path(desktop_server.decode_argument(generic["args"][-1])), workspace / "exports")
             self.assertTrue((workspace / client.SKILL / "references/cases.md").is_file())
+            writable = client.generate(out=self.out / "导入接入", history_db=self.db, allow_dataset_import=True)
+            flags = read_toml(writable / "codex.toml")["args"]
+            self.assertEqual(" ".join(flags).split(), flags)
+            self.assertEqual([desktop_server.decode_argument(arg) for arg in flags[6:]], [
+                "--workspace", "--history-db", str(self.db), "--allow-dataset-import",
+                "--export-dir", str(writable / "exports")])
         cfg = json.loads((kit / "mcp.json").read_text(encoding="utf-8"))["mcpServers"][client.SERVICE]
         self.assertEqual(cfg, read_toml(kit / "codex.toml"))
         self.assertEqual(cfg["command"], python.as_posix())

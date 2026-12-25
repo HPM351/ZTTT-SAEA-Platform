@@ -14,11 +14,12 @@ from .bo_cold import COLD_BO_TYPES, ColdBO, number, validate_cst_targets
 from .cst_wrapper import parse_cst_parameters
 from .evaluator import score_and_validity
 from .job_files import check_project_revision
+from .project_evidence import record_evidence
 from .precheck import with_saved_roles
 from .task_reuse import dataset_metric, parameter_mismatch
 
 
-def _prepare(config):
+def _prepare(config, *, run_root=None):
     algo = config["algo"]
     if algo["type"] not in COLD_BO_TYPES | {"BO"}:
         raise ValueError("CST 数据集只支持普通 BO 和混合 BO")
@@ -39,7 +40,7 @@ def _prepare(config):
     if editable and names - editable:
         raise ValueError("配置含有派生参数或未知变量，请重新读取 CST 变量：" + "、".join(sorted(names - editable)))
     if algo["type"] in COLD_BO_TYPES:
-        with_saved_roles(config)
+        with_saved_roles(config, run_root)
         return ColdBO(config)
     from .task_saea import _batch_parameters
     _batch_parameters(config)
@@ -78,9 +79,9 @@ def _assess(config, policy, metrics):
     return score, judged
 
 
-def inspect_dataset(config, name=None):
+def inspect_dataset(config, name=None, *, run_root=None, row_limit=200):
     """Re-read on confirmation. The browser can send a digest, never the observations."""
-    policy = _prepare(config)
+    policy = _prepare(config, run_root=run_root)
     extracted = cst_external.read_cst_runs(config)
     check_project_revision(config)
     label = (name or "").strip() or f"CST · {Path(config['cstPath']).stem}"
@@ -125,8 +126,8 @@ def inspect_dataset(config, name=None):
         data[i] = json.loads(serialized)
     fingerprint = digest.hexdigest()
     warnings = []
-    if len(rows) > 200:
-        warnings.append("预览只显示前 200 条，导入按全部记录统计。")
+    if row_limit is not None and len(rows) > row_limit:
+        warnings.append(f"预览只显示前 {row_limit} 条，导入按全部记录统计。")
     if any(row["reason"] for row in rows):
         warnings.append("跳过的记录不会入库。请核对固定参数、扫描变量范围和结果路径。")
         for p in config["paramsList"]:
@@ -140,10 +141,11 @@ def inspect_dataset(config, name=None):
     if data and not any(row["valid"] for row in data):
         warnings.append("当前条件下没有达标点，已提取的有效读数仍可用于建模。")
     preview = {"name": label, "total": len(rows), "accepted": len(data), "skipped": len(rows) - len(data),
-               "rows": rows[:200], "warnings": warnings, "fingerprint": fingerprint}
+               "rows": rows[:row_limit], "warnings": warnings, "fingerprint": fingerprint}
     config["taskName"] = label
     config["cstDataset"] = {"version": 1, "fingerprint": fingerprint, "count": len(data),
                             "total": len(rows), "skipped": len(rows) - len(data)}
+    record_evidence(config)
     return preview, config, data
 
 

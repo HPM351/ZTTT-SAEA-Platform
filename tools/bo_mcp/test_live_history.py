@@ -100,6 +100,58 @@ class LiveHistoryTests(unittest.TestCase):
         self.assertEqual([r["task"] for r in self.call("history")["recent"]], ["b", "a"])
         self.assertFalse((self.root / "default.db").exists())
 
+    def test_revision_exclusions_count_all_tasks_not_just_recent_and_do_not_mix_projects(self):
+        db = self.database()
+        empty = self.call("history")
+        self.assertEqual(empty["revision_points"], {"same": 0, "different": 0, "unknown": 0})
+        self.assertIsNone(empty["comparison"])
+        self.assertEqual(empty["exclusions"], [])
+        for n in range(501):
+            self.insert(db, f"current-{n}")
+        self.config.pop("projectRevision")
+        self.insert(db, "before-revisions")
+        self.config["projectRevision"] = hashlib.sha256(b"old").hexdigest()
+        self.insert(db, "a-old")
+        self.insert(db, "private-wrong-source", source=self.other)
+        self.insert(db, "private-other", self.other, self.other)
+        db.execute("insert into individuals (task_id) values ('a-old')")
+        db.commit()
+        report = self.call("history")
+        self.assertEqual(report["status"], "ok", report)
+        self.assertEqual(len(report["recent"]), 20)
+        self.assertEqual(report["revision_counts"], {"same": 501, "different": 1, "unknown": 1})
+        self.assertEqual(report["revision_points"], {"same": 501, "different": 2, "unknown": 1})
+        self.assertEqual([(r["revision"], r["points"]) for r in report["exclusions"]],
+                         [("different", 2), ("unknown", 1)])
+        self.assertEqual(report["comparison"]["task"], "a-old")
+        self.assertEqual(report["comparison"]["status"], "unavailable")
+        self.assertNotIn("private", str(report))
+        self.assertIn("排除 1 项任务、2 条记录", report["notice"])
+        self.assertIn("缺少工程版本摘要", report["notice"])
+
+    def test_compare_the_most_recent_different_model_using_only_digests(self):
+        db = self.database()
+        self.insert(db, "z-current")
+        self.config["projectRevision"] = hashlib.sha256(b"old").hexdigest()
+        self.insert(db, "a-old")
+        self.config["projectEvidence"] = {
+            "version": 1, "parameters": {"x": "0" * 64, "old": "1" * 64},
+            "history": {"count": 1, "digest": "f" * 64}}
+        self.insert(db, "b-old")
+        db.commit()
+        model = self.project.with_suffix("") / "Model" / "3D"
+        model.mkdir()
+        (model / "ModelHistory.json").write_text('{"history":[{"code":"PRIVATE"},{}]}', encoding="utf8")
+        report = self.call("history")
+        self.assertEqual(report["status"], "ok", report)
+        self.assertNotIn("PRIVATE", str(report))
+        comparison = report["comparison"]
+        self.assertEqual(comparison["task"], "b-old")
+        self.assertEqual(comparison["status"], "ok")
+        self.assertEqual(comparison["parameters"], {"status": "changed", "added": [],
+                                                     "changed": ["x"], "removed": ["old"]})
+        self.assertEqual(comparison["history"], {"status": "changed", "previous_count": 1, "current_count": 2})
+
     def test_probe_needs_no_project_checks_schema_and_never_reads_task_payloads(self):
         self.assertEqual(self.call("probe", None), {"status": "success"})
         self.assertEqual(self.call("probe")["status"], "blocked")

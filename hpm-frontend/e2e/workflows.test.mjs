@@ -152,6 +152,24 @@ flow('02 设置写入临时目录、刷新后读取、切换主题', async page 
   await visible(page.locator('[aria-label="深色主题"][aria-pressed="true"]'));
 });
 
+flow('12 Agent 接入默认只读，撤销历史查询时一并撤销导入', async page => {
+  await action(page, 'settings', () => page.goto(origin + '/settings'), 'GET');
+  await button(page.locator('.settings-nav'), '外部 Agent 接入').click();
+  const card = page.locator('#sec-bo-agent');
+  const history = card.getByRole('checkbox', { name: '允许只读查询同工程的历史记录' });
+  const write = card.getByRole('checkbox', { name: '允许经逐次确认后导入 CST 数据集' });
+  assert.equal(await history.isChecked(), true);
+  assert.equal(await write.isChecked(), false);
+  await write.click();
+  await visible(card.getByText(/请逐次在本机弹窗中核对工程/));
+  await history.click();
+  assert.equal(await write.isChecked(), false);
+  assert.equal(await write.isDisabled(), true);
+  await history.click();
+  assert.equal(await write.isChecked(), false);
+  assert.equal(await write.isEnabled(), true);
+});
+
 flow('11 设置导航跟随内部滚动、点击与卡片高度变化', async page => {
   await action(page, 'settings', () => page.goto(origin + '/settings'), 'GET');
   const scroller = page.locator('.settings-page');

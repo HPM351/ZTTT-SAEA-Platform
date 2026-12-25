@@ -165,6 +165,7 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(actual[0], ([[.7, 4], [.1, 4]], [-80., -40.], 1))
         new_task = case.task(response.json()["task_id"])
         self.assertEqual(new_task["config_json"]["bo_imports"][0]["source"], task_id)
+        self.assertEqual(new_task["config_json"]["projectEvidence"], case.task(task_id)["config_json"]["projectEvidence"])
         self.assertEqual(new_task["status"], "completed")
         self.assertEqual(case.solver.call_count, 1)
 
@@ -211,9 +212,17 @@ class DatasetTests(unittest.TestCase):
 
     def test_hybrid_dataset_reaches_real_task_history_without_extra_solves(self):
         case = self.fixture(cold.PointWorkflowTests)
+        model = case.source.with_suffix("") / "Model"
+        (model / "3D").mkdir(parents=True)
+        (model / "Parameters.json").write_text('{"parameters":[{"name":"x","expr":"0.5"}]}', encoding="utf8")
+        (model / "3D" / "ModelHistory.json").write_text('{"history":[{"code":["PRIVATE"]}]}', encoding="utf8")
         task_id = self.save()
         with case.sessions() as db:
             cfg = db.get(Task, task_id).config_json
+            evidence = cfg["projectEvidence"]
+            self.assertEqual(evidence["history"]["count"], 1)
+            self.assertIn("x", evidence["parameters"])
+            self.assertNotIn("PRIVATE", str(evidence))
             policy = ColdBO(cfg)
             policy.adopt_reuse(task_reuse.plan(policy, db=db))
             trained = policy.predict_point([], [.5])[0]
@@ -222,6 +231,7 @@ class DatasetTests(unittest.TestCase):
         run_id = case.start()
         with case.sessions() as db:
             cfg = db.get(Task, run_id).config_json
+            self.assertEqual(cfg["projectEvidence"], evidence)
             history = cfg["bo_reuse_plan"]
             self.assertEqual(len(history["candidates"]), 2)
             self.assertEqual(history["candidates"][0]["source"], task_id)

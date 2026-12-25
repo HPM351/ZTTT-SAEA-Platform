@@ -13,6 +13,7 @@ const js = content.replace(/from ['"]vue['"]/g, 'from "' + import.meta.resolve("
   .replace("import { useMessage } from 'naive-ui';", "const useMessage = () => ({ success() {} });");
 const { default: Access, axios, navigator } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
 const installButton = "生成并复制 Agent 接入提示词";
+const importOption = "允许经逐次确认后导入 CST 数据集";
 const installPrompt = "接入 hpm-bo-draft\n请读取本机目录 D:/安装 目录/kit，并核对 MCP 和 Skill。";
 
 function fixture() {
@@ -20,10 +21,11 @@ function fixture() {
   navigator.clipboard = { async writeText(text) { copied.push(text); } };
   axios.post = async (path, body) => {
     requests.push([path, body]);
-    const data = { workspace: true, tools: 14, history: body.history };
+    const data = { workspace: true, tools: 14, history: body.history, dataset_import_enabled: !!body.allow_dataset_import };
     if (path.endsWith("/generate")) {
       data.directory = "agent-kit";
       data.install_prompt = installPrompt + (body.history ? "已授权历史" : "不读取历史");
+      if (body.allow_dataset_import) data.install_prompt += "允许申请导入";
     }
     return { data };
   };
@@ -55,7 +57,48 @@ test("一键准备本机接入并复制后端提示词，试用指令与接入�
   assert.equal(requests.length, 1, "重复复制不应创建多份接入配置");
   await click("复制试用指令");
   assert.match(copied.at(-1), /inspect_project/);
+  assert.match(copied.at(-1), /preview_cst_dataset/);
+  assert.match(copied.at(-1), /由我在本机弹窗中确认/);
   assert.doesNotMatch(copied.at(-1), /安装 目录/);
+});
+
+test("申请导入要单独勾选，关闭历史后清除权限和缓存的提示词", async () => {
+  const { view, requests, copied } = fixture();
+  const initial = await view();
+  assert.equal(initial.controls[importOption].checked, false);
+  await initial.controls[installButton].onClick();
+  initial.controls[importOption]["onUpdate:checked"](true);
+  await nextTick();
+  const enabled = await view();
+  assert.doesNotMatch(enabled.html, /agent-kit|接入提示词已复制/);
+  await enabled.controls["测试连接"].onClick();
+  await enabled.controls[installButton].onClick();
+  for (const [, body] of requests.slice(-2)) {
+    assert.deepEqual(body, { history: true, allow_dataset_import: true });
+  }
+  assert.match(copied.at(-1), /允许申请导入/);
+  assert.match((await view()).html, /导入需逐次确认/);
+  enabled.history["onUpdate:checked"](false);
+  await nextTick();
+  const disabled = await view();
+  assert.equal(disabled.controls[importOption].disabled, true);
+  assert.equal(disabled.controls[importOption].checked, false);
+  assert.doesNotMatch(disabled.html, /agent-kit|接入提示词已复制/);
+  disabled.history["onUpdate:checked"](true);
+  await nextTick();
+  await (await view()).controls[installButton].onClick();
+  assert.deepEqual(requests.at(-1)[1], { history: true });
+  assert.doesNotMatch(copied.at(-1), /允许申请导入/);
+});
+
+test("返回的导入权限和所选权限不一致时禁止复制接入包", async () => {
+  const { view, copied } = fixture();
+  axios.post = async () => ({ data: { dataset_import_enabled: true, install_prompt: "不要复制" } });
+  await (await view()).controls[installButton].onClick();
+  const failed = await view();
+  assert.match(failed.html, /数据集导入权限与所选设置不一致/);
+  assert.deepEqual(copied, []);
+  assert.equal(failed.controls["复制 Codex 配置"], undefined);
 });
 
 test("剪贴板受限时展示完整文本，撤销历史授权后重新生成", async () => {

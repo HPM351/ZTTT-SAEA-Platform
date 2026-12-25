@@ -1,10 +1,10 @@
 """只读访问已有 CST 工程中的 BO 观测。始终按 Run ID 绑定参数和结果。"""
 
 import json
-from math import isfinite
+from math import isclose, isfinite
 from pathlib import Path
 
-from .cst_wrapper import RunResults, _extract_target
+from .cst_wrapper import RunResults, _extract_target, _run_parameters
 from .tube_describe import PROJECT_FILES, _packed_entries
 
 
@@ -81,6 +81,48 @@ def _read_run(tree, run_id, required, targets, start):
     return {"run_id": run_id, "params": view.params, "metrics": metrics}
 
 
+def _common_ids(tree, selected):
+    ids = set(tree.get_all_run_ids())
+    for path in selected:
+        ids.intersection_update(tree.get_run_ids(path))
+    if not ids:
+        raise ValueError("找不到同时包含所选目标的已保存运行记录")
+    return ids
+
+
+def baseline_differences(baseline, params):
+    """匹配全部可编辑常量。派生表达式的求值不参与基准判断。"""
+    return {name: {"base": value, "observed": params[name]} for name, value in baseline.items()
+            if not isclose(value, params[name], rel_tol=1e-12, abs_tol=1e-12)}
+
+
+def sample_cst_run(config, targets, baseline):
+    """只抽取一次曲线。先查参数找基准，找不到时保留一个完整扫描点供参考。"""
+    project = _open_project(config["cstPath"])
+    tree, paths = _tree_and_paths(project)
+    selected = {t["path"] for t in targets}
+    missing = selected.difference(paths)
+    if missing:
+        raise ValueError("工程中没有以下结果路径：" + "、".join(sorted(missing)))
+    ids = _common_ids(tree, selected)
+    fallback = None
+    for run_id in sorted(ids, key=lambda i: (i == 0, i)):
+        try:
+            params = _run_parameters(tree.get_parameter_combination(run_id), baseline.keys())
+        except Exception:
+            # 未经参数核验的记录不能作为基准，也不能替代一个可核实的扫描点。
+            continue
+        if fallback is None:
+            fallback = run_id
+        if not baseline_differences(baseline, params):
+            break
+    else:
+        if fallback is None:
+            raise ValueError("没有可核对全套工程参数的已保存运行记录")
+        run_id = fallback
+    return _read_run(tree, run_id, baseline.keys(), targets, config["env"]["stableTime"])
+
+
 def preview_cst_results(config, targets, *, sample_result=False):
     """核对实际参与策略的路径。显式要求抽查时只读取一条共同的已保存记录。"""
     selected = {t["path"] for t in targets}
@@ -93,12 +135,7 @@ def preview_cst_results(config, targets, *, sample_result=False):
     result = {"status": "missing" if missing else "ok", "checked": len(selected),
               "missing": missing, "runs_checked": 0}
     if not missing and sample_result:
-        ids = set(tree.get_all_run_ids())
-        for path in selected:
-            ids.intersection_update(tree.get_run_ids(path))
-        if not ids:
-            raise ValueError("找不到同时包含所选目标的已保存运行记录")
-        run_id = min(ids, key=lambda i: (i == 0, i))
+        run_id = min(_common_ids(tree, selected), key=lambda i: (i == 0, i))
         _read_run(tree, run_id, {p["name"] for p in config["paramsList"]}, targets, config["env"]["stableTime"])
         result.update(sample_run_id=int(run_id), runs_checked=1)
     return result

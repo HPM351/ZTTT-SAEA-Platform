@@ -366,9 +366,52 @@ def plan(policy, *, verify=None, exclude=None, db=None, factory=None):
 
 
 def _screen(policy, report, exclude, db):
+    def points(task):
+        individuals = (db.query(Individual).filter(Individual.task_id == task.id)
+                       .order_by(Individual.gen_index.desc(), Individual.id.desc()).all())
+        covered = {(row[0], row[1]) for row in db.query(Waveform.gen_index, Waveform.ind_index)
+                   .filter(Waveform.task_id == task.id).all()}
+        return individuals, covered
+
+    def curves(individual):
+        return (db.query(Waveform.waves_json)
+                .filter(Waveform.individual_id == individual.id).scalar())
+
+    tasks = db.query(Task).order_by(Task.created_at.desc(), Task.id.desc()).all()
+    _screen_tasks(policy, report, exclude, tasks, points, curves)
+
+
+def screen_history(policy, db):
+    """仅筛选指定历史库。此时还未决定开局数量，不生成开局点，也不分配复验名额。"""
+    if db is None:
+        raise ValueError("历史试算需要显式提供只读会话。")
+    report = {"tasks": [], "excluded": [], "duplicates": 0}
+    _screen(policy, report, None, db)
+    return report
+
+
+def screen_dataset(policy, task_id, config, data):
+    """只在内存重判拟导入数据，沿用 persist 的点号与查询时的倒序，绝不打开数据库。"""
+    task = Task(id=task_id, status="imported", config_json=config, name=config["taskName"],
+                cst_path=config["cstPath"])
+
+    def points(_task):
+        rows = (Individual(task_id=task_id, gen_index=i, ind_index=1,
+                           params_json=data[i - 1]["params"], metrics_json=data[i - 1]["metrics"],
+                           score=data[i - 1]["score"], is_valid=data[i - 1]["valid"])
+                for i in range(len(data), 0, -1))
+        covered = {(i, 1) for i, row in enumerate(data, 1) if row["waves"]}
+        return rows, covered
+
+    report = {"tasks": [], "excluded": [], "duplicates": 0}
+    _screen_tasks(policy, report, None, [task], points, lambda row: data[row.gen_index - 1]["waves"])
+    return report
+
+
+def _screen_tasks(policy, report, exclude, tasks, points, load_curves):
     """筛工程、读观测、逐条重判。任务从新到旧、点号从大到小：同一个设计留下较新的那次读数。"""
     seen = {}
-    for task in db.query(Task).order_by(Task.created_at.desc(), Task.id.desc()).all():
+    for task in tasks:
         if exclude is not None and task.id == exclude:
             continue
         cfg = task.config_json if isinstance(task.config_json, dict) else {}
@@ -390,11 +433,8 @@ def _screen(policy, report, exclude, db):
         report["tasks"].append(entry)
         if causes:
             continue
-        individuals = (db.query(Individual).filter(Individual.task_id == task.id)
-                       .order_by(Individual.gen_index.desc(), Individual.id.desc()).all())
+        individuals, covered = points(task)
         changed_band = any(_band_changes(policy, cfg))
-        covered = {(row[0], row[1]) for row in db.query(Waveform.gen_index, Waveform.ind_index)
-                   .filter(Waveform.task_id == task.id).all()}
         for individual in individuals:
             entry["points"] += 1
             metrics = individual.metrics_json if isinstance(individual.metrics_json, dict) else {}
@@ -430,9 +470,7 @@ def _screen(policy, report, exclude, db):
             readings = _readings(metrics)
             notes = []
             if changed_band:
-                curves = (db.query(Waveform.waves_json)
-                          .filter(Waveform.individual_id == individual.id).scalar())
-                notes = update_band(policy, cfg, readings, curves)
+                notes = update_band(policy, cfg, readings, load_curves(individual))
             judged = policy.assess(readings)
             seen[key] = {"source": task.id, "source_index": individual.gen_index, "x": x,
                          "parameters": shown, "objective": judged["objective"], "feasible": judged["feasible"],

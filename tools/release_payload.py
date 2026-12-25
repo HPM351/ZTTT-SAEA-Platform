@@ -24,14 +24,15 @@ ENGINE = tuple(f"engine/{name}.py" for name in """
     bo_first_run bo_planning
     chat_context chat_docs checkpoint_manager cst_dataset cst_external cst_wrapper db_upgrade desktop_updater error_packager evaluator
     home_summary job_files kb_evidence kb_sources law_catalog lawlib llm_advisor llm_garble llm_hooks llm_store magic_bridge nn_service
-    optimization_agent precheck rag_local review_facts signal_diagnosis task_bo task_chat task_extend task_reuse task_runtime task_saea task_sweep
+    optimization_agent precheck project_evidence rag_local review_facts signal_diagnosis task_bo task_chat task_extend task_reuse task_runtime task_saea task_sweep
     tube_archive tube_describe api_wechat wechat_ilink wechat_bot wechat_session
     wechat_reports wechat_results
 """.split())
 # Only the stdio server, generator, and reviewed guide. Never package a generated client kit,
 # developer venv, tests, absolute machine-specific paths or example configuration.
 BO_MCP = tuple(f"tools/bo_mcp/{name}" for name in (
-    "make_client.py", "desktop_server.py", "server.py", "worker.py", "draft.py", "CLIENT.md",
+    "make_client.py", "desktop_server.py", "server.py", "worker.py", "draft.py", "dataset_bridge.py", "CLIENT.md",
+    "analysis.py", "history_trial.py", "guidance.py", "advice.py", "proposal.py", "draft_store.py", "saved_sessions.py",
     "skills/hpm-bo-optimization/SKILL.md", "skills/hpm-bo-optimization/agents/openai.yaml",
     "skills/hpm-bo-optimization/references/strategy.md", "skills/hpm-bo-optimization/references/review.md",
     "skills/hpm-bo-optimization/references/cases.md",
@@ -268,7 +269,8 @@ def smoke_bo_agent(data):
             or not (kit / "hpm-bo-optimization/references/cases.md").is_file()):
         raise RuntimeError("Packaged BO assistant generated an incomplete client kit")
     connection = _probe(runtime, history_db=data / "saea_data.db")
-    if not connection["workspace"] or not connection["history"]:
+    if (not connection["workspace"] or not connection["history"] or connection.get("tools", 0) < 23
+            or connection.get("service_mode") != "desktop" or connection.get("skill_version") != "3.1"):
         raise RuntimeError("Packaged MCP could not connect without a project")
     result = _probe(runtime, project)
     if result["parameters"] != 1 or result["tools"] < 10:

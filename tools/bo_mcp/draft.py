@@ -166,7 +166,8 @@ class Strategy(Record):
     """网页混合 BO 策略。未指定的依赖项只在上级模块打开且条件满足时生效。"""
     llm: bool = Field(description="明确选择是否启用内置 LLM。拟稿和核验不会调用模型。")
     basis: Text = Field(description="所选策略和物理条件的依据，注明已确认的限制。")
-    history: bool = Field(default=True, description="复用历史观测。须用授权快照证实有可复用设计，独立于对照试验。")
+    deviation_reasons: dict[str, Text] = Field(default_factory=dict, description="偏离默认值的理由，按策略字段名填写。")
+    history: bool = Field(default=True, description="尝试复用已授权的同工程历史。核验确定无可用点时自动关闭本次复用并收回复验预算。未授权或查询失败时不推断为零。")
     joint_perturbation: bool = True
     round_to_2: bool = True
     centered_slot: bool = Field(default=False, description="耦合缝保持中心，须优化终点并将起点列为固定参数，起点由引擎联动。")
@@ -197,6 +198,9 @@ class Strategy(Record):
 
     @model_validator(mode="after")
     def valid_switches(self):
+        for name in self.deviation_reasons:
+            if name not in type(self).model_fields or name in {"basis", "deviation_reasons"}:
+                raise ValueError("偏离理由请使用对应的策略字段名。")
         if self.slot_parameters is not None and not self.centered_slot:
             raise ValueError("指定 slot_parameters 前须开启 centered_slot。")
         if not self.llm and self.requested("control", "precheck", "report", "after_spread", "quota", "warm_count"):
@@ -505,3 +509,24 @@ def compile_decisions(parts: dict, facts: dict):
     _apply_strategy(config["algo"]["bo"], strategy, budget, constraints.frequency is not None,
                     facts["parameters"], {v.name for v in variables.variables})
     return config, units
+
+
+def compile_analysis(parts, facts):
+    """Only extraction and eligibility matter here. Never store or export this provisional budget."""
+    neutral = Strategy(llm=False, history=True, joint_perturbation=False, working_ratio=False,
+                       rescue=False, basis="只读试算")
+    strategy = parts.get("strategy", neutral)
+    spread = strategy.warm_count if strategy.llm else 1
+    minimal = Budget(max_calls=spread + 2, spread=spread, confirm=0, basis="只读试算")
+    staged = dict(parts, strategy=strategy, budget=parts.get("budget", minimal))
+    config, _ = compile_decisions(staged, facts)
+    c = parts["constraints"]
+    readings = [parts["objective"].objective, c.companion]
+    units = {r.name: {"sourceUnit": r.source_unit, "outputUnit": r.output_unit} for r in readings if r}
+    if c.frequency:
+        units[c.frequency.name] = {"sourceUnit": c.frequency.source_unit, "outputUnit": "GHz"}
+    for target in config["targetsList"]:
+        if target["id"] == "companion" and target["name"] not in units:
+            power = parts["objective"].objective.quantity == "efficiency"
+            units[target["name"]] = dict(sourceUnit="W" if power else "1", outputUnit="GW" if power else "%")
+    return {"config": config, "time_unit": c.time_unit, "units": units}

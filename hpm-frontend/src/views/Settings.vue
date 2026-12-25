@@ -759,7 +759,7 @@
             <div class="card-head">
               <div>
                 <h2 class="card-title">外部 Agent 接入</h2>
-                <p class="card-desc">Codex、ZCode 等客户端只需接入一次。换工程时在对话里给出本机 .cst 文件的完整路径即可，也可附上同工程的参考 JSON 路径。Agent 只生成配置，不启动仿真。</p>
+                <p class="card-desc">Codex、ZCode 等客户端只需接入一次。换工程时在对话里给出本机 .cst 文件的完整路径即可，也可附上同工程的参考 JSON 路径。Agent 可预览已有结果并生成 BO 配置，不启动仿真。</p>
               </div>
             </div>
             <BoAgentAccess />
@@ -1854,6 +1854,11 @@ const scrollToSection = (id) => {
   if (id === "sec-desktop" || top >= page.scrollHeight - page.clientHeight - 1) {
     page.scrollTop = top;
     scrollAnchor = { card, position: page.scrollTop };
+    syncSection();
+  } else if (id === activeSection.value) {
+    // Align the section already being read immediately. A trailing smooth-scroll
+    // frame can otherwise override the next wheel event near the destination.
+    page.scrollTop = top;
     syncSection();
   } else {
     page.scrollTo({ top, behavior: "smooth" });

@@ -132,6 +132,7 @@ class AgentAccessTests(unittest.TestCase):
                 result = self.post("generate", **({} if enabled else {"history":False})).json()
             self.assertTrue(result["workspace"])
             self.assertEqual(result["history"], enabled)
+            self.assertFalse(result["dataset_import_enabled"])
             self.assertNotIn("project", result)
             prompt = result["install_prompt"]
             self.assertIn(Path(result["directory"]).as_posix(), prompt)
@@ -148,15 +149,49 @@ class AgentAccessTests(unittest.TestCase):
             args = json.loads(result["mcp"])["mcpServers"][make_client.SERVICE]["args"]
             for flags in (self.launch.call_args.args[0], args):
                 self.assertIn("--workspace", flags)
+                self.assertIn("--export-dir", flags)
                 self.assertNotIn("--project", flags)
                 self.assertNotIn("--db", flags)
                 self.assertNotIn("--reference", flags)
+                self.assertNotIn("--allow-dataset-import", flags)
                 self.assertEqual("--history-db" in flags, enabled)
                 if enabled:
                     self.assertEqual(Path(flags[flags.index("--history-db")+1]), self.db)
             self.assertFalse((Path(result["directory"]).parent / "history.db").exists())
             sent = json.loads(self.proc.stdin.getvalue().splitlines()[-1])
             self.assertEqual(sent["params"], {"name": "check_connection", "arguments": {}})
+
+    def test_import_permission_requires_workspace_live_history_and_matching_tools(self):
+        self.post("generate", 400, allow_dataset_import=True)
+        self.payload = {}
+        self.post("generate", 400, history=False, allow_dataset_import=True)
+        self.post("probe", 422, allow_dataset_import="false")
+        self.launch.assert_not_called()
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY)")
+        tools = self.tools + ("check_connection", "preview_cst_dataset", "import_cst_dataset")
+        result = dict(status="success", workspace=True, history=True, dataset_import_enabled=True)
+        self.replies(tools=tools, result=result)
+        self.post("generate", 400)
+        self.replies(tools=tools[:-1], result=result)
+        self.post("generate", 400, allow_dataset_import=True)
+        self.replies(tools=tools, result={**result, "dataset_import_enabled": False})
+        self.post("generate", 400, allow_dataset_import=True)
+        self.assertFalse(self.data.exists())
+        self.replies(tools=tools, result=result)
+        kit = self.post("generate", allow_dataset_import=True).json()
+        self.assertTrue(kit["dataset_import_enabled"])
+        self.assertIn("本机弹窗中确认", kit["install_prompt"])
+        self.assertIn("dataset_import_enabled 为 true", kit["install_prompt"])
+        self.assertNotIn(self.db.name, kit["install_prompt"])
+        args = json.loads(kit["mcp"])["mcpServers"][make_client.SERVICE]["args"]
+        for flags in (self.launch.call_args.args[0], args):
+            self.assertEqual(flags.count("--allow-dataset-import"), 1)
+            self.assertIn("--workspace", flags)
+            self.assertEqual(Path(flags[flags.index("--history-db") + 1]), self.db)
+        self.assertIn("--allow-dataset-import", kit["codex"])
+        sent = json.loads(self.proc.stdin.getvalue().splitlines()[-1])
+        self.assertEqual(sent["params"], {"name": "check_connection", "arguments": {}})
 
     def test_workspace_probe_rejects_overrides_and_incompatible_runtime(self):
         self.payload = {"history": False}
@@ -226,7 +261,8 @@ class AgentAccessTests(unittest.TestCase):
             db.execute("INSERT INTO llm_calls VALUES ('PRIVATE')")
             for n, orig, configured in ((1, good, good), (2, other, other),
                                         (3, other, good), (4, good, other)):
-                cfg = dict(cstPath=configured, projectRevision="r", paramsList=[{"name": "x"}],
+                cfg = dict(cstPath=configured, projectRevision="r", projectEvidence={"version": 1},
+                           paramsList=[{"name": "x"}],
                            targetsList=[{"name": "P"}], cstDataset=True, taskChat="PRIVATE",
                            env=dict(stableTime=25, useStableTime=True, token="PRIVATE"),
                            algo=dict(type="BO-COLD", llm="PRIVATE", bo=dict(
@@ -258,6 +294,7 @@ class AgentAccessTests(unittest.TestCase):
             self.assertEqual(cfg["env"], {"stableTime": 25, "useStableTime": True})
             self.assertEqual(cfg["algo"], {"type": "BO-COLD", "bo": {"objective": "P", "centeredSlot": True}})
             self.assertEqual(cfg["projectRevision"], "r")
+            self.assertEqual(cfg["projectEvidence"], {"version": 1})
             self.assertTrue(cfg["cstDataset"])
             self.assertEqual(snap.execute("SELECT task_id,id FROM individuals").fetchall(), [("1", 1)])
             self.assertEqual(snap.execute("SELECT task_id,individual_id FROM waveforms").fetchall(), [("1", 1)])

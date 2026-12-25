@@ -2,11 +2,14 @@
 
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 try:
     from mcp import ClientSession, StdioServerParameters
@@ -20,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from draft import Brief, compile_draft, reference  # noqa: E402
 from worker import snapshot_stamp  # noqa: E402
+import server  # noqa: E402
 
 
 def load(path):
@@ -46,9 +50,13 @@ def steps(brief):
 
 
 @asynccontextmanager
-async def connected(project=None, reference=None, db=None, export_dir=None):
+async def connected(project=None, reference=None, db=None, export_dir=None, *, live=None, allow_import=False):
     args = ["-I", "-B", "-X", "utf8", str(HERE / "server.py")]
     args.extend(["--project", str(project)] if project else ["--workspace"])
+    if live:
+        args.extend(["--history-db", str(live)])
+    if allow_import:
+        args.append("--allow-dataset-import")
     for flag, value in (("--reference", reference), ("--db", db), ("--export-dir", export_dir),
                         ("--engine-python", os.getenv("BO_ENGINE_PYTHON"))):
         if value:
@@ -165,6 +173,59 @@ class DraftTests(unittest.TestCase):
 
 
 class StdioTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preview_ticket_is_session_scoped_single_use_and_expires(self):
+        # No native dialog or database. Exercise the actual registered MCP tools,
+        # with a recording engine boundary to check what reaches the importer.
+        imports = []
+        scope = SimpleNamespace(workspace=True, db=None, history_db=HERE / "fixture.db", allow_dataset_import=True)
+        endpoint = server.create_server(scope)
+        async def tool(name, **args):
+            response = await endpoint.call_tool(name, args)
+            return response[1]
+
+        def fixture(selection, action, payload=None):
+            if action == "inspect":
+                return dict(status="success", projectRevision="revision", projectEvidenceStamp="evidence",
+                            cstPath=str(selection.project), parameters={"radius": 10}, paths=[], projectUnits={})
+            if action == "dataset-preview":
+                return dict(status="ok", db_identity=[1, 2], evidence_fingerprint="evidence",
+                            fingerprint="previewed", name="a", total=3, accepted=2, feasible=1,
+                            skipped=1, duplicate=False)
+            self.assertEqual(action, "dataset-import")
+            imports.append(payload)
+            return dict(status="cancelled")
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(server, "worker", fixture):
+            project = Path(folder).resolve() / "A.cst"
+            project.touch()
+            state = await tool("inspect_project", project=str(project))
+            parts = steps(example(history=True))
+            for name, value in parts.items():
+                state = await tool("set_" + name, draft_id=state["draft_id"], decision=value)
+            key = state["draft_id"]
+            async def preview():
+                result = await tool("preview_cst_dataset", draft_id=key)
+                self.assertNotIn("db_identity", result)
+                return result["preview_id"]
+            async def attempt(token):
+                return await tool("import_cst_dataset", draft_id=key, preview_id=token)
+            first, second = await preview(), await preview()
+            self.assertEqual((await attempt(first))["status"], "blocked")
+            with patch.object(server, "time", SimpleNamespace(monotonic=lambda: float("inf"))):
+                self.assertEqual((await attempt(second))["status"], "blocked")
+            third = await preview()
+            key = (await tool("set_budget", draft_id=key, decision=parts["budget"]))["draft_id"]
+            self.assertEqual((await attempt(third))["status"], "blocked")
+            last = await preview()
+            outcome = await attempt(last)
+            self.assertEqual(outcome["status"], "cancelled")
+            self.assertNotEqual(key, outcome["draft_id"])
+            key = outcome["draft_id"]
+            self.assertEqual((await attempt(last))["status"], "blocked")
+            self.assertEqual(len(imports), 1)
+            self.assertEqual(imports[0]["ticket"]["fingerprint"], "previewed")
+            self.assertEqual(imports[0]["config"]["cstPath"], str(project))
+
     async def fill(self, c, state, parts):
         for name, decision in parts.items():
             self.assertEqual(state["next"], "set_" + name)
@@ -175,6 +236,65 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("config", state)
         self.assertEqual(state["next"], "validate_config")
         return state["draft_id"]
+
+    async def test_live_cold_start_reclaims_verify_and_export_rechecks_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            project, db = root / "新工程.cst", root / "历史.db"
+            project.write_bytes(b"version two")
+            table = project.with_suffix("") / "Model" / "Parameters.json"
+            table.parent.mkdir(parents=True)
+            table.write_text('{"parameters":[{"name":"radius","expr":"10"}]}', encoding="utf8")
+            conn = sqlite3.connect(db)
+            try:
+                conn.executescript("""
+                    create table tasks (id text primary key, name text, cst_path text, status text,
+                        config_json text, created_at datetime);
+                    create table individuals (id integer primary key, task_id text, gen_index integer, ind_index integer,
+                        params_json text, score real, metrics_json text, is_valid boolean);
+                    create table waveforms (id integer primary key, individual_id integer, task_id text,
+                        gen_index integer, ind_index integer, waves_json text);
+                """)
+                async with connected(live=db, allow_import=True) as c:
+                    self.assertTrue((await call(c, "check_connection"))["dataset_import_enabled"])
+                    writable = [t.name for t in (await c.list_tools()).tools if not t.annotations.readOnlyHint]
+                    self.assertEqual(writable, ["import_cst_dataset"])
+                    facts = await call(c, "inspect_project", project=str(project))
+                    self.assertEqual((await call(c, "inspect_history"))["recent"], [])
+                    parts = steps(example(history=True, verify=2, max_calls=6))
+                    key = await self.fill(c, facts, parts)
+                    report = await call(c, "validate_config", draft_id=key)
+                    self.assertEqual(report["next"], "export_config", report)
+                    self.assertEqual(report["cold_start"]["requested_verify"], 2)
+                    self.assertEqual(report["history"]["status"], "disabled")
+                    self.assertEqual(report["budget"]["search"], 4)
+                    exported = await call(c, "export_config", draft_id=key)
+                    self.assertEqual(exported["status"], "pending_baseline", exported)
+                    self.assertEqual(exported["config"]["algo"]["bo"]["reuse"], dict(enabled=False, verify=0))
+                    self.assertEqual(exported["config"]["algo"]["nGen"], 4)
+                    attempt = await call(c, "import_cst_dataset", draft_id=key, preview_id="unknown")
+                    self.assertEqual(attempt["status"], "blocked")
+                    # A new commit between validation and export must be seen even after auto-disable.
+                    old = dict(exported["config"], projectRevision="old")
+                    conn.execute("insert into tasks values ('old','v1',?,'completed',?,NULL)",
+                                 (str(project), json.dumps(old)))
+                    conn.execute("insert into individuals (task_id) values ('old')")
+                    conn.commit()
+                    self.assertEqual((await call(c, "export_config", draft_id=key))["status"], "review")
+                    summary = await call(c, "inspect_history")
+                    self.assertEqual(summary["revision_points"]["different"], 1)
+                    again = await call(c, "validate_config", draft_id=key)
+                    self.assertIn("工程文件摘要不同", again["cold_start"]["screening"]["sources"][0]["reason"])
+                    table.write_text('{"parameters":[{"name":"radius","expr":"11"}]}', encoding="utf8")
+                    stale = await call(c, "export_config", draft_id=key)
+                    self.assertEqual(stale["status"], "blocked")
+                    self.assertIn("重新读取", stale["errors"][0])
+                async with connected(live=db) as c:
+                    names = [t.name for t in (await c.list_tools()).tools]
+                    self.assertIn("preview_cst_dataset", names)
+                    self.assertNotIn("import_cst_dataset", names)
+            finally:
+                conn.close()
 
     async def test_workspace_switch_same_digest_rejects_stale_draft_and_reference(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -319,7 +439,7 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             async with connected(project, ref, db, folder) as c:
                 writable = [t.name for t in (await c.list_tools()).tools if not t.annotations.readOnlyHint]
-                self.assertEqual(writable, ["export_config"])
+                self.assertCountEqual(writable, ["save_draft", "export_config"])
                 facts = await call(c, "inspect_project")
                 hist = await call(c, "inspect_history")
                 self.assertEqual(hist["status"], "ok", hist)
@@ -368,7 +488,9 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({t.name for t in tools}, {
                     "inspect_project", "prepare_bo", "check_bo", "export_bo", "get_draft", "get_config_schema",
                     "inspect_history", "set_objective", "set_variables", "set_constraints", "set_strategy",
-                    "set_budget", "validate_config", "export_config",
+                    "set_budget", "validate_config", "export_config", "preview_cst_dataset",
+                    "get_guide", "search_result_paths", "analyze_variables", "analyze_performance",
+                    "simulate_history", "recommend_strategy",
                 })
                 self.assertTrue(all(t.annotations.readOnlyHint for t in tools))
                 self.assertIn("inspect_project", (await c.get_prompt("bo_guide")).messages[0].content.text)
