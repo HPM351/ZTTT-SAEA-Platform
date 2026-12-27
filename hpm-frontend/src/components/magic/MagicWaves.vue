@@ -1,10 +1,10 @@
 <template>
   <section>
     <div class="mw-row mw-tabs" role="group" aria-label="原始结果与联合对比">
-      <button :class="{ on: mode==='native' }" @click="mode='native'">MAGIC 原始结果</button>
+      <button :class="{ on: mode==='native' }" :aria-pressed="mode==='native'" @click="mode='native'">MAGIC 原始结果</button>
       <button :disabled="!linked" :title="linked ? '' : '独立数据集没有关联的 CST 原始点'"
-        :class="{ on: mode==='cst' }" @click="mode='cst'">CST 原始结果</button>
-      <button :class="{ on: mode==='compare' }" @click="mode='compare'">联合对比</button>
+        :class="{ on: mode==='cst' }" :aria-pressed="mode==='cst'" @click="mode='cst'">CST 原始结果</button>
+      <button :class="{ on: mode==='compare' }" :aria-pressed="mode==='compare'" @click="mode='compare'">联合对比</button>
     </div>
     <template v-if="mode==='compare'">
       <div class="mw-row mw-reference">
@@ -57,8 +57,8 @@
       </section>
       <section v-if="mode!=='cst'" class="mw-metric-panel">
         <h3 v-if="paired">MAGIC #{{ run.display_no }}</h3>
-        <div class="mw-row mw-groups" aria-label="选择观测类别">
-          <button v-for="g in groups" :key="g.name" :class="{ on: group===g.name }" @click="changeGroup(g.name)">
+        <div class="mw-row mw-groups" role="group" aria-label="选择观测类别">
+          <button v-for="g in groups" :key="g.name" :class="{ on: group===g.name }" :aria-pressed="group===g.name" @click="changeGroup(g.name)">
             {{ g.name }} <span>{{ num(g.count) }}</span>
           </button>
         </div>

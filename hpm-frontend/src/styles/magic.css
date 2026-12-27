@@ -23,24 +23,30 @@
 .magic-wb .mw-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .magic-wb .mw-grow { flex: 1; min-width: 0; }
 .magic-wb button { color: inherit; font: inherit; border: 0; padding: 0; background: none; box-shadow: none; cursor: pointer; }
-.magic-wb button:disabled { cursor: default; opacity: .55; }
-.magic-wb :is(button,select,summary,input):focus-visible { outline: 2px solid var(--accent-primary-solid); outline-offset: 2px; }
+.magic-wb button:disabled { cursor: not-allowed; opacity: .55; }
+.magic-wb :is(button,select,summary,input):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+/* Use the same raised keys and inset tracks as the app header. Keep readouts and plots flat. */
 .magic-wb .mw-btn {
   display: inline-flex; justify-content: center; align-items: center; gap: 7px; padding: 7px 13px;
-  min-height: 36px; font-size: 14px; line-height: 20px; font-weight: 540; background: var(--surface-card);
-  border: 1px solid var(--border-default); border-radius: 9px; color: var(--text-primary);
-  transition: background .15s, border-color .15s;
+  min-height: 36px; font-size: 14px; line-height: 20px; font-weight: 540; color: var(--text-primary);
+  border: 1px solid transparent; border-radius: var(--radius-control);
+  background: var(--ctl-key-sheen) padding-box, linear-gradient(var(--ctl-bg),var(--ctl-bg)) padding-box, var(--ctl-key-edge) border-box;
+  box-shadow: var(--ctl-key-shadow);
 }
-.magic-wb .mw-btn.mw-icon { width: 36px; padding: 6px; }
-.magic-wb .mw-btn:not(:disabled):hover { background: var(--surface-subtle-hover); border-color: var(--text-muted); }
-.magic-wb .mw-btn.primary { background: var(--accent-primary-solid); color: #fff; border-color: transparent; }
-.magic-wb .mw-btn.primary:not(:disabled):hover { background: var(--accent-primary-hover); border-color: transparent; }
+.magic-wb .mw-btn.mw-icon { width: 36px; padding: 6px; border-radius: 50%; }
+.magic-wb .mw-btn.primary {
+  background: var(--accent-primary-solid); color: var(--pill-active-text); font-weight: 600;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 24%), var(--btn-glow-primary);
+}
 .magic-wb .mw-btn.danger { color: var(--mw-alert); }
+.magic-wb .mw-btn:disabled { box-shadow: none; background: var(--surface-subtle); color: var(--text-secondary); border-color: var(--border-default); }
 .magic-wb .mw-input {
   display: block; font-size: 14px; font-family: inherit; max-width: 100%; width: 100%; min-width: 0;
-  background: var(--surface-card); border: 1px solid var(--border-default); border-radius: 9px;
-  color: var(--text-primary); box-shadow: none; min-height: 37px; padding: 7px 10px; text-overflow: ellipsis;
+  background: var(--tray-bg); border: 1px solid var(--ctl-ring); border-radius: var(--radius-control);
+  color: var(--text-primary); box-shadow: var(--tray-shadow); min-height: 37px; padding: 7px 10px; text-overflow: ellipsis;
 }
+.magic-wb select.mw-input { background: var(--ctl-bg); box-shadow: var(--ctl-shadow); cursor: pointer; }
+.magic-wb .mw-input:disabled { cursor: not-allowed; box-shadow: none; opacity: .65; }
 .magic-wb.mw-dark :is(input,select) { color-scheme: dark; }
 .magic-wb label { font-size: 13px; font-weight: 520; color: var(--text-secondary); }
 .magic-wb label:not(.mw-row) { display: block; }
@@ -54,23 +60,23 @@
   width: 39px; height: 39px; display: grid; place-items: center; background: var(--accent-primary-soft);
   border-radius: 12px; color: var(--accent-primary);
 }
-.magic-wb .mw-head .mw-close { border: 0; margin-left: 6px; color: var(--text-secondary); }
+.magic-wb .mw-head .mw-close { margin-left: 6px; color: var(--text-secondary); }
 .magic-wb .mw-body { flex: 1; display: grid; grid-template-columns: clamp(223px,21vw,295px) minmax(0,1fr); min-height: 0; }
 .magic-wb .mw-side { background: var(--surface-subtle); border-right: 1px solid var(--border-subtle); display: flex; flex-direction: column; min-height: 0; }
 .magic-wb .mw-side-head { padding: 18px 15px 4px; }
 .magic-wb .mw-side-head select { margin: 12px 0 8px; }
-.magic-wb .mw-records { padding: 3px 12px 16px; overflow-y: auto; scrollbar-width: thin; }
+.magic-wb .mw-records { padding: 7px 12px 16px; overflow-y: auto; scrollbar-width: thin; scroll-padding: 6px 10px; }
 .magic-wb .mw-record {
-  display: block; width: 100%; border-radius: 11px; padding: 11px 12px; margin: 3px 0;
-  text-align: left; border: 1px solid transparent; font-variant-numeric: tabular-nums;
+  display: block; width: 100%; border-radius: 11px; padding: 11px 12px; margin: 0 0 10px;
+  text-align: left; border: 1px solid var(--ctl-ring); font-variant-numeric: tabular-nums;
+  background: var(--surface-raised); box-shadow: var(--ctl-shadow);
 }
 .magic-wb .mw-record .mw-row { justify-content: space-between; font-size: 13px; margin-bottom: 4px; }
 .magic-wb .mw-record .mw-row b { color: var(--accent-cyan); }
 .magic-wb .mw-record.is-cst .mw-row b { color: var(--text-secondary); }
-.magic-wb .mw-record:hover { background: var(--surface-subtle-hover); }
 .magic-wb .mw-record.chosen {
-  background: var(--surface-card); border-color: var(--border-default);
-  box-shadow: inset 3px 0 var(--accent-primary-solid), 0 2px 6px rgba(15,23,42,.05);
+  background: var(--accent-primary-soft); border-color: var(--accent-primary-solid);
+  box-shadow: inset 3px 0 var(--accent-primary-solid), var(--ctl-pressed);
 }
 .magic-wb .mw-record small { display: block; font-size: 12px; margin-top: 3px; }
 .magic-wb progress { accent-color: var(--accent-primary-solid); width: 100%; height: 6px; }
@@ -88,14 +94,23 @@
 }
 .magic-wb .mw-summary b { font-size: 18px; color: var(--text-primary); font-variant-numeric: tabular-nums; margin-right: 3px; }
 .magic-wb .mw-summary .mw-dot { margin-left: auto; }
-.magic-wb .mw-tabs { margin: 14px 0; gap: 20px; border-bottom: 1px solid var(--border-default); }
-.magic-wb .mw-tabs button { padding: 9px 2px 11px; border-bottom: 2px solid transparent; font-weight: 520; color: var(--text-secondary); }
-.magic-wb .mw-tabs button.on { border-color: var(--accent-primary-solid); color: var(--accent-primary); font-weight: 620; }
-.magic-wb .mw-groups { gap: 5px; margin-bottom: 12px; }
+.magic-wb :is(.mw-tabs,.mw-segment) {
+  display: flex; flex-wrap: wrap; width: fit-content; max-width: 100%; gap: 4px; padding: 4px;
+  border-radius: 13px; background: var(--seg-rail-bg); box-shadow: var(--seg-rail-shadow);
+}
+.magic-wb .mw-tabs { margin: 16px 0 12px; }
+.magic-wb :is(.mw-tabs,.mw-segment) button {
+  flex: 1 0 auto; padding: 6px 14px; border-radius: 9px; color: var(--text-secondary); font-weight: 520;
+}
+.magic-wb :is(.mw-tabs,.mw-segment) button.on {
+  background: var(--seg-pill-bg); color: var(--seg-pill-text); box-shadow: var(--seg-pill-shadow); font-weight: 620;
+}
+.magic-wb .mw-groups { gap: 6px; margin-bottom: 12px; }
 .magic-wb .mw-groups button { color: var(--text-secondary); font-size: 13px; border-radius: 8px; padding: 6px 9px; }
 .magic-wb .mw-groups button span { margin-left: 4px; font: 12px var(--font-mono); opacity: .8; }
-.magic-wb .mw-groups button:hover { background: var(--surface-subtle-hover); }
-.magic-wb .mw-groups button.on { color: var(--accent-primary); background: var(--accent-primary-soft); font-weight: 620; }
+.magic-wb .mw-groups button.on {
+  color: var(--accent-primary); background: var(--accent-primary-soft); box-shadow: var(--ctl-pressed); font-weight: 620;
+}
 .magic-wb .mw-state { padding: 15px; background: var(--surface-subtle); border-radius: 10px; }
 .magic-wb .mw-state .mw-row + .mw-row { margin-top: 12px; }
 .magic-wb .mw-pill, .magic-wb .mw-highlight {
@@ -121,9 +136,27 @@
 .magic-wb .mw-form { max-width: 940px; margin: 0 auto; }
 .magic-wb .mw-form > label, .magic-wb .mw-section-bar { margin: 18px 0 10px; }
 .magic-wb .mw-form .mw-path { font-size: 13px; color: var(--text-muted); }
-.magic-wb .mw-segment { display: flex; padding: 4px; border-radius: 10px; background: var(--surface-subtle); }
-.magic-wb .mw-segment button { padding: 6px 14px; color: var(--text-secondary); border-radius: 7px; }
-.magic-wb .mw-segment button.on { color: var(--accent-primary); background: var(--surface-card); box-shadow: 0 1px 4px rgba(15,23,42,.13); font-weight: 600; }
+.magic-wb .mw-transport input[type=range] { cursor: pointer; }
+.magic-wb .mw-transport input[type=range]::-webkit-slider-runnable-track {
+  border-radius: var(--radius-pill); box-shadow: var(--tray-shadow);
+}
+@media (hover: hover) {
+  .magic-wb .mw-btn:enabled:hover:not(:active) { box-shadow: var(--ctl-key-hover-shadow), var(--ctl-lift); }
+  .magic-wb .mw-btn.primary:enabled:hover:not(:active) { background: var(--accent-primary-hover); box-shadow: var(--btn-glow-primary), var(--ctl-lift); }
+  .magic-wb :is(.mw-input,.mw-record):enabled:hover { border-color: var(--accent-primary-solid); }
+  .magic-wb :is(.mw-segment,.mw-tabs,.mw-groups) button:enabled:not(.on):hover { background: var(--seg-hover-bg); color: var(--text-primary); }
+}
+.magic-wb :is(.mw-btn,.mw-record):enabled:active,
+.magic-wb :is(.mw-tabs,.mw-segment,.mw-groups) button:enabled:active { box-shadow: var(--ctl-pressed); }
+@media (prefers-reduced-motion: no-preference) {
+  .magic-wb :is(button,.mw-input) {
+    transition: box-shadow var(--dur-fast) var(--ease-out), border-color var(--dur-fast), transform var(--dur-fast) var(--ease-out);
+  }
+  .magic-wb .mw-btn:enabled:active { transform: translateY(1px); }
+}
+@media (forced-colors: active) {
+  .magic-wb :is(.mw-record.chosen,button.on) { outline: 2px solid Highlight; outline-offset: -2px; }
+}
 .magic-wb .mw-actions { margin: 17px 0 12px; justify-content: flex-end; }
 .magic-wb .mw-empty { padding: 46px 14px; text-align: center; color: var(--text-muted); }
 .magic-wb .mw-side .mw-empty { padding: 16px 8px; }
@@ -148,8 +181,10 @@
   .magic-wb .mw-records { display: flex; gap: 5px; max-height: 98px; padding: 6px 12px; overflow-x: auto; }
   .magic-wb .mw-record { flex: 0 0 178px; padding: 7px 10px; margin: 0; font-size: 12px; }
   .magic-wb .mw-record small { display: none; }
-  .magic-wb .mw-tabs { gap: 6px 12px; font-size: 13px; }
+  .magic-wb .mw-tabs { font-size: 13px; }
+  .magic-wb :is(.mw-tabs,.mw-segment) button { padding: 6px 8px; }
   .magic-wb .mw-main { padding: 14px; scrollbar-gutter: auto; }
   .magic-wb .mw-summary b { font-size: 15px; }
   .magic-wb .mw-main .mw-grow { min-width: min(230px,100%); }
+  .magic-wb .mw-title .mw-grow { flex-basis: 100%; }
 }

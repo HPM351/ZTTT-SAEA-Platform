@@ -19,9 +19,9 @@
       <div v-if="options.issue" class="mw-note warning">{{ options.issue }}</div>
       <template v-else>
         <div class="mw-row mw-section-bar">
-          <div class="mw-segment">
-            <button :class="{ on: auto }" @click="auto = true" :disabled="!options.best || !!busy">最优可行点</button>
-            <button :class="{ on: !auto }" @click="auto = false" :disabled="!!busy">手动选点</button>
+          <div class="mw-segment" role="group" aria-label="复核选点方式">
+            <button :class="{ on: auto }" :aria-pressed="auto" @click="auto = true" :disabled="!options.best || !!busy">最优可行点</button>
+            <button :class="{ on: !auto }" :aria-pressed="!auto" @click="auto = false" :disabled="!!busy">手动选点</button>
           </div>
           <span v-if="!auto">已选 {{ chosen.length }} / 5</span>
           <span v-if="!options.best" class="mw-caption">暂无可行点，可手选已完成的对照点。</span>
@@ -236,8 +236,11 @@ async function submit(run) {
 .mw-table tr:not(.muted) { cursor: pointer; }
 .mw-table tr.selected, .mw-table tr:not(.muted):hover { background: var(--accent-primary-soft); }
 .mw-table tr.muted { color: var(--text-muted); }
-.mw-order { width: 26px; height: 26px; border-radius: 8px; border: 1px solid var(--border-default); color: inherit; background: var(--surface-card); cursor: pointer; }
-.selected .mw-order { background: var(--accent-primary-solid); color: #fff; border-color: transparent; }
+.mw-order { width: 26px; height: 26px; border-radius: 8px; border: 1px solid var(--border-default); color: inherit; background: var(--ctl-bg); }
+.mw-order:enabled { box-shadow: var(--ctl-shadow); }
+.mw-order:enabled:hover { border-color: var(--accent-primary-solid); }
+.selected .mw-order { background: var(--accent-primary-solid); color: var(--pill-active-text); border-color: transparent; }
+.mw-order:enabled:active { box-shadow: var(--ctl-pressed); }
 .mw-params { min-width: 190px; max-width: 380px; white-space: pre-wrap; font: 12px/1.6 var(--font-mono); }
 .mw-check { margin-top: 20px; }
 .mw-preview-anchor { scroll-margin-top: 16px; }

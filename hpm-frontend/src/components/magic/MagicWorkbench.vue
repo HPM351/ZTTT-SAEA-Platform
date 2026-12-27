@@ -23,8 +23,9 @@
             </select>
             <div v-if="scope && scope!=='external'" class="mw-caption">按提交顺序 · CST 与 MAGIC</div>
           </div>
-          <div class="mw-records">
+          <div class="mw-records" ref="records">
             <button v-for="r in filtered" :key="r.id" class="mw-record" :disabled="busy"
+              :aria-current="page==='view' && selected === r.id"
               :class="{ chosen: page==='view' && selected === r.id, 'is-cst': r.cst }" @click="openRecord(r)">
               <template v-if="r.cst">
                 <div class="mw-row"><b>CST #{{ r.no }}</b>
@@ -159,7 +160,8 @@ const busy = ref(false), acting = ref(false), saving = ref(false), loading = ref
 const waves = ref(null);
 const reportWindow = computed(() => waves.value?.reportWindow ?? null);
 const options = shallowRef(null), runs = shallowRef([]), tasks = shallowRef([]), detail = shallowRef(null);
-const main = ref(null), cstRow = ref(null), cstResult = shallowRef(null), traceKey = ref(""), initialIndex = ref(null);
+const main = ref(null), records = ref(null);
+const cstRow = ref(null), cstResult = shallowRef(null), traceKey = ref(""), initialIndex = ref(null);
 const held = computed(() => runs.value.find(r => r.status === "quarantined"));
 const active = computed(() => runs.value.filter(isActive).length);
 const traceKeys = computed(() => cstWaveKeys(cstResult.value?.waves));
@@ -174,6 +176,10 @@ const filtered = computed(() => {
     ...runs.value.filter(r => r.task_id === scope.value)].sort((a,b) => a.display_no - b.display_no);
 });
 const date = s => s?.replace("T", " ").slice(0,16) || "";
+// Opening a result directly can put the selection past a long CST history or a narrow horizontal list.
+watch(selected, () => {
+  records.value?.querySelector(".chosen")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}, { flush: "post" });
 let session = 0, version = 0, tasksVersion = 0, timer, pollVersion = 0;
 function resetPage() {
   error.value = "";
