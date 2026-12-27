@@ -591,3 +591,38 @@ flow('08 选装组件：第一次启动的下载页、暂不安装、设置页�
     writeFileSync(selection, JSON.stringify({}));
   }
 });
+
+flow('13 MAGIC 时间线插入历史点后仍显示当前复核记录', async page => {
+  const task = { id: 'timeline', name: '时间线样例' };
+  const candidates = Array.from({ length: 45 }, (_, i) => ({ index: i + 1, no: i + 1, feasible: true }));
+  const run = { id: 'review', name: '复核样例', task_id: task.id, display_no: 46,
+    source_index: 2, origin: 'external', status: 'completed', attempt: 1 };
+  const counts = { time: 0, frequency: 0, field: 0, particles: 0 };
+  const fixtures = {
+    '/api/magic/tasks': [task],
+    '/api/magic/runs': { runs: [run] },
+    '/api/magic/runs/review': { ...run, counts, catalog: { counts, channels: [], sequences: [], warnings: [] } },
+    '/api/magic/tasks/timeline': { task_id: task.id, candidates },
+  };
+  await page.route(origin + '/api/magic/**', route => {
+    const data = fixtures[new URL(route.request().url()).pathname];
+    return data && route.request().method() === 'GET'
+      ? route.fulfill({ json: data }) : route.fulfill({ status: 400 });
+  });
+  for (const width of [1024, 420]) {
+    await page.setViewportSize({ width, height: 840 });
+    await page.goto(origin + '/data-center');
+    await button(page, 'MAGIC 工作台').click();
+    const dialog = page.getByRole('dialog', { name: 'MAGIC 工作台' });
+    await button(dialog, '任务时间线').click();
+    await visible(dialog.locator('.mw-record.is-cst').nth(44));
+    const current = dialog.locator('.mw-record[aria-current="true"]');
+    assert.match(await current.innerText(), /MAGIC #46/);
+    assert.ok(await current.evaluate(el => {
+      const item = el.getBoundingClientRect(), list = el.parentElement.getBoundingClientRect();
+      return item.top >= list.top - 1 && item.bottom <= list.bottom + 1 &&
+        item.left >= list.left - 1 && item.right <= list.right + 1;
+    }), '当前记录应位于竖向或横向列表可视区');
+    assert.equal(await button(dialog, 'MAGIC 原始结果').getAttribute('aria-pressed'), 'true');
+  }
+});

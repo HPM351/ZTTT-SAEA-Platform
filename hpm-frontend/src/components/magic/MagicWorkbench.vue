@@ -176,8 +176,9 @@ const filtered = computed(() => {
     ...runs.value.filter(r => r.task_id === scope.value)].sort((a,b) => a.display_no - b.display_no);
 });
 const date = s => s?.replace("T", " ").slice(0,16) || "";
-// Opening a result directly can put the selection past a long CST history or a narrow horizontal list.
-watch(selected, () => {
+// Loading the CST timeline can move the same selected run past the visible records.
+// Ignore refreshes that leave its identity and position unchanged.
+watch([selected, () => filtered.value.findIndex(row => row.id === selected.value)], () => {
   records.value?.querySelector(".chosen")?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }, { flush: "post" });
 let session = 0, version = 0, tasksVersion = 0, timer, pollVersion = 0;
