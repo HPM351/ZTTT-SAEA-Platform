@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import uuid
 import zipfile
+from unittest.mock import patch
 
 from tools import build_patches as bp, update_signing as signing
 
@@ -41,6 +42,18 @@ class PatchGeneration(unittest.TestCase):
         self.assertNotEqual(signing.message(patch_entry, "0.7.4"),
                             signing.message({"sha256": "a" * 64}, "0.7.4"))
         # Signature validation is exercised by check_release on the actual signed release.
+
+    def test_workspace_transition_requires_exact_uninstallers(self):
+        for base in ("0.9.1", "0.9.2", "0.9.3", "1.0.0", "1.0.1"):
+            self.assertTrue(bp.needs_uninstaller(base, "1.0.2"))
+            self.assertTrue(bp.needs_uninstaller(base, "1.0.3"))
+            with self.assertRaisesRegex(ValueError, "uninstaller"):
+                bp.make_payload({}, {}, None, base, "1.0.2", None)
+        self.assertFalse(bp.needs_uninstaller("1.0.2", "1.0.3"))
+        self.assertFalse(bp.needs_uninstaller("0.9.2", "1.0.1"))
+        for base, digest in bp.PRE_WORKSPACE_UNINSTALLERS:
+            self.assertLess(bp.version_tuple(base), (1, 0, 2))
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
 
     def test_baseline_is_not_trusted_from_its_manifest_alone(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -123,6 +136,52 @@ class PatchEngine(unittest.TestCase):
         self.assertEqual((self.install / "app/VERSION").read_bytes(), b"0.7.1\n")
         self.run_patch()
         self.assertEqual(old.read_bytes(), replacement.read_bytes())
+        for name, data in self.personal.items():
+            if name != "uninstall.exe":
+                self.assertEqual((self.install / name).read_bytes(), data)
+
+    def test_chained_workspace_upgrade_recovers_exact_uninstaller_and_keeps_data(self):
+        parent = self.install.parent
+        old = {**self.old, "app/VERSION": b"1.0.1\n"}
+        new = {**self.new, "app/VERSION": b"1.0.2\n"}
+        self.write_files(self.install, {**old, "mock-registry": b"1.0.1"})
+        self.write_files(parent / "target", new)
+        self.write_files(parent, {"base.exe": b"direct 1.0.1", "next.exe": b"workspace aware"})
+        uninstaller = self.install / "uninstall.exe"
+        predecessor = uninstaller.read_bytes()
+        archive = parent / "workspace.zip"
+        snapshots = (("0.7.0", bp.digest(uninstaller)), ("1.0.2", "c" * 64))
+        with patch.object(bp, "PRE_WORKSPACE_UNINSTALLERS", snapshots):
+            bp.make_payload({p: bp.digest(self.install / p) for p in old},
+                            bp.inventory(parent / "target", "1.0.2"), parent / "target",
+                            "1.0.1", "1.0.2", archive, uninstallers=(parent / "base.exe", parent / "next.exe"))
+        with zipfile.ZipFile(archive) as z:
+            changes = [line.split("\t") for line in z.read("manifest").decode().splitlines()[3:]]
+        index = [row[0] for row in changes].index("uninstall.exe")
+        self.assertEqual(changes[index][1].split(","), [bp.digest(parent / "base.exe"), bp.digest(uninstaller)])
+        self.assertEqual(changes[index][2], bp.digest(parent / "next.exe"))
+        self.assertTrue(all("," not in row[1] for row in changes if row[0] != "uninstall.exe"))
+        self.exe = parent / "workspace.exe"
+        bp.compile_patch(archive, self.exe, test=True)
+        self.write_files(self.install, {"HPM_Data/magic_runs/record": b"data", "HPM_Data/saea_data.db": b"keep"})
+        uninstaller.write_bytes(b"not on the list")
+        self.run_patch(1)
+        self.assertEqual(uninstaller.read_bytes(), b"not on the list")
+        self.assertEqual((self.install / "app/VERSION").read_bytes(), old["app/VERSION"])
+        uninstaller.write_bytes(predecessor)
+        self.run_patch(1, PATCH_FAIL=str(index))
+        self.assertEqual(uninstaller.read_bytes(), predecessor)
+        self.run_patch(73, PATCH_INTERRUPT=str(index))
+        self.assertEqual(uninstaller.read_bytes(), b"workspace aware")
+        # Simulate an interruption after the backup, before the new file landed.
+        uninstaller.unlink()
+        self.run_patch()
+        self.assertEqual(uninstaller.read_bytes(), b"workspace aware")
+        self.assertEqual((self.install / "app/VERSION").read_bytes(), new["app/VERSION"])
+        self.assertFalse(list(self.install.glob(".hpm-update-*")))
+        self.assertFalse(list(self.install.glob(".hpm-recovered-*")))
+        self.assertEqual((self.install / "HPM_Data/magic_runs/record").read_bytes(), b"data")
+        self.assertEqual((self.install / "HPM_Data/saea_data.db").read_bytes(), b"keep")
         for name, data in self.personal.items():
             if name != "uninstall.exe":
                 self.assertEqual((self.install / name).read_bytes(), data)

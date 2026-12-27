@@ -31,11 +31,37 @@ LEGACY = {
     "0.7.3": "8157a9c682adce27599695f5462cbe5c5f63bbb5837d9a21d41bd5466598f7c9",
 }
 
+# Patches before HPM_Data could carry the original NSIS uninstall.exe across
+# many app versions. Only these known files can be *replaced*, never executed
+# or used to identify the app version. The direct pair is also captured in CI.
+PRE_WORKSPACE_UNINSTALLERS = (
+    ("0.7.0", "313cf56916e12af8303c40118ce9a8f15bc3253d12a3cd76f068077c368a9bea"),  # early desktop build
+    ("0.7.1", "56676801cfad399669d2f849ff46fc7a78fb07b3b062ddd873171eb36707ac37"),
+    ("0.7.1", "7a79c888eb05a927eaa87f95e195d0bc743568cc0b665710eb83c2a55ac39236"),  # early desktop build
+    ("0.7.2", "2246356b1c95992a9182c110ecbf49bd2fe89d7b2b6eab6fcabeb74836b6700c"),
+    ("0.7.3", "251ec0cbb933c1cf0a74afe0fbd02c0dd392a10572af59d954eda9ce31c537db"),
+    ("0.7.4", "1dd060ce47bb1a966e49dd0edbc704c06c3267ce5601ebfe201c3bd50ba7d8cf"),
+    ("0.7.5", "9a10d224ae97e8e63de715bab76deb5ed3b7f10e3c271c4e44d9c114e5be94e9"),
+    ("0.8.0", "8d8d0e4c7fc60dcbcbe16ea5a656adbb8cdecdf6e26034d210d043d1763b91ed"),
+    ("0.8.1", "bcd2e5fc04b122fff08049c12a4fc780ff4ffc8b64a19aa0375da382292e020b"),
+    ("0.9.0", "03e42b77d08674bd5fd6ff539c5a4aeb46f059485d100a71c96d9cbd561e1d81"),
+    ("0.9.1", "804b14108e5a5b74ecbfe567e3b9f141e1695784202005b96b3aec019d3a25b5"),
+    ("0.9.2", "3cb8ad15c7186fd9e2302adc08db535a50e361f1d5ceda3623bdd1de0a2d3ac5"),
+    ("0.9.3", "ff2578938dc7024e9549d1bf34ef94a8ea7270d9b4d2bd3e5ad503a137fe9f0b"),
+    ("1.0.0", "39e89171f96b47b062600825421debf44b0c0b84452281c616c5c5cbdd1ee1dd"),
+    ("1.0.1", "eac462910d61fdbbdce6d199ee1f06deafacb6acafaed40da1f0b8f47c48aa60"),
+)
+
 
 def version_tuple(version):
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
         raise ValueError(f"Expected a stable release, got {version!r}")
     return tuple(map(int, version.split(".")))
+
+
+def needs_uninstaller(source, version):
+    # Changes to which folders uninstall manages require a new uninstaller.
+    return source == "0.7.1" or version_tuple(source) < (1, 0, 2) <= version_tuple(version)
 
 
 def validate_versions(version, bases):
@@ -94,8 +120,8 @@ def get_baseline(cache, version):
 
 
 def validate_path(name):
-    # Keep this in sync with Patch.cs. The NSIS uninstaller is generated at install
-    # time. From 0.7.2 on, it already owns both program trees, not a list of files.
+    # Keep this in sync with Patch.cs. Never admit an arbitrary uninstall.exe
+    # from the application tree. Only the separately captured pair is eligible.
     if name != SHELL and not name.startswith(("app/", "runtime/")):
         raise ValueError(f"Not a managed file: {name}")
     if re.search(r'[\\:*?"<>|\x00-\x1f]', name) or any(
@@ -138,24 +164,26 @@ def make_payload(before, after, new_root, source, version, archive, *, uninstall
     # A separately verified local transition can use an older source.
     if version_tuple(source) >= version_tuple(version):
         raise ValueError("Patches must upgrade the installed version")
-    # Older NSIS templates remove resources by name and follow junctions. The
-    # hosted install check captures both generated uninstallers outside app/.
-    legacy = source == "0.7.1"
-    if legacy:
+    replace_uninstaller = needs_uninstaller(source, version)
+    if replace_uninstaller:
         if not uninstallers:
-            raise ValueError("0.7.1 requires the hosted NSIS uninstaller pair")
+            raise ValueError(f"{source} -> {version} requires the hosted NSIS uninstaller pair")
         old_uninstaller, replacement = uninstallers
-        before = {**before, "uninstall.exe": digest(old_uninstaller)}
+        eligible = [digest(old_uninstaller)]
+        if version_tuple(version) >= (1, 0, 2):
+            eligible.extend(h for base, h in PRE_WORKSPACE_UNINSTALLERS
+                            if version_tuple(base) <= version_tuple(source))
+        before = {**before, "uninstall.exe": ",".join(dict.fromkeys(eligible))}
         after = {**after, "uninstall.exe": digest(replacement)}
-        if before["uninstall.exe"] == after["uninstall.exe"]:
-            raise ValueError("Legacy uninstaller was not replaced")
+        if after["uninstall.exe"] in eligible:
+            raise ValueError("The workspace-aware uninstaller was not replaced")
     all_paths = sorted(before.keys() | after.keys())
     if len({p.casefold() for p in all_paths}) != len(all_paths):
         raise ValueError("Cannot patch a case-only rename")
     changes, stable = [], []
     fingerprint = hashlib.sha256()
     for name in all_paths:
-        if not (legacy and name == "uninstall.exe"):
+        if not (replace_uninstaller and name == "uninstall.exe"):
             validate_path(name)
         if name != SHELL and before.get(name) == after.get(name):
             # Chroma can write to its own copy of the bundled index on first use.
@@ -174,7 +202,7 @@ def make_payload(before, after, new_root, source, version, archive, *, uninstall
         out.writestr("stable", "\n".join(stable).encode("utf-8"))
         for i, name in enumerate(changes):
             if name in after:
-                path = replacement if legacy and name == "uninstall.exe" else new_root / name
+                path = replacement if replace_uninstaller and name == "uninstall.exe" else new_root / name
                 content = path.read_bytes()
                 if hashlib.sha256(content).hexdigest() != after[name]:
                     raise ValueError("File changed while packaging")
@@ -226,9 +254,9 @@ def build(args):
             before = extract(exe, work / base, base, seven_zip)
             payload = work / f"{base}.zip"
             pair = None
-            if base == "0.7.1":
+            if needs_uninstaller(base, version):
                 if not args.base_dir or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
-                    raise ValueError("The 0.7.1 transition requires generated uninstallers on the release runner")
+                    raise ValueError("This transition requires generated uninstallers on the release runner")
                 pair = [args.base_dir / f"uninstall-{digest(exe)}.exe", args.base_dir / f"uninstall-{sha}.exe"]
             count = make_payload(before, after, target, base, version, payload, uninstallers=pair)
             name = f"HPM-OPT-Lab_{base}_to_{version}_x64-patch.exe"

@@ -58,7 +58,6 @@ jobs:
             Sort-Object { [version]$_ } -Descending | Select-Object -First 5)
           if (-not $bases.Count) { throw "No compatible release tag found for patch generation" }
           "bases=$($bases -join ',')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "legacy=$($bases -contains '0.7.1')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           $notesText = $env:INPUT_NOTES
           if (-not $notesText) {
@@ -130,14 +129,14 @@ jobs:
             -Version "${{ steps.meta.outputs.version }}" `
             -NotesFile "release_notes.md"
 
-      # Use the generated NSIS uninstaller from this exact build when replacing
-      # the 0.7.1 uninstaller. Run both installers before exposing the signing key.
-      - name: Capture uninstallers for the legacy transition
-        if: steps.meta.outputs.legacy == 'true'
+      # Capture the exact NSIS output for transitions that change which folders
+      # are managed. Never launch installers while the signing key is present.
+      - name: Capture uninstallers for changes in data retention
         shell: pwsh
         run: |
           python -B -X utf8 tools\check_release.py --version "${{ steps.meta.outputs.version }}" `
-            --prepare-uninstallers --base-dir "$env:RUNNER_TEMP\hpm-bases"
+            --prepare-uninstallers --base-dir "$env:RUNNER_TEMP\hpm-bases" `
+            --test-bases "${{ steps.meta.outputs.bases }}"
 
       - name: Generate patches and sign the release
         shell: pwsh

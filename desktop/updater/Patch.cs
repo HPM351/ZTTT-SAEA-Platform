@@ -21,7 +21,7 @@ internal static class Patch {
     const string Uninstall = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\HPM-OPT Lab";
     static string root, source, target, work, marker;
     static string step = "读取安装信息";
-    static bool silent, automatic = false, rolledBack, restoring;
+    static bool silent, automatic = false, rolledBack, restoring, replaceUninstaller;
     static ZipArchive zip;
     static RegistryKey registration = null;
     static Form window;
@@ -55,7 +55,7 @@ internal static class Patch {
         } catch (FileNotFoundException) {} catch (DirectoryNotFoundException) {}
     }
     static string Managed(string name) {
-        Check(name == Shell || (source == "0.7.1" && name == "uninstall.exe") ||
+        Check(name == Shell || (replaceUninstaller && name == "uninstall.exe") ||
               name.StartsWith("app/", StringComparison.Ordinal) ||
               name.StartsWith("runtime/", StringComparison.Ordinal), "补丁包含程序目录之外的文件。");
         string file = root;
@@ -146,6 +146,9 @@ internal static class Patch {
         string[] rows = plan.Split('\n');
         source = rows[0]; target = rows[1];
         Check(new Version(source) < new Version(target), "补丁版本无效。");
+        var workspace = new Version(1, 0, 2);
+        replaceUninstaller = source == "0.7.1" ||
+            (new Version(source) < workspace && new Version(target) >= workspace);
         marker = Hex(sha.ComputeHash(Encoding.UTF8.GetBytes(plan)));
         work = Path.Combine(root, ".hpm-update-" + source + "-" + target);
         NoLink(work);
@@ -153,12 +156,28 @@ internal static class Patch {
         for (int i = 3; i < rows.Length; i++) {
             string[] cells = rows[i].Split('\t');
             Check(cells.Length == 3 && names.Add(cells[0]), "补丁清单无效。");
-            changes.Add(new Change { Path = Managed(cells[0]), Old = cells[1], New = cells[2],
-                Id = (i-3).ToString(System.Globalization.CultureInfo.InvariantCulture) });
+            var change = new Change { Path = Managed(cells[0]), Old = cells[1], New = cells[2],
+                Id = (i-3).ToString(System.Globalization.CultureInfo.InvariantCulture) };
+            if (cells[0] == "uninstall.exe") {
+                // Earlier patches retained the uninstaller from the first install.
+                // Resolve only an exact match from the signed set. On recovery the
+                // original may already be in the transaction's backup directory.
+                Check(change.New.Length == 64 && change.Old != "-", "卸载程序清单无效。");
+                NoLink(change.Backup);
+                string original = File.Exists(change.Backup) ? change.Backup : change.Path;
+                if (File.Exists(original)) {
+                    string actual = Hex(Hash(original));
+                    if (Array.IndexOf(change.Old.Split(','), actual) >= 0) change.Old = actual;
+                }
+                // An unmatched list can never pass Expect. Never accept an unknown
+                // file, even after an interrupted update. A finished update instead
+                // checks the one exact New digest via VerifyFiles(true).
+            }
+            changes.Add(change);
         }
         Check(names.Contains("app/VERSION") && changes.Count > 0 &&
               changes[changes.Count - 1].Path == Managed(Shell), "补丁缺少主程序或版本信息。");
-        Check(source != "0.7.1" || names.Contains("uninstall.exe"), "旧版升级包缺少卸载程序。");
+        Check(!replaceUninstaller || names.Contains("uninstall.exe"), "旧版升级包缺少卸载程序。");
     }
     static void WaitForExit() {
 #if !PATCH_TEST
@@ -390,7 +409,7 @@ internal static class Patch {
                     LoadPlan();
                     bool recovering = Directory.Exists(work);
                     NoLink(Path.Combine(root, "uninstall.exe"));
-                    Check((recovering && source == "0.7.1") || File.Exists(Path.Combine(root, "uninstall.exe")),
+                    Check((recovering && replaceUninstaller) || File.Exists(Path.Combine(root, "uninstall.exe")),
                           "缺少卸载程序，请使用完整安装包修复。");
                     string display = RegisteredVersion;
                     Check(CanUpgradeFrom(display) || (recovering && display == target),

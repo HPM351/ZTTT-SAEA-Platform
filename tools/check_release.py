@@ -120,10 +120,10 @@ def check_installation(installer: Path, version: str, base_dir: Path | None = No
 
     if __package__:
         from . import release_payload as payload
-        from .build_patches import get_baseline
+        from .build_patches import get_baseline, needs_uninstaller
     else:
         import release_payload as payload
-        from build_patches import get_baseline
+        from build_patches import get_baseline, needs_uninstaller
 
     product = "HPM-OPT Lab"
     key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall" + "\\" + product
@@ -169,7 +169,10 @@ def check_installation(installer: Path, version: str, base_dir: Path | None = No
             while (read(key, "UninstallString") or uninstaller.exists()
                    or (delete_data and (target.exists() or read(location)))):
                 if time.monotonic() > deadline:
-                    raise TimeoutError("Incomplete uninstallation")
+                    remaining = sorted(p.name for p in target.iterdir())[:12] if target.is_dir() else []
+                    raise TimeoutError(f"Incomplete uninstallation: remaining={remaining}, "
+                                       f"registered={bool(read(key, 'UninstallString'))}, "
+                                       f"location={bool(read(location))}")
                 time.sleep(0.3)
             if any((target / item).exists() for item in ("runtime", "app", "hpm-opt-desktop.exe")):
                 raise RuntimeError("Program files left after uninstall")
@@ -242,10 +245,10 @@ db.close()
             if patch:
                 subprocess.run([str(patch), "--silent"], check=True, timeout=300)
                 check_version(version)
-                if baseline == "0.7.1":
+                if needs_uninstaller(baseline, version):
                     expected = base_dir / f"uninstall-{_exe_digest(installer)}.exe"
                     if _exe_digest(uninstaller) != _exe_digest(expected):
-                        raise RuntimeError("Legacy uninstall.exe was not replaced")
+                        raise RuntimeError("Patch did not install the current uninstall.exe")
             else:
                 for tree in ("app", "runtime"):
                     (target / tree / "custom.txt").write_bytes(b"keep user file")
@@ -283,22 +286,40 @@ db.close()
                         "smoke", str(work), "--version", version], check=True, timeout=120)
         if baseline:
             uninstall(True)
+            if any((local / name).exists() for name in ("HPM_Opt", "HPM-OPT-Lab-WeChat")):
+                raise RuntimeError("Explicit removal left the local workspace or binding")
+            if (work / "external/project.cst").read_bytes() != b"project":
+                raise RuntimeError("Uninstall changed a file outside the installation")
+            if not patch and not probe.is_file():
+                raise RuntimeError("Uninstall removed the external task database")
             return
         probe.parent.mkdir(exist_ok=True)
         # Use a real empty application database, just as a first launch would create.
         empty_database = (work / "smoke-data/saea_data.db").read_bytes()
         probe.write_bytes(empty_database)
+        binding = local / "HPM-OPT-Lab-WeChat/binding-v2.dpapi"
+        binding.parent.mkdir(exist_ok=True, parents=True)
+        binding.write_bytes(b"retain-on-ordinary-uninstall")
         uninstall(False)
-        if probe.read_bytes() != empty_database:
-            raise RuntimeError("Ordinary uninstall lost user data")
+        if probe.read_bytes() != empty_database or binding.read_bytes() != b"retain-on-ordinary-uninstall":
+            raise RuntimeError("Ordinary uninstall lost user data or the binding")
         install()
-        if probe.read_bytes() != empty_database:
-            raise RuntimeError("Reinstallation lost user data")
+        if probe.read_bytes() != empty_database or binding.read_bytes() != b"retain-on-ordinary-uninstall":
+            raise RuntimeError("Reinstallation lost user data or the binding")
         uninstall(True)
+        if binding.exists():
+            raise RuntimeError("Explicit removal left the binding")
 
     if base_dir is not None:
         if prepare:
-            for baseline in ("0.7.1", None):
+            sources = list(dict.fromkeys(test_bases or ("0.7.1",)))
+            for base in sources:
+                patch_name(base, version)
+            captures = [base for base in sources if needs_uninstaller(base, version)]
+            if not captures:
+                return
+            for baseline in (*captures, None):
+                print(f"Capturing generated uninstaller for {baseline or version}", flush=True)
                 with scratch() as temp:
                     exercise(temp, baseline, capture=True)
             return
@@ -328,9 +349,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.prepare_uninstallers:
         if not args.base_dir or args.install or args.require_signature or not STABLE.fullmatch(args.version):
-            parser.error("Prepare the legacy uninstallers before signing, with a baseline cache")
+            parser.error("Prepare the required uninstallers before signing, with a baseline cache")
         exe = args.folder.resolve() / f"HPM-OPT-Lab_{args.version}_x64-setup.exe"
-        check_installation(exe, args.version, args.base_dir, prepare=True)
+        check_installation(exe, args.version, args.base_dir, prepare=True,
+                           test_bases=args.test_bases.split(",") if args.test_bases else [])
         raise SystemExit(0)
     exe = verify_artifacts(args.folder, args.version, require_signature=args.require_signature)
     print("Installer and patch sizes, SHA256, release URLs and manifests match")
