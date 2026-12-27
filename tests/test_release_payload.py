@@ -37,7 +37,7 @@ class PayloadTests(unittest.TestCase):
     def test_magic_workbench_runtime_is_included(self):
         expected = {
             "api_magic", "magic_bridge", "magic_confirmation", "magic_contract", "magic_deck", "magic_evidence",
-            "magic_frames", "magic_geometry", "magic_output", "magic_paths", "magic_post", "magic_queue",
+            "magic_frames", "magic_geometry", "magic_installation", "magic_storage", "magic_output", "magic_paths", "magic_post", "magic_queue",
             "magic_readback", "magic_rebuild", "magic_report", "magic_results", "magic_sections",
             "magic_source", "magic_store", "magic_table",
         }

@@ -760,7 +760,7 @@
 
     <div class="hero-inner">
       <h1 class="hero-title" id="product-title">HPM-OPT Lab<br>高功率微波优化平台</h1>
-      <p class="hero-sub">集成 CST 联合扫参、混合贝叶斯优化与数据归档。<br>桌面版内置 Python 3.10 运行时。</p>
+      <p class="hero-sub">集成 CST 联合扫参、混合贝叶斯优化、MAGIC 转译与结果分析。<br>桌面版内置 Python 3.10 运行时。</p>
 
       <div class="download-cluster">
         $download
@@ -785,7 +785,8 @@
         <div class="env-strip" aria-label="运行环境要求">
           <span class="env-tag">Windows 10 / 11 x64</span>
           <span class="env-tag">内置 Python 运行时</span>
-          <span class="env-tag">运行仿真需本地 CST，推荐 2024 及以上版本</span>
+          <span class="env-tag">CST 求解推荐使用本机 CST 2024 或更高版本</span>
+          <span class="env-tag">运行 MAGIC 仿真需本机 MAGIC3D</span>
         </div>
 
         $patch_card
@@ -805,11 +806,11 @@
             </li>
             <li>
               <span class="step-num" aria-hidden="true">03</span>
-              <div><h3>首次启动</h3><p>选择新建数据库或指向已有数据库。暂时没有 CST 时，选择“保存数据库选择，暂不配置 CST”即可进入首页。</p></div>
+              <div><h3>首次启动</h3><p>选择新建数据库或指向已有数据库。暂时没有 CST 时，选择“保存数据库选择，暂不配置 CST”即可进入首页。转译已适配的 A8、CTX12 工程或导入 MAGIC 结果无需安装求解器。实际运行前请在「设置 → MAGIC 求解与归档」配置 MAGIC3D。</p></div>
             </li>
             <li>
               <span class="step-num" aria-hidden="true">04</span>
-              <div><h3>退出与更新</h3><p>关闭窗口默认会最小化到托盘。更新前先结束任务、备份工作区，从托盘选择“彻底退出”，再安装到原目录并保留数据。</p></div>
+              <div><h3>退出与更新</h3><p>关闭窗口默认会最小化到托盘。更新前先结束任务，备份数据库、工程和归档，别漏掉单独存放的 MAGIC 文件。从托盘选择“彻底退出”，再安装到原目录并保留数据。</p></div>
             </li>
             <li>
               <span class="step-num" aria-hidden="true">05</span>

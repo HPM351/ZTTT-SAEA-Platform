@@ -73,7 +73,7 @@
             <div class="card-head">
               <div>
                 <h2 class="card-title">仿真软件路径</h2>
-                <p class="card-desc">扫描或验证 CST Studio Suite。运行 MAGIC 复核时，请选择本机 MAGIC3D 求解器。</p>
+                <p class="card-desc">扫描或验证 CST Studio Suite。独立转译 CST 工程无需启动 CST。</p>
               </div>
               <n-button size="small" quaternary @click="openCstWizard">
                 重新打开首次引导
@@ -146,39 +146,11 @@
               </div>
             </div>
 
-            <div class="card-divider"></div>
+          </section>
 
-            <div class="field-grid-2">
-              <div class="field-block">
-                <label class="field-label">MAGIC3D 可执行文件（手动运行复核时需要）</label>
-                <div class="path-row">
-                  <n-input
-                    v-model:value="form.magic_exe_path"
-                    placeholder="例如：C:\Magic\magic3d_Dbl.exe"
-                    clearable
-                  />
-                  <n-button secondary @click="pickFile('magic_exe_path', '选择 MAGIC 可执行文件', ['exe'])">
-                    <template #icon><FolderOpen :size="15" /></template>
-                    浏览
-                  </n-button>
-                </div>
-              </div>
-
-              <div class="field-block">
-                <label class="field-label">旧版 MAGIC 模板目录（从 CST 生成输入无需填写）</label>
-                <div class="path-row">
-                  <n-input
-                    v-model:value="form.magic_template_dir"
-                    placeholder="存放 .m3d 模板文件的目录"
-                    clearable
-                  />
-                  <n-button secondary @click="pickDir('magic_template_dir', '选择 MAGIC 模板目录')">
-                    <template #icon><FolderOpen :size="15" /></template>
-                    浏览
-                  </n-button>
-                </div>
-              </div>
-            </div>
+          <section id="sec-magic" class="settings-card">
+            <MagicSettings ref="magicPanel" :form="form" :runtime="runtime" :saving="saving"
+              @pick-file="pickFile" @pick-dir="pickDir" />
           </section>
 
           <!-- ==================== 2. 数据与存储路径 ==================== -->
@@ -318,8 +290,8 @@
                     MAGIC 归档无法迁移。{{ importPreview.source.magic_problem }}
                   </div>
                   <div v-if="importPreview.source.magic_run_count" class="path-row">
-                    <code>{{ importPreview.source.sibling_magic_runs }}</code>
-                    <n-button secondary size="small" @click="pickMagicArchiveDir">另选 magic_runs 目录</n-button>
+                    <code>{{ importPreview.source.sibling_magic_runs }} → {{ importPreview.target_magic_runs }}</code>
+                    <n-button secondary size="small" @click="pickMagicArchiveDir">另选 MAGIC 归档目录</n-button>
                   </div>
                   <div v-if="importPreview.source.lawlib_problem" class="backup-warn-note">
                     规律库无法使用，已暂停导入。{{ importPreview.source.lawlib_problem }}
@@ -362,6 +334,8 @@
                 <div class="ro-item"><span>生效数据库</span><code :title="runtime.db_path">{{ runtime.db_path }}</code></div>
                 <div class="ro-item"><span>工程副本目录</span><code :title="runtime.work_dir">{{ runtime.project_copy_mode === "none" ? "不复制，直接在源工程上跑" : runtime.work_dir }}</code></div>
                 <div class="ro-item"><span>归档与 LLM 记录</span><code :title="runtime.bo_runs_dir">{{ runtime.bo_runs_dir }}</code></div>
+                <div class="ro-item"><span>MAGIC 归档</span><code :title="runtime.magic_runs_dir">{{ runtime.magic_runs_dir }}</code></div>
+                <div class="ro-item"><span>MAGIC 导出文件</span><code :title="runtime.magic_exports_dir">{{ runtime.magic_exports_dir }}</code></div>
                 <div class="ro-item"><span>设置文件</span><code :title="runtime.settings_file">{{ runtime.settings_file }}</code></div>
                 <div class="ro-item"><span>日志目录</span><code :title="runtime.logs_dir">{{ runtime.logs_dir }}</code></div>
               </div>
@@ -1077,6 +1051,7 @@ import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } fr
 import axios from "axios";
 import { useMessage } from "naive-ui";
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
   Bot,
@@ -1102,6 +1077,10 @@ import { installDesktopUpdate, updateDownloadLabel } from "../utils/desktopUpdat
 import SegmentedToggle from "../components/SegmentedToggle.vue";
 import WechatAssistant from "../components/WechatAssistant.vue";
 import BoAgentAccess from "../components/BoAgentAccess.vue";
+import MagicSettings from "../components/magic/MagicSettings.vue";
+import { useRoute } from "vue-router";
+const settingsRoute = useRoute();
+const magicPanel = ref(null);
 
 const THEME_MODE_OPTIONS = [
   { label: "浅色模式", value: false },
@@ -1160,6 +1139,7 @@ const desktopWindow = isTauriDesktop();
 
 const sections = [
   { id: "sec-sim", label: "仿真软件路径", icon: Cpu },
+  { id: "sec-magic", label: "MAGIC 求解与归档", icon: Activity },
   { id: "sec-storage", label: "数据与存储", icon: HardDrive },
   { id: "sec-llm", label: "后端 BO 顾问", icon: Bot },
   { id: "sec-chat-llm", label: "前端 AI 助手", icon: MessageSquare },
@@ -1205,6 +1185,7 @@ const form = reactive({
   cst_python_path: "",
   magic_exe_path: "",
   magic_template_dir: "",
+  magic_runs_dir: "",
   data_dir: "",
   db_path: "",
   work_dir: "",
@@ -1925,6 +1906,7 @@ const applyResponse = (data) => {
   resetCstTrust();
   form.magic_exe_path = s.magic_exe_path || "";
   form.magic_template_dir = s.magic_template_dir || "";
+  form.magic_runs_dir = s.magic_runs_dir || "";
   form.data_dir = s.data_dir || "";
   form.db_path = s.db_path || "";
   form.work_dir = s.work_dir || "";
@@ -1993,6 +1975,7 @@ const applyResponse = (data) => {
   }
   Object.assign(form.addons, s.addons || {});
   Object.assign(runtime, r);
+  magicPanel.value?.refresh();
 
   addons.addons_dir = a.addons_dir || "";
   Object.assign(addons.pytorch, a.pytorch || {});
@@ -2274,8 +2257,9 @@ const saveAllSettings = async () => {
       cst_python_path: form.cst_python_path.trim(),
       cst_allow_unverified: Boolean(cstTrustPath.value),
       cst_trust_path: cstTrustPath.value,
-      magic_exe_path: form.magic_exe_path.trim(),
-      magic_template_dir: form.magic_template_dir.trim(),
+      magic_exe_path: (form.magic_exe_path || "").trim(),
+      magic_template_dir: (form.magic_template_dir || "").trim(),
+      magic_runs_dir: (form.magic_runs_dir || "").trim(),
       data_dir: form.data_dir.trim(),
       db_path: form.db_path.trim(),
       work_dir: form.work_dir.trim(),
@@ -2322,6 +2306,9 @@ const saveAllSettings = async () => {
       }));
     }
 
+    const migration = await magicPanel.value?.confirmChange(payload.magic_runs_dir);
+    if (migration === false) return;
+    if (migration) payload.magic_plan_id = migration;
     const res = await axios.post("/api/settings", payload);
     restartRequired.value = Boolean(res.data.restart_required);
     if (res.data.cst_verification && !res.data.cst_verification.valid && form.cst_install_dir.trim()) {
@@ -2339,7 +2326,7 @@ const saveAllSettings = async () => {
       cstCheckState.ok = false;
       cstCheckState.text = err.response.data.message || "CST 离线签名未通过，请确认后勾选信任再保存。";
     }
-    message.error(`保存设置失败：${err.response?.data?.message || err.message}`);
+    message.error(`保存设置失败：${err.response?.data?.detail || err.response?.data?.message || err.message}`);
   } finally {
     saving.value = false;
   }
@@ -2352,7 +2339,9 @@ onMounted(() => {
   sectionObserver.observe(page.querySelector(".settings-container"));
   page.querySelectorAll(".settings-content > .settings-card").forEach(card => sectionObserver.observe(card));
   syncSection();
-  fetchSettings();
+  fetchSettings().then(() => {
+    if (settingsRoute.query.section === "magic") scrollToSection("sec-magic");
+  });
   window.addEventListener("hpm-addons-changed", refreshAddons);
   window.addEventListener("hpm-workspace-changed", invalidateAccess);
 });
@@ -2451,6 +2440,9 @@ onBeforeUnmount(() => {
   top: 0;
   display: flex;
   flex-direction: column;
+  max-height: calc(100dvh - 112px);
+  overflow-y: auto;
+  scrollbar-width: thin;
   gap: 4px;
   padding: 10px;
   border-radius: var(--radius-card);
@@ -2460,6 +2452,7 @@ onBeforeUnmount(() => {
 }
 
 .sec-nav-btn {
+  flex-shrink: 0;
   appearance: none;
   border: 0;
   background: transparent;

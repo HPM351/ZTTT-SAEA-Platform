@@ -24,7 +24,7 @@ ENGINE = tuple(f"engine/{name}.py" for name in """
     bo_first_run bo_planning
     chat_context chat_docs checkpoint_manager cst_dataset cst_external cst_wrapper db_upgrade desktop_updater error_packager evaluator
     home_summary job_files kb_evidence kb_sources law_catalog lawlib llm_advisor llm_garble llm_hooks llm_store magic_bridge
-    api_magic magic_contract magic_evidence magic_frames magic_paths magic_queue magic_results magic_store magic_table
+    api_magic magic_contract magic_evidence magic_frames magic_installation magic_storage magic_paths magic_queue magic_results magic_store magic_table
     magic_source magic_post magic_geometry magic_deck magic_readback magic_sections magic_rebuild magic_confirmation magic_output magic_report nn_service
     optimization_agent precheck project_evidence rag_local result_readings review_facts signal_diagnosis task_bo task_chat task_extend task_reuse task_runtime task_saea task_sweep workspace_transfer
     tube_archive tube_describe api_wechat wechat_ilink wechat_bot wechat_session

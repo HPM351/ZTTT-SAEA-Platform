@@ -1,12 +1,16 @@
 """Authenticated local MAGIC verification API. No endpoints accept executable code."""
+import asyncio
+import tempfile
+from pathlib import Path
+
 import csv
 import io
 import json
 from contextlib import contextmanager
-from typing import Optional
+from typing import Literal, Optional
 
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request as HttpRequest
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 from sqlalchemy.exc import IntegrityError
@@ -17,6 +21,7 @@ from .api_data_center import get_db, task_waveforms
 from .api_settings import require_settings_auth
 from .bo_cold import COLD_BO_TYPES
 from .magic_queue import dispatcher
+from . import magic_installation as installation, magic_storage as storage
 from . import magic_store as store, magic_results as results, magic_frames as frames
 from .task_runtime import guard_task_start
 
@@ -41,6 +46,34 @@ class Submission(Selection):
 
 class External(Request):
     path: str = Field(min_length=1, max_length=1024)
+
+
+class Translation(External):
+    name: Optional[str] = Field(default=None, max_length=160)
+    batch: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class Launch(Request):
+    receipt: str = Field(pattern=r"^[a-f0-9]{64}$")
+    confirmed: bool
+
+
+class Destination(Request):
+    path: str = Field(default="", max_length=1024)
+
+
+class Reveal(Request):
+    kind: Literal["attempt", "archive", "exports", "solver", "database", "logs", "settings", "bo"]
+    run_id: Optional[str] = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    attempt: Optional[PositiveInt] = None
+
+
+class RunExport(Request):
+    kind: Literal["inputs", "archive", "m3d", "report", "curve"]
+    key: Optional[str] = Field(default=None, max_length=160)
+    attempt: Optional[PositiveInt] = None
+    left: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    right: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class Import(External):
@@ -84,6 +117,45 @@ def _json(value):
                     media_type="application/json")
 
 
+@router.get("/installation/scan")
+def scan():
+    with _safe():
+        return {"choices": installation.scan()}
+
+
+@router.post("/installation/verify")
+def verify(req: External):
+    with _safe():
+        return installation.verify(req.path)
+
+
+@router.get("/storage")
+def storage_info(db: Session = Depends(get_db)):
+    with _safe():
+        return storage.info(db)
+
+
+@router.post("/storage/plan")
+@guard_task_start
+def storage_plan(req: Destination, db: Session = Depends(get_db)):
+    with _safe():
+        return storage.preview(db, req.path)
+
+
+@router.get("/storage/files")
+def storage_files(run_id: Optional[str] = None, attempt: Optional[int] = Query(None, ge=1, le=999),
+                  snapshots: bool = False,
+                  db: Session = Depends(get_db)):
+    with _safe():
+        return storage.inventory(db, run_id, attempt, snapshots=snapshots)
+
+
+@router.post("/storage/reveal")
+def reveal(req: Reveal, db: Session = Depends(get_db)):
+    with _safe():
+        return storage.reveal(db, req.kind, req.run_id, req.attempt)
+
+
 @router.get("/runs")
 def listing(task_id: Optional[str] = None, db: Session = Depends(get_db)):
     q = db.query(MagicRun)
@@ -91,7 +163,7 @@ def listing(task_id: Optional[str] = None, db: Session = Depends(get_db)):
         q = q.filter_by(task_id=task_id)
     return {"runs": [store.public(r) for r in q.order_by(
         MagicRun.display_no if task_id else MagicRun.created_at.desc(), MagicRun.ordinal).all()],
-        "solver": store._solver()}
+        "solver": store._solver(), "archive_root": str(store.root()), "exports": str(store.root() / "exports")}
 
 
 @router.get("/tasks")
@@ -136,6 +208,14 @@ def inputs(task_id: str, req: Selection, db: Session = Depends(get_db)):
                         headers={"Content-Disposition": 'attachment; filename="MAGIC-inputs.zip"'})
 
 
+@router.post("/tasks/{task_id}/export")
+@guard_task_start
+def export_inputs(task_id: str, req: Selection, db: Session = Depends(get_db)):
+    with _safe():
+        payload = store.bundle_bytes(db, task_id, req.indices, req.project, req.view_id)
+        return storage.save_export("inputs-" + task_id, "zip", [payload])
+
+
 @router.post("/tasks/{task_id}/runs")
 @guard_task_start
 def submit(task_id: str, req: Submission, db: Session = Depends(get_db)):
@@ -143,6 +223,57 @@ def submit(task_id: str, req: Submission, db: Session = Depends(get_db)):
         rows = store.submit(db, task_id, req.indices, req.project, req.batch, req.parallel, req.digests, req.view_id)
         dispatcher.start()
         return {"runs": rows}
+
+
+@router.post("/translations")
+@guard_task_start
+def translate(req: Translation, db: Session = Depends(get_db)):
+    with _safe():
+        return store.translate(db, req.path, req.name, req.batch)
+
+
+@router.post("/translations/file")
+@guard_task_start
+async def translate_drop(request: HttpRequest, filename: str = Query(..., max_length=160),
+                         batch: str = Query(..., pattern=r"^[a-f0-9]{32}$"), name: str = Query("", max_length=160),
+                         db: Session = Depends(get_db)):
+    """Browsers hide the absolute path. Keep an isolated snapshot on the selected volume."""
+    with _safe():
+        filename = store.upload_name(filename)
+        maximum = 512*1024**2
+        if int(request.headers.get("content-length", "0")) > maximum:
+            raise HTTPException(413, "拖入文件超过 512 MiB，请通过浏览按钮选择本机路径")
+        root = store.root()
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root, prefix=".translation-") as stage:
+            source = Path(stage)/filename
+            size = 0
+            with source.open("xb") as out:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > maximum:
+                        raise HTTPException(413, "拖入文件超过 512 MiB，请通过浏览按钮选择本机路径")
+                    await asyncio.to_thread(out.write, chunk)
+            if not size:
+                raise HTTPException(422, "CST 文件为空，请确认工程已保存")
+            return await asyncio.to_thread(store.translate, db, source, name, batch, uploaded=True)
+
+
+@router.get("/runs/{rid}/translation")
+def translation_review(rid: str, db: Session = Depends(get_db)):
+    with _safe():
+        return store.translation_review(_row(db, rid))
+
+
+@router.post("/runs/{rid}/start")
+@guard_task_start
+def start_translation(rid: str, req: Launch, db: Session = Depends(get_db)):
+    if not req.confirmed:
+        raise HTTPException(422, "请先核对输入并确认运行一次 MAGIC")
+    with _safe():
+        result = store.start_translation(db, _row(db, rid), req.receipt)
+        dispatcher.start()
+        return result
 
 
 @router.post("/preview")
@@ -239,17 +370,43 @@ def export(rid: str, key: str, db: Session = Depends(get_db)):
         item = _item(row, "channels", key)
         x, y = results.select_trace(store.deck_path(row), item)
 
-    def chunks():
-        header = io.StringIO()
-        csv.writer(header).writerow([item["axis"], "value_"+item["unit"]])
-        yield header.getvalue().encode("utf-8-sig")
-        for i in range(0, len(x), 8192):
-            buf = io.StringIO()
-            np.savetxt(buf, np.column_stack((x[i:i+8192], y[i:i+8192])), fmt="%.17g", delimiter=",")
-            yield buf.getvalue().encode()
-
-    return StreamingResponse(chunks(), media_type="text/csv",
+    return StreamingResponse(_csv_chunks(item, x, y), media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="MAGIC-{rid[:8]}-{key}.csv"'})
+
+
+def _csv_chunks(item, x, y):
+    header = io.StringIO()
+    csv.writer(header).writerow([item["axis"], "value_"+item["unit"]])
+    yield header.getvalue().encode("utf-8-sig")
+    for i in range(0, len(x), 8192):
+        buf = io.StringIO()
+        np.savetxt(buf, np.column_stack((x[i:i+8192], y[i:i+8192])), fmt="%.17g", delimiter=",")
+        yield buf.getvalue().encode()
+
+
+@router.post("/runs/{rid}/export")
+@guard_task_start
+def save_export(rid: str, req: RunExport, db: Session = Depends(get_db)):
+    with _safe():
+        row = _row(db, rid, req.kind in ("curve", "report"))
+        if req.attempt and req.kind not in ("archive", "inputs"):
+            raise ValueError("指定次数仅适用于输入或完整归档")
+        if (req.left is None) != (req.right is None) or (req.left is not None and
+                (req.kind != "report" or req.right <= req.left)):
+            raise ValueError("报告需要完整且有序的手选时间区间")
+        stem = f"{rid[:8]}-{req.attempt or row.attempt}-{req.kind}"
+        if req.kind == "m3d":
+            data = store._submitted(row, row.attempt)["verify.m3d"]
+            return storage.save_export(stem, "m3d", [data])
+        if req.kind == "report":
+            data = store.report_zip(row, req.left, req.right)
+            return storage.save_export(stem + ("-interval" if req.left is not None else ""), "zip", [data])
+        if req.kind == "curve":
+            item = _item(row, "channels", req.key)
+            x, y = results.select_trace(store.deck_path(row), item)
+            return storage.save_export(stem + "-" + item["key"], "csv", _csv_chunks(item, x, y))
+        return storage.save_export(stem, "zip", writer=lambda out: store.package(
+            row, inputs=req.kind == "inputs", attempt=req.attempt, output=out))
 
 
 @router.get("/runs/{rid}/spectrum/{key}")

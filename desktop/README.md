@@ -19,6 +19,12 @@
 - `run_sandbox.ps1` 复用已有的 `dist\` 和桌面程序。可传 `-RebuildFrontend`、`-RebuildShell` 强制重建。`-KeepData` 或显式指定 `-SandboxDir` 时保留数据。预览仍可读取开发环境配置，编译也会使用前端和 Cargo 缓存。不要在预览中联动真实工作区做删除、导入或升级测试。
 - 外壳采用单实例模式。切换预览、开发和安装版前，先用托盘菜单「彻底退出」。启动页遇到错误可打开日志，后端日志通常位于数据目录的 `logs\backend.log`。
 
+## 每次更新都要同步的说明
+
+1. 核对本次用户能看到的入口、实际按钮名称、默认行为、文件位置和限制，并在同一次改动中同步[项目说明](../README.md)、[软件内手册](../hpm-frontend/src/content/platformManual.js)及受影响的专项指南。工作流有变化时也更新[验收说明](../tests/README.md)。
+2. 发布时核对 `VERSION`、桌面与前端包版本及锁文件的根包。把本次变更和可直达升级的起始版本写入[更新日志](../CHANGELOG.md)。核对[下载页安装指南](../tools/download_page/index.template.html)的运行条件、备份和升级说明。
+3. 将更新日志中本版本的条目作为发布工作流的 `notes`。在正式安装包、应用内更新提示、两站发行页和下载页核对版本、功能说明与补丁范围。
+
 ## 构建安装包
 
 需要可读取 Git 提交的完整检出目录，以及 npm、PyPI、Python 嵌入式发行包和 Rust 依赖的下载能力或相应缓存。脚本使用项目的 `.venv\Scripts\python.exe` 或 PATH 中的 `python`。建议使用 Python 3.10.11 和较短的可写临时目录。
@@ -26,7 +32,7 @@
 ```powershell
 .\desktop\build_release.ps1
 # 也可指定版本、更新说明和独立输出目录
-.\desktop\build_release.ps1 -Version 1.0.0 -NotesFile .\release_notes.md -OutputDir .\release_out
+.\desktop\build_release.ps1 -Version 1.0.1 -NotesFile .\release_notes.md -OutputDir .\release_out
 ```
 
 - 提交前运行 `python tools/check_source.py --staged` 检查完整暂存区。正式打包会再执行 `python tools/check_source.py --release`，检查已提交的源码、运行文件和内置索引，拒绝混用未提交代码与旧版内置数据。预览未提交修改可使用 `run_sandbox.ps1`。
@@ -38,7 +44,7 @@
 - **工作流不往 Gitee 传安装包**：GitHub 的机器传到 Gitee 不到 0.8 Mbps，12-15 和 12-16 两次都超时，所以刚发完时下载页只有 GitHub 链接。发版后在本机运行下面这条命令补镜像：
 
   ```powershell
-  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 1.0.0
+  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 1.0.1
   ```
 
   它从 GitHub 下载发布的安装包、补丁和清单，核对签名和文件后用本机 Git 保存的 Gitee 登录上传。也可以用环境变量 `GITEE_TOKEN` 指定令牌。上传后逐个匿名下载并比对，通过后才在 `site` 分支追加下载页提交。只允许快进推送，远端页面在发布期间变化时请核对后再试。手工在 Gitee 网页上传过时，加 `--page-only` 只核对和生成下载页。之后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。
@@ -51,7 +57,7 @@
 
 ```powershell
 .\desktop\build_release.ps1 -PatchFrom 0.9.3,0.9.2,0.9.1,0.9.0,0.8.1 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\local-test
-.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 1.0.0 --require-signature
+.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 1.0.1 --require-signature
 ```
 
 - [生成脚本](../tools/build_patches.py)从缓存或 GitHub 读取历史安装包并验证。0.7.1 至 0.7.3 使用已核对的正式版 SHA256，后续版本同时验证签名。按解包后的实际文件比较，包括 Python 依赖和前端分块。体积达到完整包 70% 的补丁会被略过。下载时按来源、大小和内容摘要区分断点，服务器不支持 Range 时从头下载。
@@ -77,6 +83,10 @@
 用户任务库、工作区配置、密钥文件、工程、归档、文档、日志、自训练模型和本机扩展目录均不属于发布资源。PyTorch 及本地知识库的运行库和向量模型由用户选择下载，默认存放在数据目录的 `addons\` 下。
 
 ## 数据目录与卸载
+
+「设置 → MAGIC 求解与归档」可扫描 MAGIC3D、手动验证文件和按记录查找输入、原始结果、报告与导出文件。检查求解器时不执行程序。转译和导入无需安装 MAGIC3D。默认归档在数据目录的 `magic_runs` 下，选用独立目录后直接使用所选目录，已有文件经确认后复制并逐一校验，旧文件保留。升级本身不会迁移这些文件。
+
+请将数据库和 MAGIC 归档一起备份。通过本机路径选择的 CST 工程及 BO 归档中的 `magic_review` 快照仍在各自位置，也需保留。卸载时若选择删除用户数据，请先检查这些目录是否位于清理范围内。详见[工作台与复核指南](../docs/MAGIC_BO_REVIEW.md)。
 
 默认引导文件是 `%LOCALAPPDATA%\HPM_Opt\bootstrap.json`。桌面外壳和 Python 后端分别在 [backend.rs](src-tauri/src/backend.rs) 和 [project_config.py](../project_config.py) 决定数据目录。
 

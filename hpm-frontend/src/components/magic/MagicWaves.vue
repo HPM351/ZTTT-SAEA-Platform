@@ -130,12 +130,13 @@ import { computed, ref, shallowRef, watch } from "vue";
 import { Download } from "lucide-vue-next";
 import axios from "axios";
 import { waveformSeries } from "../../utils/waveformSeries";
-import { base, download, explain, fmt, num, runLabel, relation, pickChannel, matchChannel, metricScale, cstWaveKeys } from "../../utils/magicReview";
+import { base, saveLocal, explain, fmt, num, runLabel, relation, pickChannel, matchChannel, metricScale, cstWaveKeys } from "../../utils/magicReview";
 import MagicPlot from "./MagicPlot.vue";
 import MagicFrames from "./MagicFrames.vue";
 import MagicTime from "./MagicTime.vue";
 
 const props = defineProps({ run: Object, runs: Array });
+const emit = defineEmits(["exported"]);
 // MagicWorkbench keys this component by run and attempt. Only the user's endpoints
 // survive channel changes. Results and in-flight calculations belong to MagicTime.
 const windowStart = ref(""), windowEnd = ref("");
@@ -224,8 +225,7 @@ watch([key, mode, refId], async (_, prev, cleanup) => {
 async function exportTrace() {
   downloading.value = true;
   try {
-    await download("/runs/" + props.run.id + "/export/" + key.value,
-      "MAGIC-" + channel.value.key.replace(/[^\w.-]/g, "_") + ".csv");
+    emit("exported", await saveLocal("/runs/" + props.run.id, {kind:"curve", key:key.value}));
   } catch (e) { curveError.value = await explain(e); }
   finally { downloading.value = false; }
 }

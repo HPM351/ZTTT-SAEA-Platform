@@ -81,3 +81,24 @@ test("外部观测和已隔离的点不能运行，删除原任务后保留来�
   assert.match(relation({...r,task_id:null}),/已移除.*#4/);
   assert.match(relation({...r,origin:"external"}),/手动关联/);
 });
+
+test("独立转译、外部结果和已移除任务的复核互不混淆", async () => {
+  const { inLibrary, isTranslation, isTaskScope, bytes, labels } = await import("../src/utils/magicReview.js");
+  const record = { origin: "generated", mode: "translation", status: "ready", inputs_current: true };
+  assert.equal(isActive(record), false);
+  assert.equal(labels.ready, "待确认");
+  assert.equal(isTranslation(record), true);
+  assert.equal(inLibrary(record, "external"), false);
+  assert.equal(inLibrary(record, "translation"), true);
+  assert.equal(relation(record), "独立转译");
+  assert.equal(canRetry(record), false);
+  assert.equal(canRetry({ ...record, status:"failed" }), true);
+  const detached = { ...record, mode:"best", source_index:3, status:"failed" };
+  assert.equal(inLibrary(detached, "detached"), true);
+  assert.equal(inLibrary(detached, "external"), false);
+  assert.equal(canRetry(detached), false);
+  assert.equal(isTaskScope("translation"), false);
+  assert.equal(isTaskScope("sim_1"), true);
+  assert.equal(bytes(512), "512 B");
+  assert.equal(bytes(1024), "1.0 KiB");
+});

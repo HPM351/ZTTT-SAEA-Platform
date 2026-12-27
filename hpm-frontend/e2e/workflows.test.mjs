@@ -178,6 +178,8 @@ flow('11 设置导航跟随内部滚动、点击与卡片高度变化', async pa
   await current('sec-sim');
   await page.mouse.move(940, 400);
   await page.mouse.wheel(0, await page.locator('#sec-sim').evaluate(el => el.offsetHeight + 160));
+  await current('sec-magic');
+  await button(nav, '数据与存储').click();
   await current('sec-storage');
   assert.equal(await page.evaluate(() => window.scrollY), 0);
   await button(nav, '前端 AI 助手').click();
@@ -625,4 +627,96 @@ flow('13 MAGIC 时间线插入历史点后仍显示当前复核记录', async pa
     }), '当前记录应位于竖向或横向列表可视区');
     assert.equal(await button(dialog, 'MAGIC 原始结果').getAttribute('aria-pressed'), 'true');
   }
+});
+
+flow('14 独立转译、保存核对单、目录迁移和一次显式仿真', async page => {
+  const starts = [];
+  page.on('request', req => {
+    if (/\/api\/magic\/runs\/[^/]+\/start$|\/api\/start_optimization$/.test(req.url())) starts.push(req.url());
+  });
+  await page.goto(origin + '/data-center');
+  await button(page, 'CST 转 MAGIC').click();
+  const wb = page.getByRole('dialog', {name:'MAGIC 工作台'});
+  const source = join(root, 'standalone.cst');
+  await wb.getByLabel('待转译 CST 工程路径').fill(source);
+  const row = await action(page, 'magic/translations', () => button(wb, '仅转译，检查输入').click());
+  assert.equal(row.status, 'ready');
+  assert.equal(row.task_id, null);
+  const start = button(wb,'运行一次 MAGIC');
+  await visible(start);
+  assert.equal(await start.isDisabled(), true);
+  await button(wb, '几何截面').click();
+  await visible(wb.locator('iframe'));
+  await button(wb, '工程参数').click();
+  await visible(wb.locator('thead th').filter({hasText:'工程值'}));
+  await button(wb, 'M3D 原文').click();
+  assert.match(await wb.locator('pre').innerText(), /HEADER DEVICE/);
+  const deck = await action(page, 'magic/runs/' + row.id + '/export', () => button(wb, '导出 M3D').click());
+  assert.deepEqual(readFileSync(deck.path), readFileSync(join(row.archive,'verify.m3d')));
+  await button(wb,'求解与归档设置').click();
+  const card = page.locator('#sec-magic');
+  await visible(card.locator('.mg-state'));
+  await button(card,'自动扫描 MAGIC').click();
+  await visible(card.locator('.mg-choice').first());
+  assert.equal(await card.locator('.mg-choice').count(), 2);
+  assert.match(await card.locator('#mg-solver').inputValue(), /magic3d_Dbl.exe$/);
+  await action(page, 'magic/installation/verify', () => button(card,'验证识别').click());
+  const dest = join(root,'独立归档');
+  await card.locator('#mg-root').fill(dest);
+  await button(card,'仅保存 MAGIC 设置').click();
+  const saved = await action(page, 'settings', () => button(page, '复制并切换').click());
+  assert.equal(saved.magic_change.records,1);
+  assert.equal(saved.magic_change.exports,1);
+  assert.ok(existsSync(join(dest,row.id,'attempt-001','verify.m3d')));
+  assert.ok(existsSync(join(row.archive,'verify.m3d')));
+  await page.waitForFunction(path => Array.from(document.querySelectorAll('.mg-location code')).some(el=>el.innerText===path), dest);
+  await visible(card.getByText(/历史归档目录/));
+  await card.locator('.mg-details summary').click();
+  await visible(text(card,deck.filename));
+  await card.locator('.mg-inventory .n-base-selection').first().click();
+  await page.locator('.n-base-select-option').filter({hasText:'独立转译'}).first().click();
+  await visible(text(card,'submitted/verify.m3d'));
+  await button(card, '返回转译核对').click();
+  await visible(start);
+  assert.equal(new URL(page.url()).searchParams.get("magic"),row.id);
+  assert.equal(await wb.getByLabel("记录范围").inputValue(), "translation");
+  assert.equal(await start.isDisabled(),true);
+  assert.deepEqual(starts,[]);
+  await wb.getByRole('checkbox').click();
+  const run = await action(page, 'magic/runs/' + row.id + '/start', () => start.click());
+  assert.equal(run.status,'queued');
+  await visible(button(wb,'MAGIC 原始结果'));
+  assert.equal(starts.length,1);
+  assert.equal(await start.count(),0);
+  assert.ok(existsSync(join(dest,row.id,'attempt-001','report.json')));
+  const report = await action(page, 'magic/runs/' + row.id + '/export', () => button(wb,'导出报告').click());
+  assert.equal(report.path, join(dest,'exports',report.filename));
+  assert.ok(existsSync(report.path));
+  await button(wb,'关闭工作台').click();
+  await button(page,'MAGIC 工作台').click();
+  await wb.getByLabel('记录范围').selectOption('translation');
+  await visible(button(wb,'MAGIC 原始结果'));
+  assert.equal(starts.length,1);
+});
+
+flow('15 浏览器拖入工程保留快照，桌面拖入只取本机路径', async page => {
+  await page.goto(origin + '/data-center');
+  await visible(button(page,'CST 转 MAGIC'));
+  await page.evaluate(data => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File([Uint8Array.from(atob(data),c=>c.charCodeAt(0))], '浏览器.cst'));
+    document.querySelector('.data-center-container').dispatchEvent(
+      new DragEvent('drop', {bubbles:true,cancelable:true,dataTransfer}));
+  },readFileSync(join(root,'standalone.cst')).toString('base64'));
+  const wb = page.getByRole('dialog', {name:'MAGIC 工作台'});
+  await visible(wb.locator('.mt-file'));
+  const row = await action(page,'magic/translations/file', () => button(wb,'仅转译，检查输入').click());
+  assert.equal(row.status,'ready');
+  assert.equal(row.source_path,join(row.archive,'source','浏览器.cst'));
+  assert.equal(createHash('sha256').update(readFileSync(row.source_path)).digest('hex'),row.revision);
+  await visible(button(wb, '运行一次 MAGIC'));
+  const source = join(root, 'standalone.cst');
+  await page.evaluate(path => window.dispatchEvent(new CustomEvent('hpm-cst-dropped',{detail:{path}})), source);
+  assert.equal(await wb.getByLabel('待转译 CST 工程路径').inputValue(),source);
+  assert.equal(await button(wb, '运行一次 MAGIC').count(),0);
 });

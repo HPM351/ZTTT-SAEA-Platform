@@ -43,6 +43,15 @@ def table(ns=19):
     return "\n".join(s)+"\n"
 
 
+def binary(path):
+    data = bytearray(32768)
+    data[:2] = b"MZ"
+    data[60:64] = (128).to_bytes(4, "little")
+    data[128:132] = b"PE\x00\x00"
+    path.write_bytes(data)
+    return path
+
+
 class MagicReadoutTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -154,7 +163,7 @@ class MagicReadoutTests(unittest.TestCase):
         deck = self.root/"verify.m3d"
         deck.write_bytes(b"fixture")
         exe = self.root/"magic3d_Dbl.exe"
-        exe.write_bytes(b"fixture")
+        binary(exe)
         with patch.object(magic_bridge, "get_magic_config", return_value={"exe":str(exe)}), \
              patch.object(magic_bridge.subprocess, "Popen") as spawn, \
              patch.object(magic_bridge.subprocess, "run", return_value=Mock(returncode=0, stdout="")):
@@ -193,7 +202,7 @@ class MagicWorkflowTests(unittest.TestCase):
         self.solver.side_effect = [{"cost": 5}, {"cost": 1}, {"cost": 2}]
         workflow.PointWorkflowTests.existing_results(self)
         self.exe = self.source.with_name("magic3d_Dbl.exe")
-        self.exe.write_bytes(b"mock only")
+        binary(self.exe)
         self.config = {"exe": str(self.exe)}
         self.launch = Mock(side_effect=self.spawn)
         self.scenario = "ok"
@@ -348,6 +357,11 @@ class MagicWorkflowTests(unittest.TestCase):
         one, two = [self.client.post(address, json={"indices": [3, 1]}) for _ in range(2)]
         self.assertEqual(one.status_code, 200, one.content[:180])
         self.assertEqual(one.content, two.content)
+        export = self.request("POST", f"magic/tasks/{task}/export", json={"indices": [3, 1]})
+        self.assertEqual(Path(export["path"]).parent, ms.root() / "exports")
+        self.assertEqual(Path(export["path"]).read_bytes(), one.content)
+        self.assertEqual(export["size"], len(one.content))
+        self.assertEqual(self.request("GET", "magic/runs")["runs"], [])
         with ZipFile(io.BytesIO(one.content)) as z:
             self.assertEqual(len(z.namelist()), 10)
             for prefix, idx in (("01-CST-3/", 3), ("02-CST-1/", 1)):

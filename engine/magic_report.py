@@ -91,7 +91,8 @@ def sections(report):
         else:
             rows[8:11] = [("MAGIC 手选区间 (ns)", None, "在 MAGIC 工作台选择区间后可重新导出统计报告")]
         if not cst:
-            rows = [rows[1], ("独立记录编号", report["run_id"], "外部导入"), *rows[6:]]
+            kind = "CST 工程独立转译" if report.get("mode") == "translation" else "外部导入"
+            rows = [rows[1], ("独立记录编号", report["run_id"], kind), *rows[6:]]
         else:
             rows.insert(2, ("复核显示号", report["display_no"], f"来源 CST #{report['source_no']}"))
     elif not magic.get("launched"):

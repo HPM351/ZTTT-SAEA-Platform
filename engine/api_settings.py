@@ -31,6 +31,7 @@ from pydantic import BaseModel
 import database
 from engine import addon_installer, chat_docs, desktop_updater, job_files, lawlib, llm_store, task_bo, task_chat
 from engine.magic_store import busy as magic_busy
+from engine import magic_installation, magic_storage
 from engine.task_runtime import admission_busy, cancel_installer, get_running_task_id, guard_task_start, reserve_installer
 from project_config import (
     APP_ROOT,
@@ -1035,7 +1036,7 @@ async def api_import_workspace(req: ImportWorkspaceRequest):
     target_data_dir = get_data_dir()
     target_db = target_data_dir / "saea_data.db"
     target_bo_runs = get_default_bo_runs_dir()
-    target_magic = target_data_dir / "magic_runs"
+    target_magic = paths.get_magic_runs_dir()
     target_configs = target_data_dir / "configs"
     target_lawlib = target_data_dir / "knowledge" / "lawlib.db"
 
@@ -1110,6 +1111,8 @@ async def api_import_workspace(req: ImportWorkspaceRequest):
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         staging = Path(tempfile.mkdtemp(prefix=".import-", dir=target_data_dir))
         swap = transfer.WorkspaceSwap(staging, _unique_backup_path(target_data_dir / f"workspace_backup_{ts}"))
+        magic_staging = staging
+        magic_swap = swap
         db_file = staging / "saea_data.db"
         law_file = staging / "lawlib.db"
         backup_db = backup_law = ""
@@ -1131,8 +1134,14 @@ async def api_import_workspace(req: ImportWorkspaceRequest):
                     _sqlite_safe_copy(source_lawlib, law_file)
                     transfer.check_lawlib(law_file)
                 state["step"] = "暂存归档和页面配置"
+                # Atomic renames and conflict backups must stay on the archive's own volume.
+                if magic_items and target_magic != target_data_dir / "magic_runs":
+                    target_magic.mkdir(parents=True, exist_ok=True)
+                    magic_staging = Path(tempfile.mkdtemp(prefix=".import-", dir=target_magic))
+                    magic_swap = transfer.WorkspaceSwap(magic_staging, _unique_backup_path(
+                        target_magic / f"workspace_backup_{ts}"))
                 for source, target, kind in items:
-                    dest = staging / kind / source.name
+                    dest = (magic_staging if kind == "magic_runs" else staging) / kind / source.name
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     if kind == "magic_runs":
                         transfer.stage_magic(source, dest)
@@ -1146,13 +1155,15 @@ async def api_import_workspace(req: ImportWorkspaceRequest):
                 _sqlite_safe_copy(source_db, db_file, prepare_import=True)
                 calls, interrupted = transfer.prepare_database(db_file, staging / "bo_runs")
                 state["step"] = "核验 MAGIC 归档及各次输入摘要"
-                transfer.bind_magic_archives(db_file, magic_records, staging / "magic_runs", target_magic)
+                transfer.bind_magic_archives(db_file, magic_records, magic_staging / "magic_runs", target_magic)
                 state["step"] = "切换工作区"
                 if Path(database.DB_PATH).resolve() == target_db.resolve():
                     database.engine.dispose()
                 try:
                     for source, target, kind in items:
-                        swap.install(staging / kind / source.name, target, Path(kind) / source.name, keep_backup=True)
+                        current_swap = magic_swap if kind == "magic_runs" else swap
+                        current_swap.install(current_swap.staging / kind / source.name, target, Path(kind) / source.name,
+                                             keep_backup=True)
                     if copy_lawlib:
                         swap.install_database(law_file, target_lawlib)
                     swap.install_database(db_file, target_db)
@@ -1161,20 +1172,27 @@ async def api_import_workspace(req: ImportWorkspaceRequest):
                 except BaseException:
                     try:
                         database.engine.dispose()
-                        swap.rollback()
+                        try:
+                            swap.rollback()
+                        finally:
+                            if magic_swap is not swap:
+                                magic_swap.rollback()
                     except BaseException:
                         state["incomplete"] = True
                         raise
                     raise
                 succeeded = True
                 return {"backup_db_path": backup_db, "backup_lawlib_path": backup_law,
-                        "backup_files": swap.conflicts, "stopped_tasks": interrupted,
+                        "backup_files": swap.conflicts + (magic_swap.conflicts if magic_swap is not swap else []),
+                        "stopped_tasks": interrupted,
                         "copied_runs": runs, "copied_magic_runs": len(magic_items),
                         "copied_configs": configs, "copied_lawlib": copy_lawlib,
                         "imported_calls": calls}
         finally:
             if not state["incomplete"] and staging.resolve().parent == target_data_dir.resolve():
                 shutil.rmtree(staging, ignore_errors=True)
+                if magic_staging != staging and magic_staging.resolve().parent == target_magic.resolve():
+                    shutil.rmtree(magic_staging, ignore_errors=True)
                 if not succeeded:
                     for path in (backup_db, backup_law):
                         if path:
@@ -1313,6 +1331,9 @@ async def api_get_settings():
             "project_copy_dir": str(get_project_copy_dir() or ""),
             "work_dir": str(get_task_projects_dir()),
             "bo_runs_dir": str(get_bo_runs_dir()),
+            "magic_runs_dir": str(paths.get_magic_runs_dir()),
+            "magic_default_dir": str(get_data_dir() / "magic_runs"),
+            "magic_exports_dir": str(paths.get_magic_runs_dir() / "exports"),
             "configs_dir": str(get_configs_dir()),
             "logs_dir": str(get_logs_dir()),
             "error_packages_dir": str(get_error_packages_dir()),
@@ -1369,11 +1390,25 @@ async def api_save_settings(payload: Dict[str, Any]):
             updates["cst_allow_unverified"] = False
             updates["cst_unverified_trust_path"] = ""
 
-    # 2. MAGIC paths
-    if "magic_exe_path" in payload:
-        updates["magic_exe_path"] = str(payload.get("magic_exe_path") or "").strip()
-    if "magic_template_dir" in payload:
-        updates["magic_template_dir"] = str(payload.get("magic_template_dir") or "").strip()
+    # 2. Only validate changed fields. A moved solver must not block unrelated settings.
+    for key in ("magic_exe_path", "magic_template_dir", "magic_runs_dir"):
+        if key not in payload:
+            continue
+        raw = str(payload.get(key) or "").strip().strip('"')
+        if raw == str(current.get(key) or "").strip():
+            continue
+        if key != "magic_template_dir" and magic_busy():
+            return JSONResponse(status_code=409, content={"status": "error", "message":
+                                "MAGIC 正在排队或运行，结束后才能修改求解器和归档目录。"})
+        try:
+            if raw and key == "magic_exe_path":
+                raw = (await asyncio.to_thread(magic_installation.verify, raw))["path"]
+            elif raw and key == "magic_template_dir":
+                if not magic_storage.local(raw, file=False).is_dir():
+                    raise ValueError("旧版 MAGIC 模板目录不存在，如不使用可清空")
+            updates[key] = raw
+        except (ValueError, OSError) as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "message": f"设置未保存。{exc}"})
 
     # 3. Storage & database paths
     if "work_dir" in payload:
@@ -1607,8 +1642,13 @@ async def api_save_settings(payload: Dict[str, Any]):
 
     try:
         await asyncio.to_thread(_prepare_settings_db, updates, current, payload)
-        with _settings_transaction(updates) as settings_backup:
-            pass
+        def save_and_rebind():
+            with magic_storage.change_root(updates, current, payload.get("magic_plan_id")) as change:
+                with _settings_transaction(updates) as backup:
+                    if change:
+                        change[1].commit()
+                    return backup, change[0] if change else None
+        settings_backup, magic_change = await asyncio.to_thread(save_and_rebind)
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
         return JSONResponse(status_code=400, content={"status": "error", "message": f"设置未保存。{exc}"})
 
@@ -1639,10 +1679,13 @@ async def api_save_settings(payload: Dict[str, Any]):
 
     if settings_backup:
         msg += f"。目标目录原设置已备份到 {settings_backup}"
+    if magic_change and magic_change["files"]:
+        msg += f"。已核验 {magic_change['records']} 条 MAGIC 记录和 {magic_change['exports']} 份导出，原文件已保留"
     return {
         "status": "success",
         "message": msg,
         "settings_backup": settings_backup,
+        "magic_change": magic_change,
         "restart_required": bool(restart_fields),
         "restart_fields": restart_fields,
         "cst_verification": cst_verification,

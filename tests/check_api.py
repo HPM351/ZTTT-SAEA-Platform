@@ -95,6 +95,27 @@ def browser_fixtures(main, root):
     cst_wrapper.parse_cst_parameters = lambda path, **kwargs: {"x": 1, "y": 2}
     main._open_tk_dialog = lambda *a, **k: {"status": "success", "path": str(project)}
     api_settings.detect_cst_installations = lambda *a, **k: []
+    # The browser exercises the real translation, queue, output readers and export APIs.
+    # Use synthetic geometry and recorded-format observations. Never scan or run installed software.
+    from unittest.mock import Mock
+    import test_magic_rebuild as geometry
+    from test_magic_confirmation import MagicWorkflowTests, binary
+    from engine import magic_installation as install, magic_queue, magic_source
+    profile = geometry.fixture()
+    magic_source._PROFILES[magic_source.history_id(profile[1][1]["history"], "ctx12")] = "ctx12"
+    (root / "standalone.cst").write_bytes(geometry.pack(profile))
+    solver_dir = root / "solver"
+    solver_dir.mkdir()
+    double = binary(solver_dir/"magic3d_Dbl.exe")
+    binary(solver_dir/"magic3d_Sng.exe")
+    install._locations = lambda: [solver_dir]
+    install._drives = lambda: []
+    magic_queue._constraints = lambda pids: ""
+    def fake_magic(row, here, exe):
+        assert exe == double and here.is_relative_to(root)
+        MagicWorkflowTests.write_outputs(SimpleNamespace(scenario="ok"), here)
+        return Mock(returncode=0, poll=Mock(return_value=0)), {"pid": 0}
+    magic_queue._launch = fake_magic
     main._run_cst_probe_sync = api_settings._run_cst_probe_sync = lambda: {
         "alive": False, "version": "fixture", "detail": "offline", "python_path": "", "install_dir": ""}
     api_settings._fetch_remote_models = lambda *a, **k: []

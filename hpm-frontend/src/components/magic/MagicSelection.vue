@@ -2,7 +2,7 @@
   <section class="mw-form">
     <div class="mw-kicker">CST / MAGIC3D</div>
     <h2>选择复核设计点</h2>
-    <p>可以只下载输入包，也可以在核对后启动本机 MAGIC。复核不改变原任务评分和搜索预算。</p>
+    <p>可以只导出输入包，也可以在核对后启动本机 MAGIC。复核不改变原任务评分和搜索预算。</p>
     <div class="mw-note mw-scope" role="note">
       <strong>实验性转换</strong>
       <span>仅支持已适配的 A8、CTX12 建模历史。请核对截面和电参数，预览通过不代表两种求解器物理等价。</span>
@@ -92,52 +92,18 @@
           <button class="mw-btn" :class="{primary: ready}" :disabled="!!busy || !ready || duplicate || already || !options.solver.available"
             @click="submit(true)"><Play :size="16" />{{ busy === "runs" ? "正在提交…" : "生成并运行" + (pending.length ? "（" + pending.length + " 点）" : "") }}</button>
         </div>
-        <small v-if="!ready">运行前请先预览核对单。仅生成输入包可直接下载，不启动仿真。</small>
+        <small v-if="!ready">运行前请先预览核对单。仅生成输入包会保存至 MAGIC 导出目录，不启动仿真。</small>
         <small v-else>本批共 {{ pending.length }} 点，最多同时启动 {{ Math.min(parallel, pending.length) }} 个进程。
           求解可能耗时较长，请先确认内存和磁盘空间。更改选点或工程后需重新预览。</small>
       </template>
     </template>
     <p v-else-if="task">正在读取任务断点…</p>
     <div v-if="error" class="mw-note warning" role="alert">{{ error }}</div>
-    <div v-if="review" class="mw-check">
-      <div class="mw-row">
-        <h3 class="mw-grow">输入静态核对</h3>
+    <MagicInputReview v-if="review" :review="review">
         <select class="mw-input" v-model.number="chosenReview" aria-label="切换核对点">
           <option v-for="(r,i) in reviews" :key="r.index" :value="i">CST #{{ byIndex(r.index)?.no }}</option>
         </select>
-      </div>
-      <p>{{ review.family.toUpperCase() }} · {{ review.generator }} · {{ review.cells.toLocaleString() }} 个网格单元 · {{ review.comparisons.length }} 项数值反读通过</p>
-      <div v-if="facts" class="mw-note mw-summary">
-        <div>方向核对 {{ facts.angular_checks }} 个角区间 · 入口电壁 z = {{ fmt(facts.zmin_mm, 8) }} mm · 预计写表 {{ facts.expected_tables }} 条</div>
-        <div v-if="facts.converter">锥壁{{ facts.converter.refined ? '已局部加密' : '静态核对' }} · 最薄处 {{ facts.converter.min_layers }} 格 · 相邻截层至少 {{ facts.converter.min_shared }} 格共面</div>
-        <div v-if="facts.taper_estimate?.after">薄锥壁阶梯估算 · 多算和少算的体积合计约占该段金属的 {{ (facts.taper_estimate.after.relative_symmetric_diff * 100).toFixed(2) }}% · 净体积偏差 {{ (facts.taper_estimate.after.relative_net * 100).toFixed(2) }}%（仅几何）</div>
-        <div v-if="facts.slot_projection?.through_z_mm">斜槽径向直通窗口 · 轴向长 {{ (facts.slot_projection.through_z_mm[1] - facts.slot_projection.through_z_mm[0]).toFixed(3) }} mm · {{ facts.slot_projection.through_layers }} 层（腔、槽和扇区重叠角度内）</div>
-        <div v-if="facts.end_cut_layers?.length">两端切口斜面各至少 {{ Math.min(...facts.end_cut_layers) }} 层轴向网格</div>
-        <div v-if="facts.axis_radius_mm">驱动有效半径 {{ fmt(facts.axis_radius_mm, 7) }} mm · 按 MAGIC 7.47 双精度极坐标轴线核对</div>
-        <div v-if="facts.particle_sampling">发射侧面约 {{ facts.particle_sampling.side_cells.toLocaleString() }} 格 · 每 {{ facts.particle_sampling.timing }} 个粒子步加权采样一次{{ facts.particle_sampling.basis === 'a8_reference' ? '（参照 A8 示例）' : '' }} · 采样收敛性待验证</div>
-        <div class="mw-row">
-          <span>最小网格间隔</span>
-          <span class="mw-mono" v-for="a in facts.axes" :key="a.axis">{{ a.axis }} {{ fmt(a.minimum, 6) }} {{ a.unit }}</span>
-        </div>
-        <div>出口吸收段 {{ facts.absorber_mm }} mm，约为 {{ fmt(facts.half_wavelength_ghz, 5) }} GHz 的半个自由空间波长。仍需核对实际模式及反射。</div>
-        <div v-if="facts.voltage_control?.kind === 'axial_gap_voltage_pi'">驱动电流随间隙电压偏差及其积分逐步调整。请用 {{ facts.voltage_control.trace }} 核对实际电压。</div>
-        <div>此页只核对输入文件。原生网格和驱动响应需单独检查，局部频谱和出口净功率仅供对照。</div>
-      </div>
-      <MagicMeasures :review="facts" preview />
-      <div class="mw-note warning">
-        <div v-for="n in review.notes" :key="n">{{ n }}</div>
-      </div>
-      <details class="mw-fold">
-        <summary>查看源参数与生成输入的逐项核对值</summary>
-        <div class="mw-table-scroll"><table class="mw-table">
-          <thead><tr><th>项目</th><th>单位</th><th>CST</th><th>MAGIC 输入</th></tr></thead>
-          <tbody><tr v-for="(v,i) in review.comparisons" :key="i"><td>{{ v.label }}</td><td>{{ v.unit }}</td>
-            <td :title="String(v.cst)">{{ fmt(v.cst, 10) }}</td><td :title="String(v.magic)">{{ fmt(v.magic, 10) }}</td></tr></tbody>
-        </table></div>
-        <small class="mw-path">M3D SHA-256 · {{ review.digest }}</small>
-      </details>
-      <iframe title="CST 转换后的 MAGIC 输入截面" sandbox="allow-scripts" :srcdoc="review.sections" />
-    </div>
+    </MagicInputReview>
   </section>
 </template>
 
@@ -147,11 +113,11 @@ import { ArrowRight, Download, FolderOpen, Play, ScanLine } from "lucide-vue-nex
 import axios from "axios";
 import { useMessage } from "naive-ui";
 import { browseFile } from "../../utils/desktopBridge";
-import MagicMeasures from "./MagicMeasures.vue";
-import { base, checkedDeckDigests, download, explain, fmt, isActive, requestKey, togglePoint } from "../../utils/magicReview";
+import MagicInputReview from "./MagicInputReview.vue";
+import { base, checkedDeckDigests, saveLocal, explain, fmt, isActive, requestKey, togglePoint } from "../../utils/magicReview";
 
 const props = defineProps({ tasks: Array, task: String, options: Object, runs: Array, initialIndex: Number });
-const emit = defineEmits(["task", "open", "busy"]);
+const emit = defineEmits(["task", "open", "busy", "exported"]);
 const message = useMessage();
 const auto = ref(true), chosen = ref([]), parallel = ref(1), busy = ref(""), error = ref(""), project = ref("");
 const pending = computed(() => auto.value ? (props.options?.best ? [props.options.best] : []) : chosen.value);
@@ -168,7 +134,6 @@ const fluctuations = computed(() => (props.options?.targets || []).filter(t =>
 const params = (v, all) => Object.entries(v || {}).filter(([k]) => all || props.options.variables.includes(k)).map(([k, x]) => k + " = " + (all ? x : fmt(x, 7))).join("   ");
 const reviews = ref([]), chosenReview = ref(0), panel = ref(null);
 const review = computed(() => reviews.value[chosenReview.value]);
-const facts = computed(() => review.value?.review);
 const selection = computed(() => JSON.stringify([props.task, props.options?.view_id, project.value, auto.value, pending.value]));
 const digests = computed(() => checkedDeckDigests(pending.value, reviews.value));
 const ready = computed(() => !!digests.value);
@@ -219,7 +184,7 @@ async function submit(run) {
       message.success("已提交 " + r.data.runs.length + " 个复核点");
       emit("open", r.data.runs[0].id);
     } else {
-      await download(path + "/inputs", "MAGIC-inputs-" + props.task + ".zip", body);
+      emit("exported", await saveLocal(path, body));
       message.success("已生成输入和核对单，未启动求解");
     }
   } catch (e) { error.value = await explain(e); }
@@ -242,11 +207,7 @@ async function submit(run) {
 .selected .mw-order { background: var(--accent-primary-solid); color: var(--pill-active-text); border-color: transparent; }
 .mw-order:enabled:active { box-shadow: var(--ctl-pressed); }
 .mw-params { min-width: 190px; max-width: 380px; white-space: pre-wrap; font: 12px/1.6 var(--font-mono); }
-.mw-check { margin-top: 20px; }
 .mw-preview-anchor { scroll-margin-top: 16px; }
-.mw-summary { display: grid; gap: 6px; }
-.mw-check .mw-input { width: auto; }
-.mw-check iframe { width: 100%; height: min(705px,74vh); margin-top: 14px; border: 1px solid var(--border-default); border-radius: 12px; background: white; }
 .mw-preview { margin-top: 12px; }
 .mw-resources { margin: 16px 0 6px; }
 .mw-resources select { width: auto; }

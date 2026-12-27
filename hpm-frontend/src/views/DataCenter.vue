@@ -1,5 +1,5 @@
 <template>
-  <div class="data-center-container" :class="isDarkMode ? 'dark-mode' : 'light-mode'">
+  <div class="data-center-container" @dragover.prevent @drop.prevent="acceptTranslationDrop" :class="isDarkMode ? 'dark-mode' : 'light-mode'">
 <!-- ================= 模块 1: 左侧任务档案列表与分类过滤 (Sidebar) ================= -->
     <div class="sidebar">
       <div class="sider-header">
@@ -19,6 +19,9 @@
         <div class="magic-library-link">
           <n-button block secondary type="primary" size="small" @click="openMagic()">
             <template #icon><n-icon><Activity /></n-icon></template>MAGIC 工作台
+          </n-button>
+          <n-button secondary size="small" @click="openMagic('', 'translate')" title="按 CST 工程原参数转译，核对后可选运行">
+            <template #icon><n-icon><FileOutput /></n-icon></template>CST 转 MAGIC
           </n-button>
           <n-button secondary size="small" @click="openMagic('', 'import')">导入结果</n-button>
         </div>
@@ -678,7 +681,7 @@
     </div>
     <BoBaselineDialog ref="baselineDialog" :busy="!!resumingTaskId" @submit="resumeBaseline" />
     <MagicWorkbench v-if="workbench.show" v-model:show="workbench.show" :task-id="workbench.task"
-      :run-id="workbench.run" :initial-page="workbench.page" @changed="reviewRevision++" />
+      :run-id="workbench.run" :initial-page="workbench.page" :initial-drop="workbench.drop" @changed="reviewRevision++" />
     <AIPanel
       v-if="!isDataset"
       :visible="aiPanelVisible"
@@ -709,6 +712,8 @@ import {
 import AIPanel from "../components/AIPanel.vue";
 import BoBaselineDialog from "../components/BoBaselineDialog.vue";
 import MagicRunStrip from "../components/magic/MagicRunStrip.vue";
+import { onCstFileDropped } from "../utils/desktopBridge";
+import { FileOutput } from "lucide-vue-next";
 import MagicReviewPanel from "../components/MagicReviewPanel.vue";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
 import LlmDocument from "../components/LlmDocument.vue";
@@ -733,10 +738,22 @@ const TASK_FILTER_OPTIONS = [
 const message = useMessage();
 const reviewRevision = ref(0);
 const MagicWorkbench = defineAsyncComponent(() => import("../components/magic/MagicWorkbench.vue"));
-const workbench = reactive({ show: false, task: "", run: "", page: "view" });
-function openMagic(task = "", page = "view", run = "") {
-  Object.assign(workbench, { show: true, task, page, run });
+const workbench = reactive({ show: false, task: "", run: "", page: "view", drop: null });
+watch(() => workbench.show, show => { if (!show) workbench.drop = null; });
+function openMagic(task = "", page = "view", run = "", drop = null) {
+  Object.assign(workbench, { show: true, task, page, run, drop });
 }
+function acceptTranslationDrop(event) {
+  if (workbench.show) return;
+  const files = event.dataTransfer?.files;
+  if (!files?.length) return;
+  if (files.length !== 1 || !/\.cst$/i.test(files[0].name)) {
+    message.warning("请一次拖入一个 CST 工程文件");
+    return;
+  }
+  openMagic("", "translate", "", files[0]);
+}
+let releaseCstDrop;
 const route = useRoute();
 const router = useRouter();
 const isDarkMode = inject("globalTheme", ref(true));
@@ -1524,6 +1541,7 @@ const selectTask = async (task, refresh = false) => {
 };
 
 onUnmounted(() => {
+  releaseCstDrop?.();
   window.removeEventListener("hpm-workspace-changed", onWorkspaceChanged);
   workspaceRequests.abort();
   taskListRequest?.abort();
@@ -1644,8 +1662,11 @@ const onWorkspaceChanged = () => {
 };
 
 onMounted(() => {
+  releaseCstDrop = onCstFileDropped(path => {
+    if (!workbench.show) openMagic("", "translate", "", path);
+  });
   if (route.query.magic) openMagic(String(route.query.source || ""),
-    ["new","import"].includes(route.query.magic) ? route.query.magic : "view",
+    ["new","import","translate"].includes(route.query.magic) ? route.query.magic : "view",
     /^[a-f0-9]{32}$/.test(route.query.magic) ? route.query.magic : "");
   window.addEventListener("hpm-workspace-changed", onWorkspaceChanged);
   fetchTasks();
@@ -1653,7 +1674,8 @@ onMounted(() => {
 </script>
 
 <style scoped>
-.magic-library-link { display:grid; grid-template-columns: minmax(0,1fr) auto; gap:8px; margin:12px 0; }
+.magic-library-link { display:grid; grid-template-columns: minmax(0,1.4fr) minmax(0,1fr); gap:8px; margin:12px 0; }
+.magic-library-link > :first-child { grid-column:1/-1; }
 /* ==========================================================================
    DataCenter — Aligned with CstOpt Three-Layer Neumorphic System
    (Card -> Recessed Tray -> Raised Control)

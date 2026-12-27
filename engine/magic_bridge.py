@@ -18,6 +18,7 @@ import numpy as np
 from typing import Optional
 from project_config import get_magic_config
 from .bo_cold import UNIT_SCALES
+from .magic_installation import describe
 
 logger = logging.getLogger(__name__)
 
@@ -114,12 +115,11 @@ def configured_solver() -> Path:
     """Manual verification uses only the local solver setting, never an imported executable path."""
     raw = get_magic_config()["exe"]
     if not raw:
-        raise FileNotFoundError("请在系统设置的仿真软件路径中选择 MAGIC3D 可执行文件")
-    path = Path(raw)
-    if (not path.is_absolute() or not re.fullmatch(r"magic3d(?:[_-](?:dbl|double|sng|single))?\.exe",
-                                                  path.name, re.I) or path.is_symlink() or not path.is_file()):
-        raise FileNotFoundError("MAGIC3D 路径无效，请选择已安装的 magic3d_Dbl.exe")
-    return path
+        raise FileNotFoundError("请在设置的「MAGIC 求解与归档」中选择 MAGIC3D 可执行文件")
+    try:
+        return Path(describe(raw)["path"])
+    except (ValueError, OSError) as exc:
+        raise FileNotFoundError(f"MAGIC3D 路径无效，请重新验证求解器 · {exc}") from exc
 
 
 def _wait(process, timeout, is_stopping, progress):

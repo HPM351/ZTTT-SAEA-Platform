@@ -262,6 +262,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "cst_python_path": "",
     "magic_exe_path": "",
     "magic_template_dir": "",
+    "magic_runs_dir": "",
     "data_dir": "",
     "db_mode": "new",
     "db_path": "",
@@ -407,6 +408,12 @@ def get_project_copy_dir() -> Optional[Path]:
 def get_bo_runs_dir() -> Path:
     custom = _clean_path(read_settings().get("bo_runs_dir"))
     return custom if custom is not None else get_default_bo_runs_dir()
+
+
+def get_magic_runs_dir(data_dir: Optional[Path] = None) -> Path:
+    """Use the selected directory itself. Empty retains the 1.0 archive location."""
+    raw = str(read_settings().get("magic_runs_dir") or "").strip()
+    return Path(raw) if raw else (data_dir or get_data_dir()) / "magic_runs"
 
 
 def get_default_bo_runs_dir() -> Path:

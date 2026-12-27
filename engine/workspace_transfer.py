@@ -120,7 +120,7 @@ def stage_magic(source, dest):
 
 def bind_magic_archives(db_file, records, staged, target):
     """Check the actual snapshot before swapping anything, and rebase only the copied DB."""
-    from .magic_store import local, DECK
+    from .magic_store import local, DECK, verify_snapshot
     from .magic_source import fingerprint
 
     with closing(sqlite3.connect(db_file)) as conn, conn:
@@ -133,6 +133,7 @@ def bind_magic_archives(db_file, records, staged, target):
             if not DECK.fullmatch(deck) or deck != Path(deck).name:
                 raise ValueError(f"MAGIC 输入文件名无效 · {rid}")
             root = (staged if (staged / rid).is_dir() else target) / rid
+            verify_snapshot(detail, root)
             hashes = detail.get("hashes") or {}
             if deck not in hashes:
                 raise ValueError(f"MAGIC 缺少输入摘要 · {rid}")

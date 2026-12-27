@@ -2140,7 +2140,7 @@ test("saving after typing a new CST folder sends that folder, not the previously
     desktop: {}, addons: {},
   };
   const page = loadHandlers("Settings", ["cstPathEdited", "resetCstTrust", "saveAllSettings"], {
-    form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    magicPanel: ref(null), form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
     clearKeyPending: ref(false), restartRequired: ref(false),
     message, fetchSettings: async () => {},
     axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
@@ -2233,6 +2233,33 @@ test("when the provider cannot list its models the built-in ones stay and the re
   assert.ok(page.llmModelHint.value.includes("直接输入模型名"));
 });
 
+test("全局保存沿用 MAGIC 迁移核对，取消时不发请求，确认时提交同一目录和核对标识", async () => {
+  const sent = [], checked = [];
+  const form = {
+    cst_install_dir: "", cst_python_path: "", magic_exe_path: null, magic_template_dir: "", magic_runs_dir: " D:/实验归档 ",
+    data_dir: "", db_path: "", work_dir: "", assistant_docs_dir: "", embedding_model_dir: "", embedding_kb_dir: "",
+    llm: {base_url: "", model: "", api_key: "", fallback_models: []}, desktop: {}, addons: {},
+  };
+  let decision = false;
+  const saving = ref(false);
+  const page = loadHandlers("Settings", ["saveAllSettings"], {
+    magicPanel: ref({ confirmChange: async path => { checked.push(path); return decision; } }),
+    form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving,
+    clearKeyPending: ref(false), restartRequired: ref(false), message, fetchSettings: async () => {},
+    axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
+  });
+  await page.saveAllSettings();
+  assert.equal(sent.length, 0);
+  assert.equal(saving.value, false);
+  decision = "1".repeat(64);
+  await page.saveAllSettings();
+  assert.deepEqual(checked, ["D:/实验归档", "D:/实验归档"]);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].magic_plan_id, decision);
+  assert.equal(sent[0].magic_runs_dir, checked[1]);
+  assert.equal(sent[0].magic_exe_path, "");
+});
+
 test("saving sends one backup model, a cleared model as an empty string, and no update channel", async () => {
   const sent = [];
   const form = {
@@ -2242,7 +2269,7 @@ test("saving sends one backup model, a cleared model as an empty string, and no 
     desktop: { minimize_to_tray: false, update_channel: "beta", update_url: "" }, addons: {},
   };
   const page = loadHandlers("Settings", ["saveAllSettings"], {
-    form, desktopWindow: true, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    magicPanel: ref(null), form, desktopWindow: true, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
     clearKeyPending: ref(false), restartRequired: ref(false), message, fetchSettings: async () => {},
     axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
   });
@@ -2381,7 +2408,7 @@ test("the project copy setting offers three modes, warns about the source projec
     desktop: {}, addons: {},
   };
   const page = loadHandlers("Settings", ["PROJECT_COPY_OPTIONS", "PROJECT_COPY_HINTS", "projectCopyHint", "saveAllSettings"], {
-    form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    magicPanel: ref(null), form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
     clearKeyPending: ref(false), restartRequired: ref(false),
     message, fetchSettings: async () => {}, computed: writableComputed,
     axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },

@@ -2,11 +2,17 @@ import axios from "axios";
 
 export const base = "/api/magic";
 export const labels = {
-  queued: "排队中", starting: "启动中", running: "计算中", cancelling: "停止中", indexing: "整理结果",
+  ready: "待确认", queued: "排队中", starting: "启动中", running: "计算中", cancelling: "停止中", indexing: "整理结果",
   completed: "已完成", failed: "失败", cancelled: "已取消", incomplete: "结果不完整", interrupted: "已中断", quarantined: "已隔离",
 };
 export const isActive = item => !!item && ["queued", "starting", "running", "cancelling", "indexing"].includes(item.status);
-export const canRetry = item => item?.origin === "generated" && !!item.task_id && item.inputs_current !== false &&
+export const isTranslation = item => item?.origin === "generated" && item.mode === "translation" && !item.task_id && !item.source_index;
+export const isTaskScope = scope => !!scope && !["translation","external","detached"].includes(scope);
+export const inLibrary = (row, scope) => !scope || (scope === "translation" ? isTranslation(row)
+  : scope === "external" ? row.origin === "external" && !row.task_id
+  : scope === "detached" ? row.origin === "generated" && !row.task_id && !isTranslation(row)
+  : row.task_id === scope);
+export const canRetry = item => item?.origin === "generated" && (!!item.task_id || isTranslation(item)) && item.inputs_current !== false &&
   ["failed", "cancelled", "incomplete", "interrupted"].includes(item.status);
 export const fmt = (v, digits = 5) => {
   if (typeof v !== "number" || !Number.isFinite(v)) return "—";
@@ -14,11 +20,11 @@ export const fmt = (v, digits = 5) => {
   if (Math.abs(v) < .001 || Math.abs(v) >= 1e6) return v.toExponential(digits - 1);
   return Number(v.toPrecision(digits)).toLocaleString("zh-CN", { maximumFractionDigits: 10 });
 };
-export const bytes = n => n > 0 ? n > 1024 ** 3 ? (n / 1024 ** 3).toFixed(2) + " GiB"
-  : (n / 1024 ** 2).toFixed(1) + " MiB" : "—";
+export const bytes = n => !Number.isFinite(n) || n < 0 ? "—" : n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(2) + " GiB"
+  : n >= 1024 ** 2 ? (n / 1024 ** 2).toFixed(1) + " MiB" : n >= 1024 ? (n / 1024).toFixed(1) + " KiB" : n + " B";
 export const num = n => n?.toLocaleString("zh-CN") ?? "—";
 export const runLabel = row => (row?.display_no ? "#" + row.display_no + " · " : "") + (row?.name || "");
-export const relation = row => row?.source_index
+export const relation = row => isTranslation(row) ? "独立转译" : row?.source_index
   ? (row.task_id ? "来自 CST #" : "原任务已移除 · CST #") + (row.source_no ?? row.source_index) + (row.origin === "external" ? " · 手动关联" : "")
   : "外部导入";
 export function requestKey() {
@@ -33,18 +39,13 @@ export async function explain(error) {
   if (Array.isArray(msg)) return msg.map(item => item.msg).join("，");
   return msg || (error?.code === "ERR_NETWORK" ? "本机后端暂不可用，请刷新重试" : error?.message || "操作失败");
 }
-export async function download(endpoint, filename, data) {
-  const response = await axios({ url: base + endpoint, method: data ? "post" : "get", data, responseType: "blob" });
-  const blob = response.data;
-  if (!blob?.size || !/zip|csv/.test(blob.type)) throw Error("未收到所需文件，请检查后端版本");
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30000);
+export async function reveal(kind, run_id, attempt) {
+  return (await axios.post(base + "/storage/reveal", { kind, run_id, attempt })).data;
+}
+export async function saveLocal(endpoint, body) {
+  const { data } = await axios.post(base + endpoint + "/export", body);
+  if (!data?.path || !data.size) throw Error("导出文件未保存");
+  return data;
 }
 // Bind every input to its CST point in the order shown before the run.
 export function checkedDeckDigests(indices, reviews) {

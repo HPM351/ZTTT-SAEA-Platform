@@ -18,11 +18,11 @@ import psutil
 from database import SessionLocal, MagicRun
 from . import magic_bridge, magic_evidence, magic_results, magic_store as store
 from .magic_source import require, fingerprint
+from .magic_installation import MAGIC_BIN
 
 log = logging.getLogger(__name__)
 MAX_PARALLEL = 5
 INDEXERS = threading.Semaphore(1)
-MAGIC_BIN = re.compile(r"magic3d(?:[_-](?:dbl|double|sng|single))?\.exe", re.I)
 
 
 def now():
@@ -228,7 +228,7 @@ def _run(run_id, stop):
                     _save(db, row, "cancelled", "启动前已取消")
                     return
                 proc, proof = _launch(row, here, exe)
-                _save(db, row, "running", "本机求解中", process=proof, started_at=now())
+                _save(db, row, "running", "本机求解中", process=proof, started_at=now(), solver_path=str(exe))
             last = 0.
             while True:
                 if stop.is_set():

@@ -15,7 +15,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import OperationalError
 
 from database import MagicRun, Individual, Task, SessionLocal, begin_read_snapshot
-from project_config import get_data_dir
+from project_config import get_data_dir, get_magic_runs_dir
 from . import magic_bridge, magic_confirmation, magic_rebuild, magic_results, magic_source
 from .bo_cold import COLD_BO_TYPES
 from .magic_paths import local
@@ -23,7 +23,7 @@ from .magic_source import require, Unsupported, fingerprint, signature
 
 ACTIVE = ("queued", "starting", "running", "cancelling", "indexing")
 ENDED = ("completed", "incomplete", "failed", "cancelled", "interrupted", "quarantined")
-EXTS = (".m3d", ".log", ".grd", ".toc", ".fld", ".par", ".sum", ".vu3")
+EXTS = (".m3d", ".log", ".grd", ".toc", ".fld", ".par", ".sum", ".vu3", ".OBI", ".OBR", ".tlg")
 MARKER = "review-request.json"
 ID = re.compile(r"[0-9a-f]{32}")
 DECK = re.compile(r"[^<>:\"/\\|?*\x00-\x1f]{1,176}\.m3d", re.I)
@@ -43,7 +43,7 @@ def busy(db=None, task_id=None):
 
 
 def root():
-    return local(get_data_dir() / "magic_runs", file=False)
+    return local(get_magic_runs_dir(get_data_dir()), file=False)
 
 
 def folder(run_id, attempt):
@@ -97,13 +97,14 @@ def import_preview(path):
 def _solver():
     try:
         return dict(available=True, path=str(magic_bridge.configured_solver()))
-    except OSError as exc:
+    except (ValueError, OSError) as exc:
         return dict(available=False, message=str(exc))
 
 
 def public(row):
     d = row.detail
     return dict(id=row.id, task_id=row.task_id, name=row.name, batch=row.batch, ordinal=row.ordinal,
+                uploaded=bool(d.get("uploaded")), source_path=source_path(row),
                 status=row.status, origin=row.origin, source_index=row.source_index,
                 source_individual=row.source_individual, source_no=d.get("source_no", row.source_index),
                 source_task=d.get("source_task"), after_gen=row.after_gen, display_no=row.display_no,
@@ -111,7 +112,8 @@ def public(row):
                 inputs_current=row.origin == "generated" and d.get("generator") == magic_source.GENERATOR_VERSION,
                 updated_at=row.updated_at, **{k: d.get(k) for k in (
                     "message", "counts", "progress", "log", "revision", "inputs", "has_results",
-                    "requested_ns", "started_at", "ended_at", "size", "mode", "deck", "archive", "generator", "review")})
+                    "requested_ns", "started_at", "ended_at", "size", "mode", "deck", "archive", "generator", "review",
+                    "family", "solver_path")})
 
 
 def _snapshot(db, task_id):
@@ -205,6 +207,7 @@ def prepare(db, task_id, indices, project=None, view_id=None):
     if digest and not project:
         require(re.fullmatch(r"sim_[a-zA-Z0-9_-]+", task_id), "任务编号无效")
         spec = magic_confirmation._read_pin(ARCHIVE_ROOT/task_id, revision, digest)
+        task = {**task, "pin_digest": digest}
     else:
         source = local(project or config["cstPath"])
         require(source.suffix.lower() == ".cst", "请提供原始 CST 工程")
@@ -222,10 +225,15 @@ def prepare(db, task_id, indices, project=None, view_id=None):
 
 def inspect_inputs(db, task_id, indices, project=None, view_id=None):
     _, _, prepared = prepare(db, task_id, indices, project, view_id)
-    return [dict(index=p["index"], digest=m["readback"]["sha256"], generator=m["generator"],
-                 family=m["source"]["family"], comparisons=m["readback"]["input_comparison"],
-                 cells=m["readback"]["cells"], notes=m["limitations"], review=m["review"],
-                 sections=files["sections.html"].decode("utf8")) for p, _, files, m in prepared]
+    return [input_review(files, m, p["index"]) for p, _, files, m in prepared]
+
+
+def input_review(files, mapping, index=None):
+    checked = mapping["readback"]
+    return dict(index=index, digest=checked["sha256"], generator=mapping["generator"],
+                family=mapping["source"]["family"], comparisons=checked["input_comparison"],
+                cells=checked["cells"], notes=mapping["limitations"], review=mapping["review"],
+                sections=files["sections.html"].decode("utf8"))
 
 
 def bundle_bytes(db, task_id, indices, project=None, view_id=None):
@@ -238,7 +246,7 @@ def bundle_bytes(db, task_id, indices, project=None, view_id=None):
     return magic_rebuild.zipped(files)
 
 
-def _reserve(db, task_id, count, prepared, batch, name, parallel, origin, details, import_key=None):
+def _reserve(db, task_id, count, prepared, batch, name, parallel, origin, details, import_key=None, *, status=None):
     previous = []
     if task_id:
         task = db.get(Task, task_id)
@@ -253,7 +261,8 @@ def _reserve(db, task_id, count, prepared, batch, name, parallel, origin, detail
         row = MagicRun(id=run_id, batch=batch, ordinal=n, task_id=task_id, display_no=no,
                        source_index=idx, source_individual=individual, after_gen=count if task_id else None,
                        name=name, origin=origin, import_key=import_key,
-                       status="queued" if origin == "generated" else "indexing", parallel=parallel, detail=detail)
+                       status=status or ("queued" if origin == "generated" else "indexing"),
+                       parallel=parallel, detail=detail)
         db.add(row)
         rows.append(row)
     db.flush()
@@ -359,6 +368,8 @@ def submit(db, task_id, indices, project, batch, parallel, digests=None, view_id
             details.append((rid, dict(deck="verify.m3d", inputs=True, token=token,
                 generator=mapping["generator"], review=mapping["review"],
                 revision=mapping["source"]["sha256"], requested_ns=mapping["physics"]["duration_ns"],
+                source_path=project or task["config_json"].get("cstPath"), family=mapping["source"]["family"],
+                pin_digest=task.get("pin_digest"),
                 candidate=point, mode="manual" if indices else "best", hashes=hashes,
                 message="等待空闲名额", archive=str(here[-1]))))
         rows = _reserve(db, task_id, count, request, batch, task["name"], min(len(request), parallel),
@@ -434,7 +445,7 @@ def import_result(db, path, name=None, task_id=None, index=None, view_id=None, p
             _remove_staging([here])
             return {**public(previous), "duplicate": True}
         cat = magic_results.build_catalog(here/deck.name)
-        labels = dict(deck=deck.name, hashes=checks, message="外部观测 · 未核验与 CST 的物理一致性",
+        labels = dict(deck=deck.name, hashes=checks, source_path=str(deck), message="外部观测 · 未核验与 CST 的物理一致性",
                       counts=cat["counts"], log=cat["log"], size=preview["size"], archive=str(here),
                       has_results=True, mode="linked" if task_id else "standalone")
         count, individual = 0, None
@@ -469,12 +480,148 @@ def _set_import_catalog(row, cat):
     row.detail = {**row.detail, "message": message, "counts": cat["counts"], "log": cat["log"]}
 
 
+def is_translation(row):
+    return (row.origin == "generated" and row.detail.get("mode") == "translation"
+            and row.task_id is None and row.source_index is None and row.source_individual is None
+            and row.display_no is None and not row.detail.get("source_task") and not row.detail.get("candidate"))
+
+
+def _translation_files(path, revision=None):
+    source = local(path)
+    require(source.suffix.lower() == ".cst", "请选择本机保存的 .cst 工程文件")
+    model = magic_source.source_model(source, expected_revision=revision)
+    files = magic_rebuild.build_bundle(model)
+    _check_launch_version(files)
+    mapping = json.loads(files["mapping.json"])
+    require(mapping["readback"]["passed"] and mapping["candidate"] is None and
+            mapping["source"]["sha256"] == fingerprint(source),
+            "工程已变化或静态反读未通过，请保存 CST 后重新转译")
+    return source, files, mapping
+
+
+def upload_name(name):
+    require(isinstance(name, str) and re.fullmatch(r'[^<>:"/\\|?*\x00-\x1f]{1,156}\.cst', name, re.I)
+            and not Path(name).is_reserved() and Path(name).name == name,
+            "请拖入一个名称有效的 .cst 文件")
+    return name
+
+
+def verify_snapshot(detail, archive):
+    if detail.get("uploaded"):
+        path = archive / "attempt-001" / "source" / upload_name(detail["uploaded"])
+        require(fingerprint(local(path)) == detail.get("revision"), "转译工程快照与记录摘要不符")
+
+
+def source_path(row):
+    if row.detail.get("uploaded"):
+        try:
+            return str(folder(row.id, 1) / "source" / upload_name(row.detail["uploaded"]))
+        except (ValueError, OSError):
+            return None
+    return row.detail.get("source_path")
+
+
+def translate(db, path, name, batch, *, uploaded=False):
+    """A durable input, not a job. It is never visible to the dispatcher until confirmed."""
+    require(ID.fullmatch(batch), "转译请求标识无效")
+    source, files, mapping = _translation_files(path)
+    name = (name or "").strip() or source.stem[:160]
+    revision = mapping["source"]["sha256"]
+    token = signature(["translation", source.name if uploaded else str(source), revision, name, mapping["readback"]["sha256"]])
+    existing = db.query(MagicRun).filter_by(batch=batch).first()
+    if existing:
+        require(is_translation(existing) and existing.detail.get("token") == token,
+                "该请求对应另一份工程或参数，请重新选择工程")
+        return public(existing)
+    rid = uuid4().hex
+    here = folder(rid, 1)
+    checks = _write_inputs(rid, 1, batch, files)
+    try:
+        if uploaded:
+            snapshot = here / "source" / upload_name(source.name)
+            snapshot.parent.mkdir()
+            source.rename(snapshot)
+            source = snapshot
+        detail = dict(mode="translation", inputs=True, token=token, source_path=str(source) if not uploaded else None,
+                      uploaded=source.name if uploaded else None,
+                      family=mapping["source"]["family"], revision=revision, deck="verify.m3d",
+                      hashes=checks, archive=str(here), generator=mapping["generator"], review=mapping["review"],
+                      requested_ns=mapping["physics"]["duration_ns"], size=sum(len(v) for v in files.values()),
+                      message="已按工程存档参数生成输入，尚未运行。请核对后决定是否仿真。")
+        row, = _reserve(db, None, 0, [(None, None)], batch, name, 1, "generated", [(rid, detail)], status="ready")
+        result = public(row)
+        db.commit()
+        return result
+    except BaseException:
+        db.rollback()
+        _remove_staging([here])
+        raise
+
+
+def _approval_id(row):
+    return signature([row.id, row.attempt, row.detail["revision"], row.detail["hashes"], row.detail["generator"]])
+
+
+def translation_review(row):
+    from .magic_sections import sections
+
+    require(is_translation(row), "此记录不是独立转译")
+    files = _submitted(row, row.attempt)
+    if row.status == "ready":
+        verified_inputs(row)
+    mapping = json.loads(files["mapping.json"])
+    source = json.loads(files["source.json"])
+    require(mapping["candidate"] is None and mapping["source"]["sha256"] == source["sha256"] == row.detail["revision"]
+            and mapping["readback"]["passed"] and mapping["readback"]["sha256"] == magic_source.sha(files["verify.m3d"])
+            and mapping["source_json_sha256"] == magic_source.sha(files["source.json"]),
+            "归档输入与原工程的核对信息不一致，请重新转译")
+    # Render the preview ourselves. Do not execute an HTML file from a transferred workspace.
+    info = input_review({**files, "sections.html": sections(mapping)}, mapping)
+    physics = mapping["physics"]
+    return dict(**info, receipt=_approval_id(row), parameters=source["parameters"],
+                voltage=physics["requested_V"], field=physics["magnetic_T"][2], duration=physics["duration_ns"],
+                deck=files["verify.m3d"].decode("ascii"))
+
+
+def _verify_translation_source(row):
+    # A restored library cannot grant execution rights to a supplied M3D file.
+    # Regenerate from the original CST before each explicit submission.
+    path = source_path(row)
+    require(path, "缺少可核实的原 CST 工程路径，请重新转译")
+    source = local(path, file=False)
+    require(source.is_file(), "原 CST 文件已移动。请从新位置重新转译，已归档的输入仍可导出。")
+    require(fingerprint(source) == row.detail["revision"], "原 CST 文件已变化，请重新转译并核对")
+    _, files, _ = _translation_files(source, row.detail["revision"])
+    require({name: magic_source.sha(raw) for name, raw in files.items()} == row.detail["hashes"],
+            "工程或生成规则与核对时不同，请重新转译")
+
+
+def start_translation(db, row, receipt):
+    require(is_translation(row) and row.status == "ready" and row.attempt == 1 and not row.cancel,
+            "只能启动未运行过的独立转译，请刷新记录")
+    require(receipt == _approval_id(row), "本次核对与待运行文件不一致，请刷新后重新确认")
+    exe = magic_bridge.configured_solver()
+    _verify_translation_source(row)
+    verified_inputs(row)
+    detail = {**row.detail, "message": "已确认输入，等待本机求解", "solver_path": str(exe)}
+    claimed = db.query(MagicRun).filter_by(id=row.id, status="ready", attempt=1, cancel=False).update(
+        {"status": "queued", "detail": detail}, synchronize_session=False)
+    require(claimed == 1, "此转译已提交，请刷新记录")
+    db.commit()
+    db.refresh(row)
+    return public(row)
+
+
 def retry(db, row):
     require(row.origin == "generated" and row.status in ("failed", "interrupted", "cancelled", "incomplete"),
             "该记录不能重试")
-    require(row.task_id and db.get(Task, row.task_id).status == "completed", "原任务已移除或正在追加")
-    require(not db.query(MagicRun.id).filter(MagicRun.task_id == row.task_id, MagicRun.status.in_(ACTIVE),
-            MagicRun.source_index == row.source_index).first(), "该点已有复核任务正在运行")
+    if is_translation(row):
+        _verify_translation_source(row)
+    else:
+        task = db.get(Task, row.task_id) if row.task_id else None
+        require(task and task.status == "completed", "原任务已移除或正在追加")
+        require(not db.query(MagicRun.id).filter(MagicRun.task_id == row.task_id, MagicRun.status.in_(ACTIVE),
+                MagicRun.source_index == row.source_index).first(), "该点已有复核任务正在运行")
     magic_bridge.configured_solver()
     files = _submitted(row, row.attempt)
     _check_launch_version(files)
@@ -485,9 +632,11 @@ def retry(db, row):
     try:
         detail = {k: old[k] for k in ("deck", "inputs", "token", "revision", "requested_ns", "candidate",
                                       "generator", "review",
-                                      "mode", "hashes", "source_no", "source_task")}
+                                      "mode", "hashes", "source_no", "source_task", "source_path", "family", "uploaded", "pin_digest")
+                  if k in old}
         detail.update(attempts=[*old.get("attempts", []), dict(attempt=row.attempt, status=row.status,
-                      message=old.get("message"), ended_at=old.get("ended_at"))], message="重新排队，保留原编号",
+                      message=old.get("message"), ended_at=old.get("ended_at"), solver_path=old.get("solver_path"))],
+                      message="重新排队，保留原编号",
                       archive=str(staged))
         row.detail, row.attempt, row.status, row.cancel, row.catalog = detail, attempt, "queued", False, None
         db.flush()
@@ -510,7 +659,7 @@ def report_zip(row, left=None, right=None):
     return magic_rebuild.zipped(magic_evidence.documents(report))
 
 
-def package(row, *, inputs=False, attempt=None):
+def package(row, *, inputs=False, attempt=None, output=None):
     attempt = row.attempt if attempt is None else attempt
     require(1 <= attempt <= row.attempt, "复核次数不存在")
     require(inputs or row.status not in ACTIVE or attempt < row.attempt, "请在该次运行结束后下载完整结果")
@@ -534,7 +683,7 @@ def package(row, *, inputs=False, attempt=None):
                 require(filename in allowed, "原始归档缺少文件，请核查数据目录")
                 if filename != name:
                     extras.append((here/filename, filename))
-    tmp = SpooledTemporaryFile(max_size=8*1024**2)
+    tmp = output if output is not None else SpooledTemporaryFile(max_size=8*1024**2, dir=root())
     try:
         with ZipFile(tmp, "w", allowZip64=True) as z:
             for filename, raw in frozen.items():
@@ -551,8 +700,10 @@ def package(row, *, inputs=False, attempt=None):
                         if expected:
                             digest.update(chunk)
                 require(not expected or digest.hexdigest() == expected, f"归档中的 {filename} 已发生变化")
-        tmp.seek(0)
+        if output is None:
+            tmp.seek(0)
         return tmp
     except BaseException:
-        tmp.close()
+        if output is None:
+            tmp.close()
         raise

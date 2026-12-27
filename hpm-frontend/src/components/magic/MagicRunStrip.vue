@@ -13,7 +13,7 @@
         <span class="mr-name">{{ taskId ? '#' + r.display_no : runLabel(r) }}</span>
         <small>{{ relation(r) }}</small>
         <small v-if="!taskId && r.counts">{{ r.counts.time }} 时序 · {{ r.counts.frequency }} 频谱 · {{ num(r.counts.field) }} 场帧 · {{ num(r.counts.particles) }} 粒子帧</small>
-        <small :class="isActive(r) ? 'pending' : r.status === 'completed' ? 'done' : 'issue'">
+        <small :class="isActive(r) || r.status === 'ready' ? 'pending' : r.status === 'completed' ? 'done' : 'issue'">
           {{ r.cancel && isActive(r) ? '正在取消' : labels[r.status] }}
           {{ isActive(r) && r.progress?.percent != null ? Math.round(r.progress.percent) + '%' : '' }}
         </small>

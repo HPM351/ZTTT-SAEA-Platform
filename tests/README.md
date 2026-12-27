@@ -46,6 +46,7 @@
 | 文件 | 主要断言 |
 |---|---|
 | `test_workflow_workspace.py` | 工作区预览、备份、切库、旧库兼容、配置、会话隔离、历史、波形、训练日志、单位、Excel、旧调用回填 |
+| [MAGIC 文件与独立转译](test_magic_library.py)、[手动确认](test_magic_confirmation.py) | 自动扫描与路径核验、按记录追溯、归档迁移和异常回滚、源文件变化、显式确认与重复提交保护 |
 | `test_workflow_tasks.py` | 工程副本、参数、配置、预检、扫参、批量算法、互斥、终止与断点恢复、WS、归档与删除 |
 | `test_workflow_bo.py` | 逐点任务、暂停撤销与确认、进度读取时序、停止续跑、建议顺序、复盘和调用详情 |
 | `test_workflow_assistant.py` | 多任务和文档模式、流中断、模型回退、上下文、历史隔离、排序、Word 与 Markdown |
@@ -54,7 +55,7 @@
 | `test_tube_describe.py`、`test_precheck.py`、`test_cold_bo.py` | 建模历史树从工程文件夹或 `.cst` 文件内部读取；工程结构读不出来时物理角色和手填腔数补齐管子参数；补充角色的校验与提示词；体检记下腔数和阳极内半径的来源，“这次不生效”写明缺的是哪一样 |
 | `test_bo_replay.py`、`test_bo_search_replay.py`、`test_bo_gp_window.py`、`test_bo_state_report.py`、`test_bo_history_readonly.py`、`test_bo_report_index.py` | 离线回放：底本冻结与三版本身份、存档轨迹与去重口径、决策重放与开关对照、GP 精度与稳态窗口、复用筛选与追加一致性、只读库快照与 WAL、以及报告分母的汇总索引。真实回放报告仅保存在本机的 `docs/bo_replay/` 中，公开测试使用合成夹具 |
 | [Vue 边界回归](../hpm-frontend/tests/contract-regressions.test.cjs) | 使用 Vue 编译器读取视图中的实际函数，在受控环境模拟预检返回顺序、配置重载、手动映射、频谱坐标轴、零概率和跨模型历史 |
-| [浏览器工作流](../hpm-frontend/e2e/workflows.test.mjs) | 首页到指定任务、波形和导出，设置保存与重载，扫参和优化分别保存、启动、接收 WS 并回查每条记录，文档上传和流式回答、保存和移除，神经网络加载和预测显示，切换波形后核对图表实际绘制的时间和频率轴 |
+| [浏览器工作流](../hpm-frontend/e2e/workflows.test.mjs) | 首页到指定任务、波形和导出，设置保存与重载，扫参和优化分别保存、启动、接收 WS 并回查每条记录，文档上传和流式回答、保存和移除，神经网络加载和预测显示，切换波形后核对图表实际绘制的时间和频率轴，验证 MAGIC 单工程转译、返回核对、归档切换和记录查询 |
 | `test_home_summary.py`、`test_rag_model_lifecycle.py` | 首页多单位纪录、104 项混合任务的查询数上限，检索状态、路径隔离与模型生命周期 |
 
 ### 测试隔离与边界
@@ -64,6 +65,8 @@
 真实 Vue、FastAPI、SQLite、序列化、推送和文件读写参与联调。文件选择、求解器、模型服务和安装器等外部边界在这套回归中采用替身。桌面脚本入口用 TestClient 接管服务启动。Rust 测试覆盖窗口布局和安装后的数据目录选择，包括旧版目录、引导文件和不可写目录。
 
 ## Windows 发行验收
+
+每次更新先按[说明同步清单](../desktop/README.md#每次更新都要同步的说明)核对手册、项目说明、专项指南、下载页和本版更新日志。涉及 MAGIC 时，用临时工作区检查单个工程转译后仍在等待确认，重开能看到原输入，未配置求解器也能导出。用模拟任务核对手动运行、文件归档和工作台读取。此项不验证真实求解的物理等价性。
 
 - [补丁测试](test_build_patches.py)在 Windows 编译独立更新器，使用临时安装树和模拟注册信息验证文件替换、意外中断恢复、失败回滚、重复执行、原文件被修改和用户数据保留。签名与镜像测试需要安装开发依赖中的 `cryptography`。
 - [注册表隔离测试](IsolatedRegistryPatchHost.cs)在测试进程内将 HKCU 映射到专属临时键，执行正式编译方式生成的补丁。覆盖仅允许写值、拒绝写值、登记版本滞后和单独重试。静默模式返回码 `3` 表示程序更新成功，但 Windows 显示版本未同步。

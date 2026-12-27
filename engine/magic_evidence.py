@@ -93,7 +93,8 @@ def report(row, deck, catalog, *, status=None, code=None, mapping=None, left=Non
     source = magic_confirmation._input(mapping) if mapping else None
     if source:
         source["review"] = magic_results.review_with_results(source.get("review"), catalog)
-    origin = ("固定程序生成" if generated else "外部手动关联，未核验模型一致性" if candidate else
+    translated = data.get("mode") == "translation"
+    origin = ("独立转译 · CST 工程存档参数" if translated else "固定程序生成" if generated else "外部手动关联，未核验模型一致性" if candidate else
               "外部独立观测，未关联 CST")
     identity = (f"MAGIC #{row.display_no} · 来源 CST #{data.get('source_no')}" if row.display_no else row.name)
     if row.display_no and not generated:
@@ -104,7 +105,8 @@ def report(row, deck, catalog, *, status=None, code=None, mapping=None, left=Non
                source_no=data.get("source_no"), mode=data.get("mode"), record_count=row.after_gen,
                message=f"{identity} · {origin} · 第 {row.attempt} 次", cst=candidate, input=source,
                project_revision=data.get("revision"), physical_equivalence_verified=False,
-               note=magic_confirmation.NOTE if candidate else "此文件只报告 MAGIC 原生观测，未认定其对应任何 CST 设计点。",
+               note=("按 CST 存档参数独立转译，未执行 CST 求解或优化。仅报告 MAGIC 原生观测。" if translated else
+                     magic_confirmation.NOTE if candidate else "此文件只报告 MAGIC 原生观测，未认定其对应任何 CST 设计点。"),
                native=native,
                magic=dict(launched=generated, log=catalog["log"], table=table,
                           returncode=data.get("exit_code") if code is None else code,
