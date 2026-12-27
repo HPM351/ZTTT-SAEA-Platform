@@ -24,7 +24,7 @@
     </label>
     <div class="mw-note">
       <strong>适配范围</strong>
-      <p>目前支持已核验建模历史的 A8、CTX12 工程。结构或源设置无法识别时会给出原因，不会按文件名套用模板。</p>
+      <p>目前支持已核验建模历史的 A8、A12 工程。结构或源设置无法识别时会给出原因，不会按文件名套用模板。</p>
       <p v-if="root" class="mw-path">归档位置　{{ root }}</p>
     </div>
     <div class="mw-note warning" role="alert" v-if="error">{{ error }}</div>

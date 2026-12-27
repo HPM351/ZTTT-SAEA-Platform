@@ -1,4 +1,4 @@
-"""Optional developer check of A8 / CTX12 inputs against existing CAD queries (Shapely 2).
+"""Optional developer check of A8 / A12 inputs against existing CAD queries (Shapely 2).
 
 Read ASCII commands and a previously captured CAD table or directed sample set. Never connect to CST/MAGIC.
 The reference must be from the same project and candidate. Object volumes can overlap.
@@ -242,7 +242,7 @@ def query_points(parameters):
 
 
 def ctx_query_points(p):
-    """Global Cartesian samples for the supported cooled CTX12 history, in mm."""
+    """Global Cartesian samples for the supported cooled A12 history, in mm."""
     import random
     out = []
     def add(kind, r, phi, z):
@@ -303,7 +303,10 @@ def compare_samples(bundle, raw):
     require(sha(deck) == report["readback"]["sha256"], "待核对的 M3D 文件摘要不符")
     ref = json.loads(raw)
     family = report["source"]["family"]
-    require(family in ("a8", "ctx12") and ref.get("schema") == family+"-cad-membership-1" and ref.get("units") == "mm" and
+    if family == "ctx12":
+        family = "a12"
+    schemas = ("a12-cad-membership-1", "ctx12-cad-membership-1") if family == "a12" else ("a8-cad-membership-1",)
+    require(family in ("a8", "a12") and ref.get("schema") in schemas and ref.get("units") == "mm" and
             ref.get("system") == "global XYZ", "CAD 样本格式、单位或坐标系不符")
     require(ref["source_sha256"] == report["source"]["sha256"], "CAD 样本与输入文件不属于同一工程")
     point = report.get("candidate")

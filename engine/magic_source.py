@@ -127,7 +127,7 @@ def resolve(rows, overrides):
 _ROLES = {
     "a8": dict(port=77, signal=41, excitation=81, magnetic=75, source=151, output=135, solver=159,
                emitter=124, cap=129, feed=131),
-    "ctx12": dict(port=25, signal=26, excitation=34, magnetic=35, source=28, output=33, solver=68,
+    "a12": dict(port=25, signal=26, excitation=34, magnetic=35, source=28, output=33, solver=68,
                   emitter=22, copper=42),
 }
 _FIELDS = {
@@ -141,12 +141,19 @@ _FIELDS = {
 # Keyed on the ordered operations, never on a filename, project revision or candidate values.
 _PROFILES = {
     "e0b052adc93a02761920f9fc578d681727c4b9ab8cc39bdf45842a0c80c4cdbb": "a8",
-    "dc66b047d60149a9855cef74e37b6d67c1fbd990a6e104437154491c6a87be1c": "ctx12",
-    "31eb677ab402b5c93ba030ef2efb75ae60208e7fc033923b32b729ce177498d1": "ctx12",
+    "dc66b047d60149a9855cef74e37b6d67c1fbd990a6e104437154491c6a87be1c": "a12",
+    "31eb677ab402b5c93ba030ef2efb75ae60208e7fc033923b32b729ce177498d1": "a12",
 }
 
 
+def family_label(family):
+    """Show the current name without rewriting evidence from previous versions."""
+    return "A12" if family in ("a12", "ctx12") else family
+
+
 def history_id(history, family):
+    if family == "ctx12":
+        family = "a12"
     locations = {idx: role for role, idx in _ROLES[family].items()}
     content = []
     for idx, row in enumerate(history):

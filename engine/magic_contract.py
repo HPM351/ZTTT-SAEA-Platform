@@ -13,7 +13,8 @@ from .magic_source import require
 
 def _schema(parts, physics, setup, diagnostics):
     identity = setup["identity"]
-    yield f'HEADER DEVICE "CST {identity["family"]} HPM-{identity["tag"]}"'
+    label = "A12" if identity["family"] == "a12" else identity["family"]
+    yield f'HEADER DEVICE "CST {label} HPM-{identity["tag"]}"'
     yield 'HEADER REMARKS "Static export. Check source feedback and output termination."'
     yield from ("TERMINATE ERROR", "GRAPHICS NOPAUSE", "GRAPHICS NOWINDOW", "SYSTEM POLAR")
     for i, part in enumerate(parts):

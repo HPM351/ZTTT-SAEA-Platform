@@ -31,6 +31,14 @@ class MagicBridgeTests(unittest.TestCase):
                          "CTXVoltageMax = +500.4kilovolts ;\n"
                          "FUNCTION CTXBz(r,phi,z) = 0.65tesla ;\n! example = 0.11tesla ;\n")
 
+    def test_a12_template_supports_previous_filename_and_prefers_current_name(self):
+        original = self.template.read_text(encoding="utf-8")
+        self.assertEqual(self.template.name, "A12_pic_1M.m3d")
+        self.template.rename(self.root / "CTX12_pic_1M.m3d")
+        self.assertIn("slot_z2 = 10mm", bridge.generate_deck({"slot_z2": 10}, self.root).read_text("utf-8"))
+        self.template.write_text("! A12\n" + original, encoding="utf-8")
+        self.assertTrue(bridge.generate_deck({"slot_z2": 10}, self.root).read_text("utf-8").startswith("! A12"))
+
     def test_unrecognized_value_unit_or_ambiguous_target_rejected(self):
         for text in ("! slot_z2 = 1mm;", "slot_z2 = a+3mm;", "slot_z2 = 8cm;",
                      "slot_z2 = 2mm;\nslot_z2 = 3mm;", "slot_z2 = 8mm"):

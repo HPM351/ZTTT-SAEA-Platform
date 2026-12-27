@@ -1,6 +1,12 @@
 import axios from "axios";
 
 export const base = "/api/magic";
+
+export function familyName(family) {
+  const name = String(family ?? "").toUpperCase();
+  return name === "CTX12" ? "A12" : name;
+}
+
 export const labels = {
   ready: "待确认", queued: "排队中", starting: "启动中", running: "计算中", cancelling: "停止中", indexing: "整理结果",
   completed: "已完成", failed: "失败", cancelled: "已取消", incomplete: "结果不完整", interrupted: "已中断", quarantined: "已隔离",

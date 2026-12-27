@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkedDeckDigests, cstWaveKeys, togglePoint, matchChannel, metricScale, isActive, canRetry, relation, pickChannel } from "../src/utils/magicReview.js";
+import { familyName, checkedDeckDigests, cstWaveKeys, togglePoint, matchChannel, metricScale, isActive, canRetry, relation, pickChannel } from "../src/utils/magicReview.js";
+
+test("十二腔型号显示为 A12，旧记录沿用原始标识", () => {
+  assert.equal(familyName("a12"), "A12");
+  assert.equal(familyName("ctx12"), "A12");
+  assert.equal(familyName("CTX12"), "A12");
+  assert.equal(familyName("a8"), "A8");
+});
 
 test("提交要求所有选点按点击顺序具有本次核对单和完整输入摘要", () => {
   const a = { index: 3, digest: "a".repeat(64), review: { alerts: [] } };

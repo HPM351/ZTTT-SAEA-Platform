@@ -34,7 +34,7 @@ def pack(entries):
     return b"".join(pieces)
 
 
-def fixture(family="ctx12"):
+def fixture(family="a12"):
     a8 = family == "a8"
     history = [{"hidden": False, "type": "vba", "code": [], "caption": str(i)} for i in range(160 if a8 else 70)]
 
@@ -160,12 +160,20 @@ class MagicExportTests(unittest.TestCase):
         self.entries = fixture()
         self.path.write_bytes(pack(self.entries))
         self.profiles = patch.dict(ms._PROFILES, {ms.history_id(fixture(fam)[1][1]["history"], fam): fam
-                                                for fam in ("a8", "ctx12")})
+                                                for fam in ("a8", "a12")})
         self.profiles.start()
         self.addCleanup(self.profiles.stop)
 
+    def test_a12_identifies_the_same_history_and_keeps_existing_evidence_readable(self):
+        history = self.entries[1][1]["history"]
+        self.assertEqual(ms.history_id(history, "ctx12"), ms.history_id(history, "a12"))
+        self.assertEqual(ms.family_label("ctx12"), "A12")
+        bundle = export_project(self.path)
+        self.assertIn("模型族 A12", bundle["README.md"].decode("utf-8"))
+        self.assertEqual(json.loads(bundle["source.json"])["family"], "a12")
+
     def test_both_profiles_are_parametric(self):
-        for family, copies in [("ctx12", 12), ("a8", 8)]:
+        for family, copies in [("a12", 12), ("a8", 8)]:
             self.path.write_bytes(pack(fixture(family)))
             before = ms.fingerprint(self.path)
             bundle = export_project(self.path)
@@ -173,6 +181,8 @@ class MagicExportTests(unittest.TestCase):
             self.assertTrue(data["readback"]["passed"])
             self.assertFalse(data["readback"]["solver_started"])
             self.assertFalse(data["physical_equivalence_verified"])
+            self.assertEqual(data["source"]["family"], family)
+            self.assertIn(b'CST A12 HPM-' if copies == 12 else b'CST a8 HPM-', bundle["verify.m3d"])
             self.assertEqual(data["geometry"]["copies"]["slot"], copies)
             self.assertEqual(data["geometry"]["emitter"]["z_mm"], [6, 42])
             self.assertEqual(data["physics"]["magnetic_T"], [0, 0, .22])
@@ -476,7 +486,7 @@ class MagicExportTests(unittest.TestCase):
                                 (b"gapref SUFFIX refvolts", b"gapline SUFFIX refvolts"),
                                 (b"J_DRIVER.DA gapline", b"J_DRIVER.DA gapref"),
                                 (b"TIMING 30;", b"TIMING 1;"),
-                                (b'CST a8 HPM-', b'CST ctx12 HPM-'),
+                                (b'CST a8 HPM-', b'CST A12 HPM-'),
                                 (settings["identity"]["tag"].encode(), b"0"*24),
                                 (b")-z;", b")+z;"), (b"1.0000000000000000E+02*pulsen", b"1.*pulsen"),
                                 (b"DRIVER J3", b"DRIVER J2"), (b"INCLUDE sideband", b"INCLUDE world"),
@@ -625,7 +635,7 @@ class MagicExportTests(unittest.TestCase):
             _fields(b"\0"*512)
 
     def test_polar_mesh_retains_rotational_period_across_seam(self):
-        for family, n in [("a8", 4), ("ctx12", 6)]:
+        for family, n in [("a8", 4), ("a12", 6)]:
             self.path.write_bytes(pack(fixture(family)))
             mesh = json.loads(export_project(self.path)["mapping.json"])["numerics"]["mesh"]
             self.assertEqual(mesh["identical_azimuthal_sectors"], n)
@@ -647,7 +657,7 @@ class MagicRouteTests(unittest.TestCase):
             path = root/"source.cst"
             source = fixture()
             path.write_bytes(pack(source))
-            key = ms.history_id(source[1][1]["history"], "ctx12")
+            key = ms.history_id(source[1][1]["history"], "a12")
             engine = database._create_sqlite_engine(f"sqlite:///{(root/'test.db').as_posix()}")
             try:
                 database.Base.metadata.create_all(engine)
@@ -659,7 +669,7 @@ class MagicRouteTests(unittest.TestCase):
                     db.add(database.Checkpoint(**k))
                     db.add_all([database.Individual(**r) for r in rows])
                 with (patch.object(api_data_center, "SessionLocal", sessions),
-                      patch.dict(ms._PROFILES, {key:"ctx12"}), TestClient(main.app) as client):
+                      patch.dict(ms._PROFILES, {key:"a12"}), TestClient(main.app) as client):
                     url = "/api/tasks/sim_verify/magic-input"
                     self.assertEqual(client.get(url.replace("sim_verify","not_here")).status_code,404)
                     response = client.get(url)

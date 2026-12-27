@@ -76,7 +76,7 @@ class TranslationTests(unittest.TestCase):
         self.assertIsNone(row["source_index"])
         self.assertEqual(self.translate()["id"], row["id"])
         self.assertEqual(row["revision"], self.orig)
-        self.assertEqual(self.review["family"], "ctx12")
+        self.assertEqual(self.review["family"], "a12")
         self.assertTrue(self.review["parameters"] and self.review["comparisons"])
         path = Path(row["archive"])
         self.assertEqual((path/"verify.m3d").read_bytes(), self.review["deck"].encode("ascii"))

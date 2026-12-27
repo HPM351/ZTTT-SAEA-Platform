@@ -27,7 +27,8 @@ MAGIC_EXE = _magic_defaults["exe"]
 TEMPLATE_DIR: Optional[Path] = (
     Path(_magic_defaults["template_dir"]) if _magic_defaults["template_dir"] else None
 )
-TEMPLATE_NAME = "CTX12_pic_1M.m3d"
+TEMPLATE_NAME = "A12_pic_1M.m3d"
+_LEGACY_TEMPLATE_NAME = "CTX12_pic_1M.m3d"
 
 
 def _resolve_magic_exe() -> str:
@@ -92,7 +93,10 @@ def generate_deck(params: dict, output_dir: Path) -> Path:
     params: 物理单位参数 dict（与 policy.physical() 输出同格式）。
     返回生成的 .m3d 文件路径。
     """
-    template = _resolve_template_dir() / TEMPLATE_NAME
+    directory = _resolve_template_dir()
+    template = directory / TEMPLATE_NAME
+    if not template.exists() and (directory / _LEGACY_TEMPLATE_NAME).is_file():
+        template = directory / _LEGACY_TEMPLATE_NAME
     if not template.exists():
         raise FileNotFoundError(f"MAGIC 模板不存在: {template}")
 

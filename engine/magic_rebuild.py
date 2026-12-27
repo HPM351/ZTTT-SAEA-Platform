@@ -9,7 +9,7 @@ from .magic_deck import prepare, render
 from .magic_geometry import assembly
 from .magic_post import trace
 from .magic_readback import verify
-from .magic_source import GENERATOR_VERSION, Unsupported, number, require, sha, signature, source_model
+from .magic_source import GENERATOR_VERSION, Unsupported, family_label, number, require, sha, signature, source_model
 
 
 def _json(data):
@@ -122,7 +122,7 @@ def _note(mapping):
         origin = f"BO 任务 {_literal(candidate['task_id'])}，{role} #{candidate['index']}"
     rows = [
         "# CST → MAGIC3D 输入核对单", "", "**仅生成了输入。未启动求解器，尚未验证物理等价性。**", "",
-        f"- 来源为 {_literal(src['file'])}，模型族 {src['family']}，{origin}。",
+        f"- 来源为 {_literal(src['file'])}，模型族 {family_label(src['family'])}，{origin}。",
         f"- 原始工程 SHA-256 为 {src['sha256']}。",
         f"- 发射圆柱半径 {emission['radius_mm']:.10g} mm，轴向范围 {emission['z_mm'][0]:.10g} 至 "
         f"{emission['z_mm'][1]:.10g} mm。仅选择圆柱侧面，理论面积 {emission['surface_mm2']:.10g} mm²。",

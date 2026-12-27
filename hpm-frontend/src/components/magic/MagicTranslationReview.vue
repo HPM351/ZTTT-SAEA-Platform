@@ -6,7 +6,7 @@
     </div>
     <template v-else-if="preview">
       <div class="mw-facts">
-        <div><small>工程类型</small><strong>{{ preview.family.toUpperCase() }}</strong></div>
+        <div><small>工程类型</small><strong>{{ familyName(preview.family) }}</strong></div>
         <div><small>目标电压</small><strong>{{ fmt(preview.voltage / 1000,7) }} kV</strong></div>
         <div><small>轴向静磁场</small><strong>{{ fmt(preview.field,7) }} T</strong></div>
         <div><small>仿真时长</small><strong>{{ fmt(preview.duration,7) }} ns</strong></div>
@@ -57,7 +57,7 @@
 import { ref, shallowRef, watch } from "vue";
 import axios from "axios";
 import { FileDown, Play, Settings } from "lucide-vue-next";
-import { base, explain, fmt } from "../../utils/magicReview";
+import { base, explain, familyName, fmt } from "../../utils/magicReview";
 import MagicInputReview from "./MagicInputReview.vue";
 
 const props = defineProps({run:Object,solver:Object});

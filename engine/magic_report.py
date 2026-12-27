@@ -3,6 +3,8 @@ from html import escape
 import math
 import re
 
+from .magic_source import family_label
+
 
 def _text(value):
     if value is None:
@@ -159,7 +161,7 @@ def sections(report):
         yield "输入核对 · 同单位反读", ("项目", "CST 源工程与候选", "MAGIC 输入反读", "单位"), [
             (r["label"], r["cst"], r["magic"], r["unit"]) for r in source.get("comparison", [])]
         yield "模型与证据", ("项目", "记录", "说明"), [
-            ("模型族", source["source"]["family"], source["source"]["file"]),
+            ("模型族", family_label(source["source"]["family"]), source["source"]["file"]),
             ("腔数", source["copies"]["cav"], "按源工程的几何阵列计数"),
             ("槽数", source["copies"]["slot"], "跨越角度零点的体在 MAGIC 内会拆分"),
             ("网格单元", source["cells"], "生成文件声明的网格，尚未证明网格收敛"),

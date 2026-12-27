@@ -4,7 +4,7 @@ from bisect import bisect_left
 from statistics import median
 
 from .magic_geometry import Part
-from .magic_source import GENERATOR_VERSION, require, signature
+from .magic_source import GENERATOR_VERSION, family_label, require, signature
 
 # MAGIC3D 7.47 Double, SYSTEM POLAR, on-axis J3. A GRD dual radius of
 # 0.6180340051651 * dr was reproduced across four first-cell widths.
@@ -551,7 +551,7 @@ def commands(m, parts, geo, physics, setup):
     # Per-design identity echoed in LOG and the GRD header. Independent of
     # process, job number, timestamp and paths so repeated exports stay identical.
     tag = signature([m.evidence["sha256"], dict(m.values), GENERATOR_VERSION])[:24].upper()
-    yield f'HEADER DEVICE "CST {m.family} HPM-{tag}";'
+    yield f'HEADER DEVICE "CST {family_label(m.family)} HPM-{tag}";'
     yield 'HEADER REMARKS "Static export. Check source feedback and output termination.";'
     yield "TERMINATE ERROR;"
     yield "GRAPHICS NOPAUSE;"

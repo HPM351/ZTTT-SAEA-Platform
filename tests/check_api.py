@@ -102,7 +102,7 @@ def browser_fixtures(main, root):
     from test_magic_confirmation import MagicWorkflowTests, binary
     from engine import magic_installation as install, magic_queue, magic_source
     profile = geometry.fixture()
-    magic_source._PROFILES[magic_source.history_id(profile[1][1]["history"], "ctx12")] = "ctx12"
+    magic_source._PROFILES[magic_source.history_id(profile[1][1]["history"], "a12")] = "a12"
     (root / "standalone.cst").write_bytes(geometry.pack(profile))
     solver_dir = root / "solver"
     solver_dir.mkdir()

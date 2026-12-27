@@ -57,7 +57,7 @@
     </div>
     <p>{{ report.note }}</p>
     <details v-if="input">
-      <summary>输入核对与建模差异 · {{ input.source.family.toUpperCase() }} · {{ input.checked ? '静态反读通过' : '待核对' }}</summary>
+      <summary>输入核对与建模差异 · {{ familyName(input.source.family) }} · {{ input.checked ? '静态反读通过' : '待核对' }}</summary>
       <p>{{ input.source.file }} · {{ input.volumes }} 个几何对象 · {{ input.cells.toLocaleString() }} 个网格单元</p>
       <p>设定电压 {{ fmt(input.requested_V) }} V · 上升时间 {{ fmt(input.pulse_ns.Trise) }} ns ·
         磁场 [{{ input.magnetic_T.map(fmt).join(', ') }}] T · 仿真时长 {{ fmt(input.duration_ns) }} ns</p>
@@ -83,6 +83,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref } from "vue";
 import { useMessage } from "naive-ui";
+import { familyName } from "../utils/magicReview";
 
 const props = defineProps({ report: { type: Object, required: true } });
 const message = useMessage();

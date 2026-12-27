@@ -5,7 +5,7 @@
     <p>可以只导出输入包，也可以在核对后启动本机 MAGIC。复核不改变原任务评分和搜索预算。</p>
     <div class="mw-note mw-scope" role="note">
       <strong>实验性转换</strong>
-      <span>仅支持已适配的 A8、CTX12 建模历史。请核对截面和电参数，预览通过不代表两种求解器物理等价。</span>
+      <span>仅支持已适配的 A8、A12 建模历史。请核对截面和电参数，预览通过不代表两种求解器物理等价。</span>
     </div>
     <label>已完成的 BO 任务
       <select class="mw-input" aria-label="已完成的 BO 任务" :value="task" :disabled="!!busy" @change="$emit('task', $event.target.value)">

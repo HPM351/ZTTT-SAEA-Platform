@@ -177,7 +177,7 @@ def a8(m):
     yield cylinder(m, 124, "emitter")
 
 
-def ctx12(m):
+def a12(m):
     yield cylinder(m, 24, "airbody", "void")
     yield cylinder(m, 7, "block", "copper")
     yield from array(m, 3, 4, "cav", "void", 8)
@@ -222,9 +222,9 @@ def a8_volumes(parts):
 
 
 def assembly(m, physics):
-    require(m.family in ("a8", "ctx12"), "未登记的几何族")
+    require(m.family in ("a8", "a12"), "未登记的几何族")
     is_a8 = m.family == "a8"
-    parts = list(a8(m) if is_a8 else ctx12(m))
+    parts = list(a8(m) if is_a8 else a12(m))
     s = {p.name: p for p in parts}
     require(len(s) == len(parts), "实体名称冲突")
     block, rod, emitter = s["block"], s["rod"], s["emitter"]
@@ -259,7 +259,7 @@ def assembly(m, physics):
         require(slot.hi[2] <= block.hi[2] and s["coax"].hi[0] < guide.lo[0] and
                 s["channel1"].hi[0] <= rmax and s["channel2"].hi[0] <= rmax and
                 m.values["slot_z1"] < m.values["slot_z2"] and m.values["mode_converter_h"] > m.values["trik"],
-                "CTX12 槽口、端部或同轴结构非法")
+                "A12 槽口、端部或同轴结构非法")
     details = {
         "domain_mm": {"radius": rmax, "z_min": start, "z_max": zout, "output_radius": guide.lo[0]},
         "emitter": {"radius_mm": emitter.hi[0], "z_mm": [emitter.lo[2], emitter.hi[2]],

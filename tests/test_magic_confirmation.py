@@ -208,7 +208,7 @@ class MagicWorkflowTests(unittest.TestCase):
         self.scenario = "ok"
         self.client.headers.update({"X-HPM-Token": get_session_token()})
         for replacement in [patch.dict(magic_source._PROFILES, {
-                    magic_source.history_id(entries[1][1]["history"], "ctx12"): "ctx12"}),
+                    magic_source.history_id(entries[1][1]["history"], "a12"): "a12"}),
                 patch.object(magic_bridge, "get_magic_config", return_value=self.config),
                 patch.object(ms, "get_data_dir", return_value=self.source.parent),
                 patch.object(ms, "SessionLocal", self.sessions),

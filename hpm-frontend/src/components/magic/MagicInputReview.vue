@@ -4,7 +4,7 @@
         <h3 class="mw-grow">输入静态核对</h3>
         <slot />
       </div>
-      <p>{{ review.family.toUpperCase() }} · {{ review.generator }} · {{ review.cells.toLocaleString() }} 个网格单元 · {{ review.comparisons.length }} 项数值反读通过</p>
+      <p>{{ familyName(review.family) }} · {{ review.generator }} · {{ review.cells.toLocaleString() }} 个网格单元 · {{ review.comparisons.length }} 项数值反读通过</p>
       <div v-if="facts" class="mw-note mw-input-facts">
         <div>方向核对 {{ facts.angular_checks }} 个角区间 · 入口电壁 z = {{ fmt(facts.zmin_mm, 8) }} mm · 预计写表 {{ facts.expected_tables }} 条</div>
         <div v-if="facts.converter">锥壁{{ facts.converter.refined ? '已局部加密' : '静态核对' }} · 最薄处 {{ facts.converter.min_layers }} 格 · 相邻截层至少 {{ facts.converter.min_shared }} 格共面</div>
@@ -40,7 +40,7 @@
 <script setup>
 import { computed } from "vue";
 import MagicMeasures from "./MagicMeasures.vue";
-import { fmt } from "../../utils/magicReview";
+import { familyName, fmt } from "../../utils/magicReview";
 const props = defineProps({review: {type: Object, required: true}, hideSections: Boolean});
 const facts = computed(() => props.review.review);
 </script>
