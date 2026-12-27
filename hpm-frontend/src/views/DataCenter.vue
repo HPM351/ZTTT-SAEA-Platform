@@ -16,6 +16,12 @@
           </n-button>
         </div>
 
+        <div class="magic-library-link">
+          <n-button block secondary type="primary" size="small" @click="openMagic()">
+            <template #icon><n-icon><Activity /></n-icon></template>MAGIC 工作台
+          </n-button>
+          <n-button secondary size="small" @click="openMagic('', 'import')">导入结果</n-button>
+        </div>
         <div class="task-filter-rail" role="tablist" aria-label="归档类型筛选" :style="{ '--filters': TASK_FILTER_OPTIONS.length }">
           <span
             class="task-filter-slider"
@@ -129,36 +135,74 @@
               :disabled="!individualData.length || !!exportingTaskId"
               :loading="exportingTaskId === selectedTask.id"
               :title="individualData.length ? '下载 Excel 工作簿' : '任务需要有已保存的样本才能导出'"
-              @click="exportToExcel(selectedTask.id)"
+              @click="exportTaskFile(selectedTask.id)"
             >
               <template #icon
                 ><n-icon><Download /></n-icon
               ></template>
               导出 Excel
             </n-button>
-            <n-popconfirm :key="selectedTask.id" @positive-click="deleteTask(selectedTask.id)">
-              <template #trigger>
-                <n-button
-                  type="error"
-                  secondary
-                  :disabled="['running', 'stopping'].includes(selectedTask.status)"
-                >
-                  <template #icon
-                    ><n-icon><Trash2 /></n-icon
-                  ></template>
-                  彻底删除
-                </n-button>
-              </template>
-              <template v-if="isDataset">确定删除此数据集和已保存波形吗？删除后无法恢复，新任务将不再复用此数据集。原始 CST 工程和结果目录会保留。</template>
-              <template v-else>确定彻底删除该任务吗？该任务在数据库中的迭代记录、样本、波形、断点、在线学习日志、大模型调用和 AI 对话记录将一并删除，无法恢复。磁盘上的任务归档文件夹会保留。删除后会尝试压缩数据库文件，操作结果将显示压缩是否完成。</template>
-            </n-popconfirm>
+            <n-button
+              v-if="selectedTask.status === 'completed' && !isLogArchive && isColdBoConfig(selectedTask.config_json)"
+              secondary type="primary" :disabled="!individualData.length"
+              title="从实测点生成输入，或在本机并行复核"
+              @click="openMagic(selectedTask.id, 'new')">
+              <template #icon><n-icon><Activity /></n-icon></template>MAGIC 复核
+            </n-button>
+            <n-button type="error" secondary :disabled="!canDeleteTask" @click="showDeleteDialog = true">
+              <template #icon><n-icon><Trash2 /></n-icon></template>
+              彻底删除
+            </n-button>
           </n-space>
         </div>
+
+        <n-modal
+          :key="selectedTask.id"
+          v-model:show="showDeleteDialog"
+          preset="dialog"
+          type="error"
+          transform-origin="center"
+          style="width: min(500px, calc(100vw - 32px))"
+          :title="deleteTitle"
+          :aria-label="deleteTitle"
+          :closable="false"
+          :mask-closable="!deleting"
+          :close-on-esc="!deleting"
+          :loading="deleting"
+          negative-text="取消"
+          positive-text="确认删除"
+          :negative-button-props="{ size: 'medium', disabled: deleting }"
+          :positive-button-props="{ size: 'medium' }"
+          @positive-click="deleteTask(selectedTask.id)"
+        >
+          <template #icon><Trash2 /></template>
+          <div class="archive-delete">
+            <div class="archive-delete-target">
+              <strong>{{ selectedTask.name || selectedTask.id }}</strong>
+              <small v-if="selectedTask.name && selectedTask.name !== selectedTask.id">{{ selectedTask.id }}</small>
+            </div>
+            <template v-if="isDataset">
+              <p>数据集和已保存的波形将永久删除，无法恢复。新任务将不能再复用这份数据。</p>
+              <p>原始 CST 工程和结果目录会保留。</p>
+            </template>
+            <template v-else>
+              <p>数据库中的迭代记录、样本、波形、断点、在线学习日志、大模型调用和关联的 AI 对话将永久删除，无法恢复。</p>
+              <p>磁盘上的归档文件夹会保留。已完成的 MAGIC 记录会转为独立数据集。</p>
+            </template>
+            <small>删除后将尝试压缩数据库，并提示压缩结果。</small>
+          </div>
+        </n-modal>
 
         <n-alert v-if="isDataset" type="info" :bordered="false">
           同一工程的 BO 任务开启历史复用后会自动筛选兼容样本。「带入 BO 配置」仅载入变量、目标和算法设置，不会启动求解。
         </n-alert>
-        <n-grid v-if="!isLogArchive" :x-gap="24" :y-gap="24" :cols="isSweepTask || isDataset ? 3 : 4" class="stats-grid">
+        <MagicRunStrip v-if="!isLogArchive && isColdBoConfig(selectedTask.config_json)"
+          :task-id="selectedTask.id" :revision="reviewRevision"
+          @open="id => openMagic(selectedTask.id, 'view', id)" />
+        <MagicReviewPanel v-if="selectedTaskStats.magicReview" :key="selectedTaskStats.magicReview.run_id"
+          :report="selectedTaskStats.magicReview" />
+
+        <n-grid v-if="!isLogArchive" :x-gap="24" :y-gap="24" :cols="isSweepTask || isDataset || missingObjective(selectedTask?.config_json) ? 3 : 4" class="stats-grid">
           <n-gi>
             <n-card v-if="isDataset" size="small" title="原工程运行数" class="stat-card">
               <span class="stat-value">{{ selectedTask.config_json?.cstDataset?.total ?? '—' }}</span>
@@ -168,7 +212,7 @@
             </n-card>
           </n-gi>
 
-          <n-gi v-if="!isSweepTask && !isDataset">
+          <n-gi v-if="!isSweepTask && !isDataset && !missingObjective(selectedTask?.config_json)">
             <n-card
               size="small"
               :title="championTitle"
@@ -472,7 +516,7 @@
                   <span class="point-metric-name">{{ item.name }}</span>
                   <strong class="point-metric-val">{{ item.value }}</strong>
                 </div>
-                <div v-if="!isDataset && currentViewingInd?.score != null" class="point-metric-pill">
+                <div v-if="!isDataset && !isSweepTask && currentViewingInd?.score != null" class="point-metric-pill">
                   <span class="point-metric-name">{{ scoreTitle }}</span>
                   <strong class="point-metric-val is-score">{{ formatScore(trueScore(currentViewingInd.score, selectedTask?.config_json)) }}</strong>
                 </div>
@@ -629,9 +673,12 @@
             ><n-icon><Database /></n-icon
           ></template>
         </n-empty>
+        <MagicRunStrip :revision="reviewRevision" @open="id => openMagic('', 'view', id)" />
       </div>
     </div>
     <BoBaselineDialog ref="baselineDialog" :busy="!!resumingTaskId" @submit="resumeBaseline" />
+    <MagicWorkbench v-if="workbench.show" v-model:show="workbench.show" :task-id="workbench.task"
+      :run-id="workbench.run" :initial-page="workbench.page" @changed="reviewRevision++" />
     <AIPanel
       v-if="!isDataset"
       :visible="aiPanelVisible"
@@ -646,7 +693,7 @@
 
 <script setup>
 import { NIcon, useMessage, NButton, NTag } from "naive-ui";
-import { ref, onMounted, reactive, h, nextTick, onUnmounted, computed, inject, watch } from "vue";
+import { defineAsyncComponent, ref, onMounted, reactive, h, nextTick, onUnmounted, computed, inject, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   Database,
@@ -661,6 +708,8 @@ import {
 } from "lucide-vue-next";
 import AIPanel from "../components/AIPanel.vue";
 import BoBaselineDialog from "../components/BoBaselineDialog.vue";
+import MagicRunStrip from "../components/magic/MagicRunStrip.vue";
+import MagicReviewPanel from "../components/MagicReviewPanel.vue";
 import SegmentedToggle from "../components/SegmentedToggle.vue";
 import LlmDocument from "../components/LlmDocument.vue";
 import LlmJsonCards from "../components/LlmJsonCards.vue";
@@ -669,7 +718,7 @@ import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
 import { analyzePoint, bestRankedPoint, BO_STATUS_META, boLabelDisplay } from "../utils/boPointAnalysis";
-import { coldBoObjective, isColdBoConfig, scoreColumnTitle, trueScore } from "../utils/boScore";
+import { coldBoObjective, isColdBoConfig, missingObjective, scoreColumnTitle, trueScore } from "../utils/boScore";
 import { waveformSeries } from "../utils/waveformSeries";
 import { buildDocument, factsCheck, toolTrace } from "../utils/llmDocument";
 
@@ -682,6 +731,12 @@ const TASK_FILTER_OPTIONS = [
 ];
 
 const message = useMessage();
+const reviewRevision = ref(0);
+const MagicWorkbench = defineAsyncComponent(() => import("../components/magic/MagicWorkbench.vue"));
+const workbench = reactive({ show: false, task: "", run: "", page: "view" });
+function openMagic(task = "", page = "view", run = "") {
+  Object.assign(workbench, { show: true, task, page, run });
+}
 const route = useRoute();
 const router = useRouter();
 const isDarkMode = inject("globalTheme", ref(true));
@@ -720,6 +775,12 @@ const taskFilterSliderStyle = computed(() => {
 });
 const selectedTaskId = ref(null);
 const selectedTask = ref(null);
+const showDeleteDialog = ref(false);
+const deleting = ref(false);
+const canDeleteTask = computed(() => selectedTask.value && !deleting.value &&
+  !["running", "stopping"].includes(selectedTask.value.status));
+// 已打开的确认框只对当时选中的归档有效。
+watch(selectedTask, () => { showDeleteDialog.value = false; }, { flush: "sync" });
 const aiPanelVisible = ref(false);
 let consumedRouteTaskId = "";
 let taskRequest;
@@ -781,6 +842,7 @@ const isSweepTask = computed(() => selectedTask.value?.id?.startsWith("sweep_") 
 const isNnTask = computed(() => selectedTask.value?.id?.startsWith("nn_") || false);
 const isLogArchive = computed(() => selectedTask.value?.status === "archived_logs");
 const isDataset = computed(() => selectedTask.value?.status === "imported");
+const deleteTitle = computed(() => isDataset.value ? "彻底删除此数据集？" : "彻底删除此任务？");
 // “得分”是什么按算法叫（utils/boScore.js）：混合 BO 没有综合分，可行点记的是主目标的值（最小化目标是相反数），
 // 单点详情和冠军卡里写主目标的名字、显示真实值；别的算法是综合得分
 const scoreTitle = computed(() => scoreColumnTitle(selectedTask.value?.config_json));
@@ -1126,7 +1188,7 @@ const fetchTasks = async () => {
     }
     if (selectedTaskId.value) {
       const latest = tasks.value.find((task) => task.id === selectedTaskId.value);
-      if (latest) selectedTask.value = latest;
+      if (latest) await selectTask(latest, true);
       else selectTask(null);
     }
   } catch (e) {
@@ -1266,12 +1328,12 @@ const scoreColumn = (config) => {
   };
 };
 
-const selectTask = async (task) => {
+const selectTask = async (task, refresh = false) => {
   taskRequest?.abort();
   waveformRequest?.abort();
   selectedTaskId.value = task?.id ?? null;
   selectedTask.value = task;
-  activeMainTab.value = isLogArchive.value ? "monitor" : "data";
+  if (!refresh) activeMainTab.value = isLogArchive.value ? "monitor" : "data";
   individualData.value = [];
   columns.value = [];
   llmCalls.value = [];
@@ -1279,6 +1341,7 @@ const selectTask = async (task) => {
   activeLlmCall.value = null;
   llmCallCache.clear();
   Object.assign(selectedTaskStats, {
+    magicReview: null,
     totalGens: null,
     topScore: null,
     bestMetrics: {},
@@ -1308,6 +1371,7 @@ const selectTask = async (task) => {
     const inds = Array.isArray(res.data) ? res.data : res.data?.individuals;
     if (!Array.isArray(inds)) throw new Error("样本列表格式异常");
     individualData.value = inds;
+    selectedTaskStats.magicReview = res.data?.magic_review ?? null;
 
     if (res.data.stats) {
       selectedTaskStats.totalGens = res.data.stats.totalGens;
@@ -1367,7 +1431,11 @@ const selectTask = async (task) => {
         },
       },
     ];
-    if (!imported) baseCols.push(scoreColumn(task?.config_json));
+    if (task.id.startsWith("sweep_")) {
+      baseCols[0] = { title: "组号", key: "ind_index", width: 72, sorter: "default" };
+      baseCols.push({ title: "所需读数完整", key: "is_valid", width: 112,
+        render: row => row.is_valid === true ? "是" : "否" });
+    } else if (!imported) baseCols.push(scoreColumn(task?.config_json));
 
     let dynamicCols = [];
     if (inds.length > 0) {
@@ -1404,6 +1472,7 @@ const selectTask = async (task) => {
       dynamicCols = displayKeys.map((k) => ({
         title: k,
         key: `metrics_json.${k}`,
+        className: "archive-metric",
         width: 88,
         render: (row) => {
           const val = row.metrics_json?.[k];
@@ -1414,7 +1483,7 @@ const selectTask = async (task) => {
         sorter: (a, b) => (Number(a.metrics_json?.[k]) || 0) - (Number(b.metrics_json?.[k]) || 0),
       }));
 
-      const bestInd = bestRankedPoint(inds);
+      const bestInd = task.id.startsWith("sweep_") || missingObjective(task.config_json) ? null : bestRankedPoint(inds);
       selectedTaskStats.topScore = bestInd?.score ?? null;
       selectedTaskStats.bestMetrics = Object.fromEntries(
         Object.entries(bestInd?.metrics_json || {}).filter(
@@ -1471,6 +1540,8 @@ onUnmounted(() => {
 });
 
 const deleteTask = async (id) => {
+  if (!showDeleteDialog.value || !canDeleteTask.value || id !== selectedTaskId.value) return false;
+  deleting.value = true;
   const { signal } = workspaceRequests;
   try {
     const { data } = await axios.delete(`${API_BASE}/tasks/${encodeURIComponent(id)}`, { signal });
@@ -1487,29 +1558,38 @@ const deleteTask = async (id) => {
       e.response?.data?.message ||
       e.message;
     message.error(`删除失败: ${detail}`);
+    return false;
+  } finally {
+    deleting.value = false;
   }
 };
 
-const exportToExcel = async (id) => {
+const exportTaskFile = async (id, format = "excel") => {
   if (exportingTaskId.value) return;
   const { signal } = workspaceRequests;
-  exportingTaskId.value = id;
+  const magic = format === "magic";
+  exportingTaskId.value = magic ? "magic/" + id : id;
   try {
-    const response = await fetch(`${API_BASE}/tasks/${encodeURIComponent(id)}/export`, { signal });
+    const endpoint = magic ? "magic-input" : "export";
+    const response = await fetch(`${API_BASE}/tasks/${encodeURIComponent(id)}/${endpoint}`, { signal });
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
       throw new Error(error.detail || `服务器返回 HTTP ${response.status}`);
+    }
+    if (magic && !response.headers.get("content-type")?.includes("application/zip")) {
+      throw new Error("未收到 MAGIC 输入包，请确认后端版本");
     }
     const blob = await response.blob();
     if (signal.aborted) return;
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `SAEA_Task_${id}.xlsx`;
+    link.download = magic ? `MAGIC_${id}.zip` : `SAEA_Task_${id}.xlsx`;
     document.body.appendChild(link);
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (magic) message.success("已生成 MAGIC 输入包。请先查看核对单和截面图，未启动仿真。");
   } catch (error) {
     if (!signal.aborted) message.error(`导出失败：${error.message}`);
   } finally {
@@ -1564,12 +1644,16 @@ const onWorkspaceChanged = () => {
 };
 
 onMounted(() => {
+  if (route.query.magic) openMagic(String(route.query.source || ""),
+    ["new","import"].includes(route.query.magic) ? route.query.magic : "view",
+    /^[a-f0-9]{32}$/.test(route.query.magic) ? route.query.magic : "");
   window.addEventListener("hpm-workspace-changed", onWorkspaceChanged);
   fetchTasks();
 });
 </script>
 
 <style scoped>
+.magic-library-link { display:grid; grid-template-columns: minmax(0,1fr) auto; gap:8px; margin:12px 0; }
 /* ==========================================================================
    DataCenter — Aligned with CstOpt Three-Layer Neumorphic System
    (Card -> Recessed Tray -> Raised Control)
@@ -1816,6 +1900,7 @@ onMounted(() => {
 
 .detail-header {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
   gap: 20px;
@@ -2007,6 +2092,23 @@ onMounted(() => {
   color: var(--text-secondary);
 }
 
+.archive-delete {
+  display: grid;
+  gap: 12px;
+  max-height: max(100px, calc(100vh - 180px));
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.archive-delete-target {
+  padding: 10px 14px;
+  background: var(--tray-bg);
+  border-radius: var(--radius-chip);
+}
+.archive-delete p { margin: 0; }
+.archive-delete small { display: block; color: var(--text-secondary); font-size: 13px; }
+.archive-delete-target small { font-family: var(--font-mono); }
+
 .archive-table {
   padding: 0 16px 12px;
   box-sizing: border-box;
@@ -2018,15 +2120,16 @@ onMounted(() => {
   background: transparent !important;
 }
 
+/* 固定列与普通列共用不透明底色，横向滚动时遮住经过其下方的文字。 */
 .data-tabs :deep(.n-data-table-th) {
   border-bottom: 1px solid var(--table-divider) !important;
-  background-color: var(--tray-bg) !important;
+  background: linear-gradient(var(--tray-bg), var(--tray-bg)), var(--surface-card) !important;
   color: var(--text-secondary) !important;
 }
 
 .data-tabs :deep(.n-data-table-td) {
   border-bottom: 1px solid var(--table-divider) !important;
-  background: transparent !important;
+  background: var(--surface-card) !important;
   transition: background-color var(--dur-fast) var(--ease-out);
 }
 
@@ -2036,6 +2139,10 @@ onMounted(() => {
 
 .data-tabs :deep(.n-data-table-tr:last-child .n-data-table-td) {
   border-bottom-color: transparent !important;
+}
+.data-tabs :deep(.n-data-table-td.archive-metric) {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .data-tabs :deep(.archive-id-tag) {
@@ -2362,6 +2469,9 @@ onMounted(() => {
 
 .empty-placeholder {
   height: 100%;
+  overflow: auto;
+  flex-direction: column;
+  gap: 30px;
   min-height: 320px;
   display: flex;
   align-items: center;

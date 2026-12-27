@@ -1,8 +1,11 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url' // ✨ 新增 1：引入 node 原生的 URL 解析模块
 
-// https://vite.dev/config/
+// An isolated preview can point Vite at a second loopback API without
+// changing the standard backend used by other development workspaces.
+const devPort = Number(loadEnv('development', process.env.HPM_DATA_DIR || process.cwd(), 'HPM_DEV_').HPM_DEV_API_PORT || 8000)
+const apiTarget = 'http://127.0.0.1:' + (Number.isInteger(devPort) && devPort > 0 && devPort <= 65535 ? devPort : 8000)
 export default defineConfig({
   plugins: [vue()],
   
@@ -19,12 +22,12 @@ export default defineConfig({
     proxy: {
       // 保持你原有的配置不变
       '/api': {
-        target: 'http://localhost:8000',
+        target: apiTarget,
         changeOrigin: true,
         ws: true,
       },
       '/ws': {
-        target: 'http://localhost:8000',
+        target: apiTarget,
         changeOrigin: true,
         ws: true,
       }

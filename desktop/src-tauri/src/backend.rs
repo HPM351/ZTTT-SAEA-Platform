@@ -66,6 +66,28 @@ fn boot_signal(line: &str) -> Option<BootSignal> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum ExitState {
+    Idle,
+    Running(String),
+    Busy,
+    Unknown,
+}
+
+fn decode_exit_state(body: &str) -> ExitState {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return ExitState::Unknown;
+    };
+    match value.get("state").and_then(Value::as_str) {
+        Some("idle") => ExitState::Idle,
+        Some("busy") => ExitState::Busy,
+        Some("running") => ExitState::Running(
+            value.get("task_id").and_then(Value::as_str).unwrap_or("后台任务").to_owned(),
+        ),
+        _ => ExitState::Unknown,
+    }
+}
+
 impl BackendManager {
     pub fn new() -> Self {
         Self {
@@ -370,21 +392,20 @@ impl BackendManager {
         (true, true)
     }
 
-    pub fn has_running_task(&self) -> Option<String> {
-        let base = self.active_api_base()?;
-        let url = format!("{}/api/get_running_task", base);
-        let resp = ureq::get(&url).timeout(Duration::from_secs(2)).call().ok()?;
-        let body = resp.into_string().ok()?;
-        let val: Value = serde_json::from_str(&body).ok()?;
-        if val.get("status").and_then(|v| v.as_str()) == Some("success") {
-            let name = val
-                .get("task_name")
-                .and_then(|v| v.as_str())
-                .or_else(|| val.get("task_id").and_then(|v| v.as_str()))
-                .unwrap_or("运行中任务");
-            return Some(name.to_string());
-        }
-        None
+    pub fn exit_state(&self) -> ExitState {
+        let Some(base) = self.active_api_base() else {
+            return ExitState::Unknown;
+        };
+        let result = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .get(&format!("{base}/api/desktop/exit_state"))
+            .set("X-HPM-Token", &self.config.session_token)
+            .call()
+            .ok()
+            .and_then(|response| response.into_string().ok());
+        result.as_deref().map(decode_exit_state).unwrap_or(ExitState::Unknown)
     }
 
     #[cfg(windows)]
@@ -682,6 +703,17 @@ mod default_data_dir_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn exit_requires_an_explicit_idle_response() {
+        use super::{decode_exit_state, ExitState};
+        assert_eq!(decode_exit_state(r#"{"state":"idle"}"#), ExitState::Idle);
+        assert_eq!(decode_exit_state(r#"{"state":"busy"}"#), ExitState::Busy);
+        assert_eq!(decode_exit_state(r#"{"state":"running","task_id":"a"}"#), ExitState::Running("a".into()));
+        for body in ["", "{}", "unavailable", r#"{"state":"timeout"}"#] {
+            assert_eq!(decode_exit_state(body), ExitState::Unknown);
+        }
+    }
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 

@@ -76,7 +76,7 @@ def _snapshot(path, dest, project):
             keep["env"] = {k: v for k,v in (cfg.get("env") or {}).items() if k in {"stableTime","useStableTime"}}
             algo = cfg.get("algo") or {}
             bo = {k: v for k, v in (algo.get("bo") or {}).items() if k in
-                  {"roles", "customRoles", "roleMode", "cavities", "centeredSlot", "slotParameters", "objective"}}
+                  {"roles", "customRoles", "roleMode", "cavities", "centeredSlot", "slotParameters", "parameterDecimals", "objective"}}
             keep["algo"] = {"type": algo.get("type"), "bo": bo}
             dst.execute("INSERT INTO tasks(id,name,cst_path,status,config_json,created_at) VALUES(?,?,?,?,?,?)",
                         (tid, name, orig, status, json.dumps(keep, ensure_ascii=False), created))
@@ -209,9 +209,14 @@ def _action(request, generate):
         project = client.existing(request.project, ".cst") if request.project else None
         ref = client.existing(request.reference, ".json") if request.reference else None
         # Pin the database at setup. MCP calls have no argument for selecting a database.
-        live = client.existing(database.DB_PATH) if not project and request.history else None
+        active_db = str(database.DB_PATH)
+        live = client.existing(active_db) if not project and request.history else None
         permissions = dict(history_db=live, allow_dataset_import=request.allow_dataset_import)
         result = dict(status="success", mode=runtime["mode"], **_probe(runtime, project, ref, **permissions))
+        if active_db != str(database.DB_PATH):
+            raise HTTPException(409, "工作区已切换，请重新生成接入提示词。")
+        if live:
+            result["history_db_path"] = active_db
         if project:
             result["project"] = str(project)
         if generate:

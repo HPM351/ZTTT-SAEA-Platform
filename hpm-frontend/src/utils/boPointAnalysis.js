@@ -6,6 +6,8 @@
  * 3) Measured constraint values, GP selection audit comparison, and LLM proposal details.
  */
 
+import { coldBoObjective, missingObjective } from "./boScore.js";
+
 export const BO_PHASE_LABELS = {
   baseline: "基准点",
   sensitivity: "开局设计",
@@ -279,8 +281,9 @@ function fmtNum(val, digits = 4) {
 }
 
 function fmtPct(val) {
+  if (typeof val !== "number" && (typeof val !== "string" || !val.trim())) return "缺测";
   const n = Number(val);
-  if (!Number.isFinite(n)) return "--";
+  if (!Number.isFinite(n)) return "缺测";
   return `${Number((n * 100).toPrecision(4))}%`;
 }
 
@@ -291,7 +294,7 @@ function fmtValue(val) {
   return JSON.stringify(val);
 }
 
-function describePointRole(bo, algoType) {
+function describePointRole(bo, algoType, improvement) {
   if (!bo) {
     if (algoType === "PSO") {
       return {
@@ -402,7 +405,7 @@ function describePointRole(bo, algoType) {
       roleBadge: "挑战者会话里的点",
       roleNote: fromLanding
         ? `换中心会话：以第 ${bo.challenger.index} 点（大模型换片区的落点，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心${bo.radius == null ? "" : `、半径 ${fmtNum(bo.radius, 6)}`} 连搜几步，这是其中的一步。`
-        : `换中心会话：以第 ${bo.challenger.index} 点（读数更高但差一点可行，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心${bo.radius == null ? "" : `、半径 ${fmtNum(bo.radius, 6)}`} 连搜几步，这是其中的一步。`,
+        : `换中心会话：以第 ${bo.challenger.index} 点（${improvement}但差一点可行，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心${bo.radius == null ? "" : `、半径 ${fmtNum(bo.radius, 6)}`} 连搜几步，这是其中的一步。`,
     };
   }
   if (label.includes("锁频") || bo.selection_audit?.selected_source?.includes("锁频")) {
@@ -423,7 +426,7 @@ function describePointRole(bo, algoType) {
   };
 }
 
-function buildBoStrategyImpacts(bo, boCfg, paramNames) {
+function buildBoStrategyImpacts(bo, boCfg, paramNames, improvement) {
   const impacts = [];
   const audit = bo.selection_audit || {};
   const quota = bo.quota || audit.quota || null;
@@ -436,7 +439,8 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
 
   // 1. LLM 助手与搜索名额
   const llmEnabled = Boolean(boCfg?.llmAssist?.enabled);
-  const quotaEnabled = Boolean(boCfg?.physics?.quota?.enabled || isQuotaPoint(quota));
+  const configuredQuota = boCfg?.physics?.quota;
+  const quotaEnabled = Boolean((configuredQuota && configuredQuota.enabled !== false) || isQuotaPoint(quota));
   if (llmEnabled || isQuotaPoint(quota) || label.includes("LLM")) {
     if (isQuotaPoint(quota)) {
       const parts = [isJumpPoint(quota)
@@ -485,7 +489,7 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
         level: "idle",
         tag: "本步未触发",
         detail: isSearch
-          ? "本轮开启了 LLM 搜索名额，但本步未轮到名额间隔，仍由采集函数常规选点。"
+          ? "本轮已配置 LLM 搜索名额，本步未记录名额选点。"
           : `本点处于「${BO_PHASE_LABELS[bo.phase] || bo.phase}」阶段，不消耗搜索名额。`,
       });
     }
@@ -585,7 +589,7 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
         tag: "主导本点",
         detail: bo.challenger.source === "llm"
           ? `卡住后以大模型换片区的落点（第 ${bo.challenger.index} 点，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心${bo.radius == null ? "" : `、半径 ${fmtNum(bo.radius, 6)}`} 连搜几步，在它附近继续寻优，这是其中的一步。`
-          : `卡住后换中心：改以第 ${bo.challenger.index} 点（读数更高但差一点可行，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心${bo.radius == null ? "" : `、半径 ${fmtNum(bo.radius, 6)}`}，在它附近继续寻优，这是其中的一步。`,
+          : `卡住后换中心：改以第 ${bo.challenger.index} 点（${improvement}但差一点可行，主目标读数 ${fmtNum(bo.challenger.objective)}）为中心${bo.radius == null ? "" : `、半径 ${fmtNum(bo.radius, 6)}`}，在它附近继续寻优，这是其中的一步。`,
       });
     } else {
       impacts.push({
@@ -678,7 +682,7 @@ function buildBoStrategyImpacts(bo, boCfg, paramNames) {
 
   // 8. 开局联合扰动
   if (bo.pair) {
-    const pairNames = bo.pair.map((idx) => paramNames?.[idx] ?? `变量#${idx}`).join(" / ");
+    const pairNames = bo.pair.map((idx) => typeof idx === "string" ? idx : (paramNames?.[idx] ?? `变量#${idx}`)).join(" / ");
     impacts.push({
       key: "joint_perturbation",
       name: "开局联合扰动",
@@ -716,8 +720,8 @@ export function gpTrainingRows(gp) {
 }
 
 export const isRankedPoint = (row) =>
-  row?.is_valid !== false && row?.score != null && Number.isFinite(Number(row.score)) &&
-  row.metrics_json?._bo?.phase !== "confirmation";
+  row?.is_valid !== false && row?.score != null && String(row.score).trim() !== "" && Number.isFinite(Number(row.score)) &&
+  (row.metrics_json ?? row.metrics)?._bo?.phase !== "confirmation";
 
 export function bestRankedPoint(rows) {
   return rows.reduce((best, row) =>
@@ -736,8 +740,12 @@ export function analyzePoint(row, task, allIndividuals = []) {
   else if (taskId.startsWith("nn_")) algoType = "NN";
 
   const paramNames = Object.keys(row.params_json || {});
-  const roleInfo = describePointRole(bo, algoType);
-  const statusMeta = bo
+  const mode = bo?.challenger ? coldBoObjective(cfg)?.mode : null;
+  const improvement = mode === "minimize" ? "主目标读数更低" : mode === "maximize" ? "主目标读数更高" : "主目标表现更好";
+  const roleInfo = describePointRole(bo, algoType, improvement);
+  const statusMeta = algoType === "SWEEP"
+    ? (row.is_valid === true ? { label: "所需读数完整", type: "success" } : { label: "所需读数不完整", type: "warning" })
+    : bo
     ? BO_STATUS_META[bo.status] || { label: bo.status || "未知", type: "default" }
     : row.is_valid === false
       ? { label: "无效样本", type: "warning" }
@@ -746,7 +754,7 @@ export function analyzePoint(row, task, allIndividuals = []) {
       : { label: "无评分", type: "default" };
 
   // Compute rank & best-so-far status within the task
-  const scored = algoType === "SWEEP" ? [] : allIndividuals.filter(isRankedPoint);
+  const scored = algoType === "SWEEP" || missingObjective(cfg) ? [] : allIndividuals.filter(isRankedPoint);
   let rankText = "--";
   let isTopChampion = false;
   let isNewBest = false;
@@ -775,7 +783,7 @@ export function analyzePoint(row, task, allIndividuals = []) {
 
   const boCfg = cfg?.algo?.bo || {};
   const strategyImpacts = bo
-    ? buildBoStrategyImpacts(bo, boCfg, paramNames)
+    ? buildBoStrategyImpacts(bo, boCfg, paramNames, improvement)
     : buildNonBoImpacts(row, cfg, algoType, isNewBest);
 
   // Constraints breakdown
@@ -785,7 +793,7 @@ export function analyzePoint(row, task, allIndividuals = []) {
       const isPercent = k.endsWith("_fluc_rel") || k.endsWith("_side_ratio");
       constraintRows.push({
         label: formatConstraintMetricLabel(k),
-        value: isPercent && Number.isFinite(Number(v)) ? fmtPct(v) : fmtValue(v),
+        value: isPercent ? fmtPct(v) : (v == null || (typeof v === "string" && !v.trim()) ? "缺测" : fmtValue(v)),
       });
     }
   }

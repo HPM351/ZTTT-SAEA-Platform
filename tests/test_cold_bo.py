@@ -380,6 +380,18 @@ class SolverStopTests(unittest.TestCase):
     """点了终止之后（12-11）：中止发出后等求解器真的停下，不立刻往上走去关工程。
     没理会中止、照常算完的这一点照常读结果；被中止的、或者看不出算完的，才算中断。"""
 
+    @staticmethod
+    def stop_after_start(modeler):
+        # 在确认发起求解后模拟按下停止。提交前停止另测，不能触发真实启动。
+        from engine.cst_wrapper import task_status_flags
+        effect = modeler.start_solver.side_effect
+        def started():
+            if effect:
+                effect()
+            task_status_flags["t1"] = "stopping"
+        modeler.start_solver.side_effect = started
+        return patch.dict(task_status_flags, {"t1": "running"})
+
     def pic_run(self, folder, running, states, finished=True, return_code=1):
         """一个 PIC 运行的现场：假的结果接口，加上求解器启动后 CST 自己写的记录（Model.log、simulation_overview.json）。"""
         project_path = Path(folder) / "point.cst"
@@ -417,7 +429,12 @@ class SolverStopTests(unittest.TestCase):
         stack.enter_context(patch("engine.cst_wrapper.time.sleep"))
         stack.enter_context(patch("engine.cst_wrapper.ErrorPackager"))
         stack.enter_context(patch.dict("sys.modules", {"cst": SimpleNamespace(results=cst_results), "cst.results": cst_results}))
-        stack.enter_context(patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "stopping"}))
+        tree = cst_results.ProjectFile.return_value.get_3d.return_value
+        tree.get_run_ids.return_value = [0]
+        item = tree.get_result_item.return_value
+        item.run_id, item.treepath = 0, target["path"]
+        item.get_parameter_combination.return_value = {"Va": 500000}
+        stack.enter_context(self.stop_after_start(project.model3d))
         return run_single_simulation(project, {"Va": 500000}, [target], cfg, path)
 
     def test_a_run_that_ignores_the_abort_and_finishes_keeps_its_result(self):
@@ -449,7 +466,7 @@ class SolverStopTests(unittest.TestCase):
         modeler.is_solver_running.side_effect = [False, True, True, True, False]
         modeler.get_solver_run_info.return_value = {"state": "ABORTED", "message": "Solver aborted"}
         with patch("engine.cst_wrapper.time.sleep"), patch("engine.cst_wrapper.ErrorPackager"), \
-                patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "stopping"}), self.assertRaises(InterruptedError):
+                self.stop_after_start(modeler), self.assertRaises(InterruptedError):
             run_single_simulation(Mock(model3d=modeler), {}, [], {
                 "requireFreshResults": True, "paramSettle": 0, "pollInterval": 1, "task_id": "t1"}, "dummy.cst")
         modeler.abort_solver.assert_called_once_with()
@@ -468,7 +485,7 @@ class SolverStopTests(unittest.TestCase):
                 with patch("engine.cst_wrapper.time.sleep"), patch("engine.cst_wrapper.ErrorPackager") as packager, \
                         patch.dict("sys.modules", {"cst": SimpleNamespace(results=cst_results),
                                                    "cst.results": cst_results}), \
-                        patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "stopping"}):
+                        self.stop_after_start(modeler):
                     if outcome == "kept":                          # 没有被当成中断：照常往下走去读结果
                         self.assertEqual(run_single_simulation(project, {}, [], {
                             "requireFreshResults": True, "paramSettle": 0, "pollInterval": 1, "task_id": "t1"},
@@ -486,7 +503,7 @@ class SolverStopTests(unittest.TestCase):
         modeler.GetNumberOfParameters.return_value = 0
         modeler.is_solver_running.side_effect = [False] + [True] * 20
         with patch("engine.cst_wrapper.time.sleep"), patch("engine.cst_wrapper.ErrorPackager") as packager, \
-                patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "stopping"}), self.assertRaises(InterruptedError):
+                self.stop_after_start(modeler), self.assertRaises(InterruptedError):
             run_single_simulation(Mock(model3d=modeler), {}, [], {
                 "requireFreshResults": True, "paramSettle": 0, "pollInterval": 1, "solverTimeout": 2, "task_id": "t1"},
                 "dummy.cst")
@@ -494,10 +511,14 @@ class SolverStopTests(unittest.TestCase):
 
     def test_older_optimizers_are_interrupted_once_the_solver_stops(self):
         modeler = Mock()
+        modeler.GetNumberOfParameters.return_value = 1
+        modeler.GetParameterName.return_value = "Va"
+        modeler.GetParameterSValue.return_value = "1"
+        modeler.GetParameterNValue.return_value = 1
         modeler.is_solver_running.side_effect = [False, True, True, False]
         with patch("engine.cst_wrapper.time.sleep"), patch("engine.cst_wrapper.ErrorPackager"), \
-                patch.dict("engine.cst_wrapper.task_status_flags", {"t1": "stopping"}), self.assertRaises(InterruptedError):
-            run_single_simulation(Mock(model3d=modeler), {"Va": 1}, [], {"pollInterval": 1, "task_id": "t1"}, "dummy.cst")
+                self.stop_after_start(modeler), self.assertRaises(InterruptedError):
+            run_single_simulation(Mock(model3d=modeler), {"Va": 1}, [], {"pollInterval": 1, "task_id": "t1", "requireFreshResults": False}, "dummy.cst")
         modeler.abort_solver.assert_called_once_with()
         self.assertEqual(modeler.is_solver_running.call_count, 4)
 
@@ -725,7 +746,7 @@ class ColdBOApiTests(unittest.TestCase):
                 self.assertEqual(history["trend_data"]["Eff"], [None, 51, 52, 53])
                 self.assertTrue((self.folder / "runs" / task_id / "summary.json").is_file())
 
-    def test_resume_does_not_repeat_interrupted_attempt_or_lose_its_status(self):
+    def test_resume_keeps_interrupted_attempt_and_verifies_baseline_before_search(self):
         self.run.side_effect = [InterruptedError("stop"), *[{"Eff": 51, "Freq": 5.8}] * 3]
         task_id = self.launch("BO-COLD")
         with self.session() as db:
@@ -740,7 +761,9 @@ class ColdBOApiTests(unittest.TestCase):
             self.assertEqual(db.get(Task, task_id).status, "completed")
         self.assertEqual(self.run.call_count, 4)
         submitted = [call.args[1]["Va"] for call in self.run.call_args_list]
-        self.assertEqual(len(set(submitted)), 4)
+        self.assertEqual(submitted[0], submitted[1])
+        self.assertTrue(self.run.call_args_list[1].args[3]["verifyBaseline"])
+        self.assertEqual(len(set(submitted)), 3)
 
     def test_a_hanging_close_ends_with_the_cst_process_killed_and_the_task_finished(self):
         # 12-11：点了终止，关工程时求解器还在跑，close() 一直不返回，后端一直停在 stopping
@@ -1001,7 +1024,7 @@ class HybridKitTests(unittest.TestCase):
         self.assertIn("| cathode_r | 10.8–11.2 | ↓ | ↓ |", text)
 
     def test_direction_table_flags_a_source_task_with_different_fixed_parameters(self):
-        """真机上的情况：方向表来源任务 sim_908fb5b4e621 的 anode_h / slot_z1 / coaxial_in_r 与当前任务不同，表里要说明。"""
+        """真机上的情况：方向表来源任务 C12-B 的 anode_h / slot_z1 / coaxial_in_r 与当前任务不同，表里要说明。"""
         from engine import archived_slopes
         fixed = [params("Bz", 0.5, 0.54, 0.6, opt=False)]
         source = ColdBO(config(parameters=[params("len", 1, 5, 10), *fixed, params("h", 48, 50, 52, opt=False)]))
@@ -1276,7 +1299,7 @@ class TubeArchiveTests(unittest.TestCase):
         self.assertNotIn("效率峰值在", text)
         self.assertNotIn("起振 100%", text)
         self.assertIn("来自别的管子", tube_archive.CROSS_TUBE_TEXT)                       # 没有归档时的跨管统计也在
-        self.assertIn("12 腔 C 波段（179 点，sim_05e94516e81e，5.8 GHz）", tube_archive.CROSS_TUBE_TEXT)
+        self.assertIn("12 腔 C 波段（179 点，C12-179，5.8 GHz）", tube_archive.CROSS_TUBE_TEXT)
         policy = self._policy()
         self.assertEqual(tube_archive.working_ratio_window_text(policy, "Z:/nope/none.cst", {"n": 10, "cathode_r": 9.5, "r_tip": 22.5}),
                          "")  # 读不到本管归档时不引入别的管子的经验窗口。
@@ -1349,7 +1372,7 @@ class FirewallTests(unittest.TestCase):
         self.assertIn("C 波段（按 10 腔假设，903 点，sim_140576，5.8 GHz）", text)
         self.assertIn("ACO FR", text)
         self.assertNotIn("12 腔", text)
-        self.assertIn("12 腔 C 波段（179 点，sim_05e94516e81e，5.8 GHz）", tube_archive.CROSS_TUBE_TEXT)
+        self.assertIn("12 腔 C 波段（179 点，C12-179，5.8 GHz）", tube_archive.CROSS_TUBE_TEXT)
         self.assertEqual(tube_archive.cross_tube_window_text(["nope"]), "")
         policy = self._policy()
         with patch.object(archived_slopes, "matching_tasks", side_effect=AssertionError("不该碰归档")):

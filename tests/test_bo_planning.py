@@ -209,6 +209,7 @@ class BoPlanningTests(unittest.TestCase):
         self.assertEqual(result["project"]["revision"], project_revision(self.source))
         self.assertFalse((self.root / "runs").exists())
         self.assertEqual(result["budget"], dict(opening=2, search=1, limit=5, verify_requested=2,
+                         spread_requested=1, spread_actual=1, spread_skipped=0, joint_pairs=[], joint_actual=0,
                          verify_used=1, confirmation=0, upper_bound=4, reserved_total=5, minimum=5))
         history = result["history"]
         self.assertEqual((history["usable"], history["feasible"], history["excluded"]), (3, 2, 1))
@@ -305,16 +306,17 @@ class BoPlanningTests(unittest.TestCase):
         self.bo.update(maxCalls=5, confirmationCount=1)
         self.bo["reuse"]["verify"] = 1
         result = self.preview()
-        self.assertEqual(result["budget"]["search"], 1)
+        self.assertEqual(result["budget"]["search"], 2)
+        self.assertEqual(result["budget"]["confirmation"], 0)
         self.assertEqual(result["budget"]["upper_bound"], 4)
-        self.assertEqual(self.preview(4)["status"], "blocked")
-        self.cfg["algo"]["nGen"] = 2  # 实排虽可能正好 5 点，按申请的复验仍需 6 点。
+        self.assertEqual(self.preview(3)["status"], "blocked")
+        self.cfg["algo"]["nGen"] = 3  # Even without a confirmation tail, one verify call is reserved.
         self.assertEqual(self.submit().status_code, 422)
         self.add_dataset()
         self.assertEqual(self.submit().status_code, 422)
         with self.sessions() as db:
             self.assertEqual(db.query(Task).count(), 1)
-        self.cfg["algo"]["nGen"] = 1
+        self.cfg["algo"]["nGen"] = 2
         self.assertEqual(self.submit()["total_gen"], 5)
 
     def test_role_changes_rejected_before_creating_task(self):

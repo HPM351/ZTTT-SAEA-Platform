@@ -630,6 +630,7 @@ const syncGlobalTaskState = async () => {
         state.isRunning = false;
         state.taskId = null;
         state.progress = 0;
+        delete state.progressTotal;
         setIslandControl(state, "none");
       }
     });
@@ -665,7 +666,9 @@ const syncGlobalTaskState = async () => {
     if (total > 0) {
       const percent = Math.min(100, Math.max(0, Math.round(((Number(data.currentGen) || 0) / total) * 100)));
       // 轮询到的可能比页面刚收到的消息旧一点：同一个任务内只往前走，不往回退
-      state.progress = isNew ? percent : Math.max(state.progress, percent);
+      const expanded = state.progressTotal != null && total > state.progressTotal;
+      state.progress = isNew || expanded ? percent : Math.max(state.progress, percent);
+      state.progressTotal = total;
     }
   } catch {
     // 后端暂时不可达时保留当前状态

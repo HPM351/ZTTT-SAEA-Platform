@@ -68,7 +68,7 @@
               </div>
               <n-select
                 v-model:value="config.selectedHistoryTask"
-                :disabled="isRunning || isResuming || prechecking"
+                :disabled="isRunning || isResuming || isExtending || prechecking"
                 :options="historyTaskOptions"
                 placeholder="选择一个历史任务..."
                 clearable
@@ -80,6 +80,9 @@
               <span v-else-if="extendableTask" class="field-hint">
                 {{ extendHint }}
               </span>
+              <span class="field-hint" v-if="(resumableTask || extendableTask) && savedTaskSummary && displayedTaskId === config.selectedHistoryTask">
+                续跑与追加沿用归档配置，当前编辑不参与。{{ savedTaskSummary }}
+              </span>
             </div>
 
             <!-- 路径和任务名各带一个“从历史记录带入”的入口，放在字段名那一行的右端，不单独占一个输入框 -->
@@ -88,7 +91,7 @@
                 <span class="field-label">CST 项目路径</span>
                 <n-select
                   v-model:value="config.selectedHistoryPath"
-                  :disabled="isRunning || isResuming || prechecking"
+                  :disabled="isRunning || isResuming || isExtending || prechecking"
                   :options="historyPathOptions"
                   placeholder="从历史记录选择"
                   size="small"
@@ -99,12 +102,12 @@
               <n-input-group>
                 <n-input
                   v-model:value="config.cstPath"
-                  :disabled="isRunning || isResuming || prechecking"
+                  :disabled="isRunning || isResuming || isExtending || prechecking"
                   placeholder="请输入完整 .cst 路径"
                   clearable
                   @blur="syncPath(config.cstPath)"
                 />
-                <n-button type="primary" secondary :disabled="isRunning || isResuming || prechecking" @click="triggerFileInput">
+                <n-button type="primary" secondary :disabled="isRunning || isResuming || isExtending || prechecking" @click="triggerFileInput">
                   <template #icon><n-icon><FolderOpen /></n-icon></template>
                   本地浏览
                 </n-button>
@@ -118,6 +121,7 @@
               <span class="field-label">当前优化任务名称</span>
               <n-input
                 v-model:value="config.taskName"
+                :disabled="draftBusy"
                 placeholder="例如: Run_001"
                 clearable
               />
@@ -130,6 +134,7 @@
             </n-button>
             <n-button :disabled="draftBusy" @click="openDraft">导入 BO 配置</n-button>
           </div>
+          <span v-if="isRunning" class="field-hint">运行中仅可查看本次已受理的配置。</span>
           <div class="config-launch-stack">
             <template v-if="!isColdBo || boMode !== 'simple' || isRunning">
             <button
@@ -230,6 +235,7 @@
               </template>
               <div
                 class="config-workspace-surface"
+                :inert="isRunning || isResuming || isExtending || prechecking || validating"
                 :class="isDarkMode ? 'workspace-dark' : 'workspace-light'"
               >
                 <template v-if="isColdBo">
@@ -445,7 +451,7 @@
                       </template>
                       <n-input-number
                         v-model:value="config.algo.nPop"
-                        :min="1"
+                        :min="config.algo.type === 'SAEA-GA' ? 2 : 1"
                         :max="200"
                         style="width: 100%"
                       />
@@ -493,7 +499,7 @@
                 </div>
                 <template v-if="isColdBo">
                   <n-alert type="info" :bordered="false">
-                    <div>总仿真次数包括开局、搜索、历史复验和末尾复算。填上限后自动分配搜索次数，留空可手动调整。</div>
+                    <div>总仿真次数包括开局、搜索和历史复验。填上限后自动分配搜索次数，留空可手动调整。</div>
                     常规搜索先找可行点，有可行点后按约束 EI 优化主目标。名额、进带和换片区的点有各自的选点规则。
                     <div v-if="boParameterDecimals != null">优化参数按 {{ boParameterDecimals }} 位小数取值。若需要更细的步长，可在高级设置中关闭取整。</div>
                     <div v-if="boGridIssue(config)" class="text-rose-500">{{ boGridIssue(config) }}</div>
@@ -755,12 +761,6 @@
                         </n-form-item>
                       </n-gi>
                       <n-gi>
-                        <n-form-item label="末尾复算次数（0 关闭）">
-                          <n-input-number v-model:value="config.algo.bo.confirmationCount" clearable
-                            :min="0" :max="3" :precision="0" placeholder="3" />
-                        </n-form-item>
-                      </n-gi>
-                      <n-gi>
                         <n-form-item label="复用同一工程的历史设计">
                           <n-switch v-model:value="config.algo.bo.reuse.enabled" />
                         </n-form-item>
@@ -776,8 +776,8 @@
                           可用的点交给模型；“重测”才是新增的真实仿真，排在开局设计之前，占上面那个仿真上限。找不到可用的历史数据时按原样开跑。</div>
                       </n-gi>
                       <n-gi v-if="config.algo.bo.llmAssist.enabled">
-                        <n-form-item label="LLM 开局设计数">
-                          <n-input-number v-model:value="config.algo.bo.llmAssist.warmStart.count" :min="1"
+                        <n-form-item label="LLM 开局设计数（0 = 关闭）">
+                          <n-input-number v-model:value="config.algo.bo.llmAssist.warmStart.count" :min="0"
                             :max="config.algo.bo.hybridRandom" />
                         </n-form-item>
                       </n-gi>
@@ -1065,8 +1065,8 @@
                               />
 
                               <div v-if="config.algo.bo.useAutoAcq" class="acq-hint">
-                                <b>智能两段式:</b> 前 50% 强制使用 LCB(高kappa)
-                                全图拓荒，后 50% 自动切换为 EI(低xi) 极限收敛。
+                                <b>自动选择采集函数</b> 无历史时先随机初始化，之后按剩余代数先用 LCB 探索、再用 EI 优化。
+                                仅一代时只做随机采样。有效读数不足时会继续初始化。
                               </div>
 
                               <n-tabs
@@ -1129,8 +1129,7 @@
                     name="algo-inject"
                   >
                     <div class="inject-hint">
-                      在此处粘贴已知较好的参数组
-                      (JSON格式)，将强制作为第1代的一个个体，加速收敛。
+                      可粘贴一组初始值作为第一代的一个个体。JSON 只填已勾选的变量，数值需在范围内。省略的变量取区间中点，留空则不注入。
                     </div>
                     <n-button
                       secondary
@@ -1190,7 +1189,7 @@
                       :placeholder="isColdBo ? '填写正整数' : '必填，按 CST 原时间轴单位填写'"
                       :input-props="{ 'aria-label': '起振时间（统计起点）', 'aria-required': 'true' }"
                     />
-                    <p class="window-hint">仅统计所填时刻之后的时域样本，系统不会自动移窗或给起振快慢打分。请留意慢起振的设计，起点过早可能拉低平均功率、放大波动，过晚则会缩短有效统计时段。</p>
+                    <p class="window-hint">必填，可填 0 或非负小数。仅统计所填时刻之后的时域样本，系统不会自动移窗或给起振快慢打分。请留意慢起振的设计，起点过早可能拉低平均功率、放大波动，过晚则会缩短有效统计时段。</p>
                   </div>
                 </n-form-item>
                 <n-form-item v-if="!isColdBo" label-placement="left" label-align="left" :label-width="236" class="env-item">
@@ -1640,7 +1639,7 @@
         <template v-else>
           <!-- 软暂停：当前这个点算完后停下，CST 保持打开，点“继续运行”接着算 -->
           <n-button
-            v-if="isColdBo"
+            v-if="isColdBo && !magicActive"
             size="large"
             class="start-btn pause-btn"
             :type="pauseState === 'paused' ? 'primary' : 'default'"
@@ -1681,14 +1680,15 @@
         <div class="status-strip">
           <div class="status-item status-progress">
             <div class="status-label">
-              <span>{{ isColdBo ? '仿真进度' : '优化进度 (Gen)' }}</span>
-              <span v-if="(isRunning && pauseState !== 'none') || (isColdBo && boPhaseLabel)" class="status-phase">
+              <span>{{ isColdBo ? 'CST 进度' : '优化进度 (Gen)' }}</span>
+              <span v-if="(isRunning && pauseState !== 'none') || (isColdBo && (boPhaseLabel || magicActive))" class="status-phase">
                 <n-tag v-if="isRunning && pauseState !== 'none'" size="small" :bordered="false"
                   :type="pauseState === 'paused' ? 'warning' : 'info'">
                   {{ controlLabels[pauseState] }}
                 </n-tag>
+                <n-tag v-else-if="magicActive" size="small" :bordered="false" type="info">MAGIC 复核中</n-tag>
                 <n-tag v-else size="small" :bordered="false" type="info">{{ boPhaseLabel }}</n-tag>
-                <span>{{ boPhaseDetail }}</span>
+                <span v-if="!magicActive">{{ boPhaseDetail }}</span>
               </span>
             </div>
             <div class="status-value-row">
@@ -1721,6 +1721,11 @@
           </div>
           <!-- 这个任务里大模型的每次调用（开局设计、体检、名额建议、复盘） -->
           <div class="status-actions">
+            <n-button v-if="canReviewMagic" size="small" secondary type="primary"
+              @click="openReview()">MAGIC 复核</n-button>
+            <n-button v-if="magicReview" size="small" secondary
+              :type="magicActive || magicReview.status === 'completed' ? 'primary' : 'warning'"
+              @click="magicVisible = true">{{ magicActive ? '复核进度' : 'MAGIC 报告' }}</n-button>
             <n-button
               quaternary
               size="small"
@@ -1881,6 +1886,8 @@
             ><n-icon><Maximize /></n-icon
           ></n-button>
         </div>
+        <MagicRunStrip v-if="canReviewMagic" compact :task-id="displayedTaskId"
+          :revision="reviewRevision" @open="id => openReview(id, 'view')" />
 
           <!-- 波形自己的控件：右栏只有四成宽，控件单独占一行 -->
           <div class="inspector-toolbar">
@@ -2074,6 +2081,15 @@
         <BoStrategyGuide v-if="guideVisible" embedded :guide="guideKey" />
       </n-drawer-content>
     </n-drawer>
+    <MagicWorkbench v-if="reviewOpen" v-model:show="reviewOpen" :task-id="displayedTaskId"
+      :initial-page="reviewPage" :run-id="reviewRun" @changed="reviewRevision++" />
+    <n-drawer v-model:show="magicVisible" width="min(94vw, 860px)" placement="right"
+      class="config-workspace-drawer" :class="isDarkMode ? 'workspace-drawer-dark' : 'workspace-drawer-light'">
+      <n-drawer-content title="CST 与 MAGIC" closable>
+        <MagicReviewPanel v-if="magicReview" :key="magicReview.run_id" :report="magicReview" />
+      </n-drawer-content>
+    </n-drawer>
+
     <!-- 任务记录：这个任务里大模型每次调用的输入和输出（开局设计、体检、名额建议、复盘）。
          内容全部按纯文本显示，不把大模型的回复当网页渲染 -->
     <n-drawer
@@ -2213,12 +2229,14 @@ import {
   ChevronUp,
 } from "lucide-vue-next";
 import { useRoute } from "vue-router";
+import MagicRunStrip from "../components/magic/MagicRunStrip.vue";
+import MagicReviewPanel from "../components/MagicReviewPanel.vue";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
 import { mergeMonitorPoints, mergeMonitorTrends } from "../utils/monitorSnapshot";
 import { coldBoObjective, rawScoreLabel } from "../utils/boScore";
-import { isCompanion, syncCompanion } from "../utils/boSimpleSetup.js";
+import { isCompanion, syncCompanion, forgetCompanion } from "../utils/boSimpleSetup.js";
 import { waveformSeries } from "../utils/waveformSeries";
 import { controlFromSnapshot, controlLabels, setIslandControl } from "../utils/taskControl";
 import axios from "axios";
@@ -2234,7 +2252,7 @@ import BoPlanSummary from "../components/BoPlanSummary.vue";
 import BoDraftDialog from "../components/BoDraftDialog.vue";
 import BoLaunchReview from "../components/BoLaunchReview.vue";
 import BoBaselineDialog from "../components/BoBaselineDialog.vue";
-import { modes, loadMode, saveMode, advancedNotes, parseBoDraft } from "../utils/boDraft";
+import { modes, loadMode, saveMode, advancedNotes, parseBoDraft, batchConfigIssue } from "../utils/boDraft";
 import { useBoPlan } from "../utils/useBoPlan";
 import { editMeasurement, quantities, unitOptions } from "../utils/cstTargets";
 
@@ -2276,6 +2294,7 @@ const aiPanelVisible = ref(false);
 // 图解组件四千多行，点了「图解」才加载
 const BoStrategyGuide = defineAsyncComponent(() => import("@/components/BoStrategyGuide.vue"));
 const displayedTaskId = ref("");
+const savedTaskSummary = ref("");
 // 个体检查台右侧一栏显示参数还是结构（波形常驻左侧）
 const inspectorSide = ref("params");
 
@@ -2387,15 +2406,16 @@ const engines = [
 const datasetImport = ref(null);
 const configWorkspaceTab = ref("variables");
 const openConfigWorkspace = (tab) => {
+  if (isRunning.value) return;
   configWorkspaceTab.value = tab;
   configWorkspaceVisible.value = true;
 };
 // ====== BO 的默认配置 ======
-// 默认末尾复算 3 次，旧存档携带的非默认次数和扰动比例也要保留。
+// 新建任务只在搜索结束后独立复核一次，恢复旧任务由后端按原计划执行。
 // 挑战者的门槛和步数、名额的思考强度和模型、可辨影响门槛、锁频软限制和重启步豁免原来也写死在后端，12-07 起做成可选项：
 // 留空或不打开就是原来的数（见 defaultBo），只有改了才发给后端。
 // 清单里归“前端·基本”“前端·高级”的项都在 defaultBo 里；发往后端时只带后端读的键（见 buildConfigPayload）。
-const BO_CONFIRM_COUNT = 3;
+const BO_CONFIRM_COUNT = 0;
 // 兼容未保存 roleMode 的老任务。新工程按当前角色表解释变量。
 const DEFAULT_ROLES = {
   cathode_radius: "cathode_r",
@@ -2425,6 +2445,7 @@ const defaultBo = (legacy = false) => ({
   centeredSlot: false,
   // 前端·高级
   hybridRandom: legacy ? 10 : 12,
+  confirmationMode: "off", confirmationCount: 0,
   seed: 7,
   gpAlpha: null,
   parameterDecimals: legacy ? null : 2,
@@ -2467,7 +2488,8 @@ const normalizeBo = (saved, legacy = saved != null) => {
     if (stored[key] !== undefined && stored[key] !== null) bo[key] = stored[key];
   }
   if (stored.perturbation != null && stored.perturbation !== 0.10) bo.perturbation = stored.perturbation;
-  if (stored.confirmationCount != null && stored.confirmationCount !== 3) bo.confirmationCount = stored.confirmationCount;
+  bo.confirmationMode = "off";
+  bo.confirmationCount = 0;
   // 旧档只有明确指定为 2 时才取整。
   if (stored.parameterDecimals === 2) bo.parameterDecimals = 2;
   if (Number.isFinite(stored.discernible)) bo.discernible = stored.discernible;
@@ -2478,9 +2500,9 @@ const normalizeBo = (saved, legacy = saved != null) => {
   const reuse = typeof stored.reuse === "object" && stored.reuse !== null ? stored.reuse : null;
   if (reuse) {
     bo.reuse.enabled = reuse.enabled ?? true;
-    if (reuse.verify != null && (!Number.isInteger(reuse.verify) || reuse.verify < 0 || reuse.verify > 12))
+    if (bo.reuse.enabled && reuse.verify != null && (!Number.isInteger(reuse.verify) || reuse.verify < 0 || reuse.verify > 12))
       throw new RangeError("历史复验点数必须为 0 到 12 的整数，请检查导入配置");
-    bo.reuse.verify = reuse.verify ?? 0;
+    bo.reuse.verify = bo.reuse.enabled ? (reuse.verify ?? 0) : 0;
   }
   const asObject = (value) => (typeof value === "object" && value !== null ? value : null);
   const band = asObject(stored.band);
@@ -2516,7 +2538,9 @@ const normalizeBo = (saved, legacy = saved != null) => {
     bo.llmAssist.report = llm.report ?? true;
     const warm = asObject(llm.warmStart) || {};
     Object.assign(bo.llmAssist.warmStart, {
-      count: warm.count ?? 4,
+      count: Object.keys(warm).length ? (warm.count ?? 4) : 0,
+      structure: warm.structure ?? null,
+      options: Object.fromEntries(["thinking","effort","maxTokens","timeout","archive","model"].filter(k => warm[k] != null).map(k => [k,warm[k]])),
       // 旧档显式提供的资料按原样回填，不再向其他工程注入固定的规律或管型。
       control: warm.archive === false,
       ...(Array.isArray(warm.laws) ? { laws: warm.laws } : {}),
@@ -2526,7 +2550,10 @@ const normalizeBo = (saved, legacy = saved != null) => {
       sensitivitiesFrom: warm.sensitivitiesFrom ?? null,
     });
     const call = asObject(llm.quota);
-    bo.llmAssist.quota = { effort: call?.effort ?? null, model: call?.model ?? null };
+    bo.llmAssist.importedQuota = !!call;
+    bo.llmAssist.importedEffort = call?.effort ?? null;
+    bo.llmAssist.quota = { effort: call?.effort ?? null, model: call?.model ?? null,
+      ...Object.fromEntries(["thinking","maxTokens","timeout"].filter(k => call?.[k] != null).map(k => [k,call[k]])) };
   }
   return sanitizeBo(bo, legacy);
 };
@@ -2550,7 +2577,7 @@ const sanitizeBo = (bo, legacy = false) => {
   bo.discernible = optionalNumber(bo.discernible);
   // 与后端共用 0 到 12 的整数范围。
   bo.reuse.enabled = bo.reuse.enabled !== false;
-  bo.reuse.verify ??= 0;
+  bo.reuse.verify = bo.reuse.enabled ? (bo.reuse.verify ?? 0) : 0;
   if (!Number.isInteger(bo.reuse.verify) || bo.reuse.verify < 0 || bo.reuse.verify > 12)
     throw new RangeError("历史复验点数必须为 0 到 12 的整数");
   bo.anchor.radius = optionalNumber(bo.anchor.radius);
@@ -2570,7 +2597,7 @@ const sanitizeBo = (bo, legacy = false) => {
     every: positive(bo.physics.quota.every, base.physics.quota.every),
   });
   // LLM 的开局设计顶替的是前几个铺开点，所以不能比铺开点还多
-  bo.llmAssist.warmStart.count = Math.min(
+  if (bo.llmAssist.warmStart.count !== 0) bo.llmAssist.warmStart.count = Math.min(
     positive(bo.llmAssist.warmStart.count, base.llmAssist.warmStart.count), bo.hybridRandom);
   return bo;
 };
@@ -2592,6 +2619,9 @@ const applySavedAlgo = (saved, destination = config) => {
 const buildConfigPayload = (source = config, cold = isColdBo.value) => {
   const payload = JSON.parse(JSON.stringify(source));
   if (cold) sanitizeBo(payload.algo.bo);
+  for (const target of payload.targetsList || []) {
+    if (target.extractMethod !== "freq_point") delete target.require_extremum;
+  }
   delete payload.roleHints;
   delete payload.selectedHistoryTask;
   delete payload.selectedHistoryPath;
@@ -2602,7 +2632,11 @@ const buildConfigPayload = (source = config, cold = isColdBo.value) => {
   if (!cold || !bo.frequencyMetric) delete bo.frequencyMetric;
   if (!cold || !bo.centeredSlot) delete bo.slotParameters;
   if (!cold || bo.perturbation == null || bo.perturbation === 0.10) delete bo.perturbation;
-  if (!cold || bo.confirmationCount == null || bo.confirmationCount === 3) delete bo.confirmationCount;
+  if (cold) Object.assign(bo, { confirmationMode: "off", confirmationCount: 0 });
+  else {
+    delete bo.confirmationMode;
+    delete bo.confirmationCount;
+  }
   if (!cold) {
     delete bo.roleMode;
     for (const key of ["band", "lock", "trust", "anchor", "roles", "cavities", "customRoles", "physics", "llmAssist", "hybridRandom", "seed", "parameterDecimals", "discernible", "jointPerturbation", "reuse"]) {
@@ -2628,20 +2662,22 @@ const buildConfigPayload = (source = config, cold = isColdBo.value) => {
   const llm = bo.llmAssist;
   if (llm.enabled) {
     const warm = llm.warmStart;
-    const warmPayload = { count: warm.count, structure: "geometry" };
+    const warmPayload = { ...warm.options, count: warm.count, ...optional("structure", warm.structure) };
+    if (warmPayload.archive === false && !warm.control) delete warmPayload.archive;
     if (warm.sensitivitiesFrom) warmPayload.sensitivitiesFrom = warm.sensitivitiesFrom;
     if (warm.afterSpread) warmPayload.afterSpread = true;   // 开局设计排到铺开点之后：开了才带，不带就是老顺序
     if (warm.control) warmPayload.archive = false;
     if (warm.control || warm.laws) warmPayload.laws = warm.laws ?? [];
     if (warm.control || warm.windowTubes.length) warmPayload.windowTubes = [...warm.windowTubes];
-    bo.llmAssist = { enabled: true, precheck: llm.precheck, report: llm.report, warmStart: warmPayload };
+    bo.llmAssist = { enabled: true, precheck: llm.precheck, report: llm.report, ...(warm.count ? {warmStart: warmPayload} : {}) };
     if (quota.enabled) {
       bo.physics.quota = { count: quota.count, every: quota.every };
       // 名额那一次调用的思考强度和模型：和默认值（高、后端默认模型）一样就不带；接口不认的档位也不带
-      const call = src.llmAssist.quota;
-      const effort = call.effort && call.effort !== "high" && llmOptions.value.efforts.includes(call.effort) ? call.effort : null;
-      if (effort || call.model) bo.llmAssist.quota = { ...optional("effort", effort), ...optional("model", call.model) };
     }
+    const call = Object.fromEntries(Object.entries(llm.quota).filter(([, value]) => value != null && value !== ""));
+    if (call.effort && call.effort !== llm.importedEffort && !warm.options?.effort &&
+        (call.effort === "high" || !llmOptions.value.efforts.includes(call.effort))) delete call.effort;
+    if ((quota.enabled || llm.importedQuota) && Object.keys(call).length) bo.llmAssist.quota = call;
   } else {
     bo.llmAssist = { enabled: false };
   }
@@ -2667,7 +2703,7 @@ const buildConfigPayload = (source = config, cold = isColdBo.value) => {
   if (src.jointPerturbation === false) bo.jointPerturbation = false;
   else delete bo.jointPerturbation;
   // 历史复用：开着且不复验（引擎的默认值）不带，关了或要新增复验才带
-  if (!src.reuse.enabled || src.reuse.verify > 0) bo.reuse = { enabled: src.reuse.enabled, verify: src.reuse.verify };
+  if (!src.reuse.enabled || src.reuse.verify > 0) bo.reuse = { enabled: src.reuse.enabled, verify: src.reuse.enabled ? src.reuse.verify : 0 };
   else delete bo.reuse;
   if (src.anchor.radius == null) delete bo.anchor;
   else bo.anchor = { radius: src.anchor.radius };
@@ -2699,6 +2735,7 @@ const historyTaskOptions = ref([]);
 const blankOptimization = () => ({
   configType: "optimization",
   projectRevision: null,
+  projectParameterStamp: null,
   selectedHistoryPath: null,
   cstPath: "",
   selectedHistoryTask: null,
@@ -2849,8 +2886,13 @@ const frequencyText = (value) => (value == null ? "" : Number(value.toPrecision(
 // 进带、锁频、锚定都要有频率带，工作比约束的目标频率也从它取：没有“定值模式、频谱提取、带结果路径”的目标时都不生效
 // （同 engine/bo_cold.py 的 frequency、band_width、f0）；工作比约束还要认得出哪个变量是电压。
 // 开关照常能开：想先把配置填好、目标以后再补
+// 预检可从已确认的工程记录恢复角色。只用返回值解释本次开关，不改写用户的显式映射。
+const effectiveBoRole = role => {
+  const resolved = plan.preview?.project?.roles;
+  return resolved ? (resolved[role] || null) : boRoleValue(role);
+};
 const boVoltageWarning = computed(() => {
-  const voltage = config.paramsList.find((p) => p.name === boRoleValue("voltage"));
+  const voltage = config.paramsList.find((p) => p.name === effectiveBoRole("voltage"));
   const lower = voltage?.opt ? voltage.min : voltage?.val;
   return lower != null && lower !== "" && Number(lower) <= 0
     ? "电压幅值（V）的固定值或优化下限须大于 0，本次不生效" : "";
@@ -2864,13 +2906,13 @@ const boIdleReasons = computed(() => {
     lock: bo.lock.enabled ? noBand : "",
     anchor: bo.anchor.radius == null ? "" : noBand,
     workingRatio: !bo.physics.workingRatio.enabled ? "" : (
-      (bo.physics.workingRatio.f0 > 0 ? "" : noBand) || (boRoleValue("voltage") ? boVoltageWarning.value : "电压角色没有对应到参数，本次不生效")),
+      (bo.physics.workingRatio.f0 > 0 ? "" : noBand) || (effectiveBoRole("voltage") ? boVoltageWarning.value : "电压角色没有对应到参数，本次不生效")),
   };
 });
 const boRescueHint = computed(() => {
   if (!config.algo.bo.band.rescue) return "";
   if (boVoltageWarning.value) return boVoltageWarning.value;
-  const optimized = role => config.paramsList.some(p => p.opt && p.name === boRoleValue(role));
+  const optimized = role => config.paramsList.some(p => p.opt && p.name === effectiveBoRole(role));
   return optimized("cathode_radius") && optimized("voltage")
     ? "还需要阳极内半径、磁场和腔数。请核对角色映射与工程参数。"
     : "阴极半径、电压都必须是优化变量，本次不生效。";
@@ -2968,7 +3010,7 @@ const coldBoReuseBudget = computed(() => (config.algo.bo?.reuse?.enabled === fal
   : (config.algo.bo?.reuse?.verify ?? 0)));
 const coldBoBudget = computed(() => coldBoReuseBudget.value + coldBoInitialBudget.value +
   (config.algo.nGen || 0) + (config.algo.bo?.confirmationCount ?? BO_CONFIRM_COUNT));
-const totalGen = computed(() => isColdBo.value ? (runtimeTotal.value || coldBoBudget.value) : config.algo.nGen);
+const totalGen = computed(() => runtimeTotal.value || (isColdBo.value ? coldBoBudget.value : config.algo.nGen));
 // 状态条上显示的步数。接力任务的点号接着上一次往下编（例如 31 到 43），而总预算是本次的步数，
 // 直接拿点号去除会显示成 43 / 13，所以按“本次走了几步”算；普通任务等于点号本身。
 const doneSteps = computed(() => {
@@ -2985,6 +3027,7 @@ const boAutoObjectiveLabel = computed(() => {
   return target ? "自动选择 " + target.name : "请先配置最大化或最小化目标";
 });
 const chooseOptimizer = (type) => {
+  if (isRunning.value) return;
   // BO-ONLINE 是清洗前的名字，现在和 BO-COLD 是同一套引擎
   if (type === "BO-ONLINE") type = "BO-COLD";
   if (type === "BO-COLD" && !isColdBo.value) config.algo.nGen = 30;
@@ -3014,6 +3057,7 @@ const getTargetExtractOptions = (mode) => {
 };
 const setExtraction = (target, method) => {
   editMeasurement(target, "extractMethod", method);
+  if (method !== "freq_point") target.require_extremum = false;
   if (["freq_peak", "time_fft"].includes(method)) target.sourceFrequencyUnit ??= "GHz";
   else delete target.sourceFrequencyUnit;
   const c = target.constraints;
@@ -3081,6 +3125,7 @@ const removeTarget = (id) => {
   const idx = config.targetsList.findIndex((t) => t.id === id);
   if (idx !== -1) {
     const [removed] = config.targetsList.splice(idx, 1);
+    if (isCompanion(removed) || config.algo.bo.objective === removed.name) forgetCompanion(config.targetsList);
     if (config.algo.bo.objective === removed.name) config.algo.bo.objective = null;
     if (config.algo.bo.frequencyMetric === removed.name) config.algo.bo.frequencyMetric = null;
   }
@@ -3119,6 +3164,7 @@ const editorFor = (saved, path) => {
   const blank = blankOptimization();
   blank.cstPath = path || "";
   blank.projectRevision = saved.projectRevision || null;
+  blank.projectParameterStamp = saved.projectParameterStamp || null;
   blank.roleHints = [];
   blank.selectedHistoryPath = path || null;
   blank.taskName = saved.taskName || blank.taskName;
@@ -3319,6 +3365,7 @@ const readFromCST = async () => {
         message.warning("工程文件已变化，已清除旧配置。请核对新变量的范围和结果路径。");
       }
       config.projectRevision = res.data.projectRevision || null;
+      config.projectParameterStamp = res.data.projectParameterStamp || null;
       config.roleHints = Array.isArray(res.data.roleHints) ? res.data.roleHints : [];
       const names = new Set(params.map(([name]) => name));
       // 原有的按原顺序排在前面，新导入的在后面
@@ -3408,6 +3455,28 @@ const triggerFileInput = async () => {
 };
 
 const isRunning = ref(false);
+const reviewRevision = ref(0);
+const MagicWorkbench = defineAsyncComponent(() => import("../components/magic/MagicWorkbench.vue"));
+const reviewOpen = ref(false);
+const reviewPage = ref("new"), reviewRun = ref("");
+function openReview(run = "", page = "new") {
+  reviewPage.value = page;
+  reviewRun.value = run;
+  reviewOpen.value = true;
+}
+const canReviewMagic = computed(() => !isRunning.value && !!displayedTaskId.value &&
+  historyTasks.value.some(t => t.id === displayedTaskId.value && t.status === "completed"
+    && coldBoTypes.includes(t.config_json?.algo?.type)));
+watch(displayedTaskId, () => { reviewOpen.value = false; });
+const magicReview = ref(null);
+const magicVisible = ref(false);
+const magicActive = computed(() => isRunning.value && ["running", "preparing"].includes(magicReview.value?.status));
+watch([displayedTaskId, isRunning], ([id,running], [oldId,wasRunning]) => {
+  if (id !== oldId || (running && !wasRunning)) {
+    magicReview.value = null;
+    magicVisible.value = false;
+  }
+}, { flush:"sync" });
 const currentGen = ref(0);
 
 // BO 阶段指示器：按当前这个点记录的阶段（基准、开局设计、选点、复核）。
@@ -3664,6 +3733,7 @@ const createScatterChart = () => {
         scale: true,
       },
       visualMap: {
+        seriesIndex: 0,
         dimension: 2, 
         orient: "vertical",
         itemHeight: scatterBarHeight(),
@@ -3698,6 +3768,8 @@ const createScatterChart = () => {
           },
           data: [],
         },
+        { name: "无有效得分", type: "scatter", symbolSize: 9,
+          itemStyle: { color: "#8c95a5", opacity: 0.75 }, data: [] },
       ],
     },
     true,
@@ -3849,7 +3921,7 @@ const refreshScatterFilter = () => {
     (scatterConfig.color === "score" || coordinate(d, scatterConfig.color) != null),
   );
   const filteredData = eligible.filter(
-    (d) => floor == null || (isColdBo.value && d.score == null) || d.score >= floor,
+    (d) => floor == null || (coordinate(d, "score") != null && d.score >= floor),
   );
 
   // 辅助函数：根据选项值获取中文 Label
@@ -3861,9 +3933,9 @@ const refreshScatterFilter = () => {
 
   // 3. 映射为 ECharts 坐标数据并实时扫描颜色极值
   const plotData = filteredData.map((d) => {
-    const cVal = coordinate(d, scatterConfig.color) ?? 0;
-    if (cVal < colorMin) colorMin = cVal;
-    if (cVal > colorMax) colorMax = cVal;
+    const cVal = coordinate(d, scatterConfig.color);
+    if (cVal != null && cVal < colorMin) colorMin = cVal;
+    if (cVal != null && cVal > colorMax) colorMax = cVal;
 
     return [
       coordinate(d, scatterConfig.xAxis),
@@ -3907,8 +3979,8 @@ const refreshScatterFilter = () => {
   scatterChart.setOption({
     xAxis: { name: getLabel(scatterConfig.xAxis), ...xRange, axisLabel },
     yAxis: { name: getLabel(scatterConfig.yAxis), ...yRange, axisLabel },
-    visualMap: { min: colorMin, max: colorMax, formatter: (value) => axisNumber(value) },
-    series: [{ data: plotData }],
+    visualMap: { show: plotData.some(row => row[2] != null), seriesIndex: 0, min: colorMin, max: colorMax, formatter: (value) => axisNumber(value) },
+    series: [{ data: plotData.filter(row => row[2] != null) }, { data: plotData.filter(row => row[2] == null) }],
   });
 };
 const updateTrendVisibility = (valArray) => {
@@ -3951,8 +4023,8 @@ const updateInspectorChart = async () => {
       maskColor: "rgba(0, 0, 0, 0.28)",
     });
 
+    let request = waveformRequests.get(data.db_id);
     try {
-      let request = waveformRequests.get(data.db_id);
       if (!request) {
         request = axios
           .get(`${API_BASE}/individuals/${data.db_id}/waveform`)
@@ -3972,7 +4044,7 @@ const updateInspectorChart = async () => {
         message.warning("该个体的波形数据加载失败");
       }
     } finally {
-      waveformRequests.delete(data.db_id);
+      if (waveformRequests.get(data.db_id) === request) waveformRequests.delete(data.db_id);
     }
 
     if (requestToken !== inspectorRequestToken) return;
@@ -4459,6 +4531,8 @@ const loadHistoricalTask = async (taskId) => {
       const saved = d.config_json || {};
       clearProjectResults();
       displayedTaskId.value = taskId;
+      if (d.magic_review) magicReview.value = d.magic_review;
+      savedTaskSummary.value = [saved.algo?.type, saved.algo?.bo?.objective || saved.targetsList?.map(t=>t.name).join("、")].filter(Boolean).join(" · ");
       runtimeTotal.value = d.total_gen || 0;
       const historyPath = historyTasks.value.find((t) => t.id === taskId)?.cst_path;
       applyProjectConfig(saved, saved.cstPath || historyPath || "");
@@ -4613,6 +4687,8 @@ const extendOptimization = async () => {
   try {
     const res = await axios.post(`${API_BASE}/extend_optimization/${task.id}`, { extra: count });
     if (res.data.status !== "success") throw new Error(res.data.message || "追加没有启动");
+    if (res.data.config_json) applyProjectConfig(res.data.config_json, res.data.config_json.cstPath);
+    runtimeTotal.value = (extendUnit.value === "代" ? res.data.new_budget : res.data.new_total) || 0;
     autoTrackLatest.value = true;
     isRunning.value = true;
     pauseState.value = "none";
@@ -4638,7 +4714,7 @@ const extendOptimization = async () => {
         + `总调用 ${res.data.total ?? 0} → ${res.data.new_total ?? 0}`);
     }
     scrollToBottom();
-    connectWebSocket(task.id);
+    connectWebSocket(task.id, true);
     extendPlan.value = null;
     fetchHistoryTasks();
   } catch (e) {
@@ -4679,8 +4755,13 @@ const resumeTask = async (reviewId, paths) => {
   try {
     const res = await axios.post(`${API_BASE}/resume_optimization/${task.id}`,reviewId ? {paths} : undefined);
     if (res.data.status !== "success") throw new Error(res.data.message || "续跑没有启动");
+    if (res.data.config_json) applyProjectConfig(res.data.config_json, res.data.config_json.cstPath);
     if (reviewId) {
       baselineDialog.value?.close();
+      ++inspectorRequestToken;
+      // 基准重读会原位替换同 ID 的记录，让之前发出的请求只能写回已脱离页面的旧对象。
+      waveformRequests.clear();
+      for (const gen of Object.keys(allDataPool)) delete allDataPool[gen];
       for (const t of config.targetsList) if(Object.hasOwn(paths,t.name))t.path=paths[t.name];
       logs.value.push("[SYSTEM] 已重读并核验原基准，继续剩余预算。");
     }
@@ -4703,7 +4784,7 @@ const resumeTask = async (reviewId, paths) => {
     }
     logs.value.push(`[SYSTEM] ${res.data.message || "已从断点续跑"}`);
     scrollToBottom();
-    connectWebSocket(task.id);
+    connectWebSocket(task.id, true);
     fetchHistoryTasks();
   } catch (e) {
     const detail = typeof e.response?.data === "string"
@@ -4816,7 +4897,12 @@ const loadTaskRecords = async () => {
     const res = await axios.get(`${API_BASE}/llm/records/${taskId}`);
     if (res.data.status !== "success") throw new Error(res.data.message);
     if (request !== recordsRequest || isPageUnmounting || displayedTaskId.value !== taskId) return;
-    taskRecords.value = res.data.records || [];
+    const rows = res.data.records || [];
+    for (const rec of rows) {
+      if (rec.id === "review" && rec.version !== taskRecords.value.find(old=>old.id===rec.id)?.version)
+        recordCache.delete(rec.id);
+    }
+    taskRecords.value = rows;
     // 默认停在最新的一条（体检之后多半是想看复盘），目录跟着滚到底
     if (!taskRecords.value.some((rec) => rec.id === activeRecordId.value)) {
       activeRecordId.value = taskRecords.value.length
@@ -4834,14 +4920,15 @@ const loadTaskRecords = async () => {
   }
 };
 // 选中的那条：正文单独取一次，取过的不再取
-watch(activeRecordId, async (id) => {
+watch(() => [activeRecordId.value, taskRecords.value.find(r=>r.id===activeRecordId.value)?.version], async ([id,version], previous) => {
+  if (id === previous?.[0] && version === previous?.[1] && recordCache.has(id)) return;
   recordPart.value = "response";
   activeRecord.value = recordCache.get(id) || null;
   if (!id || recordCache.has(id)) return;
   const taskId = displayedTaskId.value;
   try {
     const res = await axios.get(`${API_BASE}/llm/records/${taskId}/${id}`);
-    if (isPageUnmounting || displayedTaskId.value !== taskId) return;
+    if (isPageUnmounting || displayedTaskId.value !== taskId || taskRecords.value.find(r=>r.id===id)?.version !== version) return;
     if (res.data.status !== "success") throw new Error(res.data.message);
     recordCache.set(id, res.data);
     if (activeRecordId.value === id) activeRecord.value = res.data;
@@ -4908,7 +4995,7 @@ const pointDetailModel = (bo, index, paramNames, metrics) => {
     quota.ordinal || quota.role === "jump" ? [quota.role === "jump" ? "换片区" : "名额", quota.role === "jump"
       ? `第 ${quota.attempt} 次 · 连续 ${quota.stuck} 个常规步未取得进展${quota.ordinal ? ` · 同时是第 ${quota.ordinal} 个名额` : ""}`
       : `第 ${quota.ordinal} 个 · ${quota.proposer === "llm" ? "大模型" : quota.proposer || "大模型"}${quota.role ? ` · ${quotaRoleLabels[quota.role] || quota.role}` : ""}`] : null,
-    bo.pair && ["联合扰动的两个变量", bo.pair.map((i) => paramNames?.[i] ?? i).join(" / ")],
+    bo.pair && ["联合扰动的两个变量", bo.pair.map((i) => typeof i === "string" ? i : (paramNames?.[i] ?? i)).join(" / ")],
     bo.candidate_index != null && ["复算的是", `第 ${bo.candidate_index} 点`],
     bo.error && ["错误", bo.error],
   ]);
@@ -5147,11 +5234,14 @@ const indexArchivedIndividuals = (rows, keepLive = false) => {
     const genKey = String(item.gen);
     const indKey = String(item.ind);
     if (!allDataPool[genKey]) allDataPool[genKey] = {};
-    if (keepLive && allDataPool[genKey][indKey]) {
-      allDataPool[genKey][indKey].db_id = item.id;
-      allDataPool[genKey][indKey].has_waveform = item.has_waveform;
+    const previous = allDataPool[genKey][indKey];
+    // 实时帧可以比快照更新。按需读取的归档波形则随新快照重建，同号基准可能已修正路径。
+    if (keepLive && previous && !Object.hasOwn(previous, "waveform_loaded")) {
+      previous.db_id = item.id;
+      previous.has_waveform = item.has_waveform;
       return;
     }
+    if (previous?.db_id) waveformRequests.delete(previous.db_id);
     allDataPool[genKey][indKey] = {
       db_id: item.id,
       params: item.params || {},
@@ -5222,6 +5312,7 @@ const restoreMonitorSnapshot = async (taskId, socket, attaching) => {
     if (resData.data.status === "success") {
       const d = resData.data;
       runtimeTotal.value = d.total_gen || 0;
+      if (d.magic_review) magicReview.value = d.magic_review;
 
       if (attaching) {
         invalidateProjectRequests();
@@ -5327,6 +5418,7 @@ const connectWebSocket = (taskId, attaching = false) => {
     if (pendingSnapshot) await pendingSnapshot;
     if (ws !== socket || currentTaskId.value !== taskId || isPageUnmounting) return;
     const data = JSON.parse(event.data);
+    if (data.magic_review?.task_id === taskId) magicReview.value = data.magic_review;
     if (data.type === "individual_progress") {
       // 混合 BO 按实际主目标读，不把配置顺序中的第一项当作主目标。
       const firstName = (isColdBo.value && coldBoObjective(config)?.name) || config.targetsList[0]?.name || "Value";
@@ -5644,7 +5736,7 @@ const boGridIssue = ({ paramsList, algo }) => {
 // 在体检发起外部调用前检查输入。后端仍负责验证整个任务。
 const boConfigurationIssue = ({ paramsList, targetsList, algo }) => {
   const bo = algo.bo;
-  const verify = bo.reuse?.verify ?? 0;
+  const verify = bo.reuse?.enabled === false ? 0 : (bo.reuse?.verify ?? 0);
   if (!Number.isInteger(verify) || verify < 0 || verify > 12) return "历史复验点数必须为 0 到 12 的整数";
   if (bo.gpAlpha != null && (!Number.isFinite(bo.gpAlpha) || bo.gpAlpha < Math.sqrt(Number.EPSILON))) {
     return "GP 噪声方差比须不小于数值稳定下限（约 1.49×10⁻⁸），留空为自动估计。";
@@ -5722,6 +5814,9 @@ const startOptimization = async () => {
     const issue = boConfigurationIssue(config);
     if (issue) return message.warning(issue);
     if (!await canUseDraft("start")) return;
+  } else {
+    const issue = batchConfigIssue(config);
+    if (issue) return message.warning(issue);
   }
 
   // 开跑前体检：在清图表、锁界面之前做。有发现就弹窗等用户选；选“回去修改”就停在这里，并保留回填的角色
@@ -5818,7 +5913,7 @@ const startOptimization = async () => {
 
 // 三种编辑深度只改变可见区域。计划与项目选择、保存、启动共用同一份载荷。
 const validating = ref(false);
-const draftBusy = computed(() => isRunning.value || configBusy.value || prechecking.value || validating.value);
+const draftBusy = computed(() => isRunning.value || isExtending.value || isResuming.value || configBusy.value || prechecking.value || validating.value);
 const plan = reactive(useBoPlan({
   config, visible:configWorkspaceVisible, enabled:isColdBo, busy:computed(() => configBusy.value || isRunning.value),
   opening:coldBoInitialBudget, build:buildConfigPayload, errorText,
@@ -5827,14 +5922,19 @@ const plan = reactive(useBoPlan({
 watch(() => {
   const list = config.targetsList;
   const linked = list.find(isCompanion);
-  if (!linked) return null;
   const primary = list.find(t => t.name === config.algo.bo.objective && ["maximize", "minimize"].includes(t.mode));
   const c = primary?.constraints;
-  return { list, linked, primary, cold: isColdBo.value, method: primary?.extractMethod,
+  return { list, linked, primary, path: config.cstPath, cold: isColdBo.value, method: primary?.extractMethod,
     enabled: c?.enable, type: c?.fluc_type, limit: c?.max_fluc };
 }, (next, prev) => {
-  if (!next || next.linked !== prev?.linked || next.list !== prev.list || isRunning.value) return;
-  syncCompanion(next.list, next.cold ? next.primary : null);
+  if (!prev || next.list !== prev.list || isRunning.value) return;
+  if (next.path !== prev.path || next.primary !== prev.primary) {
+    forgetCompanion(next.list);
+    if (next.linked !== prev.linked || next.path !== prev.path) return;
+  }
+  if (next.linked !== prev.linked) return;
+  syncCompanion(next.list, next.primary, undefined, next.cold);
+  if (next.primary !== prev.primary) forgetCompanion(next.list);
 });
 const extraNotes = computed(() => [
   ...advancedNotes(config.algo.bo),

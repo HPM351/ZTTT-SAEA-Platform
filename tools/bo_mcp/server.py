@@ -108,8 +108,7 @@ def worker(scope, action, config=None):
         command.append("--allow-dataset-import")
     if action == "preview" and getattr(scope, "auto_history", False):
         command.append("--auto-history")
-    if action in {"history", "probe", "dataset-preview", "dataset-import", "simulate"} or (
-            action == "preview" and config["algo"]["bo"]["reuse"]["enabled"]):
+    if action in {"history", "probe", "dataset-preview", "dataset-import", "simulate", "preview"}:
         if scope.history_db:
             command.extend(["--history-db", str(scope.history_db)])
         elif scope.db:
@@ -247,7 +246,7 @@ def create_server(scope):
                           "起振统计起点使用工程时间单位。频带值用 GHz，无频带明确传 null。",
                           "相对波动 10% 填 10，默认同限检查两条时域曲线。另一项独立条件请给 companion 及 companion_fluctuation。",
                           "上下限填 objective_bounds 和 companion_bounds，使用对应显示单位。带外峰比用百分数。中心联动须明确起点与终点。",
-                          "总仿真次数上限包含基准、铺开、联合扰动、预留复验、搜索和复算。至少保留 1 次搜索。",
+                          "总仿真次数上限包含基准、铺开、联合扰动、预留复验和搜索，至少保留一次搜索。省略 confirm 或填 0，MAGIC 复核由用户在历史记录中单独发起。",
                           "LLM 只代表将来的求解设置，当前只读核验不会调用模型。",
                           "已确定可复用点为零时自动关闭本次复用并收回复验名额。未授权、读库失败不等于零。",
                           "五步后可用 preview_cst_dataset 核对目录中的既有结果。导入须启用权限、用户要求并在本机确认。导入后按新 draft_id 重新核验。",
@@ -383,6 +382,7 @@ def create_server(scope):
                 # A slot linkage or rounding change can affect reuse. Discard the trial,
                 # retaining only raw observations, never a dataset-import ticket.
                 observations.pop("simulate", None)
+                observations.pop("performance", None)
             draft.clear()
             draft.update(parts=updated, key=uuid.uuid4().hex, observations=observations)
             return {**progress(), "cleared": discarded}
@@ -409,7 +409,7 @@ def create_server(scope):
 
     @server.tool(annotations=annotations)
     async def set_budget(draft_id: str, decision: Budget) -> dict[str, object]:
-        """第 5 步，授权的总次数、铺开、复验、末尾复算和依据。搜索次数由后端核算。"""
+        """第 5 步，授权的总次数、铺开、复验和依据。搜索次数由后端核算。"""
         return await put(draft_id, "budget", decision)
 
     def analysis_error(key):
@@ -545,12 +545,22 @@ def create_server(scope):
                     "caveat": "待核草稿，尚未校验预算及目标读数。关闭内置模型、物理先验、进带、锁频和联合扰动。"}
 
     async def verify():
+        if scope.reference:
+            try:
+                if read_reference(scope.reference, facts) != facts.get("reference"):
+                    raise ValueError("参考配置已变化")
+            except (ValueError, OSError, UnicodeError, RecursionError):
+                return blocked("参考配置已变化或无法读取，请重新检查工程。", "inspect_project")
         # Always screen the originally requested history, also on export. A newly
         # committed observation must invalidate an earlier auto-cold-start decision.
         cfg = draft.get("proposed", draft["config"])
         checking = copy(scope)
         checking.auto_history = "parts" in draft
         report = await asyncio.to_thread(worker, checking, "preview", cfg)
+        old_sample = (draft.get("observations", {}).get("performance") or {}).get("sample_digest")
+        if old_sample and old_sample != (report.get("results") or {}).get("sample_digest"):
+            draft["observations"].pop("performance", None)
+            return blocked("引用的 CST 样本或实际基准已变化，请重新分析并核验。", "analyze_performance")
         cold = report.get("cold_start")
         if cold and (not checking.auto_history or not history_enabled or not cfg["algo"]["bo"]["reuse"]["enabled"]
                      or cold.get("screening", {}).get("status") != "empty" or cold["screening"].get("usable") != 0
@@ -641,6 +651,7 @@ def create_server(scope):
                 if compact:
                     return {**{k: v for k, v in result.items() if k not in {"config", "basis", "report"}},
                             "budget": report["budget"], "warnings": report.get("warnings", []),
+                            **({"magic":report["magic"]} if report.get("magic") else {}),
                             "projectRevision": draft["config"]["projectRevision"]}
             return result
 

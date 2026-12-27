@@ -200,18 +200,22 @@ internal static class Patch {
               "文件校验未通过：" + Path.GetFileName(file) + "。请使用与当前安装版本匹配的补丁。");
     }
     static void WriteMarker(string name) {
-        using (var stream = new FileStream(Path.Combine(work, name), FileMode.CreateNew, FileAccess.Write)) {
+        string path = Path.Combine(work, name);
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write)) {
             byte[] bytes = Encoding.ASCII.GetBytes(marker);
             stream.Write(bytes, 0, bytes.Length);
             stream.Flush(true);
         }
+#if PATCH_TEST
+        if (Environment.GetEnvironmentVariable("PATCH_INTERRUPT_MARKER") == name) Environment.Exit(73);
+#endif
+        File.Move(tmp, path);
     }
     static bool HasMarker(string name) {
         string path = Path.Combine(work, name);
         NoLink(path);
-        if (!File.Exists(path)) return false;
-        Check(File.ReadAllText(path) == marker, "发现其他更新留下的备份，已停止操作。");
-        return true;
+        return File.Exists(path) && new FileInfo(path).Length == marker.Length && File.ReadAllText(path) == marker;
     }
     static void Rollback() {
         restoring = true;
@@ -253,22 +257,60 @@ internal static class Patch {
         rolledBack = true;
         restoring = false;
     }
-    static void Clean() {
-        foreach (var c in changes) {
-            File.Delete(c.Stage);
-            File.Delete(c.Backup);
-        }
-        foreach (string name in new[] { "pending", "done", "owner" })
-            File.Delete(Path.Combine(work, name));
-        Directory.Delete(work, false);
+    static void Retire(bool owned) {
+        // First detach the whole transaction. A locked or unknown file must not leave
+        // a half-removed transaction in the active update namespace.
+        string retired = Path.Combine(root, ".hpm-recovered-" + source + "-" + target + "-" + Guid.NewGuid().ToString("N"));
+        NoLink(work);
+        Directory.Move(work, retired);
+        if (!owned) return;  // No reliable provenance. Preserve all contents for manual inspection.
+        try {
+            foreach (var c in changes) {
+                foreach (string suffix in new[] { ".new", ".old" }) {
+                    string path = Path.Combine(retired, c.Id + suffix);
+                    NoLink(path);
+                    string expected = suffix == ".old" ? c.Old : c.New;
+                    if (File.Exists(path) && expected != "-" && Hex(Hash(path)) == expected)
+                        File.Delete(path);
+                }
+            }
+            foreach (string name in new[] { "pending", "done", "owner" }) {
+                string path = Path.Combine(retired, name);
+                NoLink(path);
+                if (File.Exists(path) && new FileInfo(path).Length == marker.Length && File.ReadAllText(path) == marker)
+                    File.Delete(path);
+            }
+            Directory.Delete(retired, false);
+        } catch (IOException) {} catch (UnauthorizedAccessException) {} catch (InvalidDataException) {}
+    }
+    static bool IsComplete(bool updated) {
+        try {
+            VerifyFiles(updated);
+            return File.ReadAllText(Managed("app/VERSION")).Trim() == (updated ? target : source);
+        } catch (IOException) { return false; }
+          catch (InvalidDataException) { return false; }
     }
     static bool Recover() {
         if (!Directory.Exists(work)) return false;
-        Check(HasMarker("owner"), "更新目录已存在且无法识别，未改动其中的内容。");
+        bool owner = HasMarker("owner");
         bool done = HasMarker("done");
-        if (!done && HasMarker("pending")) Rollback();
-        Clean();
-        return done;
+        bool pending = HasMarker("pending");
+        // An interrupted marker write is not evidence of success or failure.
+        // Verify every managed file before moving an unrecognised directory.
+        if (IsComplete(true)) {
+            Retire(owner);
+            return true;
+        }
+        if (!IsComplete(false)) {
+            Check(owner && pending && !done,
+                  "程序文件不完整且补丁事务无法确认。已保留所有备份，请勿删除更新目录。");
+            Rollback();
+            VerifyFiles(false);
+        }
+        if (RegisteredVersion == target)
+            Check(SyncVersion(source), "无法恢复原版本登记，请检查安装权限。");
+        Retire(owner);
+        return false;
     }
     static void VerifyFiles(bool updated) {
         step = "核对 " + (updated ? target : source) + " 程序文件";
@@ -319,10 +361,11 @@ internal static class Patch {
             WriteMarker("done");
         } catch {
             if (HasMarker("pending")) Rollback();
-            Clean();
+            VerifyFiles(false);
+            Retire(HasMarker("owner"));
             throw;
         }
-        try { Clean(); } catch (IOException) {} catch (UnauthorizedAccessException) {}
+        try { Retire(HasMarker("owner")); } catch (IOException) {} catch (UnauthorizedAccessException) {}
     }
 
     [STAThread]
@@ -395,6 +438,8 @@ internal static class Patch {
                 string error = step + "失败\n" + ex.Message;
                 if (restoring) {
                     error += "\n\n恢复未完成。请保留更新备份，彻底退出软件后再次运行同一补丁以恢复原版本。";
+                } else if (work != null && Directory.Exists(work)) {
+                    error += "\n\n更新目录已保留。请关闭占用程序后重试同一补丁。若程序不完整且备份来源不明，请先保留目录并联系维护者。";
                 } else if (rolledBack) {
                     error += "\n\n已回滚到原版本。可改用完整安装包覆盖原安装目录，无需卸载。";
                 } else {

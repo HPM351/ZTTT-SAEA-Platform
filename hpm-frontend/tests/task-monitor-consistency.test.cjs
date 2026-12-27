@@ -150,7 +150,9 @@ test("a rejected submission preserves the task currently on screen", async () =>
   const ctx = page("views/CstOpt", ["errorText", "checkStableTime", "startOptimization"], {
     isRunning: ref(false), prechecking: ref(false), isResuming: ref(false), isPageUnmounting: false,
     configBusy: ref(false), isColdBo: ref(false),
-    config: { cstPath: "example", env: { stableTime: 0 }, paramsList: [{ opt: true }], targetsList: [{}] },
+    batchConfigIssue: (await import("../src/utils/boDraft.js")).batchConfigIssue,
+    config: { cstPath: "example", algo: { type: "PSO" }, env: { stableTime: 0 },
+      paramsList: [{ opt: true }], targetsList: [{ mode:"maximize", path:"P" }] },
     logs: ref([]), pauseState: ref("none"), scatterDataArrayRaw: [{ id: 9 }],
     precheckBeforeStart: async () => ({ decision: null }), scrollToBottom() {}, buildConfigPayload: () => ({}),
     console: { error() {} }, message: { error: text => errors.push(text) },

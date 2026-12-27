@@ -8,6 +8,7 @@ from database import SessionLocal, Task, Individual, Waveform
 from .bo_cold import required_number, validate_cst_targets, validate_fluctuation_pair
 from .cst_wrapper import run_single_simulation
 from .error_packager import ErrorPackager
+from .task_runtime import finish_task
 from .job_files import remove_working_project, working_project
 
 
@@ -91,12 +92,14 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
 
     cst_env = None
     cst_path = None
+    ownership = {}
+    valid_count = 0
     try:
         env_cfg = sweep_environment(config_dict)
-        env_cfg['task_id'] = task_id
+        env_cfg.update(task_id=task_id, requireFreshResults=True, cancelBeforeStart=True)
         import cst.interface
         cst_env = cst.interface.DesignEnvironment()
-        cst_path = working_project(task_id, config_dict['cstPath'], expected_revision=config_dict.get("projectRevision"))
+        cst_path = working_project(task_id, config_dict['cstPath'], expected_revision=config_dict.get("projectRevision"), ownership=ownership)
         # 1. 动态获取目标列表 (TargetsList)
         targets_list = config_dict.get('targetsList', [])
         params_list = config_dict['paramsList']
@@ -158,6 +161,7 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
 
                 # 3. 全自动数据分流：标量入 metrics，波形入 waves
                 metrics_json, waves_json, valid = split_results(m, targets_list)
+                valid_count += int(valid)
 
                 # 组装返回给前端的数据结构
                 result_data = {
@@ -199,33 +203,26 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
             project.close()
 
         # 5. 收尾逻辑保持不变 ...
-        db = SessionLocal()
+        if not valid_count and task_status_flags.get(task_id) not in {"stopping", "stopped"}:
+            raise RuntimeError(f"扫参 {total_steps} 个组合均求解失败或读数缺失，请检查日志、求解器与结果路径。")
         final_status = (
             "stopped"
             if task_status_flags.get(task_id) in {"stopping", "stopped"}
             else "completed"
         )
-        db.query(Task).filter(Task.id == task_id).update({"status": final_status})
-        db.commit()
-        db.close()
-        if task_id in task_status_flags: task_status_flags[task_id] = final_status
+        finish_task(SessionLocal, task_id, final_status, task_status_flags)
 
         if final_status == "completed":
             asyncio.run_coroutine_threadsafe(
-                ws_manager.send_to_task(json.dumps({"type": "finish", "message": "✅ 网格扫参圆满完成！"}), task_id), loop)
+                ws_manager.send_to_task(json.dumps({"type": "finish", "message": f"网格扫参结束，{valid_count}/{total_steps} 个组合读数有效。",
+                                                   "valid": valid_count, "failed": total_steps - valid_count}), task_id), loop)
         else:
             asyncio.run_coroutine_threadsafe(
                 ws_manager.send_to_task(json.dumps({"type": "stopped", "message": "🛑 扫参任务已中断"}), task_id), loop)
 
     except InterruptedError:
         # 急停指令：扫参任务走 stopped 收尾（与 task_saea/nn_service 对齐）
-        db = SessionLocal()
-        try:
-            db.query(Task).filter(Task.id == task_id).update({"status": "stopped"})
-            db.commit()
-        finally:
-            db.close()
-        if task_id in task_status_flags: task_status_flags[task_id] = "stopped"
+        finish_task(SessionLocal, task_id, "stopped", task_status_flags)
         asyncio.run_coroutine_threadsafe(
             ws_manager.send_to_task(json.dumps({"type": "stopped", "message": "扫参任务已被手动终止"}), task_id), loop)
     except Exception as e:
@@ -241,5 +238,5 @@ def run_sweep_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.Ab
     finally:
         if cst_env: cst_env.close()
         # 跑完的任务不留工程副本（设置页选了“复制，成功后删除”时）；停下的留着给续跑
-        if cst_path and task_status_flags.get(task_id) == "completed":
-            remove_working_project(task_id, config_dict['cstPath'])
+        if cst_path and task_status_flags.get(task_id) == "completed" and valid_count == total_steps:
+            remove_working_project(task_id, config_dict['cstPath'], ownership=ownership)

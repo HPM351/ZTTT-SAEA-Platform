@@ -81,7 +81,7 @@ export async function fetchSessionToken(forceRefresh = false) {
   return _tokenPromise;
 }
 
-const PROTECTED_API_RE = /^\/api\/(settings|setup|browse_|desktop\/|wechat\/)/;
+const PROTECTED_API_RE = /^\/api\/(settings|setup|browse_|desktop\/|wechat\/|magic\/)/;
 
 export function installAuthInterceptor() {
   if (_interceptorInstalled) return;
@@ -91,7 +91,7 @@ export function installAuthInterceptor() {
     const url = String(config.url || "");
     const method = String(config.method || "get").toLowerCase();
     // WeChat reads include a short-lived binding QR and private task previews.
-    if ((method !== "get" || url.startsWith("/api/wechat/")) && PROTECTED_API_RE.test(url)) {
+    if ((method !== "get" || url.startsWith("/api/wechat/") || url.startsWith("/api/magic/")) && PROTECTED_API_RE.test(url)) {
       const token = await fetchSessionToken(false);
       if (token) {
         config.headers = config.headers || {};

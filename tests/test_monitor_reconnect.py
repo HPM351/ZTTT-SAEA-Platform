@@ -45,6 +45,7 @@ class MonitorReconnectTests(unittest.IsolatedAsyncioTestCase):
         start = MagicMock()
         with (patch.object(main, "manager", manager),
               patch.object(main, "get_running_task_id", return_value=None),
+              patch.object(main, "check_resume_project", return_value="verified_for_socket_test"),
               patch.object(main, "load_checkpoint", return_value={"algo_type": "BO-COLD", "gen": 2, "bo_state": state}),
               patch.object(main, "SessionLocal", return_value=database),
               patch.dict(main.task_status_flags, {}, clear=True)):
@@ -52,6 +53,14 @@ class MonitorReconnectTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(refused.status_code, 409)
             self.assertEqual(manager.pending_terminal_messages["same"], stopped)
             task.status = "stopped"
+            update = database.query.return_value.filter.return_value.update
+            update.return_value = 0
+            conflict = await main.resume_optimization("same", start)
+            self.assertEqual(conflict.status_code, 409)
+            self.assertEqual(manager.pending_terminal_messages["same"], stopped)
+            start.add_task.assert_not_called()
+            database.rollback.assert_called_once()
+            update.return_value = 1
             accepted = await main.resume_optimization("same", start)
         self.assertEqual(accepted["status"], "success")
         worker = start.add_task.call_args.args[3]

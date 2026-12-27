@@ -10,8 +10,13 @@ from .cst_wrapper import run_single_simulation
 from .evaluator import score_and_validity
 from .checkpoint_manager import save_checkpoint, load_checkpoint
 from .error_packager import ErrorPackager
+from .task_runtime import finish_task
 from .job_files import remove_working_project, working_project, remember_work_revision
 from .task_extend import INHERIT_NOTES, extension_history, start_message
+
+
+# 第三版只缓存已经核对过本轮求解来源、且通过有效性判定的读数。
+GA_CACHE_VERSION = 3
 
 
 def recorded_batch(task_id, gen, population, names, fixed, planned):
@@ -59,11 +64,44 @@ def _batch_parameters(config):
     return names, bounds, fixed
 
 
+def injection_vector(text, names, bounds):
+    if not text or not text.strip():
+        return None
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("注入初始值的 JSON 无法解析") from exc
+    if not isinstance(data, dict) or not data or set(data) - set(names):
+        raise ValueError("注入初始值只能包含已选择的优化变量")
+    values = []
+    for name, (low, high) in zip(names, bounds):
+        value = data.get(name, (low + high) / 2)
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise ValueError(f"注入初值 {name} 必须是 {low} 至 {high} 内的有限数值")
+        values.append(float(value))
+    return values
+
+
+def _ga_ranking(scores, valid):
+    # 无效点只保留在审计中。先按有效性排序，避免合法的负分落在失败哨兵之后。
+    valid = np.asarray(valid, dtype=bool).reshape(-1)
+    scores = np.asarray(scores, dtype=float).reshape(-1)
+    if not valid.any():
+        return np.zeros((len(valid), 1))
+    if valid.all():
+        if np.all(scores == scores[0]):
+            return np.ones((len(scores), 1))
+        return ea.ranking(-scores[:, None])
+    rank = np.zeros(len(scores))
+    rank[valid] = np.unique(scores[valid], return_inverse=True)[1] + 1
+    return rank[:, None]
+
+
 def _restore_batch(db, task_id, algo_type, opt_names, n_pop, *, expected=None, fixed=None, bounds=None):
     """按代号和个体号重建。只有无记录的新任务可以从第一代开始。"""
     if algo_type not in INHERIT_NOTES or type(n_pop) is not int or n_pop < 1 or not opt_names:
         raise ValueError("任务算法或种群配置无效")
-    rows = (db.query(Individual.gen_index, Individual.ind_index, Individual.params_json, Individual.score)
+    rows = (db.query(Individual.gen_index, Individual.ind_index, Individual.params_json, Individual.score, Individual.is_valid)
             .filter(Individual.task_id == task_id)
             .order_by(Individual.gen_index, Individual.ind_index).all())
     if not rows and expected is None:
@@ -80,7 +118,9 @@ def _restore_batch(db, task_id, algo_type, opt_names, n_pop, *, expected=None, f
     positions = np.empty((len(rows), len(opt_names)), dtype=float)
     scores = np.empty(len(rows), dtype=float)
     keys = set(opt_names).union(fixed or {})
-    for offset, (gen, index, params, score) in enumerate(rows):
+    valid = np.zeros(len(rows), dtype=bool)
+    for offset, (gen, index, params, score, usable) in enumerate(rows):
+        valid[offset] = bool(usable)
         g, i = divmod(offset, n_pop)
         if (gen, index) != (g + 1, i + 1):
             raise ValueError(f"第 {g + 1} 代个体号重复或缺失，无法安全重建种群")
@@ -100,19 +140,20 @@ def _restore_batch(db, task_id, algo_type, opt_names, n_pop, *, expected=None, f
     if algo_type == 'SAEA-GA':
         if n_pop < 2:
             raise ValueError("遗传算法至少需要两个个体才能重建适应度排名")
-        ranking = ea.ranking(-scores[-n_pop:, None])
+        ranking = _ga_ranking(scores[-n_pop:], valid[-n_pop:])
         if ranking.shape != (n_pop, 1) or not np.isfinite(ranking).all():
             raise ValueError("末代适应度排名无效，无法安全追加")
         state = {"Chrom": positions[-n_pop:].copy(), "FitnV": ranking}
     elif algo_type == 'PSO':
         # 各粒子末代位置和历史最优位置是两份不同的状态，速度未保存，恢复时置零。
+        scores[~valid] = -np.inf
         ids = np.argmax(scores.reshape(last, n_pop), axis=0) * n_pop + np.arange(n_pop)
         best = int(np.argmax(scores))
         state = {"Chrom": positions[-n_pop:].copy(), "pbest_X": positions[ids],
-                 "pbest_Fit": scores[ids, None], "gbest_X": positions[best].copy(),
+                 "pbest_Fit": scores[ids, None], "gbest_X": positions[best].copy() if valid.any() else None,
                  "gbest_Fit": float(scores[best])}
     else:
-        state = {"X": positions.tolist(), "Y": (-scores).tolist()}
+        state = {"X": positions[valid].tolist(), "Y": (-scores[valid]).tolist()}
     return last + 1, state, INHERIT_NOTES[algo_type]
 
 
@@ -123,6 +164,85 @@ def inherit_batch_state(task_id, algo_type, opt_names, n_pop):
             return _restore_batch(db, task_id, algo_type, opt_names, n_pop)
         except (TypeError, ValueError, OverflowError):
             return None
+
+
+def _check_partial_generation(db, task_id, ckpt, names, fixed, bounds):
+    """检查已落盘的下一代，后续仍由 recorded_batch 在提交前复核。"""
+    gen, chrom = ckpt["gen"], ckpt["Chrom"]
+    rows = (db.query(Individual.gen_index, Individual.ind_index, Individual.params_json, Individual.score)
+            .filter(Individual.task_id == task_id, Individual.gen_index > gen)
+            .order_by(Individual.gen_index, Individual.ind_index).all())
+    for index, (g, position, params, score) in enumerate(rows, 1):
+        if (g != gen + 1 or position != index or index > len(chrom) or not isinstance(params, dict)
+                or set(params) != set(names).union(fixed)
+                or any(type(v) not in (float, int) for v in params.values())
+                or any(params[k] != v for k, v in fixed.items())
+                or any(not lo <= params[k] <= hi for k, (lo, hi) in zip(names, bounds))
+                or type(score) not in (float, int) or not np.isfinite(score)):
+            raise ValueError("未完成代的个体记录与任务不一致，已保留原数据")
+        if ckpt.get("pending_gen") is not None and not np.array_equal(
+                chrom[index - 1], [params[k] for k in names]):
+            raise ValueError("待处理批次与已记录参数冲突")
+    return len(rows)
+
+
+def _verified_ga_fitness(db, task_id, ckpt, names, fixed, *, partial=0):
+    """旧版可能给失败点更好的排名。仅当末代参数及旧排名都能核实时才允许按新规则重排。"""
+    gen = ckpt["gen"]
+    chrom = np.asarray(ckpt["Chrom"])
+    rows = (db.query(Individual.ind_index, Individual.params_json, Individual.score, Individual.is_valid)
+            .filter(Individual.task_id == task_id, Individual.gen_index == gen)
+            .order_by(Individual.ind_index).all())
+    if not rows and gen >= 1 and partial and "cache_key_version" not in ckpt:
+        # 最早的断点只留父代种群和部分已完成子代。保留这些位置，不按无法核实的旧分数偏选。
+        return np.ones((len(chrom), 1))
+    if gen < 1 or len(rows) != len(chrom):
+        raise ValueError("断点缺少末代个体记录，无法核对适应度")
+    scores, valid = [], []
+    for index, (position, params, score, usable) in enumerate(rows, 1):
+        if (position != index or not isinstance(params, dict)
+                or set(params) != set(names).union(fixed)
+                or any(type(v) not in (float, int) for v in params.values())
+                or any(params[k] != v for k, v in fixed.items())
+                or not np.array_equal(chrom[index - 1], [params[k] for k in names])
+                or type(score) not in (float, int) or not np.isfinite(score)):
+            raise ValueError("断点与末代个体的参数或得分不一致")
+        scores.append(score)
+        valid.append(bool(usable))
+    ranking = _ga_ranking(scores, valid)
+    if not np.array_equal(ckpt["FitnV"], ranking):
+        if (ckpt.get("cache_key_version") not in (None, 1, 2)
+                or not np.array_equal(ckpt["FitnV"], ea.ranking(-np.asarray(scores)[:, None]))):
+            raise ValueError("断点与末代个体的适应度排名不符")
+    return ranking
+
+
+def validate_ga_checkpoint(config, ckpt, db, task_id):
+    names, bounds, fixed = _batch_parameters(config)
+    algo = config["algo"]
+    history = extension_history(config)
+    completed = history[-1].get("completed") if history else None
+    size = algo["nPop"]
+    chrom, fitness = ckpt.get("Chrom"), ckpt.get("FitnV")
+    gen = ckpt.get("gen")
+    pending = ckpt.get("pending_gen")
+    if (size < 2 or ckpt.get("algo_type") != "SAEA-GA" or ckpt.get("opt_names") != names
+            or type(gen) is not int or not 0 <= gen <= algo["nGen"]
+            or (completed is not None and gen < completed)
+            or not isinstance(chrom, np.ndarray) or chrom.shape != (size, len(names))
+            or not np.isfinite(chrom).all()
+            or np.any(chrom < np.array(bounds)[:, 0]) or np.any(chrom > np.array(bounds)[:, 1])):
+        raise ValueError("断点与任务变量、范围或进度不一致，已保留历史记录")
+    partial = _check_partial_generation(db, task_id, ckpt, names, fixed, bounds)
+    if partial and (gen >= algo["nGen"] or pending is None and ckpt.get("cache_key_version") is not None):
+        raise ValueError("个体记录超过已保存的代数，无法核对未完成批次")
+    if pending is not None:
+        if type(pending) is not int or pending != gen + 1 or pending > algo["nGen"]:
+            raise ValueError("断点中的待处理批次无效")
+    elif not isinstance(fitness, np.ndarray) or fitness.shape != (size, 1) or not np.isfinite(fitness).all():
+        raise ValueError("已完成批次的断点数据不完整")
+    else:
+        return _verified_ga_fitness(db, task_id, ckpt, names, fixed, partial=partial)
 
 
 def validate_batch_resume(db, task_id, config, checkpoint=None):
@@ -144,8 +264,10 @@ def validate_batch_resume(db, task_id, config, checkpoint=None):
                 or type(state.get("gen")) is not int or state["gen"] != completed
                 or state.get("pending_gen") is not None
                 or not np.array_equal(state.get("Chrom"), saved["Chrom"])
-                or not np.array_equal(state.get("FitnV"), saved["FitnV"])):
+                or state.get("FitnV") is None):
             raise ValueError("按代任务快照与配置、代数或末代记录不符，无法安全追加")
+        if not np.array_equal(state["FitnV"], saved["FitnV"]):
+            _verified_ga_fitness(db, task_id, state, names, fixed)
         cache = state.get("cache", [])
         if not isinstance(cache, list) or any(
                 not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], list)
@@ -186,12 +308,12 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
                 else:
                     print(f"  -> Gen {gen_idx} | 个体 {index}/{n} ⚙️ 启动 CST 求解...")
                     m = run_single_simulation(project, p, targets_cfg, env_cfg, cst_path)
-                    if 'error' not in m:
-                        global_cache[param_key] = m
-                    else:
+                    if 'error' in m:
                         print(f"[{task_id}] 个体 {index} 求解失败: {m['error']}", flush=True)
                 score, valid = score_and_validity(m, targets_cfg, algo_type)
                 scr = float(score)
+                if valid:
+                    global_cache[param_key] = m
                 metrics = {k: v for k, v in m.items() if not k.endswith('_curve') and k != 'error'}
                 waves = {k: v for k, v in m.items() if k.endswith('_curve')}
             except InterruptedError:
@@ -218,6 +340,8 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
                                  score=scr, metrics_json=metrics, is_valid=valid)
                 db.add(row)
                 db.flush()
+                if algo_type == "SAEA-GA":
+                    remember_work_revision(db.get(Checkpoint, task_id), cst_path)
                 db.add(Waveform(individual_id=row.id, task_id=task_id, gen_index=gen_idx,
                                 ind_index=index, waves_json=waves))
 
@@ -231,7 +355,7 @@ def eval_pop(Phen, gen_idx, opt_names, fixed_dict, project, targets_cfg, env_cfg
 
 
 def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asyncio.AbstractEventLoop,
-                          task_status_flags: dict, *, resume_revision=None):
+                          task_status_flags: dict, *, resume_revision=None, previous_owner=None):
     """
     后台任务的主控枢纽：完美融合 SAEA-GA, PSO, BO 三大引擎
     """
@@ -239,6 +363,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
 
     cst_env = None
     cst_path = None
+    ownership = {}
 
     try:
         # === 1. 解析前端全量配置 ===
@@ -246,7 +371,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
 
         targets_cfg = config_dict.get('targetsList', [])
         env_cfg = dict(config_dict.get('env', {}))
-        env_cfg['task_id'] = task_id
+        env_cfg.update(task_id=task_id, requireFreshResults=True, cancelBeforeStart=True)
 
         algo_type = algo_cfg.get('type', 'SAEA-GA')
         n_pop = algo_cfg['nPop']
@@ -256,17 +381,8 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
         ranges = np.array(opt_bounds).T
 
         # === 2. 提取并准备“基因注入 (先验知识)” ===
-        inject_json_str = algo_cfg.get('injectJson', '')
-        injection_vec = None
-        if inject_json_str and inject_json_str.strip() and algo_type != 'BO':
-            try:
-                inject_dict = json.loads(inject_json_str)
-                injection_vec = []
-                for i, name in enumerate(opt_names):
-                    injection_vec.append(float(inject_dict.get(name, (opt_bounds[i][0] + opt_bounds[i][1]) / 2.0)))
-                print(f"[{task_id}] 💉 准备注入先验参数组合")
-            except Exception as e:
-                print(f"[{task_id}] ⚠️ 基因注入解析失败: {e}")
+        injection_vec = (injection_vector(algo_cfg.get("injectJson"), opt_names, opt_bounds)
+                         if algo_type in ("PSO", "SAEA-GA") else None)
 
         global_simulation_cache = {}
         Chrom, FitnV = None, None
@@ -284,21 +400,12 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
         if algo_type == 'SAEA-GA':
             ckpt_state = load_checkpoint(task_id)
             if ckpt_state is not None:
+                with SessionLocal() as db:
+                    FitnV = validate_ga_checkpoint(config_dict, ckpt_state, db, task_id)
                 start_gen = ckpt_state["gen"] + 1
                 Chrom = ckpt_state["Chrom"]
-                FitnV = ckpt_state["FitnV"]
-                if (ckpt_state.get("algo_type") != algo_type or ckpt_state.get("opt_names") != opt_names
-                        or Chrom.shape != (n_pop, len(opt_names)) or not 1 <= start_gen <= n_gen + 1
-                        or not np.isfinite(Chrom).all() or (completed is not None and start_gen <= completed)):
-                    raise ValueError("断点与任务配置不一致，已保留历史记录")
                 pending_batch = ckpt_state.get("pending_gen")
-                if pending_batch is not None:
-                    if pending_batch != start_gen or pending_batch > n_gen:
-                        raise ValueError("断点中的待处理批次无效")
-                elif FitnV is None or FitnV.shape != (n_pop, 1) or not np.isfinite(FitnV).all():
-                    raise ValueError("已完成批次的断点数据不完整")
-                # 旧断点的缓存键保留五位小数，无法推断原始坐标。已落库的个体照常恢复。
-                if ckpt_state.get("cache_key_version") == 2:
+                if ckpt_state.get("cache_key_version") == GA_CACHE_VERSION:
                     global_simulation_cache = ckpt_state["cache"]
                 asyncio.run_coroutine_threadsafe(
                     ws_manager.send_to_task(json.dumps({"type": "info", "message": f"已读取第 {start_gen - 1} 代断点"}), task_id),
@@ -356,7 +463,9 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 bo_space = [Real(b[0], b[1], name=name) for name, b, in zip(opt_names, opt_bounds)]
                 imported = config_dict.get("bo_imports") or []
                 # skopt 缺省先随机问 10 次。已有实测点时第一次 ask 就让 GP 看见历史。
-                initial = min(10, len(imported)) if imported else 10
+                initial = min(10, len(imported)) if imported else min(10, max(1, n_pop * max(1, n_gen // 3)))
+                if n_gen == 1 and not imported:
+                    initial = max(n_pop, initial)
                 bo_opt = Optimizer(bo_space, base_estimator="GP", acq_func=acq_func,
                                    n_initial_points=initial,
                                    acq_func_kwargs={"kappa": kappa, "xi": xi})
@@ -388,7 +497,8 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
         import cst.interface
         cst_env = cst.interface.DesignEnvironment()
         cst_path = working_project(task_id, config_dict['cstPath'],
-                                   expected_revision=resume_revision or config_dict.get("projectRevision"))
+                                   expected_revision=resume_revision or config_dict.get("projectRevision"),
+                                   ownership=ownership, previous_owner=previous_owner)
         for gen in range(start_gen, n_gen + 1):
             if task_status_flags.get(task_id) in {"stopping", "stopped"}:
                 raise InterruptedError("User stopped the task manually.")
@@ -398,21 +508,23 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
 
             try:
                 if algo_type == 'PSO':
-                    if gen == 1:
+                    if gen == 1 or gbest_X is None:
                         Chrom = np.random.uniform(ranges[0], ranges[1], (n_pop, len(opt_names)))
-                        if injection_vec is not None: Chrom[0, :] = injection_vec
+                        if gen == 1 and injection_vec is not None: Chrom[0, :] = injection_vec
                         pso_V = np.zeros_like(Chrom)
                         pbest_X = np.copy(Chrom)
                         pbest_Fit = np.full((n_pop, 1), -np.inf)
                     else:
                         r1, r2 = np.random.rand(n_pop, 1), np.random.rand(n_pop, 1)
-                        pso_V = p_w * pso_V + p_c1 * r1 * (pbest_X - Chrom) + p_c2 * r2 * (gbest_X - Chrom)
+                        personal = np.where(np.isfinite(pbest_Fit), pbest_X - Chrom, 0.)
+                        pso_V = p_w * pso_V + p_c1 * r1 * personal + p_c2 * r2 * (gbest_X - Chrom)
                         Chrom = Chrom + pso_V
                         Chrom = np.clip(Chrom, ranges[0], ranges[1])
 
                 elif algo_type == 'BO':
                     if use_auto_acq:
-                        progress_ratio = gen / n_gen
+                        opening_batches = 0 if imported else (initial + n_pop - 1) // n_pop
+                        progress_ratio = (gen - opening_batches) / max(1, n_gen - opening_batches)
                         target_acq = 'LCB' if progress_ratio <= 0.5 else 'EI'
 
                         if target_acq != current_bo_acq:
@@ -426,13 +538,16 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                                 bo_opt.tell(bo_X_history, bo_Y_history)
                             current_bo_acq = target_acq
 
+                    strategy_used = current_bo_acq if bo_opt.models else f"随机初始化（有效 {len(bo_X_history)}/{initial}）"
+                    if not bo_opt.models and len(bo_X_history) + n_pop > initial:
+                        strategy_used = "随机初始化与 " + current_bo_acq
                     bo_batch = bo_opt.ask(n_points=n_pop)
                     Chrom = np.array(bo_batch)
 
                 elif pending_batch != gen:  # SAEA-GA, fresh batch
-                    if gen == 1:
+                    if gen == 1 or not np.any(FitnV):
                         Chrom = ea.crtpc('RI', n_pop, FieldD)
-                        if injection_vec is not None: Chrom[0, :] = injection_vec
+                        if gen == 1 and injection_vec is not None: Chrom[0, :] = injection_vec
                     else:
                         rec_code, pc, mut_code, pm = algo_cfg['ga']['recCode'], algo_cfg['ga']['pc'], algo_cfg['ga'][
                             'mutCode'], algo_cfg['ga']['pm']
@@ -453,7 +568,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                     existing = recorded_batch(task_id, gen, Chrom, opt_names, fixed_dict, pending_batch == gen)
                     if pending_batch != gen and not save_checkpoint(
                             task_id, algo_type, gen - 1, Chrom, None, opt_names, global_simulation_cache,
-                            extra={"pending_gen": gen, "cache_key_version": 2}):
+                            extra={"pending_gen": gen, "cache_key_version": GA_CACHE_VERSION}):
                         raise RuntimeError(f"第 {gen} 代计划未能保存到断点")
                     pending_batch = None
 
@@ -464,8 +579,9 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 if task_status_flags.get(task_id) in {"stopping", "stopped"}:
                     raise InterruptedError("User stopped the task manually.")
 
+                valid = np.asarray([row['is_valid'] for row in batch_logs], dtype=bool)
                 if algo_type == 'PSO':
-                    mask = Fit > pbest_Fit
+                    mask = valid[:, None] & (Fit > pbest_Fit)
                     pbest_X[mask.flatten()] = Chrom[mask.flatten()]
                     pbest_Fit[mask] = Fit[mask]
                     max_idx = np.argmax(pbest_Fit)
@@ -474,12 +590,18 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                         gbest_X = pbest_X[max_idx, :].copy()
 
                 elif algo_type == 'BO':
-                    bo_opt.tell(bo_batch, (-Fit).flatten().tolist())
-                    bo_X_history.extend(bo_batch)
-                    bo_Y_history.extend((-Fit).flatten().tolist())
-
-                else:  # SAEA-GA
-                    FitnV = ea.ranking(Fit * -1.0)  # 最大化排名：取反后按最小化排序，-1e7 惩罚值天然排最后
+                    usable_x = [x for x, ok in zip(bo_batch, valid) if ok]
+                    usable_y = (-Fit[valid]).flatten().tolist()
+                    if usable_x:
+                        bo_opt.tell(usable_x, usable_y)
+                        bo_X_history.extend(usable_x)
+                        bo_Y_history.extend(usable_y)
+                    else:
+                        # tell 没有推进，下一批不能重复 ask 的缓存候选。
+                        bo_opt.cache_ = {}
+                        bo_opt = bo_opt.copy(random_state=np.random.randint(0, 2**31 - 1))
+                else:
+                    FitnV = _ga_ranking(Fit, valid)
 
                 best_ind = max((row for row in batch_logs if row["is_valid"]),
                                key=lambda row: row["Score"], default=None)
@@ -500,7 +622,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                         db.query(Task).filter_by(id=task_id).update({"name": config_dict.get('taskName', 'Unnamed_Task')})
                     if algo_type == 'SAEA-GA' and not save_checkpoint(
                             task_id, algo_type, gen, Chrom, FitnV, opt_names, global_simulation_cache,
-                            extra={"cache_key_version": 2}, session=db):
+                            extra={"cache_key_version": GA_CACHE_VERSION}, session=db):
                         raise RuntimeError(f"第 {gen} 代结果和断点未能写入数据库")
 
                 telemetry_data = {}
@@ -542,7 +664,8 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                             except:
                                 pass
                         telemetry_data = {
-                            "当前采集策略 (Acq)": current_bo_acq,
+                            "当前采集策略 (Acq)": strategy_used,
+                            "有效训练点": len(bo_X_history),
                             "模型不确定度 (Std)": model_uncertainty
                         }
                 except Exception as tele_e:
@@ -565,29 +688,16 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 except Exception as close_e:
                     print(f"[{task_id}] ⚠️ project.close() 失败(忽略, 防掩盖真实错误): {close_e}", flush=True)
 
-        with SessionLocal.begin() as db:
-            db.query(Task).filter(Task.id == task_id).update({"status": "completed"})
-            row = db.get(Checkpoint, task_id)
-            if row is not None:
-                # 跑完不删断点：记下实际打开的工程版本并打完成标记，追加时照它核对与续算
-                remember_work_revision(row, cst_path)
-                row.finished = True
-        if task_id in task_status_flags: task_status_flags[task_id] = "completed"
+        finish_task(SessionLocal, task_id, "completed", task_status_flags,
+                    lambda row: remember_work_revision(row, cst_path, ownership))
         asyncio.run_coroutine_threadsafe(
             ws_manager.send_to_task(json.dumps({"type": "finish", "message": "✅ CST 联合优化全部完成！"}), task_id),
             loop)
 
     except InterruptedError:
         print(f"[{task_id}] 任务已安全手动终止。")
-        db = SessionLocal()
-        db.query(Task).filter(Task.id == task_id).update({"status": "stopped"})
-        row = db.get(Checkpoint, task_id)
-        if row is not None:
-            remember_work_revision(row, cst_path)
-            row.finished = False        # 停下来的一行是断点，不是完成快照
-        db.commit()
-        db.close()
-        if task_id in task_status_flags: task_status_flags[task_id] = "stopped"
+        finish_task(SessionLocal, task_id, "stopped", task_status_flags,
+                    lambda row: remember_work_revision(row, cst_path, ownership))
         asyncio.run_coroutine_threadsafe(
             ws_manager.send_to_task(json.dumps({"type": "stopped", "message": "🛑 任务已被手动终止"}), task_id),
             loop)
@@ -600,7 +710,7 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 row = db.get(Checkpoint, task_id)
                 if row is not None:
                     row.finished = False
-                    remember_work_revision(row, cst_path)
+                    remember_work_revision(row, cst_path, ownership)
         except Exception as status_error:
             print(f"[{task_id}] 无法写入错误状态: {status_error}", flush=True)
         # error 状态保留 checkpoint，方便用户手动恢复
@@ -623,4 +733,4 @@ def run_optimization_task(task_id: str, config_dict: dict, ws_manager, loop: asy
                 print(f"[{task_id}] ⚠️ cst_env.close() 失败(忽略): {ce}", flush=True)
         # 跑完的任务不留工程副本（设置页选了“复制，成功后删除”时）；停下的留着给续跑
         if cst_path and task_status_flags.get(task_id) == "completed":
-            remove_working_project(task_id, config_dict['cstPath'])
+            remove_working_project(task_id, config_dict['cstPath'], ownership=ownership)

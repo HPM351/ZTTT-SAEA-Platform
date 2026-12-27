@@ -457,8 +457,9 @@ class SettingsSecurityAndMigrationTests(unittest.TestCase):
             (legacy / "knowledge").mkdir(parents=True)
             library = sqlite3.connect(str(legacy / "knowledge" / "lawlib.db"))
             try:
-                library.execute("CREATE TABLE laws (id INTEGER PRIMARY KEY)")
-                library.execute("INSERT INTO laws VALUES (123)")
+                library.execute("CREATE TABLE laws (id INTEGER PRIMARY KEY, law_id TEXT, status TEXT, vars TEXT, "
+                                "alpha REAL, beta REAL, statement TEXT, relation TEXT, metric TEXT)")
+                library.execute("INSERT INTO laws (id, law_id, status, vars) VALUES (123, 'test', 'active', '[]')")
                 library.commit()
             finally:
                 library.close()

@@ -88,6 +88,11 @@ def get_time_domain_metric(results_obj, result_path, stable_start, *, raise_read
     return res
 
 
+def exceeds(value, limit, scale=0.0):
+    """闭边界只容忍量纲相关的舍入误差，不引入绝对阈值。"""
+    return value > limit and value - limit > 8 * np.finfo(float).eps * max(abs(value), abs(limit), abs(scale))
+
+
 def outside_peak_window(frequencies, target, gap):
     """杂模统计区间的闭边界，支持标量和数组，换单位时忽略舍入误差。"""
     rounding = 8 * np.finfo(float).eps * max(abs(target), gap)
@@ -336,7 +341,7 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA", *, distinguis
             if target_val is None or tol is None or tol < 0.0:
                 return failed
             diff = abs(val - target_val)
-            if diff <= tol:
+            if not exceeds(diff, tol, target_val):
                 base_score = 1.0 * weight
             else:
                 base_score = (1.0 - (diff - tol) / scale) * weight
@@ -365,8 +370,8 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA", *, distinguis
             if actual_fluc is None or actual_fluc < 0.0:
                 return failed
 
-            if actual_fluc > fluc_A:
-                if actual_fluc <= fluc_B:
+            if exceeds(actual_fluc, fluc_A):
+                if not exceeds(actual_fluc, fluc_B):
                     # 加重惩罚梯度！最高削减 95% 基础分，让震荡波形彻底失去竞争力
                     denom = fluc_B - fluc_A
                     if denom <= 0:
@@ -376,6 +381,7 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA", *, distinguis
                     base_score = _apply_relative_penalty(base_score, penalty_ratio)
                 else:
                     is_dead = True
+                    base_score = _apply_relative_penalty(base_score, 0.95)
                     depth += (actual_fluc - fluc_B) / (fluc_B or (scale if fluc_type == 'absolute' else 1.0))
 
         # ==========================================
@@ -410,8 +416,8 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA", *, distinguis
             actual_ratio = _finite_float(metrics[side_ratio_key])
             if actual_ratio is None or actual_ratio < 0.0:
                 return failed
-            if actual_ratio > ratio_A:
-                if actual_ratio <= ratio_B:
+            if exceeds(actual_ratio, ratio_A):
+                if not exceeds(actual_ratio, ratio_B):
                     # 缓坡惩罚
                     denom = ratio_B - ratio_A
                     if denom <= 0:
@@ -422,15 +428,16 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA", *, distinguis
                 else:
                     # 杂模超过 B：频域崩溃，触发死区
                     is_dead = True
+                    base_score = _apply_relative_penalty(base_score, 0.5)
                     depth += (actual_ratio - ratio_B) / (ratio_B or 1.0)
 
         # ==========================================
         # Level 1.7: 指定频率点极值约束
         # ==========================================
         is_extremum_key = f"{t_name}_is_extremum"
-        if constraints_enabled and t_cfg.get('require_extremum') and is_extremum_key not in metrics:
+        if extract_method == 'freq_point' and constraints_enabled and t_cfg.get('require_extremum') and is_extremum_key not in metrics:
             return failed
-        if is_extremum_key in metrics and constraints_enabled:
+        if extract_method == 'freq_point' and is_extremum_key in metrics and constraints_enabled:
             require_extremum = t_cfg.get('require_extremum', False)
             if require_extremum:
                 is_extremum = _finite_float(metrics.get(is_extremum_key, 0.0))
@@ -453,7 +460,7 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA", *, distinguis
                         return failed
                     if max_diff < tol:
                         return failed
-                    if abs(val - target_val) > max_diff:
+                    if exceeds(abs(val - target_val), max_diff, target_val):
                         is_dead = True
                         depth += (abs(val - target_val) - max_diff) / (max_diff or scale)
             else:
@@ -471,11 +478,11 @@ def score_and_validity(metrics, targets_list, algo_type="SAEA-GA", *, distinguis
                 if min_val is not None and max_val is not None and min_val > max_val:
                     return failed
 
-                if min_val is not None and val < min_val:
+                if min_val is not None and exceeds(min_val, val):
                     is_dead = True
                     depth += (min_val - val) / (abs(min_val) or scale)
                 if max_val is not None:
-                    if val > max_val:
+                    if exceeds(val, max_val):
                         is_dead = True
                         depth += (val - max_val) / (abs(max_val) or scale)
 

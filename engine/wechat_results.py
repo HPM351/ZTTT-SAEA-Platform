@@ -7,7 +7,8 @@ import sys
 from sqlalchemy import literal
 
 from database import Individual
-from .bo_cold import COLD_BO_TYPES, DEFAULT_ROLES, ROLE_LABELS, UNIT_SCALES
+from .bo_cold import COLD_BO_TYPES, ROLE_LABELS, UNIT_SCALES, parameter_roles
+from .result_readings import audit_of, display_metrics, review_links
 from .chat_context import rank_samples, variable_params
 from .home_summary import METRIC_KEYWORDS, _metric_name, _split_unit, bo_objective
 
@@ -84,7 +85,7 @@ def _companions(targets, metrics, primary):
     return lines, missing_unit
 
 
-def _confirmations(rows, primary, label, unit):
+def _confirmations(rows, primary, label, unit, config, ranked):
     """Describe the confirmation phase separately. Its points can have different inputs."""
     total = passed = 0
     values = []
@@ -108,7 +109,32 @@ def _confirmations(rows, primary, label, unit):
             line += f"（{len(values)} 个读数）"
     elif passed:
         line += " · 缺少主目标读数"
-    return line
+    links = review_links(config, rows)
+    old = cross = same = success = unknown = 0
+    candidate = next((row for _, row in ranked if audit_of(row).get("phase") != "reuse"
+                      and not audit_of(row).get("reuse")), None)
+    for row in rows:
+        if audit_of(row).get("phase") != "confirmation":
+            continue
+        link = links.get(row.id, {})
+        if link.get("复核阶段") == "此前":
+            old += 1
+        elif link.get("同参数复核") is None:
+            unknown += 1
+        elif candidate is not None and link.get("候选点号") == candidate.gen_index and link["同参数复核"]:
+            same += 1
+            success += int(bool(row.is_valid and audit_of(row).get("status") == "feasible"))
+        else:
+            cross += 1
+    lines = ["全任务累计（含历次及交叉复核）", line]
+    if candidate is not None:
+        current = f"本轮候选第 {candidate.gen_index} 点"
+        if ranked[0][1].id != candidate.id:
+            current += "（与历史复验最优点不同）"
+        lines.append(current + (f" · 同参数复核 {same} 点，达标 {success} 点" if same else " · 暂无可确认的同参数复核"))
+    if old or cross or unknown:
+        lines.append(f"此前复核 {old} 点 · 本轮其他候选或交叉复核 {cross} 点 · 关联未知 {unknown} 点")
+    return "\n".join(lines)
 
 
 def _parameters(task, config, params):
@@ -118,7 +144,10 @@ def _parameters(task, config, params):
     else:
         names = [p["name"] for p in variable_params(task)]
     bo = _dict(_dict(config.get("algo")).get("bo"))
-    roles = {**DEFAULT_ROLES, **_dict(bo.get("roles"))}
+    try:
+        _, roles = parameter_roles(bo, names)
+    except (ValueError, TypeError, AttributeError):
+        roles = {}
     labels = {name: ROLE_LABELS[k] for k, name in roles.items()
               if k in ROLE_LABELS and isinstance(name, str)}
     values = [(i, name) for i, name in enumerate(names, 1)
@@ -195,23 +224,23 @@ def _render(db, task, query):
         if not isinstance(primary, str) or not primary or (configured and primary != configured):
             return "任务未记录有效主目标，无法确定比较方向，暂无法比较。"
     elif sweep:
-        primary = _metric_name(config, "efficiency") or "效率"
+        primary = _metric_name(config, "efficiency") if targets else "效率"
 
     # Score-based runs can contain many thousands of rows. Load metrics only for
     # the winner. Never rank by a model prediction or read waveforms or logs.
     metrics = Individual.metrics_json if bo or sweep else literal(None).label("metrics_json")
     rows = db.query(Individual.id, Individual.gen_index, Individual.ind_index, Individual.score,
-                    Individual.is_valid, metrics).filter(Individual.task_id == task.id).all()
+                    Individual.is_valid, metrics, Individual.params_json if bo and query == "best" else literal(None).label("params_json")).filter(Individual.task_id == task.id).all()
     if not rows:
         return "暂无已保存的仿真验证点。" if nn else "尚无已保存的仿真结果。"
     indexed = [r for r in rows if type(r.gen_index) is int and type(r.ind_index) is int]
     ranked, feasible = rank_samples(task, indexed)
     label, unit = _metric(targets, primary) if primary else ("综合分", "")
-    confirmation = _confirmations(rows, primary, label, unit) if bo and query == "best" else ""
+    confirmation = _confirmations(rows, primary, label, unit, config, ranked) if bo and query == "best" else ""
     # The shared lookup also matches "effective..." and "效率损失". Neither
     # establishes that maximizing this column is a useful sweep comparison.
-    if sweep and label not in {"效率", "电子效率"}:
-        ranked = []
+    if sweep and primary:
+        label = "效率"
     if not ranked:
         if bo:
             lines = [f"已记录 {len(rows)} 点，其中 {len(feasible)} 点可行。暂无可排名的主目标读数，复核点不参评。"]
@@ -224,7 +253,7 @@ def _render(db, task, query):
             valid = [r for r in rows if r.is_valid and type(r.ind_index) is int]
             if valid:
                 latest = max(valid, key=lambda r: r.ind_index)
-                extra, missing_unit = _companions(targets, _dict(latest.metrics_json), None)
+                extra, missing_unit = _companions(targets, display_metrics(config, latest.metrics_json), None)
                 if missing_unit:
                     extra.append(_RAW_NOTE)
                 return "\n".join(["未找到可比较的效率，无法判定扫参最优组。",
@@ -252,7 +281,7 @@ def _render(db, task, query):
             lines.extend(_parameters(task, config, _dict(params)))
         else:
             values = winner.metrics_json if primary else db.query(Individual.metrics_json).filter(*selected).scalar()
-            extra, missing_unit = _companions(targets, _dict(values), primary)
+            extra, missing_unit = _companions(targets, display_metrics(online if nn else config, values), primary)
             lines.extend(extra)
             if confirmation:
                 lines.append(confirmation)

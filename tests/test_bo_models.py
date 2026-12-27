@@ -130,6 +130,57 @@ class AdmissionTests(unittest.TestCase):
     def reports(self):
         return {entry["key"]: entry for entry in self.policy.admission(self.state["records"])}
 
+    @staticmethod
+    def extracted(target, x, y, start=None):
+        from engine.cst_wrapper import _extract_target
+        data = Mock()
+        item = data.get_3d.return_value.get_result_item.return_value
+        item.get_xdata.return_value = x
+        item.get_ydata.return_value = y
+        return _extract_target(data, target, start)
+
+    def test_almost_flat_power_enters_training_and_produces_a_prediction(self):
+        cfg = config("GW", "GW", 1, hybridRandom=1)
+        power = dict(cfg["targetsList"][0], extractMethod="time_mean")
+        cfg["targetsList"] = [power]
+        policy = ColdBO(cfg)
+        state = policy.new_state()
+        for seed, position in enumerate((.5, .7), 234):
+            y = 100 + position + np.random.default_rng(seed).normal(size=1024) * 1e-6
+            raw = self.extracted(power, np.arange(len(y)), y, 2)
+            self.assertTrue(raw["功率_signal"]["kind"].startswith("weak"))
+            self.assertLess(raw["功率_fluc_rel"], 1e-6)
+            point = policy._point([position], "baseline", "均值")
+            self.assertTrue(policy.observe(state, point, raw, 1)["feasible"])
+        gp = {m["key"]: m for m in policy.admission(state["records"])}
+        self.assertEqual(gp["objective:功率"]["count"], 2)
+        self.assertIsNotNone(policy._search(state)["prediction"])
+
+    def test_zero_front_and_back_spans_do_not_make_the_middle_transient_a_drift(self):
+        y = np.full(1024, 10.)
+        y[550:700] += np.sin(np.linspace(0, 8 * np.pi, 150)) * .002
+        raw = self.extracted(config("GW", "GW", 1)["targetsList"][0], np.arange(len(y)), y, 0)
+        self.assertNotEqual(raw["功率_signal"]["drift"]["verdict"], "unstable")
+
+    def test_large_dc_does_not_promote_a_weak_positive_frequency_peak(self):
+        frequency = config()["targetsList"][1]
+        for dc in (0., 100.):
+            raw = self.extracted(frequency, [0., 3., 5.8, 7., 8., 9., 10.], [dc, 1., 2., 1., 1., 1., 1.])
+            self.assertTrue(raw["频率_signal"]["kind"].startswith("weak"))
+            self.record(.5, {**raw, "功率": 2., "功率_fluc_rel": .01})
+        self.assertEqual(self.reports()["constraint:频率"]["count"], 0)
+
+    def test_competing_fft_peaks_remain_ambiguous_when_side_ratio_is_disabled(self):
+        x = np.arange(2000) / 100.
+        y = np.sin(2 * np.pi * 5 * x) + .95 * np.sin(2 * np.pi * 7 * x)
+        for limits in ({"enable": False}, {"enable": True, "max_side_ratio": 100}):
+            target = dict(config()["targetsList"][1], extractMethod="time_fft", target_val=5.,
+                          tolerance=.25, constraints=limits)
+            raw = self.extracted(target, x, y)
+            self.assertTrue(raw["频率_signal"]["peaks"]["ambiguous"])
+            self.record(.5, {**raw, "功率": 2., "功率_fluc_rel": .01})
+        self.assertEqual(self.reports()["constraint:频率"]["count"], 0)
+
     def test_the_same_point_is_admitted_to_the_power_model_and_excluded_from_the_frequency_model(self):
         self.record(0.5, {**READING,
                           "功率_signal": power_signal(),
@@ -193,15 +244,15 @@ class AdmissionTests(unittest.TestCase):
         self.record(0.5, {**READING, "功率_signal": signal("weak", "GW", snr=3.1),
                           "频率_signal": frequency_signal()})
         reports = self.reports()
-        self.assertEqual(reports["objective:功率"]["count"], 0)
-        self.assertEqual(reports["objective:功率"]["excluded"][0]["cause"], "unreliable")
-        self.assertIn("3.1", reports["objective:功率"]["excluded"][0]["reason"])
+        self.assertEqual(reports["objective:功率"]["count"], 1)
+        self.assertEqual(reports["objective:功率"]["excluded"], [])
+        self.assertIn("3.1", reports["objective:功率"]["notes"][0]["reason"])
         self.record(0.6, {**READING, "功率_signal": signal("unknown", "GW", reasons=["只有 12 个样本"]),
                           "频率_signal": signal("unknown", "GHz")})
         kept = self.reports()["objective:功率"]
-        self.assertEqual(kept["count"], 1)                                     # 判不出来时按保守口径入模
-        self.assertEqual(kept["training"], [2])
-        self.assertEqual([item["index"] for item in kept["notes"]], [2])
+        self.assertEqual(kept["count"], 2)
+        self.assertEqual(kept["training"], [1, 2])
+        self.assertEqual([item["index"] for item in kept["notes"]], [1, 2])
         self.assertIn("保守", " ".join(item["reason"] for item in kept["notes"]))
 
     def test_unstable_reading_is_excluded_but_estimated_onset_only_warns(self):

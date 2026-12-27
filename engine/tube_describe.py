@@ -36,7 +36,7 @@ PACKED_HEADER = struct.Struct("<HHHHHIIIIHH")     # 版本、标志、方法、�
 PROJECT_FILES = ("Model/Parameters.json", "Model/3D/ModelHistory.json")
 
 
-def _packed_entries(path, wanted):
+def _packed_entries(path, wanted, *, verified_limit=None, binary=False):
     """从 .cst 包里取出 wanted 里的条目 {相对路径: 文本}。打不开、解不出都不抛，返回取到的那些。"""
     out = {}
     if not wanted:
@@ -50,10 +50,28 @@ def _packed_entries(path, wanted):
                 head = pos + 4 + PACKED_HEADER.size
                 name = data[head:head + nlen].decode("utf-8", "replace").replace("\\", "/")
                 start = head + nlen + xlen
-                if 0 < nlen < 512 and csize > 0 and start + csize <= size and name in wanted and name not in out:
+                if verified_limit is not None and name in wanted:
+                    # Engineering export needs an unambiguous, intact pair of entries.
+                    if (name in out or method not in (0, 8) or start+csize > size or _flags & 1
+                            or not 0 < _usize <= verified_limit or not 0 < csize <= verified_limit):
+                        return {}
+                    try:
+                        body = data[start:start+csize]
+                        if method == 8:
+                            d = zlib.decompressobj(-15)
+                            body = d.decompress(body, _usize+1)
+                            if not d.eof or d.unused_data:
+                                return {}
+                        if len(body) != _usize or zlib.crc32(body) != _crc:
+                            return {}
+                        out[name] = body if binary else body.decode("utf-8-sig")
+                    except (zlib.error, UnicodeDecodeError):
+                        return {}
+                elif 0 < nlen < 512 and csize > 0 and start + csize <= size and name in wanted and name not in out:
                     try:
                         body = data[start:start + csize]
-                        out[name] = (zlib.decompress(body, -15) if method == 8 else body).decode("utf-8-sig")
+                        decoded = zlib.decompress(body, -15) if method == 8 else body
+                        out[name] = decoded if binary else decoded.decode("utf-8-sig")
                     except (zlib.error, UnicodeDecodeError):
                         pass
                 pos = data.find(PACKED_SIGNATURE, pos + 4)     # 不按压缩后的大小跳：压缩数据里碰巧出现的签名不该让后面错位

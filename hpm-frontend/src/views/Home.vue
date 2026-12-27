@@ -431,6 +431,7 @@ import { useMessage } from "naive-ui";
 import * as echarts from "echarts";
 import { CHART_THEME } from "../chartTheme";
 import { formatScore } from "../format";
+import { isRankedPoint } from "../utils/boPointAnalysis";
 import { coldBoObjective, isColdBoConfig, trueScore } from "../utils/boScore";
 import axios from "axios";
 import {
@@ -1019,10 +1020,12 @@ const fetchLatestConvergence = async (force = false) => {
     const scatter = Array.isArray(res.data.scatter_data) ? res.data.scatter_data : [];
     const bestPerStep = new Map();
     for (const item of scatter) {
-      if (!Number.isFinite(item?.score) || !Number.isFinite(item.gen)) continue;
+      if (!Number.isFinite(item?.gen)) continue;
       const step = item.gen;
+      if (!bestPerStep.has(step)) bestPerStep.set(step, -Infinity);
+      if (!isRankedPoint(item)) continue;
       const prev = bestPerStep.get(step);
-      if (prev === undefined || item.score > prev) bestPerStep.set(step, item.score);
+      if (Number(item.score) > prev) bestPerStep.set(step, Number(item.score));
     }
     const steps = [...bestPerStep.keys()].sort((a, b) => a - b);
 
@@ -1033,7 +1036,9 @@ const fetchLatestConvergence = async (force = false) => {
     const isColdBo = isColdBoConfig(taskConfig);
     let seriesName = isColdBo ? `最优可行点的${coldBoObjective(taskConfig)?.name || "主目标"}` : "最优得分";
     let values = [];
-    if (steps.length > 1) {
+    if (isColdBo && taskConfig.algo?.bo?.objective && !coldBoObjective(taskConfig)) {
+      seriesName = "存档主目标失配，无法排名";
+    } else if (steps.length > 1) {
       let best = -Infinity;
       const running = new Map();
       for (const step of steps) {
@@ -1050,11 +1055,12 @@ const fetchLatestConvergence = async (force = false) => {
       let carried = -Infinity;
       values = axis.map((step) => {
         carried = Math.max(carried, running.get(step) ?? -Infinity);
-        return trueScore(carried, taskConfig);
+        return Number.isFinite(carried) ? trueScore(carried, taskConfig) : null;
       });
-    } else {
+    } else if (!scatter.length || scatter.every(isRankedPoint)) {
       const positions = Array.isArray(trend.axis) ? trend.axis : [];
       for (const [name, samples] of Object.entries(latestTrend.metrics)) {
+        if (isColdBo && name !== coldBoObjective(taskConfig)?.name) continue;
         const validSteps = new Set(positions.filter((step, i) => Number.isFinite(step) && Number.isFinite(samples[i])));
         if (validSteps.size < 2) continue;
         seriesName = name;
@@ -1067,7 +1073,7 @@ const fetchLatestConvergence = async (force = false) => {
       }
     }
 
-    if (axis.length > 1 && values.length > 1) {
+    if (axis.length > 1 && values.some(Number.isFinite)) {
       convergenceMeta.state = "ready";
       convergenceMeta.seriesName = seriesName;
       // 混合 BO 的横轴是点号（一代只仿真一个点），别的算法是代数

@@ -99,6 +99,7 @@ class SelectionTests(unittest.TestCase):
         (base / ai.SITE_PACKAGES / "torch" / "__init__.py").write_text("", encoding="utf-8")
         self.assertTrue(ai.is_installed(self.addons, "pytorch"))
 
+    @patch.object(ai, "EMBEDDING_MODEL_FILES", {"model.safetensors":(32,SHA(b"x"*32)),"config.json":(4,SHA(b"xxxx"))})
     def test_installed_knowledge_base_needs_every_model_file_at_full_size(self):
         base = self.addons / "embedding"
         site = base / ai.SITE_PACKAGES
@@ -112,6 +113,11 @@ class SelectionTests(unittest.TestCase):
             (model / rel).parent.mkdir(parents=True, exist_ok=True)
             (model / rel).write_bytes(b"x" * size)
         self.assertTrue(ai.is_installed(self.addons, "embedding"))
+        (model / "config.json").write_bytes(b"xxxx" + b"broken")
+        self.assertFalse(ai.is_installed(self.addons, "embedding"))
+        (model / "config.json").write_bytes(b"yyyy")
+        self.assertFalse(ai.is_installed(self.addons, "embedding"), "同大小文件也要校验内容")
+        (model / "config.json").write_bytes(b"xxxx")
         (model / "model.safetensors").write_bytes(b"x" * 16)
         self.assertFalse(ai.is_installed(self.addons, "embedding"), "模型文件不完整不算装好")
 
@@ -442,6 +448,8 @@ class InstallerTests(unittest.TestCase):
         reqs.mkdir()
         for spec in ai.ADDON_SPECS.values():
             (reqs / spec["requirements"]).write_text("# fixture\n", encoding="utf-8")
+        stack.enter_context(patch.object(ai, "EMBEDDING_MODEL_FILES",
+            {"model.safetensors": (128, SHA(bytes(128))), "config.json": (16, SHA(bytes(16)))}))
         self.installer = ai.AddonInstaller(addons_dir=lambda: self.addons, requirements_dir=reqs)
         self.plans = {
             "pytorch": [plan_item("torch", "2.11.0", TORCH_URL)],
@@ -528,6 +536,34 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(len(model_urls), len(ai.EMBEDDING_MODEL_FILES))
         self.assertTrue(all(url.startswith(ai.MODEL_SOURCES[0]) for url in model_urls), "先用第一个地址")
         self.assertTrue((self.addons / "embedding" / ai.MODEL_DIR_NAME / "model.safetensors").is_file())
+
+    def test_model_only_repair_checks_bytes_keeps_good_files_and_does_not_resolve_wheels(self):
+        self.assertEqual(self.install(["embedding"])["stage"],"done")
+        model = self.addons / "embedding" / ai.MODEL_DIR_NAME
+        config = model / "config.json"
+        config.write_bytes(b"x"*16)
+        self.assertFalse(ai.is_installed(self.addons,"embedding"))
+        self.resolve_calls.clear()
+        self.downloaded.clear()
+        with patch.object(ai, "usable_in_environment", return_value=True), \
+                patch.object(pc, "get_rag_model_dir", return_value=model):
+            self.assertFalse(ai._available(self.addons, "embedding"))
+            self.assertEqual(self.install(["embedding"])["stage"],"done")
+        self.assertEqual(self.resolve_calls, [])
+        self.assertEqual([dest for _,dest,_,_ in self.downloaded], [config])
+        self.assertTrue(ai.is_installed(self.addons,"embedding"))
+
+    def test_interrupted_site_swap_recovers_the_old_directory(self):
+        base = self.addons / "pytorch"
+        old = base / "site-packages.old"
+        old.mkdir(parents=True)
+        (old / "original").write_bytes(b"intact")
+        pc._recover_interrupted_addons(self.addons)
+        site = base / ai.SITE_PACKAGES
+        self.assertEqual((site/"original").read_bytes(), b"intact")
+        with patch.object(self.installer, "_publish_marker", side_effect=ai.AddonError("marker write failed")):
+            self.assertEqual(self.install(["pytorch"])["stage"],"error")
+        self.assertEqual((site/"original").read_bytes(), b"intact")
 
     def test_a_download_that_drops_once_is_resumed_and_the_install_goes_on(self):
         self.drop_times[TORCH_URL] = 1

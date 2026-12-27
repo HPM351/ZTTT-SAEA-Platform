@@ -4,6 +4,19 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
+test("old explicit objective mismatch keeps raw values without declaring an efficiency winner", async () => {
+  const scores = await import("../src/utils/boScore.js");
+  const { analyzePoint } = await import("../src/utils/boPointAnalysis.js");
+  const config = { algo: { type: "BO-ONLINE", bo: { objective: "gone" } },
+    targetsList: [{ name: "效率", mode: "maximize" }] };
+  assert.equal(scores.coldBoObjective(config), null);
+  assert.match(scores.scoreColumnTitle(config), /主目标失配/);
+  const row = { id: 1, score: -3, is_valid: true, metrics_json: { 效率: 30 } };
+  const info = analyzePoint(row, { id: "sim_1", config_json: config }, [row]);
+  assert.equal(info.isTopChampion, false);
+  assert.equal(info.rankText, "--");
+});
+
 test("invalid batch scores, confirmations and sweep placeholders cannot become champions", async () => {
   const { analyzePoint, bestRankedPoint } = await import(
     pathToFileURL(path.join(__dirname, "../src/utils/boPointAnalysis.js")).href
@@ -464,6 +477,12 @@ test("boPointAnalysis accurately explains point roles and enabled strategy impac
   const fromLanding = analyzePoint(sessionRow("llm"), boTask, []);
   assert.equal(fromLanding.roleBadge, "挑战者会话里的点");
   assert.ok(fromLanding.roleNote.includes("半径 0.0875") && fromLanding.roleNote.includes("换片区的落点"));
+  for (const [mode, wording] of [["minimize","读数更低"], ["maximize","读数更高"], [null,"表现更好"]]) {
+    const cfg = { algo: {type:"BO-COLD",bo:{objective:"P"}}, targetsList:mode ? [{name:"P",mode}] : [] };
+    const item = analyzePoint(sessionRow("blocked"), {id:"sim_direction",config_json:cfg}, []);
+    assert.ok(item.roleNote.includes(wording));
+    assert.ok(item.strategyImpacts.find(s=>s.key==="challenger").detail.includes(wording));
+  }
   const aroundBlocked = analyzePoint(sessionRow("blocked"), boTask, []);
   assert.ok(aroundBlocked.roleNote.includes("半径 0.0875") && aroundBlocked.roleNote.includes("差一点可行"));
   assert.equal(aroundBlocked.strategyImpacts.find((s) => s.key === "challenger")?.tag, "主导本点");

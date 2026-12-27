@@ -32,6 +32,12 @@ def _parameters(rows):
     return result
 
 
+def parameter_stamp(project, parameters):
+    """工程参数来源和原始常量的摘要，与用户调整后的优化基准分开保存。"""
+    from .job_files import prefer_packed_model
+    return _digest({"packed_first": prefer_packed_model(project), "parameters": parameters})
+
+
 def current_evidence(project):
     """Only retain digests of model definitions, never expressions, code or results."""
     project = Path(project)
@@ -67,6 +73,11 @@ def current_evidence(project):
                 directory[name] = hashlib.sha256(file.read_bytes()).hexdigest()
             except OSError:
                 directory[name] = None
+    if "Model/Model.par" not in directory:
+        folder = project.with_suffix("")
+        for legacy in sorted(folder.rglob("Model.par")):
+            if legacy.is_file():
+                directory[legacy.relative_to(folder).as_posix()] = hashlib.sha256(legacy.read_bytes()).hexdigest()
     if directory:
         evidence["directory"] = directory
     return evidence

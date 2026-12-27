@@ -107,16 +107,16 @@ def markdown(result, parts, observations, versions):
         lines.append(f"核验可复用 {show(history.get('usable'))} 点，其中达标 {show(history.get('feasible'))} 点。")
     else:
         lines.append("本次未使用已核实的历史数据。")
-    spread = parts["budget"].spread
-    extra = budget["opening"] - 1 - spread
+    spread = budget.get("spread_actual", min(parts["budget"].spread, budget["opening"] - 1))
+    extra = budget.get("joint_actual", budget["opening"] - 1 - spread)
     opening = f"基准 1 次、铺开 {spread} 次" + (f"、联合扰动 {extra} 次" if extra > 0 else "")
     lines.extend(["", f"总上限 {budget['limit']} 次，开局 {budget['opening']} 次（{opening}），"
                   f"历史复验预留 {budget['verify_requested']} 次，实际可安排 {budget['verify_used']} 次，"
-                  f"搜索 {budget['search']} 次，末尾复算 {budget['confirmation']} 次。",
+                  f"搜索 {budget['search']} 次。搜索结束即停止，可在历史记录中手动发起 MAGIC 复核。",
                   "", show(parts["budget"].basis)])
     if report.get("duration"):
         estimate = report["duration"]
-        lines.append(f"按 {estimate['samples']} 次历史耗时估算，求解至少需约 {estimate['seconds']} 秒。")
+        lines.append(f"按 {estimate['samples']} 次历史耗时估算，求解至少需约 {estimate['seconds']} 秒，仅计 CST。")
     lines.extend(["", "## 策略与决策依据", "", show(s.basis), "",
                   "| 功能 | 网页默认 | 本次选择 | 调整依据 |", "|---|---|---|---|"])
     for row in result["strategy_changes"]:

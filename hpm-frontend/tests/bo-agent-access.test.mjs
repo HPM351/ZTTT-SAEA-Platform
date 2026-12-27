@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createSSRApp, nextTick } from "vue";
+import { createSSRApp, nextTick, reactive } from "vue";
 import { compileScript, parse } from "vue/compiler-sfc";
 import { renderToString } from "vue/server-renderer";
 
@@ -29,7 +29,8 @@ function fixture() {
     }
     return { data };
   };
-  const render = Access.setup({});
+  const props = reactive({ databasePath: "a.db", dataDir: "data", workspaceRevision: 0 });
+  const render = Access.setup(props);
   async function view() {
     const app = createSSRApp({ render: () => render({}, []) });
     const controls = {};
@@ -43,7 +44,7 @@ function fixture() {
     const html = await renderToString(app);
     return { html, controls, history: controls["允许只读查询同工程的历史记录"] };
   }
-  return { view, requests, copied };
+  return { view, requests, copied, props };
 }
 
 test("一键准备本机接入并复制后端提示词，试用指令与接入分开", async () => {
@@ -60,6 +61,25 @@ test("一键准备本机接入并复制后端提示词，试用指令与接入�
   assert.match(copied.at(-1), /preview_cst_dataset/);
   assert.match(copied.at(-1), /由我在本机弹窗中确认/);
   assert.doesNotMatch(copied.at(-1), /安装 目录/);
+});
+
+test("工作区切换使已生成和仍在请求的提示词都失效", async () => {
+  const { view, props, requests, copied } = fixture();
+  const click = async () => (await view()).controls[installButton].onClick();
+  await click();
+  props.databasePath = "b.db";
+  assert.doesNotMatch((await view()).html, /agent-kit|接入提示词已复制/);
+  await click();
+  assert.equal(requests.length, 2);
+  props.workspaceRevision++;
+  let release;
+  axios.post = () => new Promise(resolve => { release = resolve; });
+  const pending = (await view()).controls[installButton].onClick();
+  props.databasePath = "c.db";
+  release({ data: { install_prompt: "stale" } });
+  await pending;
+  assert.equal(copied.length, 2);
+  assert.doesNotMatch((await view()).html, /agent-kit|接入提示词已复制/);
 });
 
 test("申请导入要单独勾选，关闭历史后清除权限和缓存的提示词", async () => {

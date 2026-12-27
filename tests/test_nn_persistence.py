@@ -33,13 +33,15 @@ class NnPersistenceTests(unittest.IsolatedAsyncioTestCase):
             model = torch.jit.trace(torch.nn.Linear(1, 1), torch.zeros(1, 1))
             manifest = {"model_id": "test", "display_name": "Test", "input_features": [{"name": "x"}],
                         "outputs": [{"name": "y"}], "meta": {"topology": "single_head"}}
-            version = nn._save_finetuned_model(model, manifest, {"scaler_X": "test-scaler"})["model_id"]
+            from sklearn.preprocessing import StandardScaler
+            scaler = StandardScaler().fit([[1.0],[2.0]])
+            version = nn._save_finetuned_model(model, manifest, {"scaler_X": scaler})["model_id"]
             models = (await nn.get_models_list())["models"]
             self.assertEqual([entry["model_id"] for entry in models], [version])
             self.assertEqual(manifest["model_id"], "test")
             await nn.load_model(nn.LoadModelRequest(model_name=version))
             self.assertEqual(nn.NN_STATE["model_id"], version)
-            self.assertEqual(nn.NN_STATE["scaler_X"], "test-scaler")
+            self.assertEqual(nn.NN_STATE["scaler_X"].n_features_in_, 1)
             sample = torch.ones(1, 1)
             torch.testing.assert_close(nn.NN_STATE["model"](sample), model(sample))
 

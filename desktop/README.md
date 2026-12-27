@@ -26,9 +26,10 @@
 ```powershell
 .\desktop\build_release.ps1
 # 也可指定版本、更新说明和独立输出目录
-.\desktop\build_release.ps1 -Version 0.7.1 -NotesFile .\release_notes.md -OutputDir .\release_out
+.\desktop\build_release.ps1 -Version 1.0.0 -NotesFile .\release_notes.md -OutputDir .\release_out
 ```
 
+- 提交前运行 `python tools/check_source.py --staged` 检查完整暂存区。正式打包会再执行 `python tools/check_source.py --release`，检查已提交的源码、运行文件和内置索引，拒绝混用未提交代码与旧版内置数据。预览未提交修改可使用 `run_sandbox.ps1`。
 - 默认读取根目录的 `VERSION`。版本只写入临时打包副本，源码版本文件保持原样。发布前应核对版本、标签和提交。新建的源码模块需先纳入 Git 跟踪，发布数据需先审核并提交。
 - 默认在临时目录执行 `npm ci` 和生产构建。`-SkipFrontendBuild` 会复用本机 `dist\` 的入口及所引用资源，仅适合已确认来源和版本的构建结果。
 - 编译使用 `@tauri-apps/cli@2.13.0` 和自定义 [NSIS 模板](src-tauri/installer.nsi)。升级 CLI 时一起核对模板、[可选组件和卸载提示](src-tauri/hpm-addons.nsh)以及 [资源目录映射](src-tauri/tauri.release.conf.json)。请保持 `hpm-addons.nsh` 为带 BOM 的 UTF-8。
@@ -37,10 +38,10 @@
 - **工作流不往 Gitee 传安装包**：GitHub 的机器传到 Gitee 不到 0.8 Mbps，12-15 和 12-16 两次都超时，所以刚发完时下载页只有 GitHub 链接。发版后在本机运行下面这条命令补镜像：
 
   ```powershell
-  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 0.9.3
+  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 1.0.0
   ```
 
-  它从 GitHub 下载发布的安装包、补丁和清单，核对签名和文件后用本机 Git 保存的 Gitee 登录上传。也可以用环境变量 `GITEE_TOKEN` 指定令牌。上传后逐个匿名下载并比对，通过后才更新 `site` 分支。手工在 Gitee 网页上传过时，加 `--page-only` 只核对和生成下载页。之后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。
+  它从 GitHub 下载发布的安装包、补丁和清单，核对签名和文件后用本机 Git 保存的 Gitee 登录上传。也可以用环境变量 `GITEE_TOKEN` 指定令牌。上传后逐个匿名下载并比对，通过后才在 `site` 分支追加下载页提交。只允许快进推送，远端页面在发布期间变化时请核对后再试。手工在 Gitee 网页上传过时，加 `--page-only` 只核对和生成下载页。之后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。
 
 ## 增量更新与签名
 
@@ -49,8 +50,8 @@
 本地打包使用 7-Zip、Windows 自带的 .NET Framework 4.x 编译器和装有 `cryptography` 的 Python。将 7z.exe 加入 PATH 或用 `-SevenZip` 指定路径。本地签名优先从同名环境变量读取私钥，未指定时读取当前用户的 `~\.hpm-opt-release\update-ed25519.key`。构建机只从密钥环境变量读取。示例命令在仓库根目录运行。
 
 ```powershell
-.\desktop\build_release.ps1 -PatchFrom 0.7.5,0.7.4 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\local-test
-.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 0.9.3 --require-signature
+.\desktop\build_release.ps1 -PatchFrom 0.9.3,0.9.2,0.9.1,0.9.0,0.8.1 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\local-test
+.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 1.0.0 --require-signature
 ```
 
 - [生成脚本](../tools/build_patches.py)从缓存或 GitHub 读取历史安装包并验证。0.7.1 至 0.7.3 使用已核对的正式版 SHA256，后续版本同时验证签名。按解包后的实际文件比较，包括 Python 依赖和前端分块。体积达到完整包 70% 的补丁会被略过。下载时按来源、大小和内容摘要区分断点，服务器不支持 Range 时从头下载。

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+import project_config as paths
+from engine import workspace_transfer as transfer
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -27,7 +30,8 @@ from pydantic import BaseModel
 
 import database
 from engine import addon_installer, chat_docs, desktop_updater, job_files, lawlib, llm_store, task_bo, task_chat
-from engine.task_runtime import cancel_installer, get_running_task_id, guard_task_start, reserve_installer
+from engine.magic_store import busy as magic_busy
+from engine.task_runtime import admission_busy, cancel_installer, get_running_task_id, guard_task_start, reserve_installer
 from project_config import (
     APP_ROOT,
     cst_paths_same_library,
@@ -406,7 +410,7 @@ def _sync_live_runtime_paths() -> bool:
 
     Returns True if live rebinding succeeded, False if a running task requires a restart.
     """
-    if get_running_task_id():
+    if get_running_task_id() or magic_busy():
         return False
 
     job_files.refresh_project_root()
@@ -502,13 +506,15 @@ def _inspect_db_target(raw_path: str, *, siblings: bool = True) -> Dict[str, Any
     if not siblings:
         return info
     # Detect sibling bo_runs, configs, and lawlib.db so historical LLM logs & archived slopes stay intact
-    for cand in (base_dir / "backups" / "bo_runs", base_dir / "bo_runs"):
-        if cand.is_dir():
-            run_dirs = [d for d in cand.iterdir() if d.is_dir() and not d.name.startswith("_")]
-            info["sibling_bo_runs"] = str(cand)
-            info["sibling_bo_runs_count"] = len(run_dirs)
-            info["sibling_bo_runs_mb"] = _dir_size_mb(cand)
-            break
+    archives = transfer.archive_sources(base_dir)
+    counts = {root: {os.path.normcase(d.name) for d in root.iterdir()
+                     if d.is_dir() and not d.name.startswith(("_", "."))} for root in archives}
+    if archives:
+        chosen = max(archives, key=lambda root: len(counts[root]))
+        info.update(sibling_bo_runs=str(chosen), sibling_bo_runs_dirs=[str(p) for p in archives],
+                    sibling_bo_runs_count=len(set().union(*counts.values())),
+                    sibling_bo_runs_link_count=len(counts[chosen]),
+                    sibling_bo_runs_mb=round(sum(_dir_size_mb(p) for p in archives), 1))
 
     cand_configs = base_dir / "configs"
     if cand_configs.is_dir():
@@ -522,6 +528,10 @@ def _inspect_db_target(raw_path: str, *, siblings: bool = True) -> Dict[str, Any
     cand_lawlib = base_dir / "knowledge" / "lawlib.db"
     if cand_lawlib.is_file():
         info["sibling_lawlib"] = str(cand_lawlib)
+        try:
+            transfer.check_lawlib(cand_lawlib)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            info["lawlib_problem"] = str(exc)
 
     return info
 
@@ -630,6 +640,8 @@ class CompleteCstSetupRequest(BaseModel):
 class ImportWorkspaceRequest(BaseModel):
     source_path: str
     dry_run: bool = False
+    archive_preference: str = ""
+    magic_runs_dir: str = ""
 
 
 class BrowseDirRequest(BaseModel):
@@ -754,6 +766,101 @@ async def api_inspect_db(req: PathCheckRequest):
     return {"status": "success", **info}
 
 
+def _next_data_dir(updates):
+    if "data_dir" not in updates:
+        return get_data_dir()
+    if updates["data_dir"]:
+        return Path(updates["data_dir"]).expanduser().resolve()
+    return paths._default_desktop_data_dir() if is_desktop_mode() else paths.PROJECT_ROOT
+
+
+def _prepare_settings_db(updates, current, payload):
+    """预检待重启路径，运行中的数据库和配套目录保持不变。"""
+    if ("data_dir" in updates and "db_path" not in updates and
+            not (current.get("db_path") or (read_bootstrap().get("db_path") if is_desktop_mode() else ""))):
+        updates["db_path"] = ""
+    if "db_path" not in updates:
+        return
+    requested = updates["db_path"]
+    target = Path(requested).expanduser() if requested else _next_data_dir(updates) / "saea_data.db"
+    if target.is_dir() or (not target.exists() and not target.suffix):
+        target /= "saea_data.db"
+    target = target.resolve()
+    if target.exists() and not target.is_file():
+        raise ValueError("所选数据库路径不是文件")
+    if requested:
+        updates["db_path"] = str(target)
+    if target.is_file() and target.stat().st_size:
+        result = _inspect_db_target(str(target))
+        if not result["is_valid_sqlite"]:
+            raise ValueError(result["detail"])
+        updates.update(db_mode="existing", bo_runs_dir=result["sibling_bo_runs"], configs_dir=result["sibling_configs"])
+    else:
+        if payload.get("db_mode") == "existing":
+            raise ValueError("已选择关联已有数据库，但目标不存在或为空")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".db-preflight-"):
+            pass
+        updates.update(db_mode="new", bo_runs_dir="", configs_dir="")
+
+
+@contextmanager
+def _settings_transaction(updates):
+    """活动设置、下次启动的设置副本以及引导指针一起成功或回退。"""
+    active = get_settings_path()
+    boot = get_bootstrap_path()
+    desktop = is_desktop_mode() or boot.is_file()
+    previous = read_bootstrap() if desktop else {}
+    boot_updates = {k: updates[k] for k in ("data_dir", "db_path") if k in updates} if desktop else {}
+    destination = None
+    if desktop and ("data_dir" in updates or previous.get("sync_pending_settings")):
+        requested = updates.get("data_dir", previous.get("data_dir", ""))
+        target = _next_data_dir({"data_dir": requested}) / "settings.json"
+        if target.resolve() != active.resolve():
+            destination = target
+        boot_updates["sync_pending_settings"] = destination is not None
+    files = [active] + ([destination] if destination else []) + ([boot] if boot_updates else [])
+    with transfer.restore_files_on_error(files):
+        backup = ""
+        if destination:
+            merged = paths._deep_merge(read_settings(), updates)
+            if destination.exists() and ("data_dir" in updates or not previous.get("sync_pending_settings")):
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                saved = _unique_backup_path(destination.with_name(f"settings.json.bak_{stamp}"))
+                transfer.atomic_bytes(saved, destination.read_bytes())
+                backup = str(saved)
+            transfer.atomic_bytes(destination, json.dumps(merged, ensure_ascii=False, indent=2).encode("utf-8"))
+        write_settings(updates)
+        if boot_updates:
+            write_bootstrap(boot_updates)
+            actual = read_bootstrap()
+            if any(actual.get(key) != val for key, val in boot_updates.items()):
+                raise OSError("引导文件写入后复核不一致")
+        yield backup
+
+
+def _activate_workspace(path, updates):
+    previous = str(database.DB_PATH)
+    switched = False
+    try:
+        with _settings_transaction(updates):
+            if updates.get("db_mode") == "existing" and not Path(path).is_file():
+                raise FileNotFoundError("待关联的数据库已被移动")
+            database.rebind_database(str(path))
+            switched = True
+            if not _sync_live_runtime_paths():
+                raise RuntimeError("仍有运行任务，不能切换工作区")
+            chat_docs.clear_workspace()
+            from engine.task_runtime import task_status_flags
+            task_status_flags.clear()
+    except BaseException:
+        if switched and Path(previous).resolve() != Path(path).resolve():
+            database.rebind_database(previous)
+        if switched:
+            _sync_live_runtime_paths()
+        raise
+
+
 @settings_router.post("/setup/complete_cst", dependencies=[Depends(require_settings_auth)])
 @guard_task_start
 async def api_complete_cst_setup(req: CompleteCstSetupRequest):
@@ -785,7 +892,9 @@ async def api_complete_cst_setup(req: CompleteCstSetupRequest):
             if req.link_sibling_workspace:
                 if inspected["sibling_bo_runs"]:
                     updates["bo_runs_dir"] = inspected["sibling_bo_runs"]
-                    linked_items.append(f"归档记录（{inspected['sibling_bo_runs_count']} 个任务）")
+                    linked_items.append(f"归档记录（{inspected['sibling_bo_runs_link_count']} 个任务）")
+                    if len(inspected.get("sibling_bo_runs_dirs", [])) > 1:
+                        linked_items.append("仅关联任务较多的归档目录，合并两处请用导入旧工作区")
                 if inspected["sibling_configs"]:
                     updates["configs_dir"] = inspected["sibling_configs"]
                     linked_items.append(f"页面配置（{inspected['sibling_configs_count']} 份）")
@@ -804,7 +913,7 @@ async def api_complete_cst_setup(req: CompleteCstSetupRequest):
                 if not existing["is_valid_sqlite"]:
                     return JSONResponse(status_code=400, content={"status": "error", "message": existing["detail"]})
             rebind_db_to = str(target_db)
-            updates["db_mode"] = "new"
+            updates["db_mode"] = "existing" if target_db.is_file() and target_db.stat().st_size else "new"
             updates["db_path"] = rebind_db_to
             updates["bo_runs_dir"] = ""
             updates["configs_dir"] = ""
@@ -832,24 +941,22 @@ async def api_complete_cst_setup(req: CompleteCstSetupRequest):
         updates["cst_python_path"] = cst_result["python_path"]
 
     if rebind_db_to:
-        if get_running_task_id():
+        if get_running_task_id() or magic_busy():
             return JSONResponse(status_code=409, content={
                 "status": "error", "message": "当前有运行中的任务，请先停止任务再切换工作区。",
             })
         try:
             with task_chat.switching_workspace(), _switch_wechat_workspace():
-                database.rebind_database(rebind_db_to)
-                chat_docs.clear_workspace()
+                _activate_workspace(rebind_db_to, updates)
         except Exception as exc:
             return JSONResponse(status_code=409, content={
-                "status": "error", "message": f"无法启用所选数据库，原工作区保持不变：{exc}",
+                "status": "error", "message": f"无法启用所选数据库，请核对当前工作区。{exc}",
+                "active_db": str(database.DB_PATH),
             })
-    write_settings(updates)
-
-    if rebind_db_to and (is_desktop_mode() or get_bootstrap_path().is_file()):
-        write_bootstrap({"db_path": rebind_db_to})
-
-    live_rebound = _sync_live_runtime_paths() if rebind_db_to else True
+    else:
+        with _settings_transaction(updates):
+            pass
+    live_rebound = True
 
     if cst_result is not None:
         invalidate_cst_probe()
@@ -887,6 +994,7 @@ def api_get_addon_setup():
 
 
 @settings_router.post("/setup/addons/install", dependencies=[Depends(require_settings_auth)])
+@guard_task_start
 def api_install_addons(req: AddonInstallRequest):
     try:
         job = addon_installer.get_installer().start(req.names)
@@ -916,7 +1024,7 @@ def api_dismiss_addons(req: AddonInstallRequest):
 @settings_router.post("/settings/import_workspace", dependencies=[Depends(require_settings_auth)])
 @guard_task_start
 async def api_import_workspace(req: ImportWorkspaceRequest):
-    """Preview or import existing project data (saea_data.db + bo_runs + configs + lawlib.db) into DATA_DIR."""
+    """Preview or import the DB, BO and MAGIC archives, configs and law library."""
     inspected = await asyncio.to_thread(_inspect_db_target, req.source_path)
     if not inspected["exists"] or not inspected["is_valid_sqlite"]:
         return JSONResponse(
@@ -927,6 +1035,7 @@ async def api_import_workspace(req: ImportWorkspaceRequest):
     target_data_dir = get_data_dir()
     target_db = target_data_dir / "saea_data.db"
     target_bo_runs = get_default_bo_runs_dir()
+    target_magic = target_data_dir / "magic_runs"
     target_configs = target_data_dir / "configs"
     target_lawlib = target_data_dir / "knowledge" / "lawlib.db"
 
@@ -943,6 +1052,7 @@ async def api_import_workspace(req: ImportWorkspaceRequest):
         "target_data_dir": str(target_data_dir),
         "target_db": str(target_db),
         "target_bo_runs": str(target_bo_runs),
+        "target_magic_runs": str(target_magic),
         "target_configs": str(target_configs),
         "same_db": same_db,
         "target_existing": {
@@ -956,10 +1066,22 @@ async def api_import_workspace(req: ImportWorkspaceRequest):
         },
         "import_backups": await asyncio.to_thread(_import_backups_info),
     }
+    items, duplicate = transfer.input_files(inspected, target_bo_runs, target_configs, req.archive_preference)
+    try:
+        magic_records, magic_items = await asyncio.to_thread(
+            transfer.magic_plan, inspected, target_magic, req.magic_runs_dir)
+        items.extend(magic_items)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        inspected["magic_problem"] = str(exc)
+        if not req.dry_run:
+            return JSONResponse(status_code=409, content={"status": "error", "target_replaced": False,
+                                "message": f"无法迁移 MAGIC 归档，工作区未变更。{exc}"})
+    preview["source_conflicts"] = duplicate
+    preview["target_conflicts"] = [str(dst) for _, dst, _ in items if dst.exists()]
     if req.dry_run:
         return {"status": "success", "dry_run": True, **preview}
 
-    if get_running_task_id():
+    if get_running_task_id() or magic_busy():
         return JSONResponse(
             status_code=409,
             content={"status": "error", "message": "当前有运行中的仿真任务，请先停止任务后再执行数据导入。"},
@@ -972,176 +1094,117 @@ async def api_import_workspace(req: ImportWorkspaceRequest):
         )
 
     # 给失败善后用：走到哪一步、有没有换成导入的库、刚建的备份在哪
-    state: Dict[str, Any] = {"step": "backup_target", "target_replaced": False,
-                             "backup_db_path": "", "backup_lawlib_path": ""}
+    if duplicate and req.archive_preference not in ("direct", "backups"):
+        return JSONResponse(status_code=409, content={"status": "error", "target_replaced": False,
+                            "message": "两处源归档含同名任务，请在预览中选择保留哪一处。"})
+    if inspected.get("lawlib_problem"):
+        return JSONResponse(status_code=409, content={"status": "error", "target_replaced": False,
+                            "message": "规律库不兼容，工作区未变更。" + inspected["lawlib_problem"]})
+
+    state = {"step": "准备工作区", "incomplete": False}
     source_lawlib = Path(inspected["sibling_lawlib"]) if inspected["sibling_lawlib"] else None
     copy_lawlib = source_lawlib is not None and source_lawlib.resolve() != target_lawlib.resolve()
 
-    def _replace_database(ts: str):
-        # Recheck after taking the chat write lock. A turn may have completed since preview.
-        if _inspect_db_target(str(target_db), siblings=False)["has_data"]:
-            state["step"] = "backup_target"
-            backup_path = _unique_backup_path(target_db.parent / f"saea_data.db.bak_{ts}")
-            _sqlite_safe_copy(target_db, backup_path)
-            state["backup_db_path"] = str(backup_path)
-        if copy_lawlib and target_lawlib.is_file():
-            backup_path = _unique_backup_path(target_lawlib.parent / f"lawlib.db.bak_{ts}")
-            _sqlite_safe_copy(target_lawlib, backup_path)
-            state["backup_lawlib_path"] = str(backup_path)
-
-        # 替换之前先放掉本进程连接池里的连接（Windows 上文件被占着时替换不了），有没有备份都要做
-        if target_db.is_file() and os.path.normcase(os.path.abspath(str(database.DB_PATH))) == os.path.normcase(
-            os.path.abspath(str(target_db))
-        ):
-            try:
-                database.engine.dispose()
-            except Exception:
-                pass
-
-        # 1. Backup SQLite DB safely from source to target
-        state["step"] = "copy_source"
-        _sqlite_safe_copy(source_db, target_db, prepare_import=True)
-        state["target_replaced"] = True
-        state["step"] = "copy_files"
-        # Clean up stale WAL/SHM sidecar files left over from the previous target DB
-        for sidecar_suffix in ("-wal", "-shm"):
-            sidecar = Path(str(target_db) + sidecar_suffix)
-            if sidecar.exists():
-                try:
-                    sidecar.unlink()
-                except OSError:
-                    pass
-
-        database.rebind_database(str(target_db))
-        chat_docs.clear_workspace()
-
-    def _do_import() -> Dict[str, Any]:
-        if not copy_lawlib:
-            return _install_import()
-        # Verify and snapshot the companion SQLite database before touching the main one.
-        state["step"] = "prepare_lawlib"
-        target_lawlib.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".import-", dir=target_lawlib.parent) as staging:
-            snapshot = Path(staging) / "lawlib.db"
-            if not source_lawlib.stat().st_size:
-                raise sqlite3.DatabaseError("源规律库为空")
-            _sqlite_safe_copy(source_lawlib, snapshot)
-            return _install_import(snapshot)
-
-    def _install_import(lawlib_snapshot: Optional[Path] = None) -> Dict[str, Any]:
-        state["step"] = "backup_target"
+    def _do_import():
+        target_data_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        with task_chat.switching_workspace(), _switch_wechat_workspace():
-            _replace_database(ts)
-        write_settings({
-            "db_mode": "new",
-            "db_path": str(target_db),
-            "bo_runs_dir": "",
-            "configs_dir": "",
-        })
-        if is_desktop_mode() or get_bootstrap_path().is_file():
-            write_bootstrap({"db_path": str(target_db)})
-        _sync_live_runtime_paths()
-        copied_runs = 0
-        copied_configs = 0
-        copied_lawlib = False
-        imported_calls = 0
-
-        # 2. Copy sibling bo_runs
-        if inspected["sibling_bo_runs"]:
-            src_runs = Path(inspected["sibling_bo_runs"])
-            target_bo_runs.mkdir(parents=True, exist_ok=True)
-            for child in src_runs.iterdir():
-                dst = target_bo_runs / child.name
-                if child.resolve() == dst.resolve():
-                    continue
-                if child.is_dir():
-                    shutil.copytree(child, dst, dirs_exist_ok=True)
-                    copied_runs += 1
-                elif child.is_file():
-                    shutil.copy2(child, dst)
-            # Read only logs from this source, never unrelated leftovers in the destination.
-            imported_calls = sum(llm_store.import_archives(src_runs).values())
-
-        # 3. Copy sibling page configs (excluding app_settings.json)
-        if inspected["sibling_configs"]:
-            src_cfg = Path(inspected["sibling_configs"])
-            target_configs.mkdir(parents=True, exist_ok=True)
-            for f in src_cfg.glob("*.json"):
-                if f.name.lower() == "app_settings.json":
-                    continue
-                if f.resolve() == (target_configs / f.name).resolve():
-                    continue
-                shutil.copy2(f, target_configs / f.name)
-                copied_configs += 1
-
-        # 4. Any existing library was backed up before replacing the task database.
-        if lawlib_snapshot is not None:
-            lawlib_snapshot.replace(target_lawlib)
-            copied_lawlib = True
-
-        return {
-            "backup_db_path": state["backup_db_path"],
-            "backup_lawlib_path": state["backup_lawlib_path"],
-            "copied_runs": copied_runs,
-            "copied_configs": copied_configs,
-            "copied_lawlib": copied_lawlib,
-            "imported_calls": imported_calls,
-        }
-
-    def _import_failed(exc: BaseException) -> JSONResponse:
-        """失败时把现场收干净，并给页面一个看得懂的原因。"""
-        if not state["target_replaced"]:
-            for key in ("backup_db_path", "backup_lawlib_path"):
-                if state[key]:
+        staging = Path(tempfile.mkdtemp(prefix=".import-", dir=target_data_dir))
+        swap = transfer.WorkspaceSwap(staging, _unique_backup_path(target_data_dir / f"workspace_backup_{ts}"))
+        db_file = staging / "saea_data.db"
+        law_file = staging / "lawlib.db"
+        backup_db = backup_law = ""
+        succeeded = False
+        runs = configs = 0
+        try:
+            with task_chat.switching_workspace(), _switch_wechat_workspace():
+                state["step"] = "备份目标数据库"
+                if _inspect_db_target(str(target_db), siblings=False)["has_data"]:
+                    saved = _unique_backup_path(target_db.with_name(f"saea_data.db.bak_{ts}"))
+                    _sqlite_safe_copy(target_db, saved)
+                    backup_db = str(saved)
+                if copy_lawlib:
+                    if target_lawlib.is_file():
+                        saved = _unique_backup_path(target_lawlib.with_name(f"lawlib.db.bak_{ts}"))
+                        _sqlite_safe_copy(target_lawlib, saved)
+                        backup_law = str(saved)
+                    state["step"] = "复核规律库"
+                    _sqlite_safe_copy(source_lawlib, law_file)
+                    transfer.check_lawlib(law_file)
+                state["step"] = "暂存归档和页面配置"
+                for source, target, kind in items:
+                    dest = staging / kind / source.name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if kind == "magic_runs":
+                        transfer.stage_magic(source, dest)
+                    elif source.is_dir():
+                        shutil.copytree(source, dest)
+                        runs += 1
+                    else:
+                        shutil.copy2(source, dest)
+                        configs += int(kind == "configs")
+                state["step"] = "准备并校验主库"
+                _sqlite_safe_copy(source_db, db_file, prepare_import=True)
+                calls, interrupted = transfer.prepare_database(db_file, staging / "bo_runs")
+                state["step"] = "核验 MAGIC 归档及各次输入摘要"
+                transfer.bind_magic_archives(db_file, magic_records, staging / "magic_runs", target_magic)
+                state["step"] = "切换工作区"
+                if Path(database.DB_PATH).resolve() == target_db.resolve():
+                    database.engine.dispose()
+                try:
+                    for source, target, kind in items:
+                        swap.install(staging / kind / source.name, target, Path(kind) / source.name, keep_backup=True)
+                    if copy_lawlib:
+                        swap.install_database(law_file, target_lawlib)
+                    swap.install_database(db_file, target_db)
+                    _activate_workspace(target_db, {"db_mode": "existing", "db_path": str(target_db),
+                                                     "bo_runs_dir": "", "configs_dir": ""})
+                except BaseException:
                     try:
-                        os.remove(state[key])
-                    except OSError:
-                        pass
-                    state[key] = ""
-
-        reason = f"{type(exc).__name__}: {exc}"
-        if state["target_replaced"]:
-            status_code, head = 500, (
-                "数据库已换成导入的数据，但启用工作区或复制配套文件时出错"
-                f"（{reason}）；原数据库的备份在 {state['backup_db_path']}。"
-                if state["backup_db_path"]
-                else f"数据库已换成导入的数据，但启用工作区或复制配套文件时出错（{reason}）。"
-            )
-        elif state["step"] == "prepare_lawlib":
-            status_code, head = 409, (
-                f"导入没有完成，现有数据库未被改动。无法读取或暂存规律库（{reason}），请检查源文件和目标目录。"
-            )
-        elif state["step"] == "backup_target":
-            status_code, head = 409, (
-                f"导入没有完成，现有数据库未被改动：无法备份现有的目标数据库（{reason}）。"
-                "为避免丢失数据已中止，请检查该目录的写入权限后重试。"
-            )
-        elif isinstance(exc, sqlite3.Error):
-            status_code, head = 409, (
-                f"导入没有完成，现有数据库未被改动：源数据库正被别的程序写入、暂时读不出来（{reason}）。"
-                "请等那边的任务结束后重试。"
-            )
-        else:
-            status_code, head = 409, (
-                f"导入没有完成，现有数据库未被改动：目标数据库正被别的程序占用或无法写入（{reason}）。"
-                "请关闭其他打开它的程序（另一个后端实例、数据库工具）后重试。"
-            )
-        return JSONResponse(status_code=status_code, content={
-            "status": "error", "message": head, "target_replaced": state["target_replaced"],
-        })
+                        database.engine.dispose()
+                        swap.rollback()
+                    except BaseException:
+                        state["incomplete"] = True
+                        raise
+                    raise
+                succeeded = True
+                return {"backup_db_path": backup_db, "backup_lawlib_path": backup_law,
+                        "backup_files": swap.conflicts, "stopped_tasks": interrupted,
+                        "copied_runs": runs, "copied_magic_runs": len(magic_items),
+                        "copied_configs": configs, "copied_lawlib": copy_lawlib,
+                        "imported_calls": calls}
+        finally:
+            if not state["incomplete"] and staging.resolve().parent == target_data_dir.resolve():
+                shutil.rmtree(staging, ignore_errors=True)
+                if not succeeded:
+                    for path in (backup_db, backup_law):
+                        if path:
+                            try:
+                                Path(path).unlink(missing_ok=True)
+                            except OSError:
+                                pass
 
     try:
         stats = await asyncio.to_thread(_do_import)
-    except Exception as exc:  # noqa: BLE001
-        return _import_failed(exc)
+    except Exception as exc:
+        head = "请核对保留的备份和暂存区" if state["incomplete"] else "现有工作区未被改动"
+        if isinstance(exc, PermissionError) or getattr(exc, "winerror", 0) in (32, 33):
+            head += "，请检查路径权限或文件占用"
+        return JSONResponse(status_code=500 if state["incomplete"] else 409, content={
+            "status": "error", "message": f"导入中止，{head}。{state['step']}失败，{exc}",
+            "target_replaced": state["incomplete"], "active_db": str(database.DB_PATH),
+        })
     backup_note = f"；原目标库已自动备份至 {stats['backup_db_path']}" if stats["backup_db_path"] else ""
+    if stats["backup_files"]:
+        backup_note += f"。同名归档和配置已备份到 {Path(stats['backup_files'][0]).parents[1]}"
+    if stats["stopped_tasks"]:
+        backup_note += f"。副本里 {stats['stopped_tasks']} 个原运行中任务已标为停止，断点保留"
     return {
         "status": "success",
         "dry_run": False,
         "message": (
             f"数据导入完成：已迁移 {inspected['task_count']} 个任务、"
-            f"{stats['copied_runs']} 份 BO 归档、{stats['copied_configs']} 份页面配置，"
+            f"{stats['copied_runs']} 份 BO 归档、{stats['copied_magic_runs']} 份 MAGIC 归档、"
+            f"{stats['copied_configs']} 份页面配置，"
             f"补录 {stats['imported_calls']} 条模型调用{backup_note}，已立即生效。"
         ),
         **preview,
@@ -1194,6 +1257,7 @@ async def api_get_settings():
     safe_settings = {
         **settings,
         "db_path": settings.get("db_path") or (read_bootstrap().get("db_path") if is_desktop_mode() else "") or "",
+        "data_dir": settings.get("data_dir") or (read_bootstrap().get("data_dir") if is_desktop_mode() else "") or "",
         "llm": {
             "base_url": llm_cfg.get("base_url") or (effective_llm or {}).get("base_url") or "",
             "model": llm_cfg.get("model") or (effective_llm or {}).get("model") or "",
@@ -1267,6 +1331,7 @@ async def api_get_settings():
 
 
 @settings_router.post("/settings", dependencies=[Depends(require_settings_auth)])
+@guard_task_start
 async def api_save_settings(payload: Dict[str, Any]):
     current = read_settings()
     updates: Dict[str, Any] = {}
@@ -1326,20 +1391,17 @@ async def api_save_settings(payload: Dict[str, Any]):
     # AI 助手“存为文档”的位置：每次保存时现读，所以不用重启。只存路径本身，是不是本地盘上的绝对路径等到真存的时候再核
     if "assistant_docs_dir" in payload:
         updates["assistant_docs_dir"] = str(payload.get("assistant_docs_dir") or "").strip()
-    if "db_mode" in payload and payload.get("db_mode") in {"new", "existing"}:
-        updates["db_mode"] = payload["db_mode"]
 
     if "data_dir" in payload:
-        new_data_dir = str(payload.get("data_dir") or "").strip()
-        if new_data_dir != str(current.get("data_dir") or "").strip():
-            updates["data_dir"] = new_data_dir
-            if new_data_dir and os.path.normcase(os.path.normpath(new_data_dir)) != os.path.normcase(
-                os.path.normpath(str(get_data_dir()))
-            ):
+        new_data_dir = str(payload.get("data_dir") or "").strip().strip('"')
+        old_dir = current.get("data_dir") or (read_bootstrap().get("data_dir") if is_desktop_mode() else "")
+        if new_data_dir != str(old_dir or "").strip():
+            updates["data_dir"] = str(Path(new_data_dir).expanduser().resolve()) if new_data_dir else ""
+            if _next_data_dir(updates).resolve() != get_data_dir().resolve():
                 restart_fields.append("data_dir")
 
     if "db_path" in payload:
-        new_db_path = str(payload.get("db_path") or "").strip()
+        new_db_path = str(payload.get("db_path") or "").strip().strip('"')
         if new_db_path:
             p = Path(new_db_path)
             if p.is_dir() or (not p.suffix and new_db_path.endswith(("\\", "/"))):
@@ -1543,26 +1605,12 @@ async def api_save_settings(payload: Dict[str, Any]):
                 addons_out[key] = bool(addons_in[key])
         updates["addons"] = addons_out
 
-    merged_settings = write_settings(updates)
-
-    if (is_desktop_mode() or get_bootstrap_path().is_file()) and (
-        "data_dir" in updates or "db_path" in updates
-    ):
-        boot_updates: Dict[str, Any] = {}
-        if updates.get("data_dir"):
-            boot_updates["data_dir"] = updates["data_dir"]
-            try:
-                new_settings_file = Path(updates["data_dir"]).expanduser() / "settings.json"
-                new_settings_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp = new_settings_file.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(merged_settings, ensure_ascii=False, indent=2), encoding="utf-8")
-                tmp.replace(new_settings_file)
-            except OSError:
-                pass
-        if "db_path" in updates:
-            boot_updates["db_path"] = updates["db_path"]
-        if boot_updates:
-            write_bootstrap(boot_updates)
+    try:
+        await asyncio.to_thread(_prepare_settings_db, updates, current, payload)
+        with _settings_transaction(updates) as settings_backup:
+            pass
+    except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
+        return JSONResponse(status_code=400, content={"status": "error", "message": f"设置未保存。{exc}"})
 
     if "db_path" in updates and get_db_path().resolve() != Path(database.DB_PATH).resolve():
         restart_fields.append("db_path")
@@ -1570,7 +1618,7 @@ async def api_save_settings(payload: Dict[str, Any]):
     # Apply immediate hot-reloadable effects when safe; notify restart if a task is currently active
     hot_path_keys = [k for k in ("work_dir", "bo_runs_dir", "configs_dir") if k in updates and updates[k] != str(current.get(k) or "").strip()]
     deferred_due_to_running_task = False
-    if hot_path_keys:
+    if hot_path_keys and "db_path" not in restart_fields and "data_dir" not in restart_fields:
         if not _sync_live_runtime_paths():
             deferred_due_to_running_task = True
             for key in hot_path_keys:
@@ -1589,9 +1637,12 @@ async def api_save_settings(payload: Dict[str, Any]):
     else:
         msg = "设置已保存"
 
+    if settings_backup:
+        msg += f"。目标目录原设置已备份到 {settings_backup}"
     return {
         "status": "success",
         "message": msg,
+        "settings_backup": settings_backup,
         "restart_required": bool(restart_fields),
         "restart_fields": restart_fields,
         "cst_verification": cst_verification,
@@ -1949,6 +2000,7 @@ def api_browse_file(req: BrowseFileRequest):
 _UPDATE_CACHE_SECONDS = 60
 _recent_updates = {}
 _checking_updates = {}
+_update_generation = 0
 
 
 async def _check_desktop_feed(version, source, fallback):
@@ -1958,13 +2010,14 @@ async def _check_desktop_feed(version, source, fallback):
     if cached and now - cached[0] < _UPDATE_CACHE_SECONDS:
         return {**cached[1], "cached": True}
 
-    loop_key = (asyncio.get_running_loop(), key)
+    generation = _update_generation
+    loop_key = (asyncio.get_running_loop(), key, generation)
     pending = _checking_updates.get(loop_key)
     if pending is None:
         async def run():
             try:
                 result = await asyncio.to_thread(desktop_updater.check_for_update, version, source, fallback)
-                if result.get("status") == "success" and source in (
+                if generation == _update_generation and result.get("status") == "success" and source in (
                         desktop_updater.GITHUB_UPDATE_URL, desktop_updater.GITEE_UPDATE_URL):
                     _recent_updates[key] = (time.monotonic(), result)
                 return result
@@ -1995,10 +2048,23 @@ async def api_desktop_check_update(payload: Optional[Dict[str, Any]] = None):
     return await asyncio.to_thread(desktop_updater.check_for_update, current_version, preferred_url, allow_fallback)
 
 
+@settings_router.get("/desktop/exit_state", dependencies=[Depends(require_settings_auth)])
+def api_exit_state():
+    # 保留桌面现有 running 协议。独立的 MAGIC 队列不占用 CST runner_slot。
+    if admission_busy() or addon_installer.get_installer().snapshot().get("running"):
+        return {"state": "busy"}
+    task_id = get_running_task_id()
+    if magic_busy():
+        task_id = f"{task_id}、MAGIC 复核" if task_id else "MAGIC 复核"
+    return {"state": "running", "task_id": task_id} if task_id else {"state": "idle"}
+
+
 def _update_conflict():
     if not is_desktop_mode():
         return JSONResponse(status_code=409, content={"status": "error", "message": "请在桌面应用中安装更新。"})
-    if get_running_task_id():
+    if addon_installer.get_installer().snapshot().get("running"):
+        return JSONResponse(status_code=409, content={"status": "error", "message": "组件正在安装，请等待完成或先取消组件安装。"})
+    if get_running_task_id() or magic_busy():
         return JSONResponse(
             status_code=409,
             content={"status": "error", "message": "当前仍有正在运行的仿真任务，请先停止或等待完成后再安装更新。"},
@@ -2026,6 +2092,10 @@ async def api_desktop_install_update(payload: Dict[str, Any]):
     try:
         return await asyncio.to_thread(download)
     except ValueError as exc:
+        # 下载前二次核验失败，旧的启动预取和仍在途的检查结果均不能重新填入缓存。
+        global _update_generation
+        _update_generation += 1
+        _recent_updates.clear()
         return JSONResponse(status_code=400, content={"status": "error", "message": str(exc)})
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(

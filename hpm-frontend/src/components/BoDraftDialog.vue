@@ -18,7 +18,7 @@
         </n-alert>
         <div class="plan">
           <b>预计最多 {{ report.budget.upper_bound }} 次</b>
-          <span>开局 {{ report.budget.opening }} · 逐点 {{ report.budget.search }} · 复算 {{ report.budget.confirmation }} · 复验 {{ report.budget.verify_used ?? report.budget.verify_requested }}</span>
+          <span>开局 {{ report.budget.opening }} · 逐点 {{ report.budget.search }} · {{ report.budget.magic ? 'MAGIC 复核 1' : '末尾复算 ' + report.budget.confirmation }} · 复验 {{ report.budget.verify_used ?? report.budget.verify_requested }}</span>
           <span v-if="['ok','empty'].includes(report.history?.status)">可复用 {{ report.history.usable }} 点</span>
           <span v-else-if="report.history?.status === 'disabled'">历史复用已关闭</span>
         </div>

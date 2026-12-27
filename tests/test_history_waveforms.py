@@ -123,10 +123,10 @@ class HistoryWaveformTests(unittest.TestCase):
                 for index, score in enumerate([-0.30, None], 1):
                     db.add(Individual(task_id=task_id, gen_index=index, ind_index=index, score=score))
         bo = self.export("bo")
-        self.assertEqual(list(bo.columns)[:4], ["代数(Gen)", "个体编号(No.)", "可行点的频率偏差 (GHz)", "是否有效(起振)"])
+        self.assertEqual(list(bo.columns)[:4], ["代数(Gen)", "个体编号(No.)", "可行点的频率偏差 (GHz)", "是否有效"])
         # 混合 BO 的最小化目标在库里是相反数：导出的是真实值
         self.assertEqual(bo["可行点的频率偏差 (GHz)"].notna().tolist(), [True, False])
         self.assertAlmostEqual(bo["可行点的频率偏差 (GHz)"].dropna().tolist()[0], 0.30)
         ga = self.export("ga")
-        self.assertEqual(list(ga.columns)[:4], ["代数(Gen)", "个体编号(No.)", "综合得分", "是否有效(起振)"])
+        self.assertEqual(list(ga.columns)[:4], ["代数(Gen)", "个体编号(No.)", "综合得分", "是否有效"])
         self.assertEqual(ga["综合得分"].dropna().tolist(), [-0.30])

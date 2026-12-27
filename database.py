@@ -1,7 +1,8 @@
 import os
 from datetime import datetime
 from sqlalchemy import create_engine, event, text, Column, Integer, String, Float, Boolean, JSON, DateTime, ForeignKey, Text
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy import UniqueConstraint
+from sqlalchemy.orm import declarative_base, sessionmaker, deferred
 from engine.db_upgrade import protect_upgrade
 from project_config import get_db_path, is_desktop_mode, read_settings
 
@@ -38,6 +39,13 @@ def _enable_foreign_keys(connection, _record):
 engine = _create_sqlite_engine(SQLALCHEMY_DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+
+def begin_read_snapshot(db):
+    """SQLite 的 legacy transaction mode 不为 SELECT 发 BEGIN。由短生命周期的读会话关闭事务。"""
+    connection = db.connection()
+    if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN")
 
 
 def rebind_database(new_db_path: str) -> str:
@@ -77,6 +85,35 @@ class Task(Base):
     status = Column(String, default="running")
     config_json = Column(JSON)
     created_at = Column(DateTime, default=datetime.now)
+
+class MagicRun(Base):
+    """Review records are not Individuals. No scoring, GP training or BO budget."""
+    __tablename__ = "magic_runs"
+    __table_args__ = (
+        UniqueConstraint("task_id", "display_no", name="uq_magic_display"),
+        UniqueConstraint("batch", "ordinal", name="uq_magic_order"),
+        UniqueConstraint("import_key", name="uq_magic_import"),
+    )
+    id = Column(String, primary_key=True)
+    batch = Column(String, index=True, nullable=False)
+    ordinal = Column(Integer, nullable=False)
+    task_id = Column(String, ForeignKey("tasks.id", ondelete="SET NULL"), index=True)
+    source_index = Column(Integer)
+    source_individual = Column(Integer)
+    after_gen = Column(Integer)
+    display_no = Column(Integer)
+    origin = Column(String, nullable=False)
+    import_key = Column(String)
+    name = Column(String, nullable=False)
+    status = Column(String, nullable=False, index=True)
+    attempt = Column(Integer, default=1, nullable=False)
+    parallel = Column(Integer, default=1, nullable=False)
+    cancel = Column(Boolean, default=False, nullable=False)
+    detail = Column(JSON, default=dict, nullable=False)
+    catalog = deferred(Column(JSON))
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
+
 
 class Generation(Base):
     __tablename__ = "generations"

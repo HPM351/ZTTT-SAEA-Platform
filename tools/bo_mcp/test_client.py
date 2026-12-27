@@ -204,8 +204,14 @@ class ClientTests(unittest.TestCase):
             clean = desktop_server.worker_environment(dict(
                 env, DB_PATH="private", HPM_SESSION_TOKEN="private", OPENAI_API_KEY="private",
                 HPM_MCP_SETTINGS_FILE="private", PATH="keep"))
-            self.assertNotIn("private", str(clean))
-            self.assertEqual(clean["PATH"], "keep")
+            # A valid directory name can contain the word "private". Verify the
+            # complete mapping, including the origin of the forwarded settings file.
+            allowed = {"PATH": "keep"}
+            if "HPM_SETTINGS_FILE" in env:
+                allowed["HPM_MCP_SETTINGS_FILE"] = env["HPM_SETTINGS_FILE"]
+            elif "HPM_DATA_DIR" in env:
+                allowed["HPM_MCP_SETTINGS_FILE"] = str(Path(env["HPM_DATA_DIR"]) / "settings.json")
+            self.assertEqual(clean, allowed)
             with patch.dict(os.environ, clean, clear=True):
                 return desktop_server.cst_preferences(cfg, install)
 

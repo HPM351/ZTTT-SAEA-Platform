@@ -225,7 +225,9 @@ def warm_start_explanation(policy, info, initial):
             # 留下来的设计按顺序占建议点槽位；槽位上的点就是它，说明排进去了，槽位上换成了别的点就是和已评估的点重复
             point = next((k + 1 for k, p in enumerate(initial)
                           if p.get("label") == "开局建议" and policy._point_key(p["x"]) == key), None)
-            if point is None:
+            if point is None and len(seen) > info.get("slot_limit", len(designs)):
+                item.update(used="dropped", why="超过本次建议上限或余下的开局名额，未安排")
+            elif point is None:
                 item.update(used="replaced", why="和已评估的点重复，这个槽位换回了铺开点")
             else:
                 item.update(used="adopted", point_index=point + len(getattr(policy, "reuse_points", [])))
@@ -554,7 +556,8 @@ def quota_explanation(policy, entry, pick, step):
         rule = (f"连续 {entry.get('stuck') or policy.challenger['stall']} 步没刷新最佳，卡住后第 {entry.get('attempt')} 次换片区"
                 + ("（同时是这一步的周期名额）" if entry.get("ordinal") else ""))
     elif role == "settle":
-        rule = (f"第 {entry.get('ordinal', step)} 个名额，换片区成功之后的第一个：按“{ROLE_CN['settle']}”执行"
+        action = "按“扎根”执行" if (pick or {}).get("role") == "settle" else "原计划“扎根”"
+        rule = (f"第 {entry.get('ordinal', step)} 个名额，换片区成功之后的第一个：{action}"
                 "（以换片区的落点为出发点，在那片里找既起振带内、主目标又更优的设计）")
     else:
         rule = ("还没有可行点，执行“修正”那个候选" if role == "repair" else
@@ -694,7 +697,7 @@ def run_quota_proposal(policy, state, advisor, cfg, step, info=None, role=None, 
         if info is not None:
             info["jump_fallback"] = "没有够远的“探索”候选，按这一步原本的名额角色取"
         # 这一步是按换片区问的，模型没看到“扎根”的说明：退回时按普通的改进取
-        role = "improve" if fallback == "settle" else fallback
+        role = fallback
     # 扎根执行的是“改进”那个候选（提示词里已经把出发点换成落点），记的角色仍是扎根
     wanted = "improve" if role == "settle" else role
     order = [wanted] + [r for r in ROLE_ORDER if r != wanted]
@@ -704,9 +707,11 @@ def run_quota_proposal(policy, state, advisor, cfg, step, info=None, role=None, 
         return order.index(r) if r in order else len(order)
 
     x, item = min(pairs, key=rank)
-    if role == "settle":
+    if role == "settle" and item.get("role") == "improve":
         return {"x": [float(v) for v in x], "label": f"名额·LLM·{ROLE_CN['settle']}", "role": "settle", "item": item,
                 "target_role": "settle"}
+    if role == "settle" and item.get("role") not in ROLE_ORDER:
+        return None
     picked = str(item.get("role")) if item.get("role") in ROLE_ORDER else role
     return {"x": [float(v) for v in x], "label": f"名额·LLM·{ROLE_CN[picked]}", "role": picked, "item": item,
             "target_role": role}

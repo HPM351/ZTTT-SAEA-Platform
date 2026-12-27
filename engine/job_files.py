@@ -4,7 +4,6 @@ import logging
 import os
 import shutil
 import stat
-from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Optional
@@ -30,9 +29,8 @@ def copies_enabled() -> bool:
     return get_project_copy_mode() != "none"
 
 
-@lru_cache(maxsize=32)
-def _file_revision(path, stamp):
-    # 文件时间和标识只用来避免重复读大工程，保存或比较时仅使用内容摘要。
+def _file_revision(path):
+    # Windows 的创建时间、大小、mtime 和文件号都可能在就地替换后保持不变。
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -53,7 +51,7 @@ def project_revision(path):
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     before = stamp()
-    revision = _file_revision(str(source.absolute()), before)
+    revision = _file_revision(source)
     if stamp() != before:
         raise ValueError("读取期间 CST 工程发生变化，请保存工程后重新读取")
     return revision
@@ -94,14 +92,19 @@ def copy_location(task_id: str, source_path, default_root: Optional[Path] = None
     return root / task_id / Path(source_path).name
 
 
-def remember_work_revision(checkpoint, work):
+def remember_work_revision(checkpoint, work, ownership=None):
     """停止后保存实际工作文件的版本。原地运行时，CST 本身也可能已修改了源文件。"""
     if checkpoint is None or work is None:
         return
     try:
         revision = project_revision(work)
         if revision:
-            checkpoint.state_json = {**checkpoint.state_json, "work_revision": revision}
+            snapshot = {**checkpoint.state_json, "work_revision": revision}
+            if ownership is not None:
+                snapshot.pop("work_owner", None)
+                if ownership:
+                    snapshot["work_owner"] = {"path": str(ownership["path"]), "directory": list(ownership["directory"])}
+            checkpoint.state_json = snapshot
     except (ValueError, OSError):
         logger.warning("未能读取停止时的 CST 工程版本", exc_info=True)
 
@@ -111,7 +114,7 @@ def check_resume_project(config, checkpoint, task_id, default_root=None):
     original = config.get("projectRevision")
     saved = checkpoint.get("work_revision")
     if not original and not saved:
-        return
+        raise ValueError('旧断点缺少工程摘要，无法核对模型版本。已保留原记录，请带入配置新建任务。')
     source = Path(config["cstPath"])
     use_copy = copies_enabled()
     work = copy_location(task_id, source, default_root) if use_copy else source
@@ -128,7 +131,7 @@ def check_resume_project(config, checkpoint, task_id, default_root=None):
 
 
 def working_project(task_id: str, source_path, default_root: Optional[Path] = None, *,
-                    expected_revision=None) -> str:
+                    expected_revision=None, ownership=None, previous_owner=None) -> str:
     """这个任务要打开的 .cst。复制并保留、复制后删除时是副本目录里的那一份（没有就复制一份，续跑沿用）；
     不复制时就是源工程本身。"""
     if not _valid(task_id):
@@ -139,7 +142,10 @@ def working_project(task_id: str, source_path, default_root: Optional[Path] = No
             raise ValueError("准备任务期间 CST 文件发生变化，请核对工程后重试")
 
     source = Path(source_path).resolve()
-    if not copies_enabled():
+    mode = get_project_copy_mode()
+    if ownership is not None:
+        ownership.clear()
+    if mode == "none":
         verify(source)
         return str(source)
     folder = copy_location(task_id, source, default_root).parent
@@ -149,7 +155,13 @@ def working_project(task_id: str, source_path, default_root: Optional[Path] = No
         if source.exists() and work.samefile(source):
             raise ValueError("任务副本与输入工程指向同一文件")
         verify(work)
+        if (ownership is not None and mode == "clean" and expected_revision and previous_owner
+                and str(work.resolve()) == previous_owner.get("path")):
+            info = folder.stat()
+            if previous_owner.get("directory") == [info.st_dev, info.st_ino]:
+                ownership.update(path=work.resolve(), source=source, directory=(info.st_dev, info.st_ino))
         return str(work)
+    cleanable = mode == "clean" and not work.with_suffix("").exists()
     with TemporaryDirectory(dir=folder) as staging:
         temporary = Path(staging) / source.name
         shutil.copyfile(source, temporary)
@@ -160,6 +172,10 @@ def working_project(task_id: str, source_path, default_root: Optional[Path] = No
                 temporary.rename(work)
             else:
                 os.link(temporary, work)
+            if ownership is not None and cleanable:
+                # 只登记本轮新建、此前没有结果目录的副本。沿用的旧副本无法确认归属时保留。
+                info = folder.stat()
+                ownership.update(path=work.resolve(), directory=(info.st_dev, info.st_ino), source=source)
         except FileExistsError:
             if not work.is_file() or (source.exists() and work.samefile(source)):
                 raise
@@ -173,22 +189,39 @@ def _writable_retry(function, path, _error):
     function(path)
 
 
-def remove_working_project(task_id: str, source_path, default_root: Optional[Path] = None) -> bool:
+def remove_working_project(task_id: str, source_path, default_root: Optional[Path] = None, *, ownership=None) -> bool:
     """任务成功结束后删掉它的工程副本（设置页选了“复制，成功后删除”才删）：副本目录里这一个任务的 .cst 和同名
     工程文件夹。归档目录里的其他文件和源工程都不碰。删不掉只记一条日志，不影响任务收尾。"""
     work = None
     try:
-        if get_project_copy_mode() != "clean" or not _valid(task_id):
+        if not _valid(task_id):
             return False
         source = Path(source_path).resolve()
-        work = copy_location(task_id, source, default_root)
+        if ownership is not None:
+            if not ownership or source != ownership["source"]:
+                return False
+            work = ownership["path"]
+            info = work.parent.stat()
+            if (work.parent.name != task_id or work.name != source.name or not work.is_file()
+                    or work.resolve() != work or ownership["directory"] != (info.st_dev, info.st_ino)):
+                logger.warning("[%s] 副本身份已变化，跳过清理", task_id)
+                return False
+        else:
+            # 单独手工清理的兼容入口，正常任务必须提交启动时的副本凭据。
+            if get_project_copy_mode() != "clean":
+                return False
+            work = copy_location(task_id, source, default_root)
+            if not work.exists():
+                return not work.with_suffix("").exists()
+            if work.parent.resolve() != work.parent.absolute() or work.resolve() != work.absolute():
+                return False
         try:
             if work.samefile(source):
                 return False
         except OSError:
             pass
         project = work.with_suffix("")
-        if project.is_dir() and not os.lstat(project).st_file_attributes & _REPARSE_POINT:
+        if project.is_dir() and not project.is_symlink() and not getattr(os.lstat(project), 'st_file_attributes', 0) & _REPARSE_POINT:
             try:
                 shutil.rmtree(project, onerror=_writable_retry)
             except OSError:

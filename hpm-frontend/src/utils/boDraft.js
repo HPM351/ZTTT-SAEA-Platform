@@ -21,7 +21,7 @@ const text = v => typeof v === "string" && !!v.trim();
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 const denied = /^(?:__proto__|prototype|constructor|api_?key|access_?token|password|secret|authorization)$/i;
 const keys = new Set(("acqFunc useAutoAcq kappa xi objective frequencyMetric gpAlpha perturbation " +
-  "confirmationCount hybridRandom jointPerturbation physics band lock anchor trust roles roleMode " +
+  "confirmationMode confirmationCount hybridRandom jointPerturbation physics band lock anchor trust roles roleMode " +
   "cavities customRoles centeredSlot slotParameters parameterDecimals discernible reuse seed llmAssist maxCalls").split(" "));
 
 // 外部报告只用于查出矛盾。通过这里以后仍须用当前工程和本机历史库重新核验。
@@ -96,6 +96,12 @@ function checkStrategy(bo) {
   checkFields(llm, ["enabled","precheck","report"]);
   checkFields(llm?.warmStart, ["afterSpread","archive"]);
   checkFields(llm?.quota, []);
+  for (const section of [llm?.warmStart,llm?.quota]) {
+    for (const key of ["maxTokens","timeout"]) {
+      check(section?.[key] == null || (Number.isSafeInteger(section[key]) && section[key] > 0),
+        "大模型 " + key + " 必须为正整数。");
+    }
+  }
   checkFields(reuse, ["enabled"]);
   checkFields(band, ["enabled","pullIn","rescue"], ["reach","ratio"]);
   checkFields(lock, ["enabled","restartFree"], ["margin"]);
@@ -133,6 +139,33 @@ function checkCompanion(targets, objective) {
   check([primary, peer].every(t => (t.extractMethod ?? "time_mean") === "time_mean" &&
     t.constraints?.enable && (t.constraints.fluc_type ?? "relative") === "relative" && t.constraints.max_fluc != null)
     && primary.constraints.max_fluc === peer.constraints.max_fluc, "功率和效率联动时须共用同一相对波动上限。");
+}
+
+export function batchConfigIssue({ paramsList, targetsList, algo }) {
+  if (algo.type === "SAEA-GA" && algo.nPop < 2) return "遗传算法每代至少需要两个个体。";
+  const scored = targetsList.filter(t => t.mode !== "display_only");
+  if (!scored.length) return "请至少配置一个参与计分的目标。";
+  for (const t of scored) {
+    const label = t.name || "未命名目标";
+    if (!text(t.path)) return "请为「" + label + "」填写结果树路径。";
+    if (t.extractMethod === "freq_point" && !Number.isFinite(t.target_freq))
+      return "请为「" + label + "」填写查询频率。";
+    const limits = t.constraints;
+    if (t.mode === "target" && limits?.enable && limits.max_diff != null && limits.max_diff < t.tolerance)
+      return "「" + label + "」的最大偏离不能小于目标容差。";
+  }
+  if (!["SAEA-GA", "PSO"].includes(algo.type) || !text(algo.injectJson)) return "";
+  let data;
+  try { data = JSON.parse(algo.injectJson); }
+  catch { return "初始值 JSON 格式有误，请核对后再开始。"; }
+  if (!object(data) || !Object.keys(data).length) return "初始值请填写包含优化变量的 JSON 对象，或留空。";
+  for (const [name, value] of Object.entries(data)) {
+    const param = paramsList.find(p => p.opt && p.name === name);
+    if (!param) return "初始值中的「" + name + "」未勾选为优化变量。";
+    if (!Number.isFinite(value) || value < param.min || value > param.max)
+      return "「" + name + "」的初始值必须是优化范围内的数值。";
+  }
+  return "";
 }
 
 export function parseBoDraft(raw) {
@@ -185,6 +218,8 @@ export function parseBoDraft(raw) {
   check(bo.maxCalls == null || (Number.isSafeInteger(bo.maxCalls) && bo.maxCalls > 0), "总仿真次数上限必须为正整数。");
   check(bo.roleMode == null || bo.roleMode === "project", "无法识别物理角色模式。");
   check(bo.hybridRandom == null || (Number.isSafeInteger(bo.hybridRandom) && bo.hybridRandom >= 1), "开局铺开点数必须为正整数。");
+  check(bo.confirmationMode == null || ["magic", "off"].includes(bo.confirmationMode), "末尾复核方式无效。");
+  check(!bo.confirmationMode || (bo.confirmationCount ?? 0) === 0, "不能同时配置 MAGIC 与旧版 CST 复算次数。");
   check(bo.confirmationCount == null || (Number.isInteger(bo.confirmationCount) && bo.confirmationCount >= 0 && bo.confirmationCount <= 3), "末尾复算次数须为 0 至 3 的整数。");
   check(bo.seed == null || (Number.isInteger(bo.seed) && bo.seed >= 0 && bo.seed < 2**32), "请核对随机种子。");
   check(bo.parameterDecimals == null || bo.parameterDecimals === 2, "参数精度只支持保留两位小数或沿用工程精度。");
@@ -194,7 +229,9 @@ export function parseBoDraft(raw) {
   check(bo.customRoles == null || (Array.isArray(bo.customRoles) && bo.customRoles.length <= 12 && bo.customRoles.every(object)), "自定义角色最多填写 12 条。");
   check(bo.gpAlpha == null || (Number.isFinite(bo.gpAlpha) && bo.gpAlpha > 0), "GP 噪声须为正数或留空。");
   const { nGen, nPop } = algo;
+  check(data.projectParameterStamp == null || /^[a-f0-9]{64}$/.test(data.projectParameterStamp), "工程参数摘要无效。");
   return { configType: "optimization", cstPath: cstPath.trim(), projectRevision, taskName, env, paramsList, targetsList,
+    ...(data.projectParameterStamp ? {projectParameterStamp: data.projectParameterStamp} : {}),
     algo: { type: "BO-COLD", nGen, nPop, bo } };
 }
 
@@ -209,7 +246,7 @@ export function solveTimeHint(timing) {
 export const phaseBudget = (bo, opening, search) => ({
   opening,
   search,
-  confirmation: bo.confirmationCount ?? 3,
+  confirmation: 0,
   verify_requested: bo.reuse?.enabled === false ? 0 : (bo.reuse?.verify ?? 0),
 });
 export function requestedSearch(max, plan) {
@@ -219,9 +256,8 @@ export function requestedSearch(max, plan) {
 export function compactPlan(max, bo) {
   const verify = bo.reuse?.enabled === false ? 0 : (bo.reuse?.verify ?? 0);
   if (!Number.isSafeInteger(max) || max < 3 + verify) return null;
-  const confirmationCount = Math.min(bo.confirmationCount ?? 3, max - verify - 3);
-  const hybridRandom = Math.min(bo.hybridRandom, Math.max(1, Math.floor((max - verify - confirmationCount - 1) / 2)));
-  return { hybridRandom, confirmationCount, jointPerturbation: false };
+  const hybridRandom = Math.min(bo.hybridRandom, Math.max(1, Math.floor((max - verify - 1) / 2)));
+  return { hybridRandom, confirmationMode: "off", confirmationCount: 0, jointPerturbation: false };
 }
 
 export function advancedNotes(bo) {
@@ -288,13 +324,12 @@ export function compareDraft(current, incoming) {
   add("总仿真次数上限",from.maxCalls ?? "按阶段合计",to.maxCalls ?? "按阶段合计",true);
   add("逐点搜索",current.algo.nGen,incoming.algo.nGen,true);
   add("内置大模型",from.llmAssist.enabled,to.llmAssist.enabled,true);
-  add("末尾复算",from.confirmationCount ?? 3,to.confirmationCount ?? 3);
   const labels = { hybridRandom:"开局铺开",jointPerturbation:"联合扰动",reuse:"历史复用",centeredSlot:"耦合缝居中",
     perturbation:"扰动比例",slotParameters:"耦合缝参数",roleMode:"角色映射",cavities:"腔数",anchor:"预测锚定",discernible:"可辨识差值",
     band:"进带",lock:"锁频",trust:"换点策略",roles:"角色",physics:"物理设置",seed:"随机种子",gpAlpha:"GP 噪声",
     llmAssist:"内置模型选项",parameterDecimals:"参数精度",frequencyMetric:"频率指标", customRoles:"自定义角色" };
   for (const k of new Set([...Object.keys(from), ...Object.keys(to)])) {
-    if (["objective","maxCalls","confirmationCount","acqFunc","kappa","xi","useAutoAcq"].includes(k)) continue;
+    if (["objective","maxCalls","confirmationMode","confirmationCount","acqFunc","kappa","xi","useAutoAcq"].includes(k)) continue;
     if (k === "llmAssist" && !from[k].enabled && !to[k].enabled) continue;
     if (object(from[k]) && object(to[k])) {
       for (const sub of new Set([...Object.keys(from[k]), ...Object.keys(to[k])])) {
@@ -308,6 +343,8 @@ export function compareDraft(current, incoming) {
     for (const name of new Set([...a.keys(),...b.keys()])) add(label+name,a.get(name) ?? "无",b.get(name) ?? "无");
   };
   compare("指标 · ","targetsList",metric);
+  const order = list => list.filter(p => p.opt).map(p => p.name).join(" → ");
+  add("变量坐标顺序", order(current.paramsList), order(incoming.paramsList));
   compare("变量 · ","paramsList",p=>p.opt ? p.val+"  ["+p.min+", "+p.max+"]" : "固定 "+p.val);
   return rows;
 }

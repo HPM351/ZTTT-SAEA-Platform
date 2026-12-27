@@ -97,30 +97,44 @@ def baseline_differences(baseline, params):
 
 
 def sample_cst_run(config, targets, baseline):
-    """只抽取一次曲线。先查参数找基准，找不到时保留一个完整扫描点供参考。"""
-    project = _open_project(config["cstPath"])
-    tree, paths = _tree_and_paths(project)
+    """先核对实际求解基准。参考扫描点只能代替不存在的基准，不能掩盖基准提取失败。"""
+    tree, paths = _tree_and_paths(_open_project(config["cstPath"]))
+    return _sample(tree, paths, config, targets, baseline)
+
+
+def sample_digest(run):
+    from .project_evidence import _digest
+    return _digest({"run_id": int(run["run_id"]), "params": run["params"],
+                    "metrics": {k: v for k, v in run["metrics"].items() if not k.endswith("_curve")}})
+
+
+def _sample(tree, paths, config, targets, baseline):
     selected = {t["path"] for t in targets}
     missing = selected.difference(paths)
     if missing:
         raise ValueError("工程中没有以下结果路径：" + "、".join(sorted(missing)))
     ids = _common_ids(tree, selected)
-    fallback = None
+    matched, fallback, skipped = [], [], []
+    required = {p["name"] for p in config["paramsList"]}
     for run_id in sorted(ids, key=lambda i: (i == 0, i)):
         try:
-            params = _run_parameters(tree.get_parameter_combination(run_id), baseline.keys())
+            params = _run_parameters(tree.get_parameter_combination(run_id), required)
         except Exception:
-            # 未经参数核验的记录不能作为基准，也不能替代一个可核实的扫描点。
+            skipped.append(f"Run {run_id} 参数不完整")
             continue
-        if fallback is None:
-            fallback = run_id
-        if not baseline_differences(baseline, params):
-            break
-    else:
-        if fallback is None:
-            raise ValueError("没有可核对全套工程参数的已保存运行记录")
-        run_id = fallback
-    return _read_run(tree, run_id, baseline.keys(), targets, config["env"]["stableTime"])
+        if baseline and not baseline_differences(baseline, params):
+            matched.append(run_id)
+        else:
+            fallback.append(run_id)
+    start = config["env"].get("stableTime") if config["env"].get("useStableTime", True) else None
+    for run_id in matched or fallback:
+        try:
+            run = _read_run(tree, run_id, required, targets, start)
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
+            skipped.append(f"Run {run_id} 无法提取，{str(exc)[:160]}")
+            continue
+        return {**run, "skipped": skipped[:5], "matched": bool(matched)}
+    raise ValueError("没有可核对的完整运行记录。" + "；".join(skipped[:3]))
 
 
 def preview_cst_results(config, targets, *, sample_result=False):
@@ -135,9 +149,17 @@ def preview_cst_results(config, targets, *, sample_result=False):
     result = {"status": "missing" if missing else "ok", "checked": len(selected),
               "missing": missing, "runs_checked": 0}
     if not missing and sample_result:
-        run_id = min(_common_ids(tree, selected), key=lambda i: (i == 0, i))
-        _read_run(tree, run_id, {p["name"] for p in config["paramsList"]}, targets, config["env"]["stableTime"])
-        result.update(sample_run_id=int(run_id), runs_checked=1)
+        from .bo_cold import COLD_BO_TYPES, ColdBO
+        policy = ColdBO(config) if (config.get("algo") or {}).get("type") in COLD_BO_TYPES else None
+        baseline = policy.physical(policy.anchor) if policy else None
+        run = _sample(tree, paths, config, targets, baseline)
+        if policy:
+            from .bo_first_run import _failures
+            failures = _failures(policy, run["metrics"])
+            if failures:
+                raise ValueError("；".join(f"{item['name']} {item['reason']}" for item in failures))
+        result.update(sample_run_id=int(run["run_id"]), runs_checked=1, matches_baseline=run["matched"],
+                      sample_digest=sample_digest(run), skipped=run["skipped"])
     return result
 
 

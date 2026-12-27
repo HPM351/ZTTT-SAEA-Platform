@@ -150,6 +150,10 @@ def availability(db: Session, task: Task, *, totals: bool = True, plan_out=None)
             confirmations, effective = validate_point_history(db, task, row)
             if plan_out is not None:
                 plan_out["bo_reuse_plan"] = effective
+                if (algo.get("bo") or {}).get("confirmationMode") == "magic":
+                    last = (saved.get("bo_state") or {}).get("magic_review") or {}
+                    plan_out["bo_prior_magic_calls"] = int(config.get("bo_prior_magic_calls", 0)) + int(
+                        bool(last.get("charged")))
             if totals:
                 total = total_calls({**config, "bo_reuse_plan": effective}, algo_type)
         except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as exc:
@@ -178,8 +182,7 @@ def availability(db: Session, task: Task, *, totals: bool = True, plan_out=None)
         "extendable": reason is None, "reason": reason,
         "snapshot": snapshot, "resume": resume, "resume_note": note,
         "confirmations": confirmations,
-        "new_confirmation_limit": ((algo.get("bo") or {}).get("confirmationCount", 3)
-                                   if algo_type in COLD_BO_TYPES and not reason else 0),
+        "new_magic_limit": 0, "new_confirmation_limit": 0,
     }
 
 
@@ -194,6 +197,8 @@ def extend_config(config, extra: int, *, resume: str, note: Optional[str] = None
     algo = {**algo_of(updated)}
     before = algo.get("nGen")
     algo["nGen"] = (before if isinstance(before, int) and not isinstance(before, bool) else 0) + added
+    if algo.get("type") in COLD_BO_TYPES:
+        algo["bo"] = {**(algo.get("bo") or {}), "confirmationMode": "off", "confirmationCount": 0}
     updated["algo"] = algo
     entry = {"at": time.time(), "added": added, "from_budget": before if isinstance(before, int) else None,
              "to_budget": algo["nGen"], "completed": completed, "resume": resume}

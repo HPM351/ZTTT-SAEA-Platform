@@ -28,6 +28,29 @@ test("archive merge preserves duplicate archive IDs and uncommitted live positio
     { axis: [1, 2, 3], score: [6, 7, 9] });
 });
 
+test("快照恢复时重读原位修正的归档曲线，保留随后到达的实时值", () => {
+  const allDataPool = {};
+  const waveformRequests = new Map();
+  const ctx = handlers("CstOpt", ["indexArchivedIndividuals"], { allDataPool, waveformRequests });
+  const initial = { gen: 1, ind: 1, id: 21, score: null, metrics: { Loss:null }, has_waveform:true };
+  ctx.indexArchivedIndividuals([initial]);
+  const before = allDataPool[1][1];
+  before.waveform_loaded = true;
+  before.Power_curve = {y: [2,2]};
+  waveformRequests.set(21, Promise.resolve({}));
+  const fixed = { ...initial, score:-3, metrics:{ Loss:3 } };
+  ctx.indexArchivedIndividuals([fixed], true);
+  assert.equal(waveformRequests.size, 0);
+  assert.equal(allDataPool[1][1].waveform_loaded, false);
+  assert.equal(allDataPool[1][1].metrics.Loss, 3);
+  assert.equal(allDataPool[1][1].Power_curve, undefined);
+  const live = { Loss_curve:{y:[3,3]} };
+  allDataPool[1][1] = live;
+  ctx.indexArchivedIndividuals([fixed], true);
+  assert.equal(allDataPool[1][1], live);
+  assert.equal(live.db_id, 21);
+});
+
 for (const view of ["CstOpt", "CstSweep"]) {
   test(view + " opens the socket before reading archived points and buffers incoming frames", async () => {
     const requests = [];

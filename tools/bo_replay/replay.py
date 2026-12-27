@@ -49,7 +49,7 @@ def prepare(trajectories: list[dict], decimals: int = 6, scope: str = "task") ->
     """去重加前缀派生列。去重按 scope 决定作用域，逐点派生列只使用前缀。"""
     repeats = tr.dedupe_trajectories(trajectories, decimals, scope)
     for traj in trajectories:
-        tr.annotate(traj["points"], traj["objective"])
+        tr.annotate(traj["points"], traj["objective"], tr.declared_direction(traj))
     return {"points": sum(len(traj["points"]) for traj in trajectories), "duplicates": repeats,
             "dedupe_scope": scope, "trajectories": len(trajectories)}
 
@@ -183,7 +183,8 @@ def _run(args, trajectories: list[dict]) -> int:
         "group_by": args.group,
         "versions": versions.describe(Path(args.repo)),
         "inputs": [{"task": traj["task"], "origin": traj["origin"], "path": traj["path"],
-                    "digest": traj["digest"], "kind": traj["kind"], "status": traj["status"],
+                    "digest": traj["digest"], "digest_method": traj.get("digest_method"),
+                    "objective_mode": tr.declared_direction(traj), "kind": traj["kind"], "status": traj["status"],
                     "version": traj["version"], "project": traj["project"],
                     "points": len(traj["points"]), "budget": traj["budget"],
                     "read_note": traj.get("read_note")} for traj in trajectories],

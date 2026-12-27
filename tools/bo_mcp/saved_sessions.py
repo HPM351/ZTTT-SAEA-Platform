@@ -81,6 +81,12 @@ def register(server, scope, facts, draft, lock, progress, steps, worker, read_hi
         async with lock:
             if not current(draft_id):
                 return _failure("请先核对当前草稿。")
+            if scope.reference:
+                try:
+                    if read_reference(scope.reference, facts) != facts.get("reference"):
+                        raise ValueError("参考配置已变化")
+                except (ValueError, OSError, UnicodeError, RecursionError):
+                    return _failure("参考配置已变化或无法读取，请重新检查工程。", "inspect_project")
             checked = await asyncio.to_thread(worker, scope, "draft-check")
             if checked.get("status") != "ok" or checked.get("projectRevision") != facts["projectRevision"]:
                 return _failure("工程已变化或无法核对，未保存。请重新检查工程。", "inspect_project")

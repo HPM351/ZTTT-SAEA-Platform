@@ -214,7 +214,7 @@ _LABELS = {
     "llm": "内置 LLM", "history": "历史复用", "band": "进带搜索", "pull_in": "拉进带", "rescue": "起振修复",
     "lock": "锁频", "challengers": "挑战者", "challenge_margin_pct": "挑战者门槛", "working_ratio": "工作比",
     "joint_perturbation": "联合扰动", "seed": "种子", "round_to_2": "两位小数", "control": "对照试验",
-    "max_calls": "总次数上限", "spread": "铺开", "verify": "历史复验", "confirm": "末尾复算",
+    "max_calls": "总次数上限", "spread": "铺开", "verify": "历史复验", "confirm": "MAGIC 复核",
 }
 
 
@@ -262,6 +262,8 @@ def compare(left: dict, right: dict) -> dict:
         a, b = left["parts"].get(step, {}), right["parts"].get(step, {})
         if step == "variables":
             a, b = _variables(a), _variables(b)
+            if set(a) == set(b):
+                walk([step, "坐标顺序"], list(a), list(b))
         walk([step], a, b)
     return dict(changes=changes, total=total, truncated=total > len(changes),
                 same_revision=left["revision"] == right["revision"], same_evidence=left["evidence"] == right["evidence"])

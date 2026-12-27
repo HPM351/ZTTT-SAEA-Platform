@@ -91,6 +91,9 @@ def save_checkpoint(
         try:
             existing = db.query(Checkpoint).filter(Checkpoint.task_id == task_id).first()
             if existing:
+                for key in ("work_revision", "work_owner"):
+                    if key in (existing.state_json or {}):
+                        state.setdefault(key, existing.state_json[key])
                 existing.algo_type = algo_type
                 existing.gen = gen
                 existing.finished = False

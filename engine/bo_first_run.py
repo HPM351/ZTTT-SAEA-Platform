@@ -23,6 +23,8 @@ def _failures(policy, raw):
             absent = [b.metric for b in limits if policy.metric(raw, b.metric, name) is None]
             if absent:
                 reason = "缺少约束读数 " + "、".join(absent)
+                if raw.get(name) == 0 and name + "_fluc_rel" in absent:
+                    reason += "（均值为零，相对波动无定义，不能据此判断路径错误）"
         if reason:
             failed.append({"name": name, "path": target["path"], "reason": str(reason)[:240]})
     return failed
@@ -78,8 +80,10 @@ def recheck(config, checkpoint, task_id, root, paths):
     state = checkpoint["bo_state"]
     review = state["baseline_review"]
     records = state["records"]
-    if (not config.get("bo_verify_baseline") or len(records) != 1
-            or records[0]["phase"] != "baseline" or state["pending"] is not None):
+    if (not config.get("bo_verify_baseline") or not records
+            or any(r.get("phase") != "baseline" or r.get("status") not in ("solve_error", "interrupted")
+                   for r in records[:-1])
+            or records[-1]["phase"] != "baseline" or state["pending"] is not None):
         raise ValueError("此任务不是待核验的首次基准，无法更正路径")
     allowed = {t["name"] for t in review["targets"]}
     if set(paths) - allowed or any(not v.strip() or len(v) > 2048 for v in paths.values()):
@@ -91,12 +95,12 @@ def recheck(config, checkpoint, task_id, root, paths):
     if targets != config["targetsList"]:
         corrected.pop("bo_reuse_plan", None)
     policy = ColdBO(corrected)
-    if records[0]["x"] != list(policy.anchor):
+    if records[-1]["x"] != list(policy.anchor):
         raise ValueError("基准参数与原始配置不一致，无法沿用结果")
     path = _work(config, checkpoint, task_id, root)
     project = cst_external._open_project(path)
     tree, available = cst_external._tree_and_paths(project)
-    params = policy.physical(records[0]["x"])
+    params = policy.physical(records[-1]["x"])
     run_id = review["run_id"]
     try:
         view = RunResults(tree, run_id, params.keys())

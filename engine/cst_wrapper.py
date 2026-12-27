@@ -22,6 +22,26 @@ from .signal_diagnosis import SIGNAL_SUFFIX, diagnose, diagnose_spectrum, unknow
 from .task_runtime import task_status_flags
 
 
+class NoEditableParameters(ValueError):
+    pass
+
+
+def validate_project_parameters(config):
+    path = Path(config["cstPath"])
+    if path.suffix.lower() != ".cst" or not path.is_file():
+        raise ValueError("请选择存在的 .cst 项目文件")
+    params = parse_cst_parameters(str(path), require_numeric=True)
+    if config.get("projectParameterStamp"):
+        from .project_evidence import parameter_stamp
+        if config["projectParameterStamp"] != parameter_stamp(path, params):
+            raise ValueError("工程参数来源、复制模式或原始数值已改变，请重新读取变量并核对基准。")
+    if params:
+        missing = {p["name"] for p in config.get("paramsList", [])}.difference(params)
+        if missing:
+            raise ValueError("工程可编辑参数中未找到：" + "、".join(sorted(missing)))
+    return params
+
+
 def _numeric_parameters(rows):
     """Only import literal numbers. Replacing a formula with its latest value breaks its dependencies."""
     params = {}
@@ -40,7 +60,7 @@ def _numeric_parameters(rows):
     return params
 
 
-def parse_cst_parameters(cst_path):
+def parse_cst_parameters(cst_path, *, require_numeric=False):
     """副本优先使用 .cst 内的参数，直接运行时优先读取工程目录中的可编辑参数。"""
     if not cst_path or not str(cst_path).strip() or not Path(cst_path).name:
         return {}
@@ -68,7 +88,12 @@ def parse_cst_parameters(cst_path):
             if isinstance(data, dict) and isinstance(data.get("parameters"), list):
                 # Don't recover formulas as constants from an older Model.par.
                 if data["parameters"]:
-                    return _numeric_parameters(data["parameters"])
+                    values = _numeric_parameters(data["parameters"])
+                    if not values and require_numeric:
+                        raise NoEditableParameters("工程参数表中只有公式或非数值参数，不允许改写派生参数")
+                    return values
+    except NoEditableParameters:
+        raise
     except (OSError, ValueError):
         pass
 
@@ -95,7 +120,10 @@ def parse_cst_parameters(cst_path):
                 if value.startswith('"') and value.endswith('"'):
                     value = value[1:-1]
                 rows.append({"name": key.strip(), "expr": value})
-        return _numeric_parameters(rows)
+        values = _numeric_parameters(rows)
+        if rows and not values and require_numeric:
+            raise NoEditableParameters("旧版工程参数表中没有可编辑的数值参数")
+        return values
     return {}
 
 
@@ -118,9 +146,10 @@ def _wait_for_bo_postprocessing(modeler, result_wait, stop_requested, retry_log)
                 info = modeler.get_solver_run_info()
             else:
                 info = _read_once_more(modeler.get_solver_run_info, retry_log, stop_requested)
-            if not info.get("state") or info["state"] == "UNKNOWN":
+            state = str(info.get("state") or "").strip().upper()
+            if not state or state == "UNKNOWN":
                 raise RuntimeError(info.get("message") or "CST 未返回求解状态")
-            return info
+            return {**info, "state": state}
         except InterruptedError:
             raise
         except Exception as exc:
@@ -169,25 +198,35 @@ def _last_solver_run(result_dir):
     return overview["solver_runs_and_tasks"]["solver_run"]
 
 
-def _saved_baseline_id(result_dir, previous_writes):
-    """正常完成的 PIC 首点可能不保留 Run 0。只记本轮两份新日志能互证的持久 Run ID。"""
+def _saved_baseline_id(result_dir, previous_writes, *, final=False):
+    """探测启动时允许尚未写完。正常完成后若已有记录互相矛盾，禁止回退到 Run 0。"""
     try:
         for name in ("Model.log", "simulation_overview.json"):
             before = previous_writes.get(name)
             after = _file_timestamp(result_dir / name)
             if after is None or (before is not None and after <= before):
+                if final and before is not None:
+                    raise RuntimeError(f"PIC {name} 未更新，不能确认本次结果")
                 return None
         log = (result_dir / "Model.log").read_text(encoding="utf-8", errors="replace").lower()
         if "solver finished successfully" not in log or "*** error ***" in log:
+            if final:
+                raise RuntimeError("PIC Model.log 缺少成功记录或含有错误，已拒绝读取旧结果")
             return None
         ids = re.findall(r"creating parametric 1d results for run id\s+(\d+)\b", log)
         run = _last_solver_run(result_dir)
-        run_id = run["opt_par_run_id"]
-        if (ids and type(run_id) is int and run_id > 0 and int(ids[-1]) == run_id
-                and type(run["return_code"]) is int and run["return_code"] == 1):
+        run_id = run.get("opt_par_run_id")
+        if type(run.get("return_code")) is not int or run["return_code"] != 1:
+            if final:
+                raise RuntimeError("PIC 本轮求解返回码异常，已拒绝读取旧结果")
+            return None
+        if ids and type(run_id) is int and run_id > 0 and int(ids[-1]) == run_id:
             return run_id
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
+        if final and ids and (type(run_id) is not int or int(ids[-1]) != run_id):
+            raise RuntimeError("PIC 完成日志与求解记录中的 Run ID 不一致")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        if final:
+            raise RuntimeError(f"无法核对本次 PIC 求解记录：{exc}") from exc
     return None
 
 
@@ -335,7 +374,7 @@ def _extract_target(res, cfg, stable_time, *, raise_read_errors=False):
             raise ValueError("频率量纲系数须为正数")
         target = cfg.get("target_val") if cfg.get("mode") == "target" else None
         limits = cfg.get("constraints") or {}
-        gap = limits.get("max_diff")
+        gap = limits.get("max_diff") if limits.get("enable") else None
         if gap is None and limits.get("enable") and limits.get("max_side_ratio") is not None:
             gap = cfg.get("tolerance")
         # Both limits are specified in the unit of the returned frequency.
@@ -408,7 +447,7 @@ def _target_band(cfg, multiplier):
     if cfg.get("mode") != "target" or cfg.get("target_val") is None or not multiplier:
         return None
     limits = cfg.get("constraints") or {}
-    gap = limits.get("max_diff")
+    gap = limits.get("max_diff") if limits.get("enable") else None
     if gap is None and limits.get("enable") and limits.get("max_side_ratio") is not None:
         gap = cfg.get("tolerance")
     try:
@@ -435,7 +474,8 @@ def _signal_report(res, cfg, *, method, stable_time, multiplier=1.0, raise_read_
         samples = _read_curve(res, cfg["path"].strip(), raise_read_errors=raise_read_errors)
         if samples is None:
             return unknown_report(unit, "结果树读不出这条路径的曲线，信号状态记为未知")
-        return diagnose(samples[0], samples[1], stable_start=stable_time, band=band, value_unit=unit)
+        return diagnose(samples[0], samples[1], stable_start=stable_time, band=band, value_unit=unit,
+                        check_peaks=method == "time_fft", side_ratio=side_ratio)
     except Exception as exc:                       # 诊断是附加读数，出错不拖垮测量
         return unknown_report(unit, f"信号诊断没有跑完：{exc}")
 
@@ -478,11 +518,10 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
     """
     执行单次 CST 仿真,提取特征并返回扁平化的物理量字典。
     支持动态目标列表解析与智能提取分发。
-    cancelBeforeStart: BO 在工程重开和重建期间收到停止时，取消尚未提交的求解。
+    所有优化、扫参与在线校验统一确认求解、结果归属和结果参数，旧设置无法跳过。
     """
     metrics = {}
     failed_param = None  # 记录 CST 参数写入失败的参数, 随报错包携带
-    fresh = env_cfg.get("requireFreshResults", False)
     retry_log = []
     task_id = env_cfg.get("task_id")
 
@@ -513,9 +552,9 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             except InterruptedError:
                 raise
             except Exception as exc:
-                if fresh and _license_error(exc):
+                if _license_error(exc):
                     raise
-            if fresh and stop_requested():
+            if stop_requested():
                 raise InterruptedError("User stopped the task manually.")
             time.sleep(1.0)
             _idle_wait += 1.0
@@ -525,58 +564,48 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
         if param_settle > 0:
             time.sleep(param_settle)
 
+        if stop_requested():
+            raise InterruptedError("User stopped the task manually.")
         param_str = ', '.join(f'{k}={v}' for k, v in list(param_dict.items())[:3])
         _log(f"  [CST] 写入参数: {param_str}...")
         # 失败重试为可选保险而非主力(模态弹窗环境默认关闭): env paramRetry 设置次数, 每 5s 一次
-        param_retries = int(env_cfg.get('paramRetry', 0))
-        if fresh:
-            # Keep historical CST Run IDs in the private project.
-            indices = {modeler.GetParameterName(i): i for i in range(modeler.GetNumberOfParameters())}
-            precisions = env_cfg.get("parameterPrecision", {})
-            changes = {}
-            for name, value in param_dict.items():
-                failed_param = f"{name}={value}"
-                if name not in indices:
-                    raise ValueError(f"CST 项目中不存在参数 {name}")
-                index = indices[name]
-                if name in precisions:
-                    # Keep the editable CST expression in decimal form as well.
-                    literal = f"{value:.{precisions[name]}f}"
-                    if "." in literal:
-                        literal = literal.rstrip("0").rstrip(".")
-                    if modeler.GetParameterSValue(index) != literal:
-                        changes[name] = literal
-                elif not isclose(modeler.GetParameterNValue(index), value, rel_tol=1e-12):
-                    changes[name] = value
-            for name, value in changes.items():
-                failed_param = f"{name}={value}"
-                if isinstance(value, str):
-                    modeler.StoreParameter(name, value)
-                else:
-                    modeler.StoreDoubleParameter(name, float(value))
-            if changes and modeler.RebuildOnParametricChange(False, False) is False:
-                raise RuntimeError("CST 参数化重建失败")
-            failed_param = None
-        for k, v in (() if fresh else param_dict.items()):
-            for attempt in range(param_retries + 1):
-                try:
-                    modeler.add_to_history('StoreParameter', f'StoreParameter("{k}", "{v}")')
-                    break
-                except Exception as pe:
-                    if attempt == param_retries:
-                        # CST 参数写入报错(参数名不存在/表达式非法/值域超界/持续冲突等)
-                        failed_param = f'{k}={v}'
-                        _log(f"  [CST] ❌ 参数 {k}={v} 写入失败: {pe}")
-                        raise
-                    _log(f"  [CST] ⚠️ 参数 {k}={v} 写入冲突, 5s 后重试 {attempt + 1}/{param_retries}: {pe}")
-                    time.sleep(5.0)
+        # Keep historical CST Run IDs in the private project.
+        indices = {modeler.GetParameterName(i): i for i in range(modeler.GetNumberOfParameters())}
+        precisions = env_cfg.get("parameterPrecision", {})
+        changes = {}
+        for name, value in param_dict.items():
+            failed_param = f"{name}={value}"
+            if name not in indices:
+                raise ValueError(f"CST 项目中不存在参数 {name}")
+            index = indices[name]
+            expression = modeler.GetParameterSValue(index)
+            if isinstance(expression, str) and name not in _numeric_parameters([{"name": name, "expr": expression}]):
+                raise ValueError(f"CST 参数 {name} 由公式定义或不是数值常量，拒绝改写")
+            if name in precisions:
+                # Keep the editable CST expression in decimal form as well.
+                literal = f"{value:.{precisions[name]}f}"
+                if "." in literal:
+                    literal = literal.rstrip("0").rstrip(".")
+                if expression != literal:
+                    changes[name] = literal
+            elif not isclose(modeler.GetParameterNValue(index), value, rel_tol=1e-12):
+                changes[name] = value
+        for name, value in changes.items():
+            failed_param = f"{name}={value}"
+            if isinstance(value, str):
+                modeler.StoreParameter(name, value)
+            else:
+                modeler.StoreDoubleParameter(name, float(value))
+        if changes and modeler.RebuildOnParametricChange(False, False) is False:
+            raise RuntimeError("CST 参数化重建失败")
+        failed_param = None
 
-        # 2. 非阻塞启动求解器 + 轮询 + 中间态结果刷新
+        # 2. 非阻塞启动求解器并等待本轮完成证据。
         _log(f"  [CST] 启动求解器(非阻塞)... 轮询间隔 {poll_interval}s, 看门狗上限 {solver_timeout:.0f}s")
         native_dir = None
         previous_writes = {}
         target_paths = [target["path"].strip() for target in targets_list if (target.get("path") or "").strip()]
-        if fresh and target_paths and modeler.get_active_solver_name() == "PT PIC":
+        if target_paths and modeler.get_active_solver_name() == "PT PIC":
             native_dir = Path(cst_path).with_suffix("") / "Result"
             names = ["Model.log", "simulation_overview.json"]
             if any(path.replace("/", "\\").casefold().startswith("tables\\") for path in target_paths):
@@ -596,25 +625,16 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             rebuild_settle = float(env_cfg['rebuildSettle'])
         if rebuild_settle > 0:
             time.sleep(rebuild_settle)
-        if fresh and env_cfg.get("cancelBeforeStart") and stop_requested():
+        if stop_requested():
             raise InterruptedError("User stopped the task manually.")
         try:
             modeler.start_solver()
         except InterruptedError:
             raise                      # 停止指令, 不重试
-        except Exception as start_exc:
-            if fresh:
-                # BO 的工程重开由任务层统一限次。启动接口抛错时求解器也可能在跑。
-                metrics["_bo"] = {"start_exception": True}
-                raise
-            # 启动失败: CST 前端会留下"求解器运行中"的假状态, 先中止清掉它, 再重试一次
-            _log(f"  [CST] 启动求解器失败({start_exc}), 中止后重试一次")
-            try:
-                modeler.abort_solver()
-            except Exception as abort_e:  # noqa: BLE001
-                _log(f"  [CST] abort_solver() 失败(仅记录): {abort_e}")
-            time.sleep(float(env_cfg.get('restartWait', 8.0)))
-            modeler.start_solver()
+        except Exception:
+            # BO 的工程重开由任务层统一限次。启动接口抛错时求解器也可能在跑。
+            metrics["_bo"] = {"start_exception": True}
+            raise
 
         # 非阻塞启动后求解器进程可能尚未注册运行态: 先等到它确认真在运行,
         # 避免立即读成 False 而直接进入参数写入, 撞上"运行中写参数"的竞态
@@ -628,12 +648,21 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             except InterruptedError:
                 raise
             except Exception as exc:
-                if fresh and _license_error(exc):
+                if _license_error(exc):
                     raise
+            if stop_requested():
+                try:
+                    modeler.abort_solver()
+                finally:
+                    raise InterruptedError("User stopped the task manually.")
+            if native_dir is not None and _saved_baseline_id(native_dir, previous_writes) is not None:
+                # 短求解可能落在两次轮询之间，仍须有本轮两份日志和结果项互证。
+                confirmed_running = True
+                break
             time.sleep(1.0)
             _start_wait += 1.0
 
-        if fresh and not confirmed_running:
+        if not confirmed_running:
             raise RuntimeError("CST 未进入求解状态，已拒绝读取该点的结果")
 
         elapsed = 0.0
@@ -664,30 +693,27 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             wait = min(poll_interval, solver_timeout - elapsed)
             time.sleep(wait)
             elapsed += wait
-            # Keep legacy live updates. Cold BO reads results after post-processing.
-            if not fresh:
-                modeler.add_to_history('ResultTree', 'ResultTree.UpdateTree()')
 
         if timed_out:
             if stopping:
                 raise InterruptedError("User stopped the task manually.")
             raise RuntimeError(f"CST 求解器疑似卡死(超过 {solver_timeout:.0f}s 未结束), 已中止")
-        if stopping and not fresh:
+        if stopping and env_cfg.get("requireFreshResults") is False:
             raise InterruptedError("User stopped the task manually.")
 
         result_wait = float(env_cfg.get('resultWaitTime', 3.0))
         try:
-            run_info = _wait_for_bo_postprocessing(modeler, result_wait, stop_requested, retry_log) if fresh else {}
+            run_info = _wait_for_bo_postprocessing(modeler, result_wait, stop_requested, retry_log)
         except RuntimeError:
             if stopping:                 # 停止之后后处理没等到头：和以前一样按中断算，不记成求解失败
                 raise InterruptedError("User stopped the task manually.") from None
             raise
         _log(f"  [CST] 求解器结束 (耗时 {elapsed:.0f}s)，保存项目...")
-        solver_state = run_info.get("state")
+        solver_state = str(run_info.get("state") or "").strip().upper()
         solver_message = run_info.get("message") or f"CST 求解状态为 {solver_state}"
         verify_pic = (native_dir is not None and solver_state == "ERROR"
                       and solver_message.strip() == "Terminated on unknown error")
-        failed = solver_state in {"ERROR", "FAILED", "ABORTED", "CANCELLED"} and not verify_pic
+        failed = solver_state not in {"SUCCESS", "FINISHED", "COMPLETED", "DONE"} and not verify_pic
         try:
             project.save()
         except InterruptedError:
@@ -708,19 +734,17 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
         _log(f"  [CST] 等待 {result_wait}s 让结果写入磁盘...")
         time.sleep(result_wait)
 
-        baseline = {} if fresh and env_cfg.get("verifyBaseline") else None
+        baseline = {} if env_cfg.get("verifyBaseline") else None
         if verify_pic:
             verified_run_id = _verified_pic_run_id(project, native_dir, previous_writes, target_paths,
                                                    baseline=baseline)
         else:
-            verified_run_id = None
+            verified_run_id = _saved_baseline_id(native_dir, previous_writes, final=True) if native_dir is not None else None
         if baseline is not None and (not verify_pic or verified_run_id is not None or baseline):
             # 仅在求解已正常保存（或 PIC 有本轮完成依据）后允许在该 Run 上重读。
             baseline.setdefault("run_id", verified_run_id or 0)
-            if not verify_pic and native_dir is not None:
-                saved_run = _saved_baseline_id(native_dir, previous_writes)
-                if saved_run is not None:
-                    baseline.update(run_id=saved_run, saved_pic=True)
+            if not verify_pic and verified_run_id is not None:
+                baseline.update(run_id=verified_run_id, saved_pic=True)
             metrics.setdefault("_bo", {})["baseline"] = baseline
         if verify_pic and verified_run_id is None:
             raise RuntimeError(solver_message)
@@ -734,8 +758,6 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             result_files = os.listdir(results_dir)
             total_size = sum(os.path.getsize(os.path.join(results_dir, f)) for f in result_files if os.path.isfile(os.path.join(results_dir, f)))
             _log(f"  [CST] 结果目录: {len(result_files)} 个文件, 总大小 {total_size / 1024:.1f} KB")
-        elif not fresh:
-            _log(f"  [CST] ⚠️ 结果目录不存在: {results_dir}")
 
         # 5. 打开结果文件（带重试）
         res = None
@@ -747,37 +769,36 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
                 raise
             except Exception as open_e:
                 _log(f"  [CST] ⚠️ 打开结果文件失败 (尝试 {attempt+1}/3): {open_e}")
-                if fresh:
-                    if _license_error(open_e) or attempt == 2:
-                        raise RuntimeError(f"无法打开 CST 结果文件：{open_e}") from open_e
-                    _retry_read(retry_log, "result_open", open_e, stop_requested)
-                elif attempt < 2:
-                    time.sleep(2.0)
+                if _license_error(open_e) or attempt == 2:
+                    raise RuntimeError(f"无法打开 CST 结果文件：{open_e}") from open_e
+                _retry_read(retry_log, "result_open", open_e, stop_requested)
 
         if res is None:
             raise RuntimeError(f"无法打开 CST 结果文件 (已重试 3 次): {cst_path}")
-        if fresh:
-            tree = _read_once_more(res.get_3d, retry_log, stop_requested)
-            def check_parameters(current, label):
-                mismatched = [name for name, value in param_dict.items()
-                              if name not in current or not isclose(current[name], value, rel_tol=1e-10)]
-                if mismatched:
-                    raise RuntimeError(f"CST {label} 的参数与本次提交不一致：{', '.join(mismatched)}")
+        tree = _read_once_more(res.get_3d, retry_log, stop_requested)
+        def check_parameters(current, label):
+            mismatched = [name for name, value in param_dict.items()
+                          if name not in current or not isclose(current[name], value, rel_tol=1e-10)]
+            if mismatched:
+                raise RuntimeError(f"CST {label} 的参数与本次提交不一致：{', '.join(mismatched)}")
 
-            if param_dict:
-                current = _read_once_more(lambda: tree.get_parameter_combination(0), retry_log, stop_requested)
-                check_parameters(current, "当前 Run")
-            if verified_run_id is not None:
-                # 与外部导入共用同一套编号结果视图，避免通过复核后又回退至 Run 0。
-                res = _read_once_more(lambda: RunResults(tree, verified_run_id, param_dict.keys()),
-                                      retry_log, stop_requested)
-                check_parameters(res.params, f"Run ID {verified_run_id}")
-                for path in target_paths:
-                    ids = _read_once_more(lambda: tree.get_run_ids(path), retry_log, stop_requested)
-                    if not {0, verified_run_id}.issubset(ids):
-                        raise RuntimeError(f"CST Run ID {verified_run_id} 缺少本轮结果路径 {path}")
-                    _read_once_more(lambda: res.get_result_item(path), retry_log, stop_requested)
-                _log(f"  [CST] 接口报告通用错误，已核对本轮 PIC 完成记录、Run ID {verified_run_id} 和输出路径")
+        if param_dict and (verify_pic or verified_run_id is None):
+            current = _read_once_more(lambda: tree.get_parameter_combination(0), retry_log, stop_requested)
+            check_parameters(current, "当前 Run")
+        if verified_run_id is not None:
+            # 与外部导入共用同一套编号结果视图，避免通过复核后又回退至 Run 0。
+            res = _read_once_more(lambda: RunResults(tree, verified_run_id, param_dict.keys()),
+                                  retry_log, stop_requested)
+            check_parameters(res.params, f"Run ID {verified_run_id}")
+            for path in (target_paths if verify_pic else []):
+                ids = _read_once_more(lambda: tree.get_run_ids(path), retry_log, stop_requested)
+                if not {0, verified_run_id}.issubset(ids):
+                    raise RuntimeError(f"CST Run ID {verified_run_id} 缺少本轮结果路径 {path}")
+                _read_once_more(lambda: res.get_result_item(path), retry_log, stop_requested)
+            _log(f"  [CST] 已核对本轮 PIC 完成记录和 Run ID {verified_run_id}")
+        elif param_dict and target_paths:
+            res = _read_once_more(lambda: RunResults(tree, 0, param_dict.keys()), retry_log, stop_requested)
+            check_parameters(res.params, "Run ID 0")
 
         # 6. 每个结果路径独立处理，不用占位零冒充本轮实测。
         for cfg in targets_list:
@@ -785,15 +806,17 @@ def run_single_simulation(project, param_dict, targets_list, env_cfg, cst_path, 
             if not name or not (cfg.get("path") or "").strip():
                 continue
             try:
-                if fresh:
-                    extracted = _read_once_more(lambda: _extract_target(res, cfg, stable_time, raise_read_errors=True),
-                                                retry_log, stop_requested, target=name)
-                else:
-                    extracted = _extract_target(res, cfg, stable_time)
+                if isinstance(res, RunResults) and not verify_pic:
+                    path = cfg["path"].strip()
+                    ids = _read_once_more(lambda: tree.get_run_ids(path), retry_log, stop_requested)
+                    if res.run_id not in ids:
+                        raise ValueError(f"Run ID {res.run_id} 缺少本次输出路径 {path}")
+                extracted = _read_once_more(lambda: _extract_target(res, cfg, stable_time, raise_read_errors=True),
+                                            retry_log, stop_requested, target=name)
             except InterruptedError:
                 raise
             except Exception as exc:
-                if fresh and _license_error(exc):
+                if _license_error(exc):
                     raise
                 if baseline is not None:
                     baseline.setdefault("read_errors", {})[name] = str(exc)[:240]

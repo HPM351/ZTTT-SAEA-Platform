@@ -70,7 +70,7 @@ class ReviewAgentTests(unittest.TestCase):
     def test_review_tools_read_the_finished_task(self):
         policy, state = finished_run()
         graph, bind = state_tools_graph(lambda tools: tools[0].invoke({"query": "状态"}) + "\n" + tools[1].invoke({"query": "灵敏度"}))
-        with patch.object(optimization_agent, "_agent_instance", (graph, bind)):
+        with patch.object(optimization_agent, "get_agent", return_value=(graph, bind)):
             result = optimization_agent.run_agent("sim_review_test", policy, state, "写复盘")
         best = policy.best(state["records"])
         reply = result["reply"]
@@ -138,14 +138,14 @@ class ReviewAgentTests(unittest.TestCase):
         policy, state = finished_run()
         for content in (optimization_agent.OUT_OF_STEPS, "  ", "", [{"type": "text", "text": ""}]):
             graph, bind = state_tools_graph(lambda tools, content=content: content)
-            with patch.object(optimization_agent, "_agent_instance", (graph, bind)):
+            with patch.object(optimization_agent, "get_agent", return_value=(graph, bind)):
                 result = optimization_agent.run_agent("sim_review_test", policy, state, "写复盘")
             self.assertTrue(result["error"], content)
 
     def test_block_content_keeps_the_text_parts(self):
         policy, state = finished_run()
         graph, bind = state_tools_graph(lambda tools: [{"type": "thinking", "text": "…"}, {"type": "text", "text": "复盘正文"}])
-        with patch.object(optimization_agent, "_agent_instance", (graph, bind)):
+        with patch.object(optimization_agent, "get_agent", return_value=(graph, bind)):
             result = optimization_agent.run_agent("sim_review_test", policy, state, "写复盘")
         self.assertEqual((result["reply"], result.get("error")), ("复盘正文", None))
 
@@ -160,7 +160,7 @@ class ReviewAgentTests(unittest.TestCase):
                 ready.wait(timeout=5)                 # 两个复盘同时在进行，各自的工具必须读到各自的任务
                 return {"messages": [SimpleNamespace(content=tools[0].invoke({"query": "状态"}))]}
 
-        with patch.object(optimization_agent, "_agent_instance", (Graph(), bind)):
+        with patch.object(optimization_agent, "get_agent", return_value=(Graph(), bind)):
             with ThreadPoolExecutor(2) as pool:
                 first = pool.submit(optimization_agent.run_agent, "case-A", policy_a, state_a, "写复盘")
                 second = pool.submit(optimization_agent.run_agent, "case-B", policy_b, state_b, "写复盘")
@@ -187,7 +187,7 @@ class ClosingReviewTests(unittest.TestCase):
 
     def test_agent_report_comes_from_the_tools_and_is_written(self):
         graph, bind = state_tools_graph(lambda tools: "复盘报告：" + tools[0].invoke({"query": "状态"}))
-        with patch.object(optimization_agent, "_agent_instance", (graph, bind)), \
+        with patch.object(optimization_agent, "get_agent", return_value=(graph, bind)), \
                 patch.object(task_bo, "get_agent", return_value=(graph, bind)), \
                 patch.object(task_bo.llm_store, "record_agent_turn") as record, \
                 patch.object(*PLAIN_REVIEW, side_effect=AssertionError("agent 写出了报告就不该走兜底")):
@@ -207,7 +207,7 @@ class ClosingReviewTests(unittest.TestCase):
                 return {"messages": [SimpleNamespace(content="第 6 点的功率 (GW) 是 0.9 GW，它是最佳可行点。")]}
 
         graph, bind = Graph(), optimization_agent._get_tools()[1]
-        with patch.object(optimization_agent, "_agent_instance", (graph, bind)), \
+        with patch.object(optimization_agent, "get_agent", return_value=(graph, bind)), \
                 patch.object(task_bo, "get_agent", return_value=(graph, bind)), \
                 patch.object(task_bo.llm_store, "record_agent_turn") as record:
             self.review()

@@ -39,6 +39,7 @@ function fixture() {
     ] }),
     historyTasks: ref([{ id, status: "stopped", has_checkpoint: true }]),
     isRunning: ref(false), isResuming: ref(false), pauseState: ref("none"), autoTrackLatest: ref(false),
+    inspectorRequestToken: 0, waveformRequests: new Map([[7,{}]]), allDataPool: {1:{1:{db_id:7,waveform_loaded:true}}},
     isColdBo: ref(true), displayedTaskId: ref(id), currentTaskId: ref(null),
     fetchHistoryTasks() {}, scrollToBottom() {}, selectLatestColdBoPoint() {}, updateInspectorChart() {},
     logs: ref([]), message: { error: e => errors.push(e) },

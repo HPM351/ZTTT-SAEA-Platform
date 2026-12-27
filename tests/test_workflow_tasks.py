@@ -120,6 +120,106 @@ class TaskWorkflowTests(unittest.TestCase):
             with self.client.websocket_connect(f"/ws/progress/{task_id}") as ws:
                 return reader.submit(ws.receive_json).result(timeout=5)
 
+    def test_no_launch_when_project_missing_injection_is_invalid_or_targets_do_not_score(self):
+        for algo in ("SAEA-GA", "PSO", "BO"):
+            for reason in ("display", "duplicate", "window", "missing", "outside", "partial",
+                           "freq_point", "stale_fluc", "ratio", "bad_bounds"):
+                if reason in ("outside", "partial") and algo == "BO":
+                    continue
+                with self.subTest(algo=algo, reason=reason):
+                    cfg = self.config(algo)
+                    target = cfg["targetsList"][0]
+                    if reason == "display":
+                        target["mode"] = "display_only"
+                    elif reason == "duplicate":
+                        cfg["targetsList"].append({**target, "path": "another"})
+                    elif reason == "window":
+                        target.update(mode="target", extractMethod="freq_peak", target_val=6, tolerance=.1,
+                                      constraints={"enable": True, "max_diff": .01})
+                    elif reason == "freq_point":
+                        target.update(extractMethod="freq_point")
+                    elif reason == "stale_fluc":
+                        target.update(extractMethod="0d_scalar", constraints={"enable": True, "max_fluc": 1.})
+                    elif reason == "ratio":
+                        target.update(mode="target", extractMethod="time_fft", target_val=6, tolerance=.1,
+                                      constraints={"enable": True, "max_side_ratio_B": 9.})
+                    elif reason == "bad_bounds":
+                        first = next(p for p in cfg["paramsList"] if p["opt"])
+                        first["min"] = first["max"]
+                    elif reason == "missing":
+                        cfg["cstPath"] += ".missing.cst"
+                    else:
+                        cfg["algo"]["injectJson"] = ('{"x":9,"y":2}' if reason == "outside"
+                                                     else '{"x":1,"y":"not a number"}')
+                    reply = self.client.post("/api/start_optimization", json=cfg)
+                    self.assertIn(reply.status_code, (409, 422), reply.text)
+        self.assertFalse(self.client.get("/api/tasks").json())
+        self.environment.open_project.assert_not_called()
+        self.solver.assert_not_called()
+
+    def test_all_failed_sweep_retains_copy_and_has_no_success_event(self):
+        self.solver.side_effect = lambda *a: {"error": "synthetic solver failed"}
+        with self.copy_mode("clean"):
+            task = self.start("sweep")
+        self.assertEqual(self.task(task)["status"], "error")
+        self.assertEqual(self.terminal_frame(task)["type"], "error")
+        self.assertTrue(Path(self.solver.call_args.args[4]).is_file())
+        self.assertEqual(len(self.rows(task)), 6)
+        self.assertFalse(any(r["is_valid"] for r in self.rows(task)))
+        self.assertTrue(all(c.args[3]["requireFreshResults"] for c in self.solver.call_args_list))
+
+    def test_terminal_write_retries_after_one_transaction_fails(self):
+        from sqlalchemy import event
+        from engine.task_runtime import get_running_task_id
+        for algo, expected in (("sweep", "stopped"), ("SAEA-GA", "stopped"), ("PSO", "completed")):
+            self.solver.side_effect = InterruptedError() if expected == "stopped" else synthetic_sample
+            attempts = []
+            def fail_once(conn, cursor, statement, params, *_):
+                if statement.lower().startswith("update tasks set status") and params[0] == expected:
+                    attempts.append(expected)
+                    if len(attempts) == 1:
+                        raise RuntimeError("synthetic commit failure")
+            event.listen(database.engine, "before_cursor_execute", fail_once)
+            try:
+                task = self.start(algo)
+            finally:
+                event.remove(database.engine, "before_cursor_execute", fail_once)
+            self.assertEqual(attempts, [expected, expected])
+            self.assertEqual(self.task(task)["status"], expected)
+            self.assertIsNone(get_running_task_id())
+
+    def test_invalid_ga_checkpoint_rejected_before_admission_and_resume_excludes_delete(self):
+        self.solver.side_effect = InterruptedError()
+        task = self.start("SAEA-GA")
+        with self.sessions.begin() as db:
+            row = db.get(Checkpoint, task)
+            original = dict(row.state_json)
+            row.state_json = {**original, "opt_names": ["bad"]}
+        self.solver.reset_mock()
+        self.assertEqual(self.client.post(f"/api/resume_optimization/{task}").status_code, 409)
+        self.assertEqual(self.task(task)["status"], "stopped")
+        self.solver.assert_not_called()
+        with self.sessions.begin() as db:
+            db.get(Checkpoint, task).state_json = original
+        at_check, proceed = Event(), Event()
+        verify = main.check_resume_project
+        def paused(*args):
+            result = verify(*args)
+            at_check.set()
+            self.assertTrue(proceed.wait(10))
+            return result
+        self.solver.side_effect = synthetic_sample
+        with patch.object(main, "check_resume_project", paused), ThreadPoolExecutor(max_workers=1) as workers:
+            request = workers.submit(self.client.post, f"/api/resume_optimization/{task}")
+            try:
+                self.assertTrue(at_check.wait(5))
+                self.assertEqual(self.client.delete(f"/api/tasks/{task}").status_code, 409)
+            finally:
+                proceed.set()
+            self.assertEqual(request.result(timeout=10).status_code, 200)
+        self.assertEqual(self.task(task)["status"], "completed")
+        self.assertEqual(len(self.rows(task)), 8)
+
     def test_config_files_round_trip_independently_for_the_same_project(self):
         for kind in ("sweep", "SAEA-GA"):
             response = self.client.post("/api/save_config", json=self.config(kind))

@@ -135,7 +135,8 @@ class DraftStoreTests(unittest.TestCase):
         second = deepcopy(first)
         parts = second["parts"]
         parts["variables"]["variables"].reverse()
-        self.assertEqual(store.compare(first, second)["total"], 0)
+        self.assertEqual(store.compare(first, second)["total"], 1)
+        self.assertEqual(store.compare(first, second)["changes"][0]["field"], "variables.坐标顺序")
         parts["variables"]["variables"][1].update(low=0.5, high=4, basis="B")
         parts["variables"]["variables"][0]["name"] = "rc"
         parts["objective"]["objective"]["quantity"] = "efficiency"

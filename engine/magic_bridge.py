@@ -1,20 +1,14 @@
-"""MAGIC 仿真桥接层：从优化参数自动生成 deck、运行仿真、提取结果。
+"""MAGIC3D 进程管理及兼容旧模板的独立脚本接口。
 
-三个入口:
-- generate_deck(template, params, output_dir) -> .m3d 文件
-- run_magic(deck_path, timeout) -> 完成状态
-- extract_results(work_dir, stable_start) -> 与 cst_wrapper 同格式的 metrics dict
-- verify_point(policy, x, work_dir) -> 单点 BO→MAGIC 复算
-
-用法（在优化完成后）:
-    from engine.magic_bridge import verify_best
-    report = verify_best(task_id, policy, state)
+本机手动复核使用 configured_solver 读取配置，由 magic_queue 负责进程。
+输入由 magic_rebuild 构建并静态反读。generate_deck、extract_results、
+verify_point 和 verify_best 仅供旧模板脚本兼容使用。
 """
 import json
 import logging
-import os
+import math
 import re
-import shutil
+import tempfile
 import subprocess
 import time
 from pathlib import Path
@@ -23,6 +17,7 @@ import numpy as np
 
 from typing import Optional
 from project_config import get_magic_config
+from .bo_cold import UNIT_SCALES
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +55,34 @@ DECK_PARAMS = {
     "plug_angle": "plug_angle",
     "slot_z1": "slot_z1",   # 派生参数（centeredSlot 联动）
 }
-VOLTAGE_PATTERN = re.compile(r"(CTXVoltageMax\s*=\s*\+)(\S+)")
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_ASSIGNMENTS = {
+    **{name: (re.escape(symbol), "degrees" if name.endswith("_angle") else "mm", 1)
+       for name, symbol in DECK_PARAMS.items()},
+    "Va": ("CTXVoltageMax", "kilovolts", 1000),
+    "Bz": (r"FUNCTION[ \t]+CTXBz[ \t]*\([ \t]*r[ \t]*,[ \t]*phi[ \t]*,[ \t]*z[ \t]*\)", "tesla", 1),
+}
+
+
+def _replace_literal(text, name, value):
+    """仅替换一个明确赋值的数值，保留原单位、分号、注释及正号。"""
+    symbol, unit, divisor = _ASSIGNMENTS[name]
+    prefix = rf"^[ \t]*{symbol}[ \t]*=[ \t]*"
+    if len(re.findall(prefix, text, re.M | re.I)) != 1:
+        raise ValueError(f"MAGIC 模板中 {name} 必须恰好赋值一次")
+    pattern = re.compile(rf"{prefix}(?P<number>{_NUMBER})[ \t]*{unit}[ \t]*;[ \t]*(?:!.*)?$",
+                         re.M | re.I)
+    match = pattern.search(text)
+    number = float(value) / divisor
+    if not match or not math.isfinite(number):
+        raise ValueError(f"MAGIC 参数 {name} 数值、单位或语句格式不支持，要求 {unit} 和分号")
+    sign = "+" if match["number"].startswith("+") and number >= 0 else ""
+    rendered = str(int(number)) if number.is_integer() else str(number)
+    out = text[:match.start("number")] + sign + rendered + text[match.end("number"):]
+    verified = pattern.search(out)
+    if not verified or float(verified["number"]) != number:
+        raise ValueError(f"MAGIC 参数 {name} 写入后校验失败")
+    return out
 
 
 def generate_deck(params: dict, output_dir: Path) -> Path:
@@ -75,27 +97,11 @@ def generate_deck(params: dict, output_dir: Path) -> Path:
 
     text = template.read_text(encoding="utf-8")
 
-    for name, deck_name in DECK_PARAMS.items():
-        if name not in params:
-            continue
-        value = params[name]
-        # 匹配 "param_name = value unit ;" 格式
-        pattern = re.compile(rf"({deck_name}\s*=\s*)(\S+)(.*)")
-        replacement = rf"\g<1>{_format_value(value, deck_name)}\g<3>"
-        text, count = pattern.subn(replacement, text, count=1)
-        if count == 0:
-            logger.warning("deck 参数 %s 未在模板中找到", deck_name)
-
-    # 电压替换
-    if "Va" in params:
-        va_kv = params["Va"] / 1000.0
-        text, count = VOLTAGE_PATTERN.subn(rf"\g<1>{va_kv:.0f}kilovolts", text, count=1)
-        if count == 0:
-            logger.warning("deck 电压参数未找到")
-
-    # 磁场替换（如果有 Bz）
-    if "Bz" in params:
-        text = re.sub(r"(0\.\d+)\s*tesla", f"{params['Bz']}tesla", text)
+    for name in _ASSIGNMENTS:
+        if name in params:
+            text = _replace_literal(text, name, params[name])
+    if not params.keys() & _ASSIGNMENTS.keys():
+        raise ValueError("没有可写入 MAGIC 模板的参数")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     deck_path = output_dir / "verify.m3d"
@@ -104,71 +110,125 @@ def generate_deck(params: dict, output_dir: Path) -> Path:
     return deck_path
 
 
-def _format_value(value, name):
-    """根据参数名决定单位后缀。"""
-    if name in ("anode_cavity_angle", "slot_angle", "plug_angle"):
-        return f"{value}degrees"
-    if name == "Va":
-        return f"{value/1000:.0f}kilovolts"
-    return f"{value}mm"
+def configured_solver() -> Path:
+    """Manual verification uses only the local solver setting, never an imported executable path."""
+    raw = get_magic_config()["exe"]
+    if not raw:
+        raise FileNotFoundError("请在系统设置的仿真软件路径中选择 MAGIC3D 可执行文件")
+    path = Path(raw)
+    if (not path.is_absolute() or not re.fullmatch(r"magic3d(?:[_-](?:dbl|double|sng|single))?\.exe",
+                                                  path.name, re.I) or path.is_symlink() or not path.is_file()):
+        raise FileNotFoundError("MAGIC3D 路径无效，请选择已安装的 magic3d_Dbl.exe")
+    return path
 
 
-def run_magic(deck_path: Path, timeout: int = 14400) -> dict:
-    """运行 MAGIC 仿真，等待完成。
-
-    返回 {"completed": bool, "log_path": str, "error": str or None}
-    """
-    work_dir = deck_path.parent
-    deck_name = deck_path.stem
-
-    # 检查是否有其他 MAGIC 实例在跑
-    result = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                           capture_output=True, text=True, timeout=10)
-    if "magic3d" in result.stdout.lower() or "magic2d" in result.stdout.lower():
-        return {"completed": False, "error": "另一个 MAGIC 实例正在运行",
-                "log_path": None}
-
-    # 启动 MAGIC
-    magic_exe = _resolve_magic_exe()
-    if not Path(magic_exe).is_file():
-        return {"completed": False, "error": f"MAGIC 可执行文件不存在: {magic_exe}", "log_path": None}
-    cmd = [magic_exe, deck_path.name]
-    logger.info("启动 MAGIC: %s (工作目录 %s)", " ".join(cmd), work_dir)
-    process = subprocess.Popen(cmd, cwd=str(work_dir),
-                               stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
-
-    # 轮询等待完成
-    log_path = work_dir / f"{deck_name}.log"
-    start = time.time()
-    while time.time() - start < timeout:
-        time.sleep(15)
-        if process.poll() is not None:
-            break
-        if log_path.exists():
-            content = log_path.read_text(encoding="utf-8", errors="replace")
-            if "Simulation completed successfully" in content:
-                break
-            if "*** ERROR ***" in content:
-                return {"completed": False, "error": "MAGIC 报错",
-                        "log_path": str(log_path)}
-    else:
-        process.kill()
-        return {"completed": False, "error": f"MAGIC 超时 ({timeout}s)",
-                "log_path": str(log_path)}
-
-    elapsed = time.time() - start
-    if log_path.exists():
-        content = log_path.read_text(encoding="utf-8", errors="replace")
-        if "Simulation completed successfully" not in content:
-            return {"completed": False, "error": "MAGIC 未能正常完成",
-                    "log_path": str(log_path)}
-
-    return {"completed": True, "error": None, "log_path": str(log_path),
-            "elapsed": round(elapsed, 1)}
+def _wait(process, timeout, is_stopping, progress):
+    if is_stopping is None:
+        return process.wait(timeout=timeout)
+    started, reported = time.monotonic(), 0.
+    while True:
+        elapsed = time.monotonic() - started
+        if is_stopping():
+            raise InterruptedError("已按要求停止本次 MAGIC 复核")
+        if timeout is not None and elapsed >= timeout:
+            raise subprocess.TimeoutExpired("MAGIC", timeout)
+        if progress and elapsed - reported >= 20:
+            reported = elapsed
+            try:
+                progress(int(elapsed))
+            except Exception:
+                logger.exception("MAGIC 进度通知失败")
+        try:
+            return process.wait(timeout=1.)
+        except subprocess.TimeoutExpired:
+            continue
 
 
-def extract_results(work_dir: Path, stable_start_ns: float = 30.0) -> dict:
+def run_magic(deck_path: Path, timeout: Optional[int] = 14400, *, expected_sha256=None,
+              is_stopping=None, before_launch=None, progress=None) -> dict:
+    """Run a single owned process. Automatic runs require an audited, immutable input."""
+    deck_path = Path(deck_path)
+    work_dir, log_path = deck_path.parent, deck_path.with_suffix(".log")
+    launched = False
+    start = time.monotonic()
+
+    def result(error=None, code=None, *, stopped=False):
+        return {"completed": error is None, "error": error, "returncode": code,
+                "log_path": str(log_path) if log_path.is_file() else None,
+                "launched": launched, "stopped": stopped, "elapsed": round(time.monotonic()-start, 1)}
+
+    if deck_path.is_symlink() or not deck_path.is_file():
+        return result("MAGIC 输入文件不存在或为链接")
+    if (any(p.exists() or p.is_symlink() for p in (log_path, work_dir/"Observe_Table.txt",
+                                                   deck_path.with_suffix(".sum"))) or any(work_dir.glob("h*.csv"))):
+        return result("工作目录有历史输出，须使用新目录")
+    try:
+        exe = str(configured_solver()) if expected_sha256 is not None else _resolve_magic_exe()
+        if not Path(exe).is_file():
+            return result("MAGIC 可执行文件不存在")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        listing = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
+                                 text=True, errors="replace", timeout=10, creationflags=flags)
+        if listing.returncode != 0:
+            return result("无法确认 MAGIC 进程状态")
+        if "magic3d" in listing.stdout.lower() or "magic2d" in listing.stdout.lower():
+            return result("另一个 MAGIC 实例正在运行，未启动第二个求解器")
+        if is_stopping and is_stopping():
+            return result("用户已停止，未启动 MAGIC", stopped=True)
+        if expected_sha256 is not None:
+            from .magic_source import fingerprint
+            if fingerprint(deck_path) != expected_sha256:
+                return result("MAGIC 输入文件在反读后已改变")
+        if before_launch:
+            before_launch()
+        if is_stopping and is_stopping():
+            return result("用户已停止，未启动 MAGIC", stopped=True)
+        if expected_sha256 is not None and (deck_path.is_symlink() or fingerprint(deck_path) != expected_sha256):
+            return result("MAGIC 输入文件在提交前已改变")
+        start = time.monotonic()
+        process = subprocess.Popen([exe, deck_path.name], cwd=str(work_dir),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, creationflags=flags)
+        launched = True
+        try:
+            code = _wait(process, timeout, is_stopping, progress)
+        except BaseException as exc:
+            # Never kill any unrelated MAGIC instance, even after a stop or a failed callback.
+            process.kill()
+            process.wait(timeout=10)
+            if isinstance(exc, InterruptedError):
+                return result(str(exc), stopped=True)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                return result(f"MAGIC 超时 ({timeout}s)")
+            raise
+        if code != 0:
+            return result(f"MAGIC 退出码 {code}", code)
+        if not log_path.is_file() or log_path.is_symlink():
+            return result("没有本次运行的完成日志", code)
+        if expected_sha256 is not None:
+            if deck_path.is_symlink() or fingerprint(deck_path) != expected_sha256:
+                return result("MAGIC 输入文件在运行过程中改变，结果无法归属", code)
+        with log_path.open("r", encoding="utf-8", errors="replace") as log:
+            success = False
+            for line in log:
+                if "*** ERROR ***" in line:
+                    return result("MAGIC 日志有错误", code)
+                if "Simulation completed successfully" in line:
+                    success = True
+            if not success:
+                return result("MAGIC 日志缺少成功标记", code)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return result(f"MAGIC 运行失败: {exc}")
+    return result(code=code)
+
+
+def _axis_scale(label, units):
+    part = re.split(r"\$\$\$|\bRANGE\s*\(", str(label), maxsplit=1)[0].strip()
+    match = re.search(r"[\[(]([^()\[\]]+)[\])]\s*$", part)
+    return units.get(match.group(1).strip() if match else part)
+
+
+def extract_results(work_dir: Path, stable_start_ns: Optional[float] = 30.0) -> dict:
     """从 MAGIC 输出的 h*.csv 文件提取稳态指标。
 
     stable_start_ns: 稳态窗口起点（纳秒），与 CST env.stableTime 同语义。
@@ -179,7 +239,8 @@ def extract_results(work_dir: Path, stable_start_ns: float = 30.0) -> dict:
     if not csv_files:
         return {"error": "MAGIC 输出目录中没有 h*.csv 文件"}
 
-    stable_start_s = stable_start_ns * 1e-9
+    issues = []
+    stable_start_s = stable_start_ns * 1e-9 if stable_start_ns is not None else -math.inf
     raw = {}
     for csv_file in csv_files:
         try:
@@ -187,8 +248,22 @@ def extract_results(work_dir: Path, stable_start_ns: float = 30.0) -> dict:
             if data is None:
                 continue
             name = meta.get("name", "")
-            mask = data["t"] >= stable_start_s
-            stable = data["v"][mask]
+            scale = _axis_scale(meta.get("xlabel"), {"s": 1., "ms": 1e-3, "us": 1e-6,
+                                                      "µs": 1e-6, "ns": 1e-9, "ps": 1e-12})
+            if scale is None:
+                issues.append(f"{csv_file.name} 时间单位未知")
+                continue
+            factor = 1.
+            if "FIELD_POWER" in name.upper():
+                factor = _axis_scale(meta.get("ylabel"), UNIT_SCALES["power"])
+                if factor is None:
+                    if meta.get("ylabel"):
+                        issues.append(f"{csv_file.name} 功率单位未知")
+                        continue
+                    issues.append(f"{csv_file.name} 无纵轴单位，沿用 FIELD_POWER 的 W 约定")
+                    factor = 1.
+            mask = data["t"] * scale >= stable_start_s
+            stable = data["v"][mask] * factor
             if len(stable) < 5:
                 continue
             mean = float(np.mean(stable))
@@ -196,7 +271,7 @@ def extract_results(work_dir: Path, stable_start_ns: float = 30.0) -> dict:
             raw[csv_file.stem] = {"name": name, "mean": mean, "fluc": fluc,
                                    "ylabel": meta.get("ylabel", "")}
         except Exception as exc:
-            logger.warning("解析 %s 失败: %s", csv_file.name, exc)
+            issues.append(f"{csv_file.name} 解析失败: {exc}")
 
     # 根据 name 字段映射到标准指标
     for key, info in raw.items():
@@ -223,12 +298,14 @@ def extract_results(work_dir: Path, stable_start_ns: float = 30.0) -> dict:
         metrics["效率 (%)"] = metrics["功率 (GW)"] * 1e9 / max(abs(metrics["输入功率 (W)"]), 1e-12) * 100
 
     # 从 FFT CSV 提取频率
-    freq = _extract_frequency_from_fft(work_dir)
+    freq = _extract_frequency_from_fft(work_dir, issues)
     if freq is not None:
         metrics["频率 (GHz)"] = freq
 
     if not any(k for k in metrics if k != "error"):
         metrics.setdefault("error", "未能提取任何有效指标")
+    if issues:
+        metrics["_issues"] = issues
     return metrics
 
 
@@ -274,6 +351,8 @@ def _parse_magic_csv(path):
         if len(parts) >= 2:
             try:
                 t, v = float(parts[0]), float(parts[1])
+                if not (math.isfinite(t) and math.isfinite(v)):
+                    raise ValueError("读数含非有限数值")
                 times.append(t)
                 values.append(v)
             except ValueError:
@@ -284,85 +363,103 @@ def _parse_magic_csv(path):
     return {"t": np.array(times), "v": np.array(values)}, meta
 
 
-def _steady_stats(data, label, stable_start, unit):
-    """从时序数据提取稳态窗口统计量。"""
-    mask = data["t"] >= stable_start
-    stable = data["v"][mask]
-    if len(stable) < 5:
-        return {}
-    return {
-        label: float(np.mean(stable)),
-        f"{label}_fluc_rel": float(np.max(np.abs(stable - np.mean(stable))) / max(abs(np.mean(stable)), 1e-12)),
-        f"{label}_fluc_abs": float(np.max(np.abs(stable - np.mean(stable)))),
-    }
-
-
-def _extract_frequency_from_fft(work_dir):
-    """从 FFT 类 CSV (.2.csv) 提取主峰频率。"""
-    for csv_file in work_dir.glob("h*.2.csv"):
-        data, meta = _parse_magic_csv(csv_file)
+def _extract_frequency_from_fft(work_dir, issues=None):
+    """先按横轴单位换算至 GHz，再筛选目标范围。没有可信单位时保留 CSV，不猜测。"""
+    issues = [] if issues is None else issues
+    for csv_file in sorted(work_dir.glob("h*.2.csv")):
+        try:
+            data, meta = _parse_magic_csv(csv_file)
+        except (OSError, ValueError) as exc:
+            issues.append(f"{csv_file.name} 解析失败: {exc}")
+            continue
         if data is None:
             continue
-        # FFT 的 x 轴是频率（原始单位 GHz 或 Hz，取决于 MAGIC 设置）
-        freqs = data["t"]
+        factor = _axis_scale(meta.get("xlabel"), UNIT_SCALES["frequency"])
+        if factor is None:
+            issues.append(f"{csv_file.name} 频率单位未知，未参与比较")
+            continue
+        freqs = data["t"] * factor
         mags = np.abs(data["v"])
-        if len(freqs) < 10:
+        # 与原有频率验收范围一致，不能先让验收范围外的低频分量胜出再舍弃整条谱。
+        mask = (freqs > 0.5) & (freqs < 20.0)
+        if mask.sum() < 5 or not np.any(mags[mask]):
+            issues.append(f"{csv_file.name} 在 0.5 至 20 GHz 之间没有足够的有效频谱数据")
             continue
-        # 排除直流和极低频
-        mask = (freqs > 0.1) & (freqs < 20.0)
-        if mask.sum() < 5:
-            continue
-        peak_freq = freqs[mask][np.argmax(mags[mask])]
-        # MAGIC FFT 可能输出 GHz 或 Hz
-        if peak_freq > 1e6:  # Hz → GHz
-            peak_freq /= 1e9
-        if 0.5 < peak_freq < 20.0:
-            return float(peak_freq)
+        return float(freqs[mask][np.argmax(mags[mask])])
     return None
 
 
-def verify_point(policy, x, work_dir: Path) -> dict:
-    """单点 BO→MAGIC 复算：生成 deck、运行、提取结果、与 CST 记录对比。
+def _same_parameters(first, second):
+    return (bool(first) and first.keys() == second.keys() and
+            all(math.isclose(float(first[k]), float(second[k]), rel_tol=1e-12, abs_tol=1e-12)
+                for k in first))
 
-    x: 归一化坐标 (numpy array)
-    返回 {"magic": metrics, "cst": metrics, "agreement": {...}}
-    """
-    params = policy.physical(x)
 
-    # 生成 deck
-    deck_path = generate_deck(params, work_dir)
+def _comparable(policy, metrics, label, family, unit):
+    values = []
+    for name, value in metrics.items():
+        target = getattr(policy, "targets", {}).get(name) or {}
+        if target.get("quantity") == family:
+            source = target.get("outputUnit")
+        else:
+            match = re.fullmatch(rf"{label}\s*\(([^)]+)\)", name)
+            if not match:
+                continue
+            source = match[1]
+        units = UNIT_SCALES[family]
+        if source in units and isinstance(value, (int, float)) and math.isfinite(value):
+            values.append(value * units[source] / units[unit])
+    return values[0] if len(values) == 1 else None
 
-    # 运行
-    run_result = run_magic(deck_path)
-    if not run_result["completed"]:
-        return {"error": run_result["error"]}
 
-    # 提取结果
-    magic_metrics = extract_results(work_dir)
+def verify_point(policy, x, work_dir: Path, *, record=None) -> dict:
+    """由调用方明确传入配对记录，复算之间不共用输出。"""
+    params = policy.physical(np.asarray(x))
+    if record is not None:
+        recorded = record.get("_params") or policy.physical(np.asarray(record["x"]))
+        if not _same_parameters(params, recorded):
+            return {"error": "CST 参数与复核点不一致", "agreement": {}}
+    active = {p["name"] for p in policy.config.get("paramsList", []) if p.get("opt")}
+    missing_parameters = active - (params.keys() & _ASSIGNMENTS.keys())
+    if missing_parameters:
+        return {"error": "MAGIC 模板未能映射本次优化变量：" + "、".join(sorted(missing_parameters)), "agreement": {}}
+    work_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="run_", dir=work_dir))
+    output = {"work_dir": str(run_dir), "agreement": {}, "cst": (record or {}).get("metrics") or {}}
+    if params.keys() - _ASSIGNMENTS.keys():
+        output["unmapped_parameters"] = sorted(params.keys() - _ASSIGNMENTS.keys())
+    env = policy.config.get("env") or {}
+    start = float(env.get("stableTime", 20)) if env.get("useStableTime", True) else None
+    output["stable_start_ns"] = start
+    try:
+        deck_path = generate_deck(params, run_dir)
+        run_result = run_magic(deck_path)
+        output["run"] = run_result
+        if not run_result["completed"]:
+            return {**output, "error": run_result["error"]}
+        magic_metrics = extract_results(run_dir, stable_start_ns=start)
+    except (OSError, TypeError, ValueError) as exc:
+        return {**output, "error": str(exc)}
+    output.update(magic=magic_metrics, elapsed=run_result.get("elapsed"))
     if "error" in magic_metrics:
-        return {"error": f"MAGIC 结果提取失败: {magic_metrics['error']}"}
-
-    # 找 CST 记录中同参数的点（如果有）
-    cst_metrics = {}
-    for r in getattr(policy, '_verify_records', []):
-        if np.allclose(policy.physical(np.array(r["x"])), params, rtol=1e-6):
-            cst_metrics = r.get("metrics", {})
-            break
-
-    # 一致性对比
-    agreement = {}
-    for key in ("功率 (GW)", "频率 (GHz)", "效率 (%)"):
-        if key in magic_metrics and key in cst_metrics:
-            diff = magic_metrics[key] - cst_metrics[key]
-            agreement[key] = {
-                "magic": magic_metrics[key],
-                "cst": cst_metrics[key],
-                "diff": diff,
-                "rel_diff": diff / max(abs(cst_metrics[key]), 1e-12),
-            }
-
-    return {"magic": magic_metrics, "cst": cst_metrics, "agreement": agreement,
-            "elapsed": run_result.get("elapsed")}
+        return {**output, "error": f"MAGIC 结果提取失败: {magic_metrics['error']}"}
+    missing = {}
+    for label, family, unit in (("功率", "power", "GW"), ("频率", "frequency", "GHz"),
+                                ("效率", "efficiency", "%")):
+        key = f"{label} ({unit})"
+        cst = _comparable(policy, output["cst"], label, family, unit)
+        if key not in magic_metrics or cst is None:
+            missing[key] = "MAGIC 缺测" if key not in magic_metrics else "CST 读数缺失、重复或单位不明确"
+            continue
+        value = magic_metrics[key]
+        diff = value - cst
+        output["agreement"][key] = {"magic": value, "cst": cst, "diff": diff,
+                                    "rel_diff": diff / abs(cst) if cst else None}
+    if missing:
+        output["not_compared"] = missing
+    if not output["agreement"]:
+        output["error"] = "没有可比的同单位指标"
+    return output
 
 
 def verify_best(task_id: str, policy, state: dict, archive_root: Path) -> dict:
@@ -372,7 +469,7 @@ def verify_best(task_id: str, policy, state: dict, archive_root: Path) -> dict:
         return {"error": "无可行最优点"}
 
     work_dir = archive_root / task_id / "magic_verify"
-    result = verify_point(policy, np.array(best["x"]), work_dir)
+    result = verify_point(policy, np.array(best["x"]), work_dir, record=best)
     result["best_index"] = best["index"]
 
     # 写入归档

@@ -219,17 +219,17 @@ class Strategy(Record):
 
 
 class Budget(Record):
-    max_calls: int = Field(ge=3, le=SAFE_INT, description="总仿真次数上限，包含开局、搜索、复验和复算。")
+    max_calls: int = Field(ge=3, le=SAFE_INT, description="CST 总仿真次数上限，包含开局、历史复验和搜索。")
     spread: int = Field(default=12, ge=1, le=60, description="铺开名额沿用完全模式范围，含 LLM 开局，不含基准和联合扰动。")
     verify: int = Field(default=0, ge=0, le=12)
-    confirm: int = Field(default=3, ge=0, le=3)
+    confirm: int = Field(default=0, ge=0, le=0, description="兼容旧字段，固定为 0。MAGIC 仅在任务完成后手动启动。")
     basis: Text
 
     @model_validator(mode="after")
     def enough_slots(self):
-        minimum = 2 + self.spread + self.verify + self.confirm
+        minimum = 2 + self.spread + self.verify
         if self.max_calls < minimum:
-            raise ValueError(f"总仿真次数上限不足，不计联合扰动也至少需要 {minimum} 次。请核对铺开、复验和复算。")
+            raise ValueError(f"总仿真次数上限不足，不计联合扰动也至少需要 {minimum} 次。请核对铺开和复验。")
         return self
 
 
@@ -242,11 +242,11 @@ class Brief(Record):
     frequency: Frequency | None = Field(default=None, description="明确不要频率约束时传 null，未决定时省略。")
     stable_time: float | None = Field(default=None, ge=0, description="CST 原单位的统计起点，0 也要显式指定。")
     time_unit: Text | None = None
-    max_calls: int | None = Field(default=None, ge=3, description="总仿真次数上限，含开局、复验、搜索和复算。")
+    max_calls: int | None = Field(default=None, ge=3, description="CST 总仿真次数上限，含开局、复验和搜索。")
     history: bool | None = None
     spread: int | None = Field(default=None, ge=1, description="初始铺开点数，不含基准点。")
     verify: int | None = Field(default=None, ge=0, le=12)
-    confirm: int | None = Field(default=None, ge=0, le=3)
+    confirm: int | None = Field(default=0, ge=0, le=0, description="兼容旧字段，省略或填 0。")
     basis: Text | None = Field(default=None, description="目标、统计起点、预算、历史使用和策略选择的依据。")
     unresolved: list[Text] = Field(default_factory=list)
 
@@ -255,7 +255,7 @@ class Brief(Record):
             "task_name": "任务名", "objective": "主目标、结果路径与单位", "variables": "可调参数和许可范围",
             "frequency": "是否要求频带", "stable_time": "起振统计起点", "time_unit": "工程时间单位",
             "max_calls": "总仿真次数上限", "history": "是否复用同工程历史", "spread": "初始铺开点数",
-            "verify": "历史复验次数", "confirm": "末尾复算次数", "basis": "配置依据",
+            "verify": "历史复验次数", "basis": "配置依据",
         }
         missing = [label for key, label in fields.items()
                    if (key not in self.model_fields_set if key == "frequency" else getattr(self, key) is None)]
@@ -278,6 +278,19 @@ def reference(path, data):
     if path.stat().st_size > 4 * 1024 * 1024:
         raise ValueError("参考配置过大，请使用仅含配置的 JSON。")
     doc = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object)
+    if isinstance(doc, dict) and "config" in doc:
+        report = doc.get("report")
+        inner = doc.get("config")
+        if (doc.get("status") != "pending_baseline" or not isinstance(report, dict)
+                or report.get("status") != "review" or report.get("needs_baseline_check") is not True
+                or report.get("errors") or not isinstance(report.get("results"), dict)
+                or report["results"].get("status") != "missing"
+                or not isinstance(report.get("project"), dict)
+                or report["project"].get("revision") != data["projectRevision"]
+                or not isinstance(inner, dict) or inner.get("configType") != "optimization"
+                or not isinstance(inner.get("algo"), dict) or inner["algo"].get("type") != "BO-COLD"):
+            raise ValueError("待验配置格式或工程版本不符，请重新导出完整 JSON。")
+        doc = inner
     if (not isinstance(doc, dict) or doc.get("projectRevision") != data["projectRevision"]
             or not isinstance(doc.get("cstPath"), str)
             or os.path.normcase(os.path.normpath(doc["cstPath"])) != os.path.normcase(data["cstPath"])):
@@ -361,7 +374,7 @@ def compile_draft(brief, data):
         raise ValueError("关闭复用时不能安排历史复验。")
     # Reserve the whole requested verification quota until the shared engine
     # determines how many retests are possible for this particular snapshot.
-    search = brief.max_calls - 1 - brief.spread - brief.verify - brief.confirm
+    search = brief.max_calls - 1 - brief.spread - brief.verify
     if search < 1:
         raise ValueError("预算不足以覆盖指定各项和至少一次搜索，请重新分配。")
     limits = {v.name: v for v in brief.variables}
@@ -389,7 +402,7 @@ def compile_draft(brief, data):
     if time_unit and time_unit.casefold() != brief.time_unit.casefold():
         raise ValueError("统计起点的单位与工程时间单位不符。")
     bo = dict(objective=objective.name, roleMode="project", hybridRandom=brief.spread, jointPerturbation=False,
-              confirmationCount=brief.confirm, maxCalls=brief.max_calls, seed=7, centeredSlot=False,
+              confirmationMode="off", confirmationCount=0, maxCalls=brief.max_calls, seed=7, centeredSlot=False,
               parameterDecimals=None, physics={"workingRatio": False}, band=dict(enabled=False, pullIn=False, rescue=False),
               lock=dict(enabled=False), trust=dict(challengers=True), llmAssist=dict(enabled=False),
               reuse=dict(enabled=brief.history, verify=brief.verify))
@@ -397,6 +410,8 @@ def compile_draft(brief, data):
                   projectRevision=brief.revision, env=dict(stableTime=brief.stable_time, useStableTime=True,
                   solverTimeout=1800, pollInterval=15), paramsList=params, targetsList=[t for t, _ in items],
                   algo=dict(type="BO-COLD", nPop=10, nGen=search, bo=bo))
+    if data.get("projectParameterStamp"):
+        config["projectParameterStamp"] = data["projectParameterStamp"]
     return config, [s for _, s in items]
 
 

@@ -177,27 +177,27 @@ class ExtendTests(unittest.TestCase):
             task["status"] for task in self.client.get("/api/tasks").json() if task["id"] == task_id)
 
     # ---- 用例 ----
-    def test_explicit_extension_updates_locked_budget_including_new_confirmations(self):
+    def test_explicit_extension_updates_locked_budget_without_reserving_repeats(self):
         task_id = self.point_task(confirmations=1, max_calls=4)
-        self.assertEqual(len(self.rows(task_id)), 4)
+        self.assertEqual(len(self.rows(task_id)), 3)
         response = self.client.post(f"/api/extend_optimization/{task_id}", json={"extra": 2})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(len(self.rows(task_id)), 7)
+        self.assertEqual(len(self.rows(task_id)), 5)
         with self.sessions() as db:
-            self.assertEqual(db.get(Task, task_id).config_json["algo"]["bo"]["maxCalls"], 7)
+            self.assertEqual(db.get(Task, task_id).config_json["algo"]["bo"]["maxCalls"], 5)
 
-    def test_extra_search_after_confirmation(self):
+    def test_extra_search_ignores_legacy_confirmation_count(self):
         for kind in ("BO-COLD", "BO-ONLINE"):
             with self.subTest(kind=kind):
                 task_id = self.point_task(confirmations=2, kind=kind)
                 before = self.rows(task_id)
-                self.assertEqual([q["metrics_json"]["_bo"]["phase"] for q in before][-2:], ["confirmation"] * 2)
+                self.assertEqual([q["metrics_json"]["_bo"]["phase"] for q in before][-2:], ["sensitivity", "search"])
                 for n in (1, 2):
                     response = self.client.post(f"/api/extend_optimization/{task_id}", json={"extra": n})
                     self.assertEqual(response.status_code, 200, response.text)
                     after = self.rows(task_id)
                     self.assertEqual([q["metrics_json"]["_bo"]["phase"] for q in after[len(before):]],
-                                     ["search"] * n + ["confirmation"] * 2)
+                                     ["search"] * n)
                     self.assertEqual(len(after), response.json()["new_total"])
                     self.assertEqual(after[:len(before)], before)
                     before = after

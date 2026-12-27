@@ -21,7 +21,7 @@ from typing import Dict, List
 from database import SessionLocal, Task, NnOnlineLog, Individual, Waveform
 from engine.bo_cold import FREQUENCY_METHODS, number, validate_cst_targets, validate_fluctuation_pair
 from engine.job_files import remove_working_project, working_project
-from engine.task_runtime import get_running_task_id, guard_task_start, task_status_flags
+from engine.task_runtime import get_running_task_id, guard_task_start, task_status_flags, run_async_guarded, finish_task
 from project_config import (
     APP_ROOT,
     get_models_dir,
@@ -166,7 +166,7 @@ def _check_inference_model(model_id):
         raise HTTPException(status_code=409, detail="当前加载的模型已改变，请重新加载后重试")
 
 
-def _history_samples(path, config):
+def _history_samples(path, config, rejected=None):
     """Only reuse data with its source model and ordered training schema attached."""
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     expected = config.get("model_snapshot") or {}
@@ -182,14 +182,41 @@ def _history_samples(path, config):
     if (x.ndim != 2 or not len(x) or x.shape[1] != len(expected["input_features"])
             or y.shape != (len(x), width) or not np.isfinite(x).all() or not np.isfinite(y).all()):
         raise ValueError("历史数据的样本数、输入输出维数或数值无效")
-    return x.tolist(), y.tolist()
+    # 历史数据只检查标签本身的有效性，不能用今天的目标频带或波动偏好筛旧测量。
+    frequency_names = {t["name"] for t in (config.get("online") or {}).get("targetsList", [])
+                       if t.get("extractMethod") in {"freq_peak", "time_fft"}}
+    accepted = np.ones(len(y), dtype=bool)
+    for index, head in enumerate(expected["outputs"]):
+        name = head["name"]
+        if (name in frequency_names or head.get("quantity") == "frequency"
+                or "freq" in name.lower() or "频率" in name):
+            valid = y[:, index] > 0
+        elif _classification_output(head):
+            valid = y[:, index] > 0
+        else:
+            continue
+        dropped = int(np.count_nonzero(accepted & ~valid))
+        if dropped and rejected is not None:
+            rejected[name] = dropped
+        accepted &= valid
+    return x[accepted].tolist(), y[accepted].tolist()
 
 
 def _verified_reading(metrics, targets, outputs):
     """A valid low score can still be useful training data. Check display-only labels too."""
-    from engine.evaluator import score_and_validity
+    from engine.evaluator import exceeds, score_and_validity
 
     score, valid = score_and_validity(metrics, targets, algo_type="SAEA-GA")
+    for target in targets:
+        limits = target.get("constraints") or {}
+        if not limits.get("enable") or limits.get("max_fluc") is None:
+            continue
+        relative = limits.get("fluc_type", "relative") == "relative"
+        actual = number(metrics.get(target["name"] + ("_fluc_rel" if relative else "_fluc_abs")))
+        limit = number(limits.get("max_fluc"))
+        if (actual is None or actual < 0 or limit is None
+                or exceeds(actual, limit / 100 if relative else limit)):
+            return score, False
     frequencies = {t["name"] for t in targets if t.get("extractMethod") in {"freq_peak", "time_fft"}}
     for out in outputs:
         if _classification_output(out):
@@ -244,6 +271,12 @@ def _bind_model_config(config):
             raise HTTPException(status_code=422, detail=f"{target['name']} 的提取方式、量纲乘数或基准尺无效")
         if number(target.get("weight", 1)) is None or not isinstance(target.get("constraints") or {}, dict):
             raise HTTPException(status_code=422, detail=f"{target['name']} 的权重或约束无效")
+        limits = target.get("constraints") or {}
+        if online.get("enable") and limits.get("enable") and limits.get("max_fluc") is not None:
+            cap = number(limits.get("max_fluc"))
+            if (method != "time_mean" or cap is None or cap < 0
+                    or limits.get("fluc_type", "relative") not in {"relative", "absolute"}):
+                raise HTTPException(status_code=422, detail=f"{target['name']} 的波动限制只适用于时域均值，需要非负上限")
         if target.get("mode") == "target":
             value = target.get("target_val")
             if (not isinstance(value, (int, float)) or number(value) is None
@@ -273,6 +306,11 @@ def _save_finetuned_model(model, config, metadata, models_dir=None, *, record_ve
     model_id = f"Finetuned_{uuid.uuid4().hex}"
     manifest = dict(config, model_id=model_id,
                     display_name=f"{config.get('display_name') or config['model_id']} · {model_id}")
+    meta = dict(config.get("meta") or {})
+    previous = {k: meta.pop(k) for k in ("train_loss", "metric_value", "metric_name", "r2", "R2", "auc") if k in meta}
+    if previous:
+        manifest["pretraining_evaluation"] = {"model_id": config["model_id"], **previous}
+    manifest["meta"] = {**meta, "evaluation_status": "not_evaluated", "parent_model_id": config["model_id"]}
     models_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=models_dir) as folder:
         stage = Path(folder)
@@ -567,9 +605,44 @@ async def start_nn_evolve(config: dict, background_tasks: BackgroundTasks):
     _nn_task_metadata[task_id] = {"model_id": NN_STATE["model_id"], "nn_config": _monitor_config(config),
                                   "currentGen": 0, "totalGen": int(config["n_gen"])}
     task_status_flags[task_id] = "running"
-    background_tasks.add_task(run_nn_evolution_background, task_id, config)
+    background_tasks.add_task(run_async_guarded, run_nn_evolution_background, task_id, config)
 
     return {"status": "success", "task_id": task_id, "message": "后台演化线程已就绪"}
+def _validate_bundle(model, manifest, metadata):
+    """整包试推理通过才允许替换已加载状态。"""
+    try:
+        width = len(_input_names(manifest))
+        if width < 1:
+            raise ValueError("输入清单为空")
+        heads = _output_map(manifest.get("outputs") or [])
+        scaler = metadata.get("scaler_X")
+        sample = np.asarray(scaler.transform(np.zeros((2, width))), dtype=float)
+        if sample.shape != (2, width) or not np.isfinite(sample).all():
+            raise ValueError("输入缩放器与模型维度不匹配")
+        with torch.no_grad():
+            result = model(torch.FloatTensor(sample))
+        multi = isinstance(result, tuple)
+        tensors = result if multi else (result,)
+        if not heads or set(heads) != set(range(len(tensors))):
+            raise ValueError("输出清单与模型通道不一致")
+        inverse = metadata.get("pout_scaler", metadata.get("scaler_y"))
+        for i, output in enumerate(tensors):
+            if tuple(output.shape) != (2, 1) or not torch.isfinite(output).all():
+                raise ValueError("输出维度或试预测数值无效")
+            if heads[i].get("needs_inverse", not multi and inverse is not None):
+                if inverse is None:
+                    raise ValueError("缺少输出缩放器")
+                y = inverse.inverse_transform(output.numpy())
+                recovered = inverse.transform(y)
+                if (np.shape(y) != (2, 1) or not np.isfinite(y).all() or np.shape(recovered) != (2, 1)
+                        or not np.isfinite(recovered).all()):
+                    raise ValueError("输出缩放器与模型维度不匹配")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"模型包不完整或不匹配，请检查输入和输出缩放器、通道及维度。{exc}") from exc
+
+
 @nn_router.post("/load")
 async def load_model(req: LoadModelRequest):
     """终极进化版：JSON 确立配置主权，TorchScript 免解耦加载"""
@@ -600,6 +673,7 @@ async def load_model(req: LoadModelRequest):
         model.eval()  # 确保处于预测模式
 
         # 3. 极简挂载到全局状态
+        _validate_bundle(model, model_config, meta_data)
         NN_STATE.update(
             model=model, model_id=model_config["model_id"],
             config=model_config, metadata=meta_data,
@@ -617,6 +691,8 @@ async def load_model(req: LoadModelRequest):
             "manifest": model_config,
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         traceback.print_exc()  # 在控制台打印完整报错
         raise HTTPException(status_code=500, detail=f"模型智能装载失败: {str(e)}")
@@ -791,6 +867,11 @@ async def generate_3d_scan(data: ScanRequest):
 # ==========================================
 # 新增：完全解耦的后台演化核心逻辑 (保留了全部原逻辑)
 # ==========================================
+def _check_nn_stop(task_id):
+    if task_status_flags.get(task_id) in {"stopping", "stopped"}:
+        raise InterruptedError("User stopped the neural-network task.")
+
+
 async def run_nn_evolution_background(task_id: str, config: dict):
     """从 WebSocket 剥离出来的纯后台演化线程"""
     cst_env = project = None
@@ -848,7 +929,9 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             import cst.interface
             loop = asyncio.get_running_loop()  # 获取当前事件循环
 
-            cst_path = await loop.run_in_executor(CST_EXECUTOR, working_project, task_id, source_path)
+            ownership = {}
+            cst_path = await loop.run_in_executor(
+                CST_EXECUTOR, lambda: working_project(task_id, source_path, ownership=ownership))
             # 改用 loop.run_in_executor 强绑定到单线程池
             cst_env = await loop.run_in_executor(CST_EXECUTOR, cst.interface.DesignEnvironment)
             project = await loop.run_in_executor(CST_EXECUTOR, cst_env.open_project, cst_path)
@@ -863,6 +946,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
 
         # 新增：用于严谨追踪全局最高综合得分个体的各项指标
         global_best_score = -np.inf
+        normalization = {}  # 离线以首个有效种群固定每个目标的范围，跨代使用同一把尺。
         global_best_metrics = {"power": None, "eff": None, "freq": None, "params": None}
 
         optimizer = None
@@ -888,7 +972,12 @@ async def run_nn_evolution_background(task_id: str, config: dict):
             dataset_path = _active_models_dir() / "dataset.json"
             try:
                 if dataset_path.is_file():
-                    history_X, history_Y = _history_samples(dataset_path, config)
+                    rejected = {}
+                    history_X, history_Y = _history_samples(dataset_path, config, rejected)
+                    if rejected:
+                        summary = "、".join(f"{k} {v} 条" for k, v in rejected.items())
+                        await nn_ws_manager.send_json(task_id, {"type": "info",
+                            "message": f"历史集跳过 {sum(rejected.values())} 条缺峰或分类无效的样本（{summary}）"})
 
                     await nn_ws_manager.send_json(task_id, {
                         "type": "info",
@@ -991,6 +1080,9 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 # 第二步：离线打分 (纯数值宽容引导)
                 # ========================================================
                 targets_list = online_cfg.get("targetsList", [])
+                dead_mask = ~np.isfinite(logit_val) | (logit_val < 0)
+                for values in head_cache.values():
+                    dead_mask |= ~np.isfinite(values)
                 fitness_score = np.zeros(pop_size)
 
                 for t_cfg in targets_list:
@@ -1003,39 +1095,23 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                     weight = float(t_cfg.get('weight', 1.0))
                     scale = float(t_cfg.get('reference_scale', 1.0))
 
-                    if mode == 'maximize':
-                        if scale != 1.0:
-                            norm_vals = pred_vals / scale
-                        else:
-                            v_min, v_max = np.min(pred_vals), np.max(pred_vals)
-                            v_range = (v_max - v_min) if (v_max - v_min) > 1e-5 else 1.0
-                            norm_vals = (pred_vals - v_min) / v_range
-                        fitness_score += norm_vals * weight
-
-                    elif mode == 'minimize':
-                        if scale != 1.0:
-                            norm_vals = pred_vals / scale
-                        else:
-                            v_min, v_max = np.min(pred_vals), np.max(pred_vals)
-                            v_range = (v_max - v_min) if (v_max - v_min) > 1e-5 else 1.0
-                            norm_vals = (pred_vals - v_min) / v_range
-                        fitness_score -= norm_vals * weight
-
-                    elif mode == 'target':
-                        target_val = float(t_cfg.get('target_val', 0.0))
-                        diff = np.abs(pred_vals - target_val)
-                        if scale != 1.0:
-                            norm_diff = diff / scale
-                        else:
-                            d_min, d_max = np.min(diff), np.max(diff)
-                            d_range = (d_max - d_min) if (d_max - d_min) > 1e-5 else 1.0
-                            norm_diff = (diff - d_min) / d_range
-                        fitness_score -= norm_diff * weight * 10.0
+                    if mode not in ("maximize", "minimize", "target"):
+                        continue
+                    values = np.abs(pred_vals - float(t_cfg["target_val"])) if mode == "target" else pred_vals
+                    direction = {"maximize": 1.0, "minimize": -1.0, "target": -10.0}[mode]
+                    if scale == 1.0:
+                        current = values[~dead_mask]
+                        if current.size:
+                            lo, hi = float(current.min()), float(current.max())
+                            width = hi - lo if hi - lo > 1e-5 else max(abs(lo), 1.0)
+                            offset, scale = (lo, width) if is_online else normalization.setdefault(t_name, (lo, width))
+                            values = values - offset
+                    fitness_score += direction * values / scale * weight
 
                 fitness_score *= 100.0
 
-                dead_mask = logit_val < 0
-                fitness_score[dead_mask] = -1e7
+                dead_mask |= ~np.isfinite(fitness_score)
+                fitness_score[dead_mask] = -np.inf
 
                 for k in head_cache.keys():
                     head_cache[k][dead_mask] = 0.0
@@ -1047,7 +1123,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
 
                 if is_online:
                     sorted_indices = np.argsort(fitness_score)
-                    exploit_k = max(1, k_samples - 1)
+                    exploit_k = k_samples if k_samples == pop_size else max(1, k_samples - 1)
                     explore_k = k_samples - exploit_k
 
                     exploit_indices = sorted_indices[-exploit_k:].tolist()
@@ -1067,7 +1143,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
 
                     await nn_ws_manager.send_json(task_id, {
                         "type": "info",
-                        "message": f"🔍 Gen {gen + 1}: 将 Top-{k_samples} 优胜个体送入 CST 真实物理引擎校验..."
+                        "message": f"🔍 Gen {gen + 1}: 送入 CST 校验 {k_samples} 点，按预测排名选 {exploit_k} 点，随机探索 {explore_k} 点。"
                     })
 
                     from engine.cst_wrapper import run_single_simulation
@@ -1087,24 +1163,28 @@ async def run_nn_evolution_background(task_id: str, config: dict):
 
                         p_dict = {param_names[j]: float(pop[idx][j]) for j in range(len(param_names))}
                         env_cfg = {"useStableTime": online_cfg.get("useStableTime", True),
-                                   "stableTime": stable_time, "task_id": task_id}
+                                   "stableTime": stable_time, "task_id": task_id,
+                                   "requireFreshResults": True, "cancelBeforeStart": True}
 
                         m = await loop.run_in_executor(
                             CST_EXECUTOR,
                             run_single_simulation, project, p_dict, targets_list, env_cfg, cst_path
                         )
 
+                        _check_nn_stop(task_id)
                         if 'error' not in m:
                             real_score, usable = _verified_reading(m, targets_list, outputs_cfg)
                             is_dead_zone = not usable
 
-                            fitness_score[idx] = -1e7 if is_dead_zone else real_score
+                            fitness_score[idx] = -np.inf if is_dead_zone else real_score
+                            dead_mask[idx] = is_dead_zone
 
                             # 真机数据持久化与波形挂载
                             current_metrics = {k: v for k, v in m.items() if not k.endswith('_curve') and k != 'error'}
                             current_waves = {k: v for k, v in m.items() if
                                              k.endswith('_curve') or k == 'main_mode_curve'}
 
+                            current_metrics["_nn_selection"] = "random" if idx in explore_indices else "ranked"
                             waves_dict_for_ui[str(idx + 1)] = {**current_waves, "params": p_dict}
 
                             db_ind = SessionLocal()
@@ -1140,7 +1220,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                                 for values in head_cache.values():
                                     values[idx] = 0.0
                                 await nn_ws_manager.send_json(task_id, {
-                                    "type": "info", "message": "测量值缺失或无效，已跳过此样本的训练。"
+                                    "type": "info", "message": "测量值缺失、无效或波动超限，已跳过此样本的训练。"
                                 })
                                 continue
 
@@ -1166,12 +1246,14 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                             msg_str = f"   -> 校验完毕: 得分修正为 {fitness_score[idx]:.2f}"
                             await nn_ws_manager.send_json(task_id, {"type": "info", "message": msg_str})
                         else:
-                            fitness_score[idx] = -1e7
+                            fitness_score[idx] = -np.inf
+                            dead_mask[idx] = True
                             await nn_ws_manager.send_json(task_id, {"type": "info",
                                                                     "message": f"   -> 校验失败: CST 引擎计算异常"})
 
                     # 执行神经网络全头微调
                     if is_online and len(real_X) > 0:
+                        _check_nn_stop(task_id)
                         batch_X = list(real_X)
                         batch_Y = list(real_Y_all)
 
@@ -1195,6 +1277,8 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                         model.train()
                         with torch.enable_grad():
                             for epoch in range(15):
+                                await asyncio.sleep(0)
+                                _check_nn_stop(task_id)
                                 optimizer.zero_grad()
                                 preds = model(X_tensor)
 
@@ -1217,6 +1301,8 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                                     loss += criterion(pred_tensor, target_tensor)
 
                                 if isinstance(loss, torch.Tensor):
+                                    if not torch.isfinite(loss):
+                                        raise ValueError("训练损失无效，已取消模型发布")
                                     loss.backward()
                                     optimizer.step()
 
@@ -1224,11 +1310,13 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                         loss_val = loss.item()
 
                         all_errors = []
+                        absolute_errors = {}
                         for head_name, pred_vals in original_topk_preds.items():
                             real_vals = head_cache[head_name][top_k_indices]
                             valid_mask = np.isin(top_k_indices, valid_indices)
                             if np.any(valid_mask):
                                 head_mae = np.mean(np.abs(pred_vals[valid_mask] - real_vals[valid_mask]))
+                                absolute_errors[head_name] = float(head_mae)
                                 if head_name.lower() in {"efficiency", "ratio", "效率"}:
                                     all_errors.append(head_mae)
                                 else:
@@ -1236,8 +1324,11 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                                     if mean_val:
                                         all_errors.append((head_mae / mean_val) * 100)
 
-                        pred_error = float(np.mean(all_errors)) if all_errors else 0.0
-                        current_online_metrics = {"loss": round(loss_val, 4), "error": round(pred_error, 4)}
+                        pred_error = float(np.mean(all_errors)) if all_errors else None
+                        details = {"absolute_errors": absolute_errors, "error_heads": len(all_errors), "samples": len(real_X)}
+                        current_online_metrics = {"loss": round(loss_val, 4), **details,
+                                                  "error": None if pred_error is None else round(pred_error, 4)}
+                        error_text = "分母为零，见分项绝对误差" if pred_error is None else f"{pred_error:.2f}"
 
                         db = SessionLocal()
                         try:
@@ -1245,7 +1336,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                                 task_id=task_id,
                                 gen_index=gen + 1,
                                 loss=current_online_metrics['loss'],
-                                error=current_online_metrics['error']
+                                error=current_online_metrics['error'], details_json=details
                             )
                             db.add(new_log)
                             db.commit()
@@ -1258,7 +1349,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                         trained_samples += len(real_X)
                         await nn_ws_manager.send_json(task_id, {
                             "type": "info",
-                            "message": f"🧠 代理模型自适应微调完成 (Loss: {loss_val:.4f}, 预测误差: {pred_error:.2f})"
+                            "message": f"🧠 代理模型自适应微调完成 (Loss: {loss_val:.4f}, 预测误差: {error_text})"
                         })
 
             # ========================================================
@@ -1268,7 +1359,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 if not valid_indices:
                     for i in range(pop_size):
                         if i not in top_k_indices:
-                            fitness_score[i] = -1e7
+                            fitness_score[i] = -np.inf
                             for k in head_cache.keys():
                                 head_cache[k][i] = 0.0
                 else:
@@ -1283,13 +1374,19 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                                 if fitness_score[i] >= max_real_score:
                                     fitness_score[i] = max_real_score - abs(max_real_score * 0.01) - 1.0
 
-            FitnV = ea.ranking(np.array([fitness_score]).T * -1.0)
+            # 无效项永远排在有效项之后，即使有效得分为很大的负值。
+            _, ranks = np.unique(fitness_score, return_inverse=True)
+            FitnV = ea.ranking(-ranks.astype(float).reshape(-1, 1))
+            if not np.isfinite(fitness_score).any():
+                FitnV = None
+                if gen + 1 < n_gen:
+                    next_pop = ea.crtpc('RI', pop_size, FieldD)
 
             best_idx_gen = None
             if is_online:
                 if valid_indices:
                     best_idx_gen = max(valid_indices, key=lambda i: fitness_score[i])
-            else:
+            elif np.isfinite(fitness_score).any():
                 best_idx_gen = int(np.argmax(fitness_score))
 
             if best_idx_gen is not None and fitness_score[best_idx_gen] > global_best_score:
@@ -1367,9 +1464,15 @@ async def run_nn_evolution_background(task_id: str, config: dict):
 
             if task_id in _nn_task_metadata:
                 _nn_task_metadata[task_id]["currentGen"] = gen + 1
+            _check_nn_stop(task_id)
             await nn_ws_manager.send_json(task_id, ws_payload)
+            if FitnV is None and gen + 1 < n_gen:
+                pop = next_pop
             await asyncio.sleep(0.15)
 
+        _check_nn_stop(task_id)
+        if not is_online and global_best_metrics["params"] is None:
+            raise RuntimeError("各代均没有通过分类或数值检查的候选，无法推荐最优参数。")
         if is_online:
             if not trained_samples:
                 raise RuntimeError("本次在线校验没有有效训练样本，未发布新模型。请核对测量路径和有效性条件。")
@@ -1383,6 +1486,8 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                     task.status = "completed"
                     task.config_json = {**config, "saved_model_id": model_id}
 
+            _check_nn_stop(task_id)
+            task_status_flags[task_id] = "publishing"
             try:
                 saved_config = _save_finetuned_model(model, NN_STATE["config"], NN_STATE["metadata"],
                                                      record_version=record_version)
@@ -1391,6 +1496,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 raise RuntimeError(f"新模型保存失败: {e}") from e
 
             NN_STATE.update(model=model, model_id=saved_model_id, config=saved_config)
+            task_status_flags[task_id] = "completed"
             await nn_ws_manager.send_json(task_id, {
                 "type": "info",
                 "message": f"已用 {trained_samples} 个有效样本完成训练，新模型已保存为: {saved_model_id}"
@@ -1404,10 +1510,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
 
     except InterruptedError:
         if 'is_online' in locals() and is_online:
-            db = SessionLocal()
-            db.query(Task).filter(Task.id == task_id).update({"status": "stopped"})
-            db.commit()
-            db.close()
+            finish_task(SessionLocal, task_id, "stopped", task_status_flags)
         task_status_flags[task_id] = "stopped"
         await nn_ws_manager.send_json(
             task_id,
@@ -1438,7 +1541,7 @@ async def run_nn_evolution_background(task_id: str, config: dict):
                 pass
         # 在线微调跑完不留工程副本（设置页选了“复制，成功后删除”时）；停下的留着
         if task_status_flags.get(task_id) == "completed" and locals().get("cst_path"):
-            remove_working_project(task_id, locals()["source_path"])
+            remove_working_project(task_id, locals()["source_path"], ownership=ownership)
 
 @nn_router.get("/global_importance")
 async def get_global_importance():
@@ -1459,28 +1562,23 @@ async def get_global_importance():
         model_out = model(bg_tensor)
 
         # 3. 聚合所有目标头的输出以计算总梯度
-        if isinstance(model_out, tuple):
-            loss = sum([out.sum() for out in model_out])
-        else:
-            loss = model_out.sum()
-
-        # 4. 反向求导，提取输入层的平均绝对梯度
-        loss.backward()
-        avg_grads = bg_tensor.grad.abs().mean(dim=0).numpy()
-
-        # 5. 归一化为百分比 (%)
-        if avg_grads.sum() == 0:
-            importance = np.ones(dim) / dim * 100
-        else:
-            importance = (avg_grads / avg_grads.sum()) * 100.0
-
-        # 6. 从元数据中读取特征名称 (如果存了的话)，否则用 Dim 索引
-        feature_names = [f"Param_{i + 1}" for i in range(dim)]
-
-        return {
-            "status": "success",
-            "importance": [float(v) for v in importance]  # 直接返回数组即可
-        }
+        heads = model_out if isinstance(model_out, tuple) else (model_out,)
+        configs = _output_map(NN_STATE.get("outputs_config") or [])
+        per_head, informative = {}, []
+        for index, output in enumerate(heads):
+            grad = (torch.autograd.grad(output.sum(), bg_tensor, retain_graph=True, allow_unused=True)[0]
+                    if output.requires_grad else None)
+            strength = grad.abs().mean(dim=0).numpy() if grad is not None else np.zeros(dim)
+            total = float(strength.sum())
+            if not np.isfinite(total):
+                raise ValueError("梯度出现非有限值")
+            shares = 100.0 * strength / total if total else np.zeros(dim)
+            if total:
+                informative.append(shares)
+            per_head[configs.get(index, {}).get("name", f"输出 {index + 1}")] = shares.tolist()
+        importance = np.mean(informative, axis=0) if informative else np.zeros(dim)
+        return {"status": "success", "importance": importance.tolist(), "heads": per_head,
+                "informative_heads": len(informative), "model_id": NN_STATE.get("model_id")}
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"敏感度矩阵计算失败: {str(e)}")

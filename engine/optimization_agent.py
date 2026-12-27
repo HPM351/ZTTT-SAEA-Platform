@@ -1,13 +1,14 @@
 """基于 LangGraph 的优化过程 AI Agent。
 
 设计原则:
-- 一个任务一个上下文(thread_id=task_id)，LangGraph MemorySaver 自动管理对话历史
+- 每次复盘使用独立 thread_id，同任务追加不会混入上轮消息
 - 四个工具: 读任务状态/读灵敏度/调信赖域/查知识库
 - 权限注入: 通过 deps_ctx 传入权限级别，工具内部检查
 - 降级: LangChain 不可用时 task_bo 回退到 llm_advisor 纯 API 路径
 - 只在收尾复盘里用（任务终态之后）：工具读的是这次运行的最终状态，所以调用时要把策略对象和状态绑进去
 """
 import logging
+from uuid import uuid4
 from contextvars import ContextVar
 from threading import Lock
 from typing import Optional
@@ -18,6 +19,8 @@ logger = logging.getLogger(__name__)
 # 全局 agent 实例（懒加载）
 _agent_instance = None
 _agent_lock = Lock()
+_agent_client = None
+_latest_threads = {}
 _llm_instance = None
 _llm_config_key = None
 _checkpointer = None
@@ -236,11 +239,12 @@ def get_agent():
 
 
 def _get_or_create_agent():
-    global _agent_instance, _checkpointer
-    if _agent_instance is not None:
-        return _agent_instance
-
+    global _agent_instance, _agent_client, _checkpointer
     llm = _get_llm()
+    if _agent_instance is not None and llm is not None and _agent_client is llm:
+        return _agent_instance
+    _agent_instance = _agent_client = _checkpointer = None
+    _latest_threads.clear()
     if llm is None:
         return None, None
 
@@ -268,6 +272,9 @@ def _get_or_create_agent():
             llm, tools=tools, checkpointer=_checkpointer,
             prompt=SYSTEM_PROMPT,
         )
+        _agent_client = llm
+        set_context.model_name = getattr(llm, "model_name", None)
+        set_context.checkpointer = _checkpointer
         _agent_instance = (agent, set_context)
         return _agent_instance
     except Exception as exc:
@@ -277,15 +284,15 @@ def _get_or_create_agent():
 
 def run_agent(task_id: str, policy, state, message: str,
               permission: str = "report_only",
-              timeout: int = 240, recursion_limit: int = RECURSION_LIMIT) -> Optional[dict]:
+              timeout: int = 240, recursion_limit: int = RECURSION_LIMIT, bound_agent=None) -> Optional[dict]:
     """在优化过程的关键时刻调用 agent（现在只有收尾复盘：任务终态之后，state 是这次运行的最终状态）。
 
     返回 {"reply": str, "actions": [...]} 或 None(降级)。
     没写出回复时带 "error": True——图到步数上限时模型还在调工具，执行器只回一句占位话；回复是空的也一样。
-    对话历史通过 thread_id=task_id 自动持久化。
+    追加任务的每一轮复盘都从新会话开始。
     工具读的是传进来的策略对象和状态（12-10 修：之前这里绑的是空的，模型查状态只得到一句点数、查灵敏度得到
     “没有活跃任务”，反复重试到步数上限，复盘就没写出来）。"""
-    agent, set_context = get_agent()
+    agent, set_context = bound_agent or get_agent()
     if agent is None:
         return None
 
@@ -293,7 +300,8 @@ def run_agent(task_id: str, policy, state, message: str,
     progress = len(state.get("records", [])) if state is not None else None
     reset_context = set_context(policy, state, task_id, permission, progress=progress)
 
-    config = {"configurable": {"thread_id": task_id},
+    thread_id = f"{task_id}:{uuid4().hex}"
+    config = {"configurable": {"thread_id": thread_id},
               "recursion_limit": recursion_limit,
               "timeout": timeout}
     try:
@@ -314,7 +322,11 @@ def run_agent(task_id: str, policy, state, message: str,
                            sorted({a["tool"] for a in actions}), recursion_limit)
             return {"reply": reply, "actions": actions, "messages": result["messages"], "error": True}
         # messages：这一次 invoke 的逐条消息（发给它的、它调的工具和工具的返回、最终回复），任务库里记调用记录时用
-        return {"reply": reply, "actions": actions, "messages": result["messages"]}
+        with _agent_lock:
+            if getattr(set_context, "checkpointer", None) is _checkpointer:
+                _latest_threads[task_id] = thread_id
+        return {"reply": reply, "actions": actions, "messages": result["messages"],
+                "model": getattr(set_context, "model_name", None), "review_id": thread_id}
     except Exception as exc:
         logger.exception("[%s] Agent invocation failed", task_id)
         return {"reply": f"Agent 调用失败: {exc}", "actions": [], "error": True}
@@ -327,7 +339,7 @@ def get_conversation_history(task_id: str) -> list:
     if _checkpointer is None:
         return []
     try:
-        config = {"configurable": {"thread_id": task_id}}
+        config = {"configurable": {"thread_id": _latest_threads.get(task_id, task_id)}}
         state = _checkpointer.get(config)
         if state is None:
             return []

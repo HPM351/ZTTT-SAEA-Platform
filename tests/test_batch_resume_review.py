@@ -93,6 +93,49 @@ class BatchResumeReview(unittest.TestCase):
             ckpt.state_json = {**ckpt.state_json, "gen": 1}
         self.assert_post_rejected(case, task_id)
 
+    def test_legacy_rank_can_be_upgraded_only_when_both_generation_and_scores_match(self):
+        case = self.fixture(storage.TaskStorageTests)
+        case.run_batch()
+        with case.sessions.begin() as db:
+            first, second = db.query(Individual).order_by(Individual.ind_index).all()
+            first.score, first.is_valid = -2e7, True
+            second.score, second.is_valid = -1e7, False
+            db.flush()
+            ckpt = db.get(Checkpoint, "demo")
+            ckpt.state_json = {**ckpt.state_json, "cache_key_version": 2, "FitnV": [[1.], [2.]]}
+            task_saea.validate_batch_resume(db, "demo", case.config, ckpt)
+            state = dict(ckpt.state_json)
+            for k in ("Chrom", "FitnV"):
+                state[k] = np.asarray(state[k])
+            rank = task_saea.validate_ga_checkpoint(case.config, state, db, "demo")
+            np.testing.assert_array_equal(rank, [[1.], [0.]])
+            self.assertEqual(ckpt.state_json["FitnV"], [[1.], [2.]])
+            with self.assertRaises(ValueError):
+                task_saea.validate_ga_checkpoint(case.config, dict(state, FitnV=rank + 33), db, "demo")
+            with self.assertRaises(ValueError):
+                task_saea.validate_ga_checkpoint(case.config, dict(state, cache_key_version=3), db, "demo")
+            with self.assertRaises(ValueError):
+                task_saea.validate_ga_checkpoint(case.config, dict(state, Chrom=state["Chrom"][::-1]), db, "demo")
+
+    def test_negative_valid_scores_survive_restoration_for_all_three_batch_algorithms(self):
+        case = self.fixture(storage.TaskStorageTests)
+        case.run_batch()
+        with case.sessions.begin() as db:
+            first, second = db.query(Individual).order_by(Individual.ind_index).all()
+            first.score, first.is_valid = -2e7, True
+            second.score, second.is_valid = -1e7, False
+            db.flush()
+            def restore(kind):
+                return task_saea._restore_batch(db, "demo", kind, ["x"], 2)[1]
+            self.assertEqual(np.argmax(restore("SAEA-GA")["FitnV"]), 0)
+            self.assertEqual(restore("BO"), {"X": [[1.]], "Y": [2e7]})
+            self.assertEqual(restore("PSO")["gbest_X"].tolist(), [1.])
+            first.is_valid = False
+            db.flush()
+            self.assertFalse(restore("SAEA-GA")["FitnV"].any())
+            self.assertEqual(restore("BO"), {"X": [], "Y": []})
+            self.assertIsNone(restore("PSO")["gbest_X"])
+
     def test_preflight_checks_position_rank_binding_and_cache(self):
         case = self.fixture(storage.TaskStorageTests)
         case.run_batch()

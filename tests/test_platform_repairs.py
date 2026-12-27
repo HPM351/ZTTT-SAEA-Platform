@@ -84,7 +84,7 @@ class ConversationTests(unittest.TestCase):
                 report = tools[0].invoke({"query": "状态"})
                 return {"messages": [SimpleNamespace(content=report)]}
 
-        with patch.object(optimization_agent, "_agent_instance", (Graph(), bind)):
+        with patch.object(optimization_agent, "get_agent", return_value=(Graph(), bind)):
             with ThreadPoolExecutor(2) as pool:
                 futures = [pool.submit(optimization_agent.run_agent, name, None,
                                        {"records": [None] * count}, "状态")

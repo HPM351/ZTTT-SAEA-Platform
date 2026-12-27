@@ -37,7 +37,7 @@ test("the home chart selects by stored score and displays measured values, inclu
   async function chart(scatter, trend) {
     const convergenceMeta = {};
     const fetchChart = handler("Home", "fetchLatestConvergence", {
-      ...scoring, recentTasks: ref([{ type: "opt", id: "chart-fixture", name: "测试任务" }]),
+      ...scoring, ...(await import("../src/utils/boPointAnalysis.js")), recentTasks: ref([{ type: "opt", id: "chart-fixture", name: "测试任务" }]),
       convergenceRequest: null, loadedConvergenceTaskId: null, convergenceChart: null,
       convergenceMeta, latestTrend: {}, AbortController, nextTick: async () => {}, renderConvergenceChart() {},
       axios: { get: async () => ({
@@ -52,6 +52,8 @@ test("the home chart selects by stored score and displays measured values, inclu
   assert.equal(best.seriesName, "最优可行点的误差 (mm)");
   assert.deepEqual([...best.axis], [1, 2, 3, 4]);
   assert.deepEqual([...best.values], [4, 4, 1.5, 1.5]);
+  const guarded = await chart([{gen:1,score:9,is_valid:false}, {gen:2,score:-5}, {gen:3,score:-1,metrics:{_bo:{phase:"confirmation"}}}], {});
+  assert.deepEqual([...guarded.values], [null,5,5]);
   const fallback = await chart([{ gen: 1, score: -5 }], { axis: [1, 2], "误差 (mm)": [5, 4] });
   assert.equal(fallback.seriesName, "误差 (mm)");
   assert.deepEqual([...fallback.values], [5, 4]);
@@ -62,7 +64,7 @@ test("a switched, failed, or empty home chart never displays an earlier task and
   const recentTasks = ref([{ id: "A", name: "任务 A", type: "opt", status: "running" }]);
   const requests = [], convergenceMeta = {}, latestTrend = {};
   const refresh = handler("Home", "fetchLatestConvergence", {
-    ...scoring, recentTasks, convergenceMeta, latestTrend, convergenceChart: null,
+    ...scoring, ...(await import("../src/utils/boPointAnalysis.js")), recentTasks, convergenceMeta, latestTrend, convergenceChart: null,
     loadedConvergenceTaskId: null, convergenceRequest: null, AbortController,
     nextTick: async () => {}, renderConvergenceChart() {},
     axios: { get: (_url, { signal }) => new Promise((resolve, reject) => requests.push({ resolve, reject, signal })) },
@@ -114,7 +116,7 @@ test("a switched, failed, or empty home chart never displays an earlier task and
 
 test("an unsuccessful export reports the server detail without saving an error document", async () => {
   const exportingTaskId = ref(null), errors = [];
-  const exportFile = handler("DataCenter", "exportToExcel", {
+  const exportFile = handler("DataCenter", "exportTaskFile", {
     workspaceRequests: new AbortController(),
     exportingTaskId, message: { error: msg => errors.push(msg) },
     fetch: async () => ({ ok: false, status: 404, json: async () => ({ detail: "无数据可导出" }) }),
@@ -125,16 +127,78 @@ test("an unsuccessful export reports the server detail without saving an error d
   assert.deepEqual(errors, ["导出失败：无数据可导出"]);
 });
 
+test("MAGIC export downloads a ZIP for the selected BO task and never runs a solver", async () => {
+  const calls = [], links = [], errors = [], notices = [], released = [];
+  const exportingTaskId = ref(null);
+  let type = "application/zip";
+  const exportTaskFile = handler("DataCenter", "exportTaskFile", {
+    workspaceRequests: new AbortController(), exportingTaskId,
+    fetch: async (url, options) => {
+      calls.push([url, options.method || "GET"]);
+      return { ok: true, headers: { get: () => type }, blob: async () => ({ type }) };
+    },
+    message: { error: e => errors.push(e), success: s => notices.push(s) },
+    URL: { createObjectURL: () => "blob:test", revokeObjectURL: u => released.push(u) },
+    setTimeout: f => f(),
+    document: {
+      createElement: () => ({ click() { links.push(this.download); }, remove() {} }),
+      body: { appendChild() {} },
+    },
+  });
+  await Promise.all([exportTaskFile("sim_A", "magic"), exportTaskFile("sim_A", "magic")]);
+  assert.deepEqual(calls, [["/api/tasks/sim_A/magic-input", "GET"]]);
+  assert.deepEqual(links, ["MAGIC_sim_A.zip"]);
+  assert.deepEqual(released, ["blob:test"]);
+  assert.match(notices[0], /未启动仿真/);
+  assert.equal(exportingTaskId.value, null);
+  type = "text/html";
+  await exportTaskFile("sim_A", "magic");
+  assert.match(errors[0], /后端版本/);
+  assert.equal(links.length, 1);
+  await exportTaskFile("sim_A");
+  assert.equal(links.at(-1), "SAEA_Task_sim_A.xlsx");
+});
+
+test("archive deletion requires the open dialog and its selected, idle task, including during a pending request", async () => {
+  const deleting = ref(false), showDeleteDialog = ref(false), selectedTaskId = ref("A");
+  const selectedTask = ref({ id: "A", status: "completed" });
+  const canDeleteTask = handler("DataCenter", "canDeleteTask", {
+    selectedTask, deleting, computed: fn => ({ get value() { return fn(); } }),
+  });
+  const requests = [];
+  const remove = handler("DataCenter", "deleteTask", {
+    workspaceRequests: new AbortController(), selectedTaskId, showDeleteDialog, deleting,
+    canDeleteTask,
+    axios: { delete: async url => { requests.push(url); return { data: { status: "success" } }; } },
+    message: { success() {} }, selectTask() {}, fetchTasks() {},
+  });
+  await remove("A");
+  showDeleteDialog.value = true;
+  await remove("B");
+  for (const status of ["running", "stopping"]) {
+    selectedTask.value.status = status;
+    await remove("A");
+  }
+  assert.deepEqual(requests, []);
+  selectedTask.value.status = "completed";
+  const first = remove("A");
+  assert.equal(deleting.value, true);
+  await Promise.all([first, remove("A")]);
+  assert.deepEqual(requests, ["/api/tasks/A"]);
+  assert.equal(deleting.value, false);
+});
+
 test("the archive clears selection after confirmed deletion even if compaction failed", async () => {
   let data = { status: "error", message: "操作失败" };
-  const selectedTaskId = ref("selected"), notices = [];
+  const selectedTaskId = ref("selected"), deleting = ref(false), notices = [];
   const remove = handler("DataCenter", "deleteTask", {
-    workspaceRequests: new AbortController(),
+    workspaceRequests: new AbortController(), showDeleteDialog: ref(true), canDeleteTask: ref(true), deleting,
     selectedTaskId, selectTask: task => { selectedTaskId.value = task; }, fetchTasks() {},
     message: { warning: msg => notices.push(msg), error: msg => notices.push(msg) },
     axios: { delete: async () => ({ data }) },
   });
-  await remove("selected");
+  assert.equal(await remove("selected"), false);
+  assert.equal(deleting.value, false);
   assert.equal(selectedTaskId.value, "selected");
   data = { status: "success", compacted: false, message: "归档记录已删除，数据库文件暂未压缩。" };
   await remove("selected");

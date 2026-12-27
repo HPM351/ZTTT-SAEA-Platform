@@ -50,10 +50,11 @@ def _same_setup(cfg, policy, project_path=None):
         if (slot.get("start", "slot_z1"), slot.get("end", "slot_z2"), slot.get("height", "anode_h")) != (
                 policy.slot_start, policy.slot_end, policy.slot_height):
             return False
-        values = {p["name"]: p["val"] for p in params}
-        total = float(values[policy.slot_start]) + float(values[policy.slot_end])
-        if bo.get("parameterDecimals") is not None:
-            total = round(total, int(bo["parameterDecimals"]))
+        from .bo_cold import archived_slot_sum
+        try:
+            total = archived_slot_sum(params, policy.slot_start, policy.slot_end, bo.get("parameterDecimals"))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
         if not math.isclose(total, policy.slot_sum, rel_tol=1e-12, abs_tol=1e-12):
             return False
     if bo.get("cavities") and policy.cavities and bo["cavities"] != policy.cavities:

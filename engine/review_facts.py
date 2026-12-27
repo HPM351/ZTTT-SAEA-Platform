@@ -205,6 +205,7 @@ def bundle(policy, state, *, precheck=None):
                     "direction": "最大化" if policy.sign > 0 else "最小化",
                     "budget": policy.max_calls},
         "roles": roles,
+        **({"magic_review": state["magic_review"]} if (state or {}).get("magic_review") else {}),
         "parameters": parameter_rows(policy),
         "custom_roles": [list(item) for item in (getattr(policy, "custom_roles", None) or [])],
         "custom_roles_dropped": _dropped_custom_roles(policy),
@@ -293,9 +294,11 @@ def _evidence(policy, records):
     kinds = [item.get("kind") for item in signals if item]
     return {"oscillating": any(kind == "oscillating" for kind in kinds),
             "onset": any(item.get("onset") is not None for item in signals if item),
-            "modes": any((record.get("constraints") or {}).get(metric) is not None
-                         for record in records for metric in (record.get("constraints") or {})
-                         if metric.endswith("_side_ratio")),
+            # 峰比是频谱观测，不能独立证明工作模式或模式竞争。
+            "modes": False,
+            "peak_ratio_points": [r["index"] for r in records if any(
+                k.endswith("_side_ratio") and number(value) is not None
+                for k, value in (r.get("constraints") or {}).items())],
             "physics_inputs": bool(policy._tube_inputs_ready() and not ratio_conflict(policy))}
 
 
@@ -422,9 +425,10 @@ def _unit_section(facts):
 def _scope_lines(facts):
     """两条复盘路径和归档摘要逐字共用最优、基准与实际复核关系。"""
     counts = facts["counts"]
+    confirmation = "CST 末尾复算" if facts.get("magic_review") else "复核"
     lines = [f"本次 {counts['own']} 条（达标 {counts['own_feasible']}），"
              f"历史复验 {counts['reused']} 条（达标 {counts['reuse_feasible']}），"
-             f"复核 {counts['confirmation']} 条（达标 {counts['confirmation_feasible']}）。"
+             f"{confirmation} {counts['confirmation']} 条（达标 {counts['confirmation_feasible']}）。"
              "本次仅计自主设计，全部最优含历史复验，复核记录不参与排名。"]
     baseline = facts.get("baseline")
     if baseline:
@@ -461,7 +465,18 @@ def _scope_lines(facts):
         elif candidate is None:
             target += "，复核对象未留档"
         lines.append(("追加前 " if prior else "") + f"#{row['index']} {label}，可行={row['feasible']}{target}。")
-    if own_best is None or own_best not in repeated:
+    magic = facts.get("magic_review")
+    if magic:
+        lines.append("本轮未安排 CST 末尾复算。MAGIC 独立复核记录为 " + str(magic["message"]))
+        lines.append(magic["note"])
+        if magic["status"] == "completed":
+            table = magic["magic"]["table"]
+            lines.append(f"MAGIC 实际观测窗 {table['actual_window_ns']} ns。以下为有符号时间均值。")
+            for row in table["readings"].values():
+                peak = row.get("peak")
+                lines.append(f"MAGIC {row['label']} {row['mean']:.8g} {row['unit']}" +
+                             (f"，局部场谱峰 {peak['GHz']:.8g} GHz" if peak else ""))
+    elif own_best is None or own_best not in repeated:
         lines.append("本轮未提供最优点同参数复算记录，当前候选本轮未复核。" if own_best is not None
                      else "本次没有复核候选，未复核。")
     if facts["best"] and facts["best"]["index"] != own_best:
@@ -711,7 +726,9 @@ def _point_claims(facts, text, by_index):
 
 def _selection_claims(facts, clause, n):
     notes = []
-    if any(word in clause for word in _BEST_WORDS):
+    if (any(word in clause for word in _BEST_WORDS)
+            and not re.search(r"(?:相比|比起|相对|接近|优于|劣于|不如|对比|距|追平|是否|可能|无法确定).{0,10}(?:最优|最佳)", clause)):
+        negated = bool(re.search(r"(?:不(?:是|为|再是|属于)|并非|非|未成为)\s*(?:本次|本轮|全局|全部)?\s*(?:最佳|最优)", clause))
         if "全部" in clause or "全局" in clause:
             scope, key = "全部", "best"
         elif "复验" in clause:
@@ -721,7 +738,10 @@ def _selection_claims(facts, clause, n):
         else:
             scope, key = "全部", "best"
         best = facts.get(key)
-        if best is None:
+        if negated:
+            if best and n == best["index"]:
+                notes.append({"kind": "best", "text": f"第 {n} 点被否认为最优，实际是{scope}范围的最优可行点。"})
+        elif best is None:
             notes.append({"kind": "best", "text": f"说了最优点（第 {n} 点），但{scope}范围内"
                           "没有满足全部约束的可行点，最优没有出处。"})
         elif n != best["index"]:
@@ -734,8 +754,10 @@ def _selection_claims(facts, clause, n):
     status = _CONFIRM_STATUS.search(clause)
     if status or re.search(r"复核对象|复算对象|(?:已|已经|未|没有)(?:同参数)?(?:复核|复算)", clause):
         target = "复核对象" in clause or "复算对象" in clause
+        is_record = not target and any(row.get("index") == n for row in facts.get("confirmations") or [])
         rows = [row for row in facts.get("confirmations") or []
-                if row.get("candidate_index") == n and (target or row["same_parameters"])
+                if (row.get("index") == n if is_record else
+                    row.get("candidate_index") == n and (target or row["same_parameters"]))
                 and ("本轮" not in clause or not row.get("prior"))
                 and ("追加前" not in clause or row.get("prior"))]
         negative = re.search(r"(?:未|没有)(?:同参数)?(?:复核|复算)", clause)
@@ -743,7 +765,8 @@ def _selection_claims(facts, clause, n):
             passed = (status["before"] or status["after"]) in {"通过", "达标"}
             if not rows or all(row["feasible"] for row in rows) != passed:
                 n_pass = sum(row["feasible"] for row in rows)
-                notes.append({"kind": "confirmation", "text": f"第 {n} 点同参数复核 {len(rows)} 次，"
+                subject = "作为复算记录" if is_record else "同参数复核"
+                notes.append({"kind": "confirmation", "text": f"第 {n} 点{subject} {len(rows)} 次，"
                               f"达标 {n_pass} 次，不能据此写成「{status[0]}」。"})
         elif bool(rows) == bool(negative):
             actual = "有" if rows else "没有"
@@ -791,6 +814,8 @@ def _number_claims(facts, text, by_index):
     bounds = {row["metric"]: row for row in facts.get("constraints") or []}
     pattern, names = _metric_names(facts)
     notes = []
+    # 明确的独立点号主语可以和后面紧邻的数值子句连读，跨点号则不继承。
+    text = re.sub(r"((?:第\s*\d+\s*个?\s*点|#\s*\d+))\s*[，,]\s*(?!第|#)", r"\1的", text)
     for clause in _clauses(text):
         indexes = _referenced(clause)
         point = by_index.get(indexes[0]) if len(indexes) == 1 else None
@@ -850,8 +875,19 @@ def _mechanism_claims(facts, text):
     """机理的说法要有证据：没有的那几条要写成推断，并说明缺的是哪一样。"""
     evidence = facts.get("evidence") or {}
     notes = []
+    for sentence in re.split(r"[。；;\n]", text):
+        match = re.search(r"模式竞争|模竞争|谐振模式", sentence)
+        if not match or re.search(r"没有观察到|未观察到|无证据|不足以|不能确认|无法确定|不能据此|无法证明|尚无", sentence):
+            continue
+        if (re.search(r"可能|待验证|推测|假设|推断", sentence)
+                and re.search(r"需|建议|可通过|验证方法|待检|进一步", sentence)):
+            continue
+        refs = _referenced(sentence)
+        prefix = "、".join(f"第 {n} 点" for n in refs) if refs else "本次运行"
+        held = any(n in evidence.get("peak_ratio_points", []) for n in refs)
+        limit = "仅有峰比不能证明模式" if held else "没有可核实的模式诊断"
+        notes.append({"kind": "mechanism", "text": f"{prefix}提到了「{match[0]}」，{limit}，须标为推断并说明验证办法。"})
     for words, what, held in (
-            (("模式竞争", "模竞争", "谐振模式"), "带外峰值幅度比或峰值判定", evidence.get("modes")),
             (("电子群聚", "群聚"), "场或电子的诊断（这次运行没有采）", False),
             (("起振",), "信号诊断为“有效振荡”的记录", evidence.get("oscillating")),
             (("Buneman", "B-H", "工作比"), "齐全的管型输入", evidence.get("physics_inputs"))):

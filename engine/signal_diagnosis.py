@@ -127,6 +127,15 @@ def _spectrum(t, y):
     return frequencies, amplitude
 
 
+def _peak_ratio(frequency, amplitude):
+    """与读数使用同一组正频局部峰。直流和负频分量不参与峰值和背景统计。"""
+    found = positive_peaks(frequency, amplitude)
+    if not len(found):
+        return None
+    median = float(np.median(amplitude[frequency > 0]))
+    return float(amplitude[found].max() / median) if median > 0 else None
+
+
 def _classify_peaks(frequency, amplitude, band, side_ratio):
     """峰值判定：主峰在哪、带内有没有峰、两个峰分不分得开、带外峰是不是真实竞争模。"""
     peaks = {"main": None, "in_band": None, "side_ratio": side_ratio, "ambiguous": None,
@@ -253,12 +262,12 @@ def _drift_of(x, y, stable_start):
         return None, "统计窗内读数恒定，没有可比的摆幅"
     ratio = (float(np.mean(late)) - float(np.mean(early))) / spread
     fluct = float(np.max(np.abs(late - float(np.mean(late))))) / spread
-    verdict = ("unstable" if float(np.ptp(late)) >= UNSTABLE_RATIO * float(np.ptp(early))
+    verdict = ("unstable" if np.ptp(late) > 0 and float(np.ptp(late)) >= UNSTABLE_RATIO * float(np.ptp(early))
                else "drifting" if abs(ratio) >= DRIFT_FRACTION else "steady")
     return {"ratio": ratio, "fluct": fluct, "verdict": verdict, "reason": None}, None
 
 
-def diagnose(x, y, *, stable_start=None, band=None, value_unit=None, side_ratio=None):
+def diagnose(x, y, *, stable_start=None, band=None, value_unit=None, side_ratio=None, check_peaks=False):
     """对一条时域读数做信号诊断。
 
     ``stable_start`` 是用户选的统计窗起点（原时间轴单位），``band`` 是目标频带的
@@ -282,10 +291,7 @@ def diagnose(x, y, *, stable_start=None, band=None, value_unit=None, side_ratio=
     frequencies, amplitude = _spectrum(x, y)
     snr = None
     if amplitude is not None:
-        median_height = float(np.median(amplitude))
-        top = float(amplitude.max())
-        if median_height > 0:
-            snr = top / median_height
+        snr = _peak_ratio(frequencies, amplitude)
 
     if peak_swing <= 0:
         report = _empty(kind="flat", unit=unit, snr=snr)
@@ -309,7 +315,7 @@ def diagnose(x, y, *, stable_start=None, band=None, value_unit=None, side_ratio=
     steady, steady_reason = _steady_span(stats, onset_index, onset_time)
     window = _window(x, y, stable_start, steady)
     drift, drift_reason = _drift_of(x, y, stable_start)
-    peaks, peak_notes = _classify_peaks(frequencies, amplitude, band, side_ratio) if band is not None \
+    peaks, peak_notes = _classify_peaks(frequencies, amplitude, band, side_ratio) if band is not None or check_peaks \
         else (None, [])
 
     if peaks and peaks["main"] is None:
@@ -383,8 +389,7 @@ def diagnose_spectrum(frequency, amplitude, *, band=None, value_unit=None, side_
         report = _empty(unit=unit)
         report["reasons"] = [f"频谱只有 {len(amplitude)} 个点，峰值无从判定"]
         return report
-    median_height = float(np.median(amplitude))
-    snr = float(amplitude.max() / median_height) if median_height > 0 else None
+    snr = _peak_ratio(frequency, amplitude)
     peaks, notes = _classify_peaks(frequency, amplitude, band, side_ratio)
     if peaks["main"] is None:
         kind = "flat" if np.ptp(amplitude) == 0 else "unknown"

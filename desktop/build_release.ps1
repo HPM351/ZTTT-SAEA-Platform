@@ -89,6 +89,8 @@ if ($SkipFrontendBuild) { $frontendArgs += "--skip-frontend" }
 
 function Build-DesktopRelease {
     foreach ($v in $oldVite) { [Environment]::SetEnvironmentVariable($v.Name, $null, "Process") }
+    & $builder -I -B -X utf8 (Join-Path $RepoRoot "tools\check_source.py") --release
+    if ($LASTEXITCODE -ne 0) { throw "Source check failed. Build from a reviewed clean checkout." }
     & $builder -I -B $PayloadTool prepare $work @frontendArgs
     if ($LASTEXITCODE -ne 0) { throw "Unable to prepare release sources and committed data" }
     Write-Utf8NoBom (Join-Path $StagingAppDir "VERSION") "$Version`n"
@@ -143,9 +145,14 @@ function Build-DesktopRelease {
         Write-Host "  Downloading $embedUrl ..."
         Invoke-WebRequest -Uri $embedUrl -OutFile $embedZipPath -UseBasicParsing
     }
-    Expand-Archive -Path $embedZipPath -DestinationPath $StagingRuntimeDir -Force
+    # Use the two-argument .NET API in both Windows PowerShell and PowerShell 7.
+    # The directory was just created. Never overwrite a preexisting runtime.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($embedZipPath, $StagingRuntimeDir)
 
-    # Configure ._pth so embedded Python sees site-packages and ../app
+    # Explicit paths only. Automatic site initialization on Python 3.10 can pick up
+    # packages from the developer's roaming profile, even with an embedded ._pth.
+    # The MCP process separately enables its own SDK with site.addsitedir().
     $pthFile = Get-ChildItem -Path $StagingRuntimeDir -Filter "python*._pth" | Select-Object -First 1
     if (-not $pthFile) {
         throw "Could not locate python*._pth inside $StagingRuntimeDir"
@@ -156,11 +163,12 @@ $pyZipName
 .
 ../app
 Lib/site-packages
-import site
 "@
     Write-Utf8NoBom $pthFile.FullName $pthContent
 
     $embeddedPy = Join-Path $StagingRuntimeDir "python.exe"
+    & $embeddedPy -B -c "import sys; sys.exit(0 if sys.flags.isolated and sys.flags.no_site else 1)"
+    if ($LASTEXITCODE -ne 0) { throw "Embedded interpreter did not isolate its package paths" }
     $getPipPath = Join-Path $cacheDir "get-pip.py"
     if (-not (Test-Path $getPipPath)) {
         Write-Host "  Downloading get-pip.py ..."

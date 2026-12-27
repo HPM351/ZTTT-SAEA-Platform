@@ -14,13 +14,14 @@
 反解得到什么、认不出什么逐条写在 search_summary.json 的 reconstruction 里；
 重评分一致率与开局重合度就是这份反解的验收。
 
-结果文件的列见 SEARCH_POINT_COLUMNS 等常量，口径、命令与实跑数字写在 docs/bo_replay/SEARCH_REPORT.md。
+结果文件的列见 SEARCH_POINT_COLUMNS 等常量，真实回放报告仅保留在本机的 docs/bo_replay/ 中。
 """
 from __future__ import annotations
 
 import argparse
 from copy import copy, deepcopy
 import hashlib
+import math
 import json
 import re
 import shutil
@@ -222,7 +223,10 @@ def archive_records(traj: dict):
     """(summary, records, parameters_by_point)。库任务没有 summary.json，本模块只管存档。"""
     if not traj.get("path"):
         raise ValueError(f"{traj['task']} 不是存档任务，没有 summary.json 可读")
-    summary = tr.load_json(Path(traj["path"]))
+    data = Path(traj["path"]).read_bytes()
+    if traj.get("digest") and hashlib.sha256(data).hexdigest() != traj["digest"]:
+        raise ValueError(f"{traj['task']} 的存档在读取后发生变化，请重新载入")
+    summary = json.loads(data)
     return summary, list(summary.get("records") or []), summary.get("parameters_by_point") or {}
 
 
@@ -287,15 +291,32 @@ def detect_decimals(spans: dict, coords: list) -> int | None:
     return None
 
 
-def objective_mode(traj: dict, records: list[dict]) -> str:
-    """主目标方向：按归档的 best_feasible 与达标读数比对推出来，推不出按 maximize。"""
-    best = (tr.load_json(Path(traj["path"])).get("best_feasible") or {}) if traj.get("path") else {}
-    value = best.get("objective")
-    scores = [record.get("objective") for record in records
-              if record.get("feasible") and record.get("objective") is not None]
-    if value is not None and len(scores) >= 2:
-        return "maximize" if abs(max(scores) - float(value)) < 1e-9 else "minimize"
-    return "maximize"
+def objective_mode(traj: dict, records: list[dict]) -> str | None:
+    """原配置与模型声明优先。只有旧档的已知候选能唯一对应极值时才反推方向。"""
+    if "best_feasible" not in traj and traj.get("path") and traj.get("origin") != "db":
+        summary, _, _ = archive_records(traj)
+        traj = {**summary, **traj}
+    declared = tr.declared_direction(traj)
+    if declared:
+        return declared
+    if (traj.get("objective_mode") or any(
+            isinstance(m, dict) and m.get("kind") == "objective" and m.get("direction")
+            and m.get("metric") == traj.get("objective") for m in traj.get("models") or [])):
+        return None
+    possible = set(tr.MODES)
+    for field in ("best_feasible", "pre_confirmation_candidate"):
+        candidate = traj.get(field) or {}
+        value = candidate.get("objective")
+        if value is None:
+            continue
+        scores = [r["objective"] for r in records if r.get("feasible") and r.get("objective") is not None
+                  and r.get("phase") != "confirmation"
+                  and (field == "best_feasible" or r.get("origin") != "reuse")]
+        if not scores:
+            return None
+        possible &= {mode for mode, choose in tr.MODES.items()
+                     if math.isclose(choose(scores), value, rel_tol=1e-10, abs_tol=1e-14)}
+    return next(iter(possible)) if len(possible) == 1 else None
 
 
 def targets_for(traj: dict, mode: str) -> list[dict]:
@@ -354,7 +375,9 @@ def reconstruct(traj: dict, summary: dict, records: list[dict], parameters: dict
     hints 是从库里同工程任务读来的（耦合缝是否保持中心、稳态窗口、物理角色取法）：存档不记这些，
     但历史重判要与旧任务同判据，所以按证据补上并写明来源任务。
     """
-    view = {**traj, "best_feasible": summary.get("best_feasible")}
+    view = {**traj, **{k: summary[k] for k in ("objective_mode", "models", "config",
+                                                  "pre_confirmation_candidate") if k in summary},
+            "best_feasible": summary.get("best_feasible")}
     spans = variable_spans(view, records, parameters)
     coords = [record["x"] for record in records if isinstance(record.get("x"), (list, tuple))]
     digits = detect_decimals(spans, coords)
@@ -388,6 +411,8 @@ def reconstruct(traj: dict, summary: dict, records: list[dict], parameters: dict
     joint_count = sum(str(record.get("label") or "").startswith("联合扰动") for record in records)
     axis_points = sum("axis" in record for record in records)
     mode = objective_mode(view, records) if sign is None else sign
+    if mode not in tr.MODES:
+        raise ValueError("主目标方向未知，无法重建定向搜索")
     options = {"seed": seed if seed is not None else 7, "perturbation": 0.10,
                "confirmationCount": confirm, "objective": view["objective"]}
     if hybrid is not None:
@@ -433,6 +458,8 @@ def reconstruct(traj: dict, summary: dict, records: list[dict], parameters: dict
                       for name, row in spans.items()},
             "decimals": digits, "baseline_index": baseline.get("index"),
             "fixed_parameters": len(params_list) - len(names), "objective_mode": mode,
+            "direction_source": ("override" if sign is not None else
+                                 "declared" if tr.declared_direction(view) else "inferred_from_extrema"),
             "limits": None,
         },
         "assumed": {
@@ -1048,6 +1075,7 @@ def initial_overlap(traj: dict, bo, records: list[dict]) -> dict:
 def trajectory_summary(traj: dict, points: list[dict]) -> dict:
     """一条轨迹的预算与首可行口径（计数沿用 trajectory.accounting）。"""
     counts = tr.accounting(points)
+    choose = tr.MODES.get(tr.declared_direction(traj))
     first = counts["first_feasible"]
     return {"task": traj["task"], "budget": traj["budget"], "points": len(points),
             "attempts": counts["attempts"], "measured": counts["measured"], "scored": counts["scored"],
@@ -1060,8 +1088,9 @@ def trajectory_summary(traj: dict, points: list[dict]) -> dict:
             "completion_status": traj["status"], "censored": first is None,
             "censor_kind": (None if first is not None else
                             "no_feasible" if traj["status"] == "completed" else "stopped"),
-            "best_objective": max((point["objective"] for point in points
-                                   if point["feasible"] and point["objective"] is not None), default=None)}
+            "best_objective": choose((p["objective"] for p in points if p["feasible"]
+                                      and p.get("phase") != "confirmation" and p["objective"] is not None),
+                                     default=None) if choose else None}
 
 
 def pair_rows(summaries: list[dict], infos: dict) -> list[dict]:
@@ -1386,6 +1415,11 @@ def build(trajectories: list[dict], *, ids: dict, decision_tasks: list[str], dec
         info["tube"] = tube_label(info)
         infos[traj["task"]] = info
         summary, records, parameters = archive_records(traj)
+        direction = objective_mode({**traj, **summary, "best_feasible": summary.get("best_feasible")}, records)
+        if direction is None:
+            reconstructions[traj["task"]] = {"skipped_reason": "主目标方向未知，未进行定向重建",
+                                               "digest": traj["digest"], "points": len(records)}
+            continue
         supplied = seed_hint(names.get(traj["task"]))
         seed = supplied if seed_override is None else seed_override
         tube = tube_override if tube_override is not None else info["cavities"]
@@ -1441,7 +1475,7 @@ def build(trajectories: list[dict], *, ids: dict, decision_tasks: list[str], dec
             })
         for row in perturbation:
             perturb_rows.append({**{key: info[key] for key in ("project_id", "tube")}, **row})
-        summaries.append(trajectory_summary(traj, traj["points"]))
+        summaries.append(trajectory_summary({**traj, "objective_mode": direction}, traj["points"]))
         rescore_totals.update(agreement["counts"])
         rescore_changed.extend(agreement["changed"])
         reconstructions[traj["task"]] = {
@@ -1573,9 +1607,10 @@ def totals(payload: dict) -> dict:
                  "strict_checked": sum(bool(row.get("strict")) for row in payload["leak"]),
                  "identical": sum(row.get("identical") == 1 for row in payload["leak"])
                  if any(row.get("identical") is not None for row in payload["leak"]) else None},
-        "unit_invariance": {"passed": sum(int(bool(item["unit_invariance"].get("passed")))
+        "unknown_directions": sum("skipped_reason" in r for r in payload["reconstruction"].values()),
+        "unit_invariance": {"passed": sum(int(bool(item.get("unit_invariance", {}).get("passed")))
                                          for item in payload["reconstruction"].values()),
-                            "total": len(payload["reconstruction"])},
+                            "total": sum("unit_invariance" in r for r in payload["reconstruction"].values())},
     }
 
 

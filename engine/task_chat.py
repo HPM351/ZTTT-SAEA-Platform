@@ -171,8 +171,15 @@ def _conversation_exists(db, key: str) -> bool:
 def _row_message(row: TaskChatMessage) -> Dict[str, Any]:
     """库里的一行还原成面板收到的消息（键同内存里的：role、content，答带 contextFacts，思考模式带 reasoning）。"""
     message: Dict[str, Any] = {"role": row.role, "content": row.content or ""}
-    if row.facts_json:
-        message["contextFacts"] = row.facts_json
+    facts = row.facts_json
+    if isinstance(facts, dict) and facts.get("status") in {"interrupted", "empty"}:
+        message.update(status=facts["status"], error=True)
+        facts = facts.get("facts")
+    if facts:
+        message["contextFacts"] = facts
+    if row.role == "ai" and not message["content"].strip():
+        message.setdefault("status", "empty")
+        message["error"] = True
     if row.reasoning:
         message["reasoning"] = row.reasoning
     return message
@@ -193,17 +200,21 @@ def _load_messages(task_id: str, *, allow_empty_on_error: bool = False) -> List[
         return []
 
 
-def _append_messages(task_id: str, messages: List[Dict[str, Any]]) -> None:
+def _append_messages(task_id: str, messages: List[Dict[str, Any]]) -> Optional[bool]:
     """一轮问答落库。只给任务库里真实存在的任务记（测试里的假任务号不进库，同 llm_store.record）；
     文档模式那条固定对话也记；几个任务合在一起的对话要每个任务都在。"""
     try:
         with SessionLocal.begin() as db:
             if not _conversation_exists(db, task_id):
-                return
+                return False
             now = time.time()
             for message in messages:
+                facts = message.get("contextFacts")
+                if message.get("status") in {"interrupted", "empty"}:
+                    facts = {"status": message["status"], "facts": facts}
                 db.add(TaskChatMessage(task_id=task_id, role=message.get("role"), content=str(message.get("content") or ""),
-                                       reasoning=message.get("reasoning") or None, facts_json=message.get("contextFacts"), ts=now))
+                                       reasoning=message.get("reasoning") or None, facts_json=facts, ts=now))
+        return True
     except Exception:  # noqa: BLE001 红线：写库失败不阻塞对话
         logger.exception("AI 对话记录写库失败，对话照常进行")
 
@@ -240,7 +251,13 @@ def _publish_turn(task_id, session, turn):
         # A late answer after switching workspaces or deleting a task belongs to the old session.
         if _sessions.get(task_id) is not session:
             return
-        _append_messages(task_id, turn)
+        for entry in turn:
+            if entry["role"] == "ai" and not str(entry.get("content") or "").strip():
+                entry.setdefault("status", "empty")
+                entry["error"] = True
+        if _append_messages(task_id, turn) is False and key_task_ids(task_id):
+            _sessions.pop(task_id, None)
+            return
         session.messages = [*session.messages, *turn]
 
 
@@ -276,7 +293,8 @@ def forget(task_id: str, also=()) -> None:
     """任务从库里删掉了：内存里它的会话也丢掉，不然后端重启之前面板还读得到已删任务的对话。
     also 是和它合在一起记的那几条对话（调用方删任务时一并把库里的行删了），内存里的也要丢。"""
     with _sessions_lock:
-        for key in dict.fromkeys([task_id, *also]):
+        in_flight = [key for key in _sessions if task_id in key_task_ids(key)]
+        for key in dict.fromkeys([task_id, *also, *in_flight]):
             _sessions.pop(key, None)
 
 
@@ -365,12 +383,20 @@ def _summary_line(row: Any) -> str:
         elif best.get("效率") is not None:
             unit = units.get("效率", "")
             what = f"最优点效率 {best['效率']}"
+        elif best.get("得分") is not None:
+            what, unit = f"最优得分 {best['得分']}", ""
         else:
             what = ""
         if what:
             if unit:
                 what += {"1": "（比值）", "%": "%", "％": "%"}.get(unit, f" {unit}")
-            parts.append(what + (f"（第 {best['第几个点']} 个点）" if best.get("第几个点") is not None else ""))
+            if best.get("代号") is not None:
+                what += f"（第 {best['代号']} 代，个体 {best.get('个体号')}）"
+            elif best.get("第几组") is not None:
+                what += f"（第 {best['第几组']} 组）"
+            elif best.get("第几个点") is not None:
+                what += f"（第 {best['第几个点']} 个点）"
+            parts.append(what)
     return "，".join(parts) if parts else "没有可用的点"
 
 
@@ -443,6 +469,10 @@ def _build_prompt(
     for m in messages[-24:]:
         role = m.get("role", "user")
         content = str(m.get("content") or "")
+        if m.get("error") or m.get("status") in {"interrupted", "empty"} or (role == "ai" and not content.strip()):
+            if len(prompt) > 1 and prompt[-1][0] == "user":
+                prompt.pop()
+            continue
         if content:
             prompt.append((role, content))
     prompt.append(("user", question))
@@ -499,6 +529,7 @@ def discuss(
         count = len(session.messages)
     return {
         "reply": reply,
+        **({"error": True, "status": "empty", "message": "模型未返回正文，请重试。"} if not reply.strip() else {}),
         "history_count": count,
         "actions": [{"tool": f} for f in facts],
     }
@@ -571,6 +602,12 @@ def discuss_stream(
 
         try:
             yield from _run_client(client)
+        except GeneratorExit:
+            if reply_parts or reasoning_parts:
+                _publish_turn(task_id, session, [{"role": "user", "content": question},
+                    {"role": "ai", "content": "".join(reply_parts), "reasoning": "".join(reasoning_parts),
+                     "status": "interrupted", "error": True, "contextFacts": facts}])
+            raise
         except Exception as exc:
             # 一个字都没发出去才重试，已经发出一半的照原样留住。顺序：参数不被接受先同模型关思考，
             # 再按设置页配的备用模型链换模型（12-12 接线：chat_llm.fallback_models 之前只存不用）
@@ -597,10 +634,10 @@ def discuss_stream(
             if exc is not None:
                 # If the user already received partial tokens before disconnect/error, keep them intact
                 partial = "".join(reply_parts).strip()
-                if partial:
+                if partial or reasoning_parts:
                     ai_entry: Dict[str, Any] = {
                         "role": "ai",
-                        "content": partial,
+                        "content": partial, "status": "interrupted", "error": True,
                         "contextFacts": facts,
                     }
                     if reasoning_parts:
@@ -623,6 +660,9 @@ def discuss_stream(
         turn = [{"role": "user", "content": question}, ai_entry]
         _publish_turn(task_id, session, turn)
         count = len(session.messages)
+    if not reply_text.strip():
+        yield {"event": "error", "data": {"message": "模型未返回正文，请重试。"}}
+        return
     yield {
         "event": "done",
         "data": {

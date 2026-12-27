@@ -153,6 +153,28 @@ class CalcScoreTests(unittest.TestCase):
         self.assertAlmostEqual(calc_score({"x": 1.0}, [min_target]), 100.0, places=6)
         self.assertNotEqual(calc_score({"f": 3.3}, [target_target]), -1e7)
 
+    def test_closed_frequency_and_wave_boundaries_are_unit_invariant(self):
+        for unit in (1., 1e9):
+            target = dict(name="F", mode="target", extractMethod="freq_peak", target_val=5.8 * unit,
+                          tolerance=.1 * unit, constraints=dict(enable=True, max_diff=.1 * unit,
+                                                                max_side_ratio=10, max_side_ratio_B=10))
+            for algo in ("SAEA-GA", "PSO", "BO"):
+                at_edge = {"F": 5.9 * unit, "F_side_ratio": .1 + 1e-17}
+                self.assertTrue(score_and_validity(at_edge, [target], algo)[1])
+                for outside in (dict(F=5.90000001 * unit), dict(F_side_ratio=.10000001)):
+                    self.assertFalse(score_and_validity({**at_edge, **outside}, [target], algo)[1])
+                wave = dict(name="P", mode="maximize", constraints=dict(enable=True, max_fluc=10))
+                raw = {"P": 1., "P_fluc_rel": .1 + .2}
+                self.assertTrue(score_and_validity(raw, [wave], algo)[1])
+                self.assertFalse(score_and_validity(dict(raw, P_fluc_rel=.300001), [wave], algo)[1])
+
+    def test_non_frequency_point_does_not_require_an_old_extremum_marker(self):
+        target = dict(name="P", mode="maximize", extractMethod="time_mean", require_extremum=True,
+                      constraints=dict(enable=True, max_fluc=10))
+        for algo in ("SAEA-GA", "PSO", "BO"):
+            valid = score_and_validity({"P":2., "P_fluc_rel":.01}, [target], algo)[1]
+            self.assertTrue(valid)
+
     def test_bo_penalty_is_continuous_at_hard_boundary(self):
         target = {
             "name": "x",
@@ -265,6 +287,7 @@ class CalcScoreTests(unittest.TestCase):
         target = {
             "name": "s11",
             "mode": "minimize",
+            "extractMethod": "freq_point",
             "reference_scale": 10.0,
             "weight": 1.0,
             "require_extremum": True,

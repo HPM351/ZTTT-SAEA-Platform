@@ -22,10 +22,83 @@ def validate_request(config):
         raise ValueError("请至少配置一个优化目标")
     if config.algo.nPop < 1 or config.algo.nGen < 1:
         raise ValueError("种群数量和迭代代数必须大于 0")
+    if config.algo.type in COLD_BO_TYPES and config.algo.bo is None:
+        from schemas import BoConfig
+        config.algo.bo = BoConfig()
     if config.algo.type not in COLD_BO_TYPES:
         validate_fluctuation_pair(config.targetsList)
+        validate_cst_targets(config.targetsList)
+        if config.algo.type not in ("BO", "PSO", "SAEA-GA"):
+            raise ValueError("不支持的优化算法")
+        from .task_saea import injection_vector, _batch_parameters
+        names, bounds, _ = _batch_parameters(config.model_dump())
+        if config.algo.type == "SAEA-GA":
+            if config.algo.nPop < 2:
+                raise ValueError("遗传算法每代至少需要两个个体")
+            if config.algo.ga is None:
+                from schemas import GaConfig
+                config.algo.ga = GaConfig(recCode="xovdp", pc=.7, mutCode="mutuni", pm=.25)
+            ga = config.algo.ga
+            if not 0 <= ga.pc <= 1 or not 0 <= ga.pm <= 1:
+                raise ValueError("交叉和变异概率必须在 0 到 1 之间")
+            limits = ga.autoMutRange
+            if ga.useAutoMut and (not limits or len(limits) != 2 or not 0 <= limits[0] <= limits[1] <= 100):
+                raise ValueError("自动变异阶段须按顺序填写两个 0 到 100 之间的百分数")
+        if config.algo.type in ("PSO", "SAEA-GA"):
+            injection_vector(config.algo.injectJson, names, bounds)
+        validate_batch_targets(config.targetsList)
         if config.algo.bo and config.algo.bo.maxCalls is not None:
             raise ValueError("只有逐点 BO 支持锁定总仿真次数，请移除其他算法的 maxCalls")
+
+
+def validate_batch_targets(targets):
+    """旧批次算法使用软惩罚。把界面约定的频谱默认值写入可保存的实际配置。"""
+    from .bo_cold import FREQUENCY_METHODS, required_number
+    if not any(t.get("mode") != "display_only" for t in targets):
+        raise ValueError("至少需要一个计分目标")
+    for target in targets:
+        mode = target.get("mode", "maximize")
+        if mode == "display_only":
+            continue
+        name = target["name"]
+        if (mode not in ("target", "minimize", "maximize") or not (target.get("path") or "").strip()
+                or required_number(target.get("weight", 1), name + "权重") < 0
+                or required_number(target.get("reference_scale", 1), name + "参考尺度") <= 0):
+            raise ValueError(f"{name} 需填写目标模式、结果路径、正参考尺度及非负权重")
+        constraints = target.get("constraints")
+        if constraints is None:
+            constraints = {}
+        if not isinstance(constraints, dict) or not isinstance(constraints.get("enable", False), bool):
+            raise ValueError(f"{name} 的约束格式无效")
+        method = target.get("extractMethod", "time_mean")
+        if constraints.get("enable") and constraints.get("max_fluc") is not None:
+            if (method != "time_mean" or constraints.get("fluc_type", "relative") not in ("relative", "absolute")
+                    or required_number(constraints["max_fluc"], name + "波动上限") < 0):
+                raise ValueError(f"{name} 需要时域均值、有效的波动类型和非负波动上限")
+        if mode == "target":
+            center = required_number(target.get("target_val"), name + "目标值")
+            if method in FREQUENCY_METHODS and center <= 0:
+                raise ValueError(f"{name} 的目标频率须大于零")
+            width = required_number(target.get("tolerance", 0), name + "容差")
+            if width < 0:
+                raise ValueError(f"{name} 容差不能为负数")
+            if constraints.get("enable"):
+                if constraints.get("max_diff") is not None and required_number(
+                        constraints["max_diff"], name + "最大偏离") < width:
+                    raise ValueError(f"{name} 最大偏离不能小于目标容差")
+                if method in FREQUENCY_METHODS:
+                    if constraints.get("max_side_ratio") is None:
+                        constraints["max_side_ratio"] = 10.0
+                    target.setdefault("tolerance", width)
+                    soft = required_number(constraints["max_side_ratio"], name + "杂模比上限")
+                    hard = constraints.get("max_side_ratio_B")
+                    if soft < 0 or (hard is not None and required_number(hard, name + "杂模比失效线") < soft):
+                        raise ValueError(f"{name} 杂模比上限须非负且不能大于失效线")
+        elif constraints.get("enable"):
+            low = required_number(constraints["min"], name + "下限") if constraints.get("min") is not None else -math.inf
+            high = required_number(constraints["max"], name + "上限") if constraints.get("max") is not None else math.inf
+            if low > high:
+                raise ValueError(f"{name} 的下限不能大于上限")
 
 
 def _policy(config, run_root):
@@ -42,12 +115,18 @@ def _policy(config, run_root):
 def _budget(policy, limit, *, unknown_history=False):
     # 历史可能在预览之后增多。按用户请求的复验数留位，开跑时再按真实排入的点计数。
     verify = policy.reuse["verify"] if policy.reuse["enabled"] else 0
-    fixed = policy.opening_count + policy.confirm_calls
+    fixed = policy.opening_count + policy.confirm_calls + policy.magic_calls
     reserved = fixed + policy.search_calls + verify
+    joint = [p for p in policy.initial if p.get("pair")]
+    spread = sum(p["label"] in ("铺开", "开局建议") for p in policy.initial)
     return {"opening": policy.opening_count, "search": policy.search_calls,
-            "confirmation": policy.confirm_calls, "verify_requested": verify,
+            "spread_requested": policy.hybrid_random, "spread_actual": spread, "joint_actual": len(joint),
+            "spread_skipped": max(0, policy.hybrid_random - spread),
+            "joint_pairs": [[policy.names[i] for i in p["pair"]] for p in joint],
+            "confirmation": policy.confirm_calls + policy.magic_calls, "verify_requested": verify,
+            **({"magic": 1, "cst_confirmation": 0} if policy.magic_calls else {}),
             "verify_used": len(policy.reuse_points), "limit": limit,
-            "upper_bound": reserved if unknown_history else policy.max_calls,
+            "upper_bound": reserved if unknown_history else policy.total_solves,
             "reserved_total": reserved, "minimum": fixed + verify + 1}
 
 
@@ -137,6 +216,8 @@ def _estimate(config, db, calls):
 
 def prepare_start(config, *, factory, run_root=None):
     """在已校验工程摘要的新任务配置上冻结计划。启动只验预算，绝不改动 nGen。"""
+    from .cst_wrapper import validate_project_parameters
+    validate_project_parameters(config)
     policy = _policy(config, run_root)
     limit = (config["algo"].get("bo") or {}).get("maxCalls")
     if limit is not None:
@@ -174,12 +255,15 @@ def _history_summary(policy, status):
 def _check_project(policy, report, sample_result):
     """用已保存的数据核对名称及路径。没有 Result 的首次仿真不能按错误阻断。"""
     from .cst_external import NoSavedResults, preview_cst_results
-    from .cst_wrapper import parse_cst_parameters
+    from .cst_wrapper import parse_cst_parameters, NoEditableParameters
 
     source = Path(policy.config["cstPath"])
     errors, warnings = report["errors"], report["warnings"]
     try:
-        params = parse_cst_parameters(str(source))
+        params = parse_cst_parameters(str(source), require_numeric=True)
+    except NoEditableParameters as exc:
+        errors.append(str(exc))
+        params = {}
     except (OSError, ValueError):
         params = {}
     if not params:
@@ -188,6 +272,14 @@ def _check_project(policy, report, sample_result):
         missing = {p["name"] for p in policy.config["paramsList"]}.difference(params)
         if missing:
             errors.append("工程可编辑参数中未找到：" + "、".join(sorted(missing)))
+    if policy.config.get("projectParameterStamp"):
+        from .project_evidence import parameter_stamp
+        if parameter_stamp(source, params) != policy.config["projectParameterStamp"]:
+            errors.append("工程参数来源、复制模式或原始数值已改变，请重新读取工程。")
+    changed = [p["name"] for p in policy.config["paramsList"]
+               if p["name"] in params and p.get("val") != params[p["name"]]]
+    if changed:
+        warnings.append("以下变量的配置基准与工程原值不同，请确认：" + "、".join(changed))
     conflict = policy.check_project_units(str(source))
     if conflict:
         warnings.append(str(conflict))
@@ -255,6 +347,7 @@ def preview_bo(config, max_calls=None, *, db, run_root=None, sample_result=False
         policy = _policy(cfg, run_root)
         report["objective"] = policy.objective
         report["project"]["roles"] = {k: policy.named(k) for k in policy.roles if policy.named(k)}
+        report["project"]["idle_modules"] = policy.idle_modules()
         if max_calls is not None:
             minimum = _budget(policy, max_calls)["minimum"]
             suggested = max(1, max_calls - minimum + 1)
@@ -276,7 +369,7 @@ def preview_bo(config, max_calls=None, *, db, run_root=None, sample_result=False
             requested = policy.reuse["verify"]
             cfg["algo"]["bo"]["reuse"] = {"enabled": False, "verify": 0}
             if max_calls is not None:
-                cfg["algo"]["nGen"] = max(1, max_calls - policy.opening_count - policy.confirm_calls)
+                cfg["algo"]["nGen"] = max(1, max_calls - policy.opening_count - policy.confirm_calls - policy.magic_calls)
             policy = _policy(cfg, run_root)
             status = _adopt(policy, db=db)
             report["cold_start"] = {
@@ -293,7 +386,7 @@ def preview_bo(config, max_calls=None, *, db, run_root=None, sample_result=False
         _check_project(policy, report, sample_result)
         if not report["errors"] and db is not None:
             try:
-                duration = _estimate(cfg, db, report["budget"]["upper_bound"])
+                duration = _estimate(cfg, db, report["budget"]["upper_bound"] - policy.magic_calls)
                 if duration:
                     report["duration"] = duration
             except Exception:

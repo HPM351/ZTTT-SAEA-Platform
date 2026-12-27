@@ -308,7 +308,9 @@ test("stored BO switches load into the page's shape whatever their age", () => {
   assert.deepEqual([old.physics.quota.enabled, old.llmAssist.precheck], [true, false]);
   assert.equal(old.llmAssist.warmStart.control, true);
   assert.deepEqual(snapshot(old.llmAssist.warmStart.windowTubes), ["c10", "aco_fr"]);
-  for (const key of ["perturbation", "confirmationCount", "pauseAfterSensitivity"]) assert.equal(key in old, false);
+  for (const key of ["perturbation", "pauseAfterSensitivity"]) assert.equal(key in old, false);
+  assert.equal(old.confirmationMode, "off");
+  assert.equal(old.confirmationCount, 0);
   // a plain run: what was switched off stays off
   const plain = page.normalizeBo({ band: { enabled: false }, lock: { enabled: false }, trust: { challengers: false },
     physics: { workingRatio: false }, llmAssist: { enabled: false } });
@@ -357,7 +359,8 @@ test("the page sends the engine only the keys it reads", () => {
   const payload = page.buildConfigPayload();
   assert.equal("selectedHistoryPath" in payload, false);
   const bo = payload.algo.bo;
-  assert.equal(bo.confirmationCount, 2);
+  assert.equal(bo.confirmationMode, "off");
+  assert.equal(bo.confirmationCount, 0);
   for (const key of ["perturbation", "pauseAfterSensitivity", "anchor", "roles", "cavities", "customRoles", "discernible"]) {
     assert.equal(key in bo, false, key);
   }
@@ -592,30 +595,35 @@ test("cross-tube references use the server catalog and flag unsupported saved ke
   assert.doesNotMatch(select, /\btag\b/);
 });
 
-test("the simulation budget shown on the page follows the engine's opening layout", () => {
+test("the CST-only progress denominator follows the opening layout and excludes the independent MAGIC solve", () => {
   const config = { paramsList: [], algo: { type: "SAEA-GA", nGen: 50, bo: null } };
   const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "BO_CONFIRM_COUNT", "defaultBo", "normalizeBo", "sanitizeBo", "boRoleValue", "boJointKept",
     "chooseOptimizer", "coldBoReuseBudget", "coldBoInitialBudget", "coldBoBudget"], {
-    config, computed: computedLike, isColdBo: computedLike(() => config.algo.type === "BO-COLD"), runtimeTotal: ref(0),
+    config, computed: computedLike, isColdBo: computedLike(() => config.algo.type === "BO-COLD"), runtimeTotal: ref(0), isRunning: ref(false),
   });
   config.algo.bo = page.defaultBo();
+  page.isRunning.value = true;
+  page.chooseOptimizer("BO-COLD");
+  assert.equal(config.algo.type, "SAEA-GA");
+  assert.equal(config.algo.nGen, 50);
+  page.isRunning.value = false;
   page.chooseOptimizer("BO-COLD");
   assert.equal(config.algo.nGen, 30);
   assert.equal("maxCalls" in config.algo.bo, false);
   const variable = name => ({ name, opt: true });
   // New runs get 12 spread points, 30 search steps and 3 confirmations. Joint probes vary by project.
   config.paramsList = [variable("x")];
-  assert.deepEqual([page.coldBoInitialBudget.value, page.coldBoBudget.value], [13, 46]);
+  assert.deepEqual([page.coldBoInitialBudget.value, page.coldBoBudget.value], [13, 43]);
   config.paramsList = ["anode_cavity_r", "slot_angle", "cathode_r", "Va", "slot_z2", "plug_angle", "anode_cavity_angle"].map(variable);
   assert.equal(page.boRoleValue("voltage"), null);
-  assert.deepEqual([page.coldBoInitialBudget.value, page.coldBoBudget.value], [15, 48]);
+  assert.deepEqual([page.coldBoInitialBudget.value, page.coldBoBudget.value], [15, 45]);
   // A saved task predating per-project role mapping still uses its original layout.
   config.algo.bo = page.normalizeBo({});
   config.algo.nGen = 24;
-  assert.deepEqual(snapshot([page.coldBoInitialBudget.value, page.coldBoBudget.value]), [15, 42]);
+  assert.deepEqual(snapshot([page.coldBoInitialBudget.value, page.coldBoBudget.value]), [15, 39]);
   // joint probes switched off: a spread-only opening, baseline + spread points, and the budget follows
   config.algo.bo.jointPerturbation = false;
-  assert.deepEqual(snapshot([page.coldBoInitialBudget.value, page.coldBoBudget.value]), [11, 38]);
+  assert.deepEqual(snapshot([page.coldBoInitialBudget.value, page.coldBoBudget.value]), [11, 35]);
   config.algo.bo.jointPerturbation = true;
   // a tube without the cavity/slot pair: one pair left
   config.paramsList = ["cathode_r", "Va", "d1", "d2"].map(variable);
@@ -857,8 +865,8 @@ test("resuming a stopped task from its checkpoint attaches the page to the runni
 
 test("a switch the engine cannot use this time says so", () => {
   const config = { paramsList: [{ name: "Va", opt: true }, { name: "cathode_r", opt: true }], targetsList: [], algo: { type: "BO-COLD", bo: null } };
-  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "defaultBo", "boRoleValue", "isBoFrequencyTarget", "boFrequencyTarget", "boBandWidth", "boVoltageWarning", "boIdleReasons", "boRescueHint"], {
-    config, computed: computedLike,
+  const page = loadHandlers("CstOpt", ["DEFAULT_ROLES", "defaultBo", "boRoleValue", "isBoFrequencyTarget", "boFrequencyTarget", "boBandWidth", "effectiveBoRole", "boVoltageWarning", "boIdleReasons", "boRescueHint"], {
+    config, plan: {preview:null}, computed: computedLike,
   });
   config.algo.bo = page.defaultBo();
   config.algo.bo.physics.workingRatio.enabled = true;
@@ -873,6 +881,11 @@ test("a switch the engine cannot use this time says so", () => {
   config.targetsList = [{ ...frequency, mode: "maximize" }];
   assert.equal(page.boIdleReasons.value.lock, noBand);
   config.targetsList = [frequency];
+  assert.match(page.boIdleReasons.value.workingRatio, /电压角色/);
+  page.plan.preview = { project: { roles: { voltage: "Va" } } };
+  assert.equal(page.boIdleReasons.value.workingRatio, "");
+  assert.equal(page.boRoleValue("voltage"), null);
+  page.plan.preview = null;
   assert.match(page.boIdleReasons.value.workingRatio, /电压角色/);
   config.algo.bo.roles.voltage = "Va";
   assert.deepEqual(snapshot(page.boIdleReasons.value), { band: "", lock: "", anchor: "", workingRatio: "" });
@@ -1493,17 +1506,17 @@ test("the guide's round budget is the same sum the joint-optimization page shows
     "JOINT_STEP", "DEMO_LHS_COORDS", "DEMO_LLM_COORDS", "openingState", "openingVisual", "overviewState",
     "BUDGET_OPTIONS", "BUDGET_KEYS", "budgetChipX", "budgetState", "budget", "REUSE_OPTIONS", "reuseChipX",
   ], guideBindings(), "components");
-  // 1 baseline + 12 spread (including LLM) + 4 joint points + 30 search + up to 3 confirmations
-  assert.deepEqual(snapshot([page.openingVisual.value.total, page.budget.value.total]), [17, 50]);
+  // 1 baseline + 12 spread (including LLM) + 4 joint points + 30 search, with verification outside the search budget
+  assert.deepEqual(snapshot([page.openingVisual.value.total, page.budget.value.total]), [17, 47]);
   assert.deepEqual(snapshot(page.budget.value.counts),
-    { reuse: 0, baseline: 1, opening: 16, search: 30, confirm: 3 });
+    { reuse: 0, baseline: 1, opening: 16, search: 30, confirm: 0 });
   // the joint points move a tenth of the range, so a baseline sitting on a limit loses one of them
   assert.equal(page.JOINT_STEP, 0.1);
   page.openingState.pinnedEdge = true;
-  assert.deepEqual(snapshot([page.openingVisual.value.jointTotal, page.openingVisual.value.total, page.budget.value.total]), [3, 16, 49]);
+  assert.deepEqual(snapshot([page.openingVisual.value.jointTotal, page.openingVisual.value.total, page.budget.value.total]), [3, 16, 46]);
   page.openingState.pinnedEdge = false;
   page.budgetState.nGen = 15;
-  assert.equal(page.budget.value.total, 35);
+  assert.equal(page.budget.value.total, 32);
   // quota marks show up only when the demo's quota is switched on: every fifth step, at most five
   assert.equal(page.budget.value.quotaMarks.length, 3);
   page.overviewState.quotaOn = false;
@@ -1522,15 +1535,15 @@ test("the guide's round budget is the same sum the joint-optimization page shows
   assert.ok(page.reuseChipX(8) + 56 <= page.budgetChipX(15), "the re-verification chips do not reach the search-step chips");
   page.budgetState.reuse = 4;
   assert.equal(page.budget.value.counts.reuse, 4);
-  assert.equal(page.budget.value.total, 4 + 1 + 16 + 40 + 3);
+  assert.equal(page.budget.value.total, 4 + 1 + 16 + 40);
   assert.equal(page.budget.value.x.reuse, 18);
   assert.ok(page.budget.value.x.baseline > 18, "the baseline moves right, the re-verification points come first");
   assert.ok(Math.abs(page.budget.value.x.reuse + page.budget.value.w.reuse - page.budget.value.x.baseline) < 1e-9);
-  assert.match(page.budget.value.legend, /^合计 64 次仿真 = 复验 4 \+ 基准 1/);
+  assert.match(page.budget.value.legend, /^合计 61 次仿真 = 复验 4 \+ 基准 1/);
   assert.match(page.budget.value.titles.reuse, /历史复验 4 次：同一工程改目标后重判仍可用的设计，排在开局设计之前重测一遍/);
   // zero re-verification points draw no segment and leave the sum alone
   page.budgetState.reuse = 0;
-  assert.equal(page.budget.value.total, 60);
+  assert.equal(page.budget.value.total, 57);
   assert.equal(page.budget.value.counts.reuse, 0);
   assert.equal(page.budget.value.legend.includes("复验"), false);
   assert.match(page.budget.value.titles.reuse, /只重判不新增仿真/);
@@ -1879,13 +1892,15 @@ test("a blank filter shows every point and the slider bounds leave a blank filte
     config: { paramsList: [], targetsList: [{ name: "效率", mode: "maximize" }], algo: {} },
     scatterChart: { setOption: (option) => setOption.push(option) } }));
   page.refreshScatterFilter();
-  assert.equal(setOption[0].series[0].data.length, 4);                    // nothing typed: no filtering, the point without a score included
+  assert.equal(setOption[0].series[0].data.length, 3);
+  assert.equal(setOption[0].series[1].data.length, 1); // unscored, independent of the colour scale
   const range = (axis) => [axis.min, axis.max, axis.interval];
   assert.deepEqual(range(setOption[0].xAxis), [0, 5, 1]);                 // points 1..4: whole ticks, nothing below zero
   assert.deepEqual(range(setOption[0].yAxis), [49, 51, 0.5]);             // one distinct value: half a unit either side
   page.scatterFilterScore.value = 0;
   page.refreshScatterFilter();
-  assert.deepEqual(setOption[1].series[0].data.map((d) => d[7]), [300, 20, null]);
+  assert.deepEqual(setOption[1].series[0].data.map((d) => d[7]), [300, 20]);
+  assert.equal(setOption[1].series[1].data.length, 0);
   page.updateScatterBounds();
   assert.deepEqual([page.scatterSliderMin.value, page.scatterSliderMax.value], [-253534, 400]);
   page.scatterFilterScore.value = 1e9;                                    // typed outside the data: pulled back so points stay visible
@@ -2034,13 +2049,13 @@ test("the header pill gets the task's name, project path and progress from the b
   const { page, islandState, urls } = headerSync(running, states);
   await page.syncGlobalTaskState();
   assert.deepEqual(urls, ["/api/get_running_task"]);
-  assert.deepEqual(snapshot({ ...islandState.CstOpt }), { isRunning: true, taskId: "sim_live", taskName: "三臂C", filePath: "x.cst", progress: 65 });
+  assert.deepEqual(snapshot({ ...islandState.CstOpt }), { isRunning: true, taskId: "sim_live", taskName: "三臂C", filePath: "x.cst", progress: 65, progressTotal: 46 });
 });
 
 test("after a refresh the pill knows the running task before its page has taken it over", async () => {
   const { page, islandState } = headerSync(running);
   await page.syncGlobalTaskState();
-  assert.deepEqual(snapshot({ ...islandState.CstOpt }), { isRunning: true, taskId: "sim_live", taskName: "三臂C", filePath: "x.cst", progress: 65 });
+  assert.deepEqual(snapshot({ ...islandState.CstOpt }), { isRunning: true, taskId: "sim_live", taskName: "三臂C", filePath: "x.cst", progress: 65, progressTotal: 46 });
 });
 
 test("a poll that is older than what the page just heard cannot move the progress back", async () => {
@@ -2055,7 +2070,7 @@ test("another task starts from its own progress, not from the previous task's", 
   const states = islandStates();
   Object.assign(states.CstOpt, { isRunning: true, taskId: "sim_old", taskName: "旧任务", filePath: "old.cst", progress: 100 });
   await headerSync({ ...running, task_id: "sim_new", task_name: "新任务", currentGen: 3, totalGen: 10 }, states).page.syncGlobalTaskState();
-  assert.deepEqual(snapshot({ ...states.CstOpt }), { isRunning: true, taskId: "sim_new", taskName: "新任务", filePath: "x.cst", progress: 30 });
+  assert.deepEqual(snapshot({ ...states.CstOpt }), { isRunning: true, taskId: "sim_new", taskName: "新任务", filePath: "x.cst", progress: 30, progressTotal: 10 });
 });
 
 test("an answer without the task record leaves what the page wrote alone", async () => {
@@ -2071,7 +2086,7 @@ test("an answer without the task record leaves what the page wrote alone", async
 
 test("when nothing runs any more the pill is cleared", async () => {
   const states = islandStates();
-  Object.assign(states.CstOpt, { isRunning: true, taskId: "sim_live", taskName: "三臂C", filePath: "x.cst", progress: 65 });
+  Object.assign(states.CstOpt, { isRunning: true, taskId: "sim_live", taskName: "三臂C", filePath: "x.cst", progress: 65, progressTotal: 46 });
   await headerSync({ status: "none" }, states).page.syncGlobalTaskState();
   assert.deepEqual(snapshot({ ...states.CstOpt }), { isRunning: false, taskId: null, taskName: "三臂C", filePath: "x.cst", progress: 0 });
 });
@@ -2266,7 +2281,7 @@ test("an import cannot switch to an unpreviewed source while the preview request
   const requests = [];
   let finish;
   const page = loadHandlers("Settings", ["previewWorkspaceImport", "executeWorkspaceImport"], {
-    importSourcePath, importPreview, previewingImport: ref(false), importingWorkspace: ref(false), message,
+    importSourcePath, importMagicDir: ref(""), importPreview, previewingImport: ref(false), importingWorkspace: ref(false), message,
     axios: { post: (_url, body) => { requests.push(body); return new Promise(resolve => { finish = resolve; }); } },
   });
   const pending = page.previewWorkspaceImport();
@@ -2277,6 +2292,37 @@ test("an import cannot switch to an unpreviewed source while the preview request
   await page.executeWorkspaceImport();
   assert.equal(requests.length, 1);
   assert.equal(requests[0].dry_run, true);
+});
+
+test("workspace migration binds the separate MAGIC archive to the exact preview", async () => {
+  const importMagicDir = ref("magic-A"), importPreview = ref(null), requests = [];
+  let finish;
+  const page = loadHandlers("Settings", ["previewWorkspaceImport", "executeWorkspaceImport"], {
+    importSourcePath: ref("db-A"), importMagicDir, importPreview,
+    previewingImport: ref(false), importingWorkspace: ref(false), message,
+    axios: { post: (_url, body) => {
+      requests.push(body);
+      if (!body.dry_run) throw Error("unexpected import");
+      return new Promise(resolve => { finish = resolve; });
+    } },
+  });
+  const pending = page.previewWorkspaceImport();
+  importMagicDir.value = "magic-B";
+  finish({ data: { source: {} } });
+  await pending;
+  assert.equal(importPreview.value, null);
+  const second = page.previewWorkspaceImport();
+  finish({ data: { source: {} } });
+  await second;
+  assert.equal(importPreview.value.requestedMagicDir, "magic-B");
+  importMagicDir.value = "magic-C";
+  await page.executeWorkspaceImport();
+  importMagicDir.value = "magic-B";
+  importPreview.value.source.magic_problem = "archive missing";
+  await page.executeWorkspaceImport();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map(r => r.magic_runs_dir), ["magic-A", "magic-B"]);
+  assert.ok(requests.every(r => r.dry_run));
 });
 
 test("skipping CST applies an explicitly chosen database; reopening only for CST keeps the current database", async () => {
@@ -2361,7 +2407,7 @@ test("检查台给跑完的任务追加点数：按后端说过的预算报新�
   const page = loadHandlers("CstOpt", ["extendOptimization"], {
     extendableTask: ref({ id: "sim_point", status: "completed", can_extend: true, extend_unit: "点" }),
     extendPlan: ref({ budget: 1, completed: 3, total: 4, unit: "点", resume: "precise", resume_note: null }),
-    extendCount: ref(2), extendUnit: ref("点"), extendBudgetWord: ref("逐点选点预算"), isExtending: ref(false),
+    runtimeTotal: ref(4), extendCount: ref(2), extendUnit: ref("点"), extendBudgetWord: ref("逐点选点预算"), isExtending: ref(false),
     isRunning: ref(false), displayedTaskId: ref("sim_point"), currentTaskId: ref("sim_point"),
     autoTrackLatest: ref(false), pauseState: ref("none"), isColdBo: ref(true), islandState: null,
     doneSteps: ref(3), totalGen: ref(4), selectLatestColdBoPoint() {}, updateInspectorChart() {},
@@ -2375,6 +2421,7 @@ test("检查台给跑完的任务追加点数：按后端说过的预算报新�
   await page.extendOptimization();
   assert.equal(sent.length, 1);
   assert.equal(sent[0].url, "/api/extend_optimization/sim_point");
+  assert.equal(page.runtimeTotal.value, 6);
   assert.equal(sent[0].body.extra, 2);                    // 增量原样交给后端，页面不自己算新预算
   assert.equal(page.currentTaskId.value, "sim_point");
   assert.ok(page.logs.value.some(line => line.includes("逐点选点预算 1 点") && line.includes("新逐点选点预算 3 点")));
@@ -2435,7 +2482,7 @@ test("检查台的追加增量必须是正整数，未选中跑完的任务不�
   const errors = [];
   const page = loadHandlers("CstOpt", ["extendOptimization"], {
     extendableTask: ref({ id: "sim_point", status: "completed", can_extend: true }),
-    extendPlan: ref(null), extendCount: ref(0), extendUnit: ref("点"), isExtending: ref(false),
+    runtimeTotal: ref(0), extendPlan: ref(null), extendCount: ref(0), extendUnit: ref("点"), isExtending: ref(false),
     isRunning: ref(false), displayedTaskId: ref("sim_point"), currentTaskId: ref(null),
     autoTrackLatest: ref(false), pauseState: ref("none"), isColdBo: ref(false), islandState: null,
     doneSteps: ref(0), totalGen: ref(0), selectLatestColdBoPoint() {}, updateInspectorChart() {},

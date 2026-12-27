@@ -7,7 +7,8 @@
       <p v-if="!history">如需让 Agent 申请导入，请先开启历史查询。关闭时仍可预览工程中已有的 CST 结果。</p>
       <p v-else-if="allowImport">Agent 可在预览后申请导入。请逐次在本机弹窗中核对工程、目标数据库和数据集。确认后才会写入。</p>
       <p v-else>默认只预览已有的 CST 结果，不写数据库。已接入的客户端需要更新配置才能获得导入权限。</p>
-      <p v-if="changed">权限调整只对新配置生效。{{kit ? '请让 Agent 更新客户端配置并重载 MCP 服务。' : '请重新生成接入提示词，并更新客户端配置。'}}</p>
+      <p v-if="history && databasePath">新接入包绑定当前生效库 <code>{{databasePath}}</code>。切换数据库后，请在客户端更新配置并重载 MCP。</p>
+      <p v-if="changed">工作区或权限调整只对新配置生效。{{kit ? '请让 Agent 更新客户端配置并重载 MCP 服务。' : '请重新生成接入提示词，并更新客户端配置。'}}</p>
     </div>
 
     <section class="guide" aria-label="使用提示词接入">
@@ -88,6 +89,8 @@ import { useMessage } from 'naive-ui';
 
 const api='/api/settings/bo-agent';
 const trialPrompt='请用 hpm-bo-optimization 帮我拟定混合 BO 配置。先用 check_connection 核对版本和权限，本地资料过期或不可读时用 get_guide 查询当前流程。如果我还没提供本机 .cst 文件的完整路径，请先向我询问。用 inspect_project 读取指定工程，有同工程参考 JSON 时一并核对。分析变量后集中确认缺失条件，包括起振时间、范围、目标和预算。核对已有读数，区分基准与扫描，按需试算历史复用，参考适用案例解释策略。需要导入 CST 结果时先用 preview_cst_dataset 预览，报告可导入和跳过的点数。经我明确同意且接入配置允许时才申请导入，由我在本机弹窗中确认。核验后导出完整 JSON 和优化方案说明到 exports，不启动求解。';
+const props=defineProps({databasePath:String,dataDir:String,workspaceRevision:Number});
+let scopeVersion=0;
 const message=useMessage();
 const history=ref(true),allowImport=ref(false),changed=ref(false);
 const result=ref(null),kit=ref(null),error=ref(''),action=ref('');
@@ -95,16 +98,18 @@ const manualCopy=ref(null),copyField=ref(null),copiedInstall=ref(false);
 const copying=ref(false);
 const busy=computed(()=>!!action.value || copying.value);
 
-watch([history,allowImport],()=>{
+watch([history,allowImport,()=>props.databasePath,()=>props.dataDir,()=>props.workspaceRevision],(_next,old)=>{
+  scopeVersion++;
   if(!history.value) allowImport.value=false;
-  changed.value=true;
+  if(old[2] || kit.value || old[0]!==history.value || old[1]!==allowImport.value) changed.value=true;
   result.value=kit.value=manualCopy.value=null;
   copiedInstall.value=false;
   error.value='';
-});
+},{flush:"sync"});
 
 async function run(op) {
   if(busy.value) return;
+  const version=scopeVersion;
   action.value=op;
   error.value='';
   manualCopy.value=null;
@@ -115,6 +120,10 @@ async function run(op) {
       const permissions={history:history.value};
       if(history.value && allowImport.value) permissions.allow_dataset_import=true;
       const {data}=await axios.post(api+'/'+(install ? 'generate' : op),permissions);
+      if(version!==scopeVersion) return;
+      if(data.history_db_path && props.databasePath && data.history_db_path!==props.databasePath) {
+        throw new Error("生效数据库已变化，请刷新设置后重新生成。");
+      }
       if((data.dataset_import_enabled ?? false) !== !!permissions.allow_dataset_import) {
         throw new Error('数据集导入权限与所选设置不一致，请刷新页面并检查软件版本。');
       }
@@ -130,6 +139,7 @@ async function run(op) {
       copiedInstall.value=await copy(prompt,'Agent 接入提示词');
     }
   } catch(e){
+    if(version!==scopeVersion) return;
     error.value=e.response?.data?.detail || e.message;
     result.value=kit.value=null;
   } finally {
@@ -138,12 +148,14 @@ async function run(op) {
 }
 async function copy(text,label) {
   if(copying.value || !text) return false;
+  const version=scopeVersion;
   copying.value=true;
   manualCopy.value=null;
   copiedInstall.value=false;
   try {
     await navigator.clipboard.writeText(text);
   } catch {
+    if(version!==scopeVersion) return false;
     manualCopy.value={text,label};
     await nextTick();
     copyField.value?.focus();
@@ -153,6 +165,7 @@ async function copy(text,label) {
   } finally {
     copying.value=false;
   }
+  if(version!==scopeVersion) return false;
   if(action.value!=='install') message.success(label+'已复制');
   return true;
 }

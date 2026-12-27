@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import List, Optional, Dict, Any, Literal
 
 # --- 1. 变量参数模型 ---
@@ -56,7 +56,17 @@ class BoConfig(BaseModel):
     frequencyMetric: Optional[str] = None  # 多个定频目标时，供进带、锁频及物理模块使用
     gpAlpha: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # 留空按指标估计
     perturbation: float = Field(default=0.10, gt=0, le=0.50)
-    confirmationCount: int = Field(default=3, ge=0, le=3)
+    # Retain legacy JSON keys for old clients. New jobs never schedule a
+    # second solver or reserve a tail of repeated CST points.
+    confirmationMode: Optional[Literal["magic", "off"]] = "off"
+    confirmationCount: int = Field(default=0, ge=0, le=3)
+
+    @model_validator(mode="after")
+    def resolve_confirmation(self):
+        self.confirmationMode = "off"
+        self.confirmationCount = 0
+        return self
+
     # 逐点 BO 的真实仿真总上限。未锁定时保留旧配置及体检摘要的形状。
     maxCalls: Optional[int] = Field(default=None, ge=1, strict=True, exclude_if=lambda v: v is None)
     hybridRandom: int = Field(default=10, ge=1)        # 混合开局里铺开点（含开局建议点）的个数
@@ -84,6 +94,8 @@ class BoConfig(BaseModel):
     @field_validator("reuse")
     @classmethod
     def validate_reuse(cls, value):
+        if value is not None and value.get("enabled") is False:
+            return {**value, "verify": 0}
         if value is not None and "verify" in value:
             count = value["verify"]
             if type(count) is not int or not 0 <= count <= 12:
@@ -107,6 +119,7 @@ class OptimizationConfig(BaseModel):
     selectedHistoryPath: Optional[str] = None
     cstPath: str
     projectRevision: Optional[str] = None
+    projectParameterStamp: Optional[str] = None
     selectedHistoryTask: Optional[str] = None
     taskName: str
     env: EnvConfig

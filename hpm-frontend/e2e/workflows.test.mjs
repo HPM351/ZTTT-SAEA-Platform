@@ -343,7 +343,9 @@ flow('10 混合 BO 三模式、只读核验、导入撤销与预算往返', asyn
   const llm = arrangement.locator('.n-switch[aria-label="LLM 助手"]');
   const reuse = arrangement.locator('.n-switch[aria-label="复用同一工程的历史设计"]');
   const cap = simple.getByLabel('总仿真次数上限',{exact:true});
+  const magic = arrangement.locator('.n-switch[aria-label="最优点 MAGIC 复核"]');
   assert.equal(await arrangement.locator('.n-switch').count(), 2);
+  assert.equal(await magic.count(), 0);
   await visible(text(arrangement, '利用已有数据提升仿真效率。'));
   assert.equal(await llm.getAttribute('aria-checked'), 'true');
   assert.equal(await reuse.getAttribute('aria-checked'), 'true');
@@ -351,7 +353,7 @@ flow('10 混合 BO 三模式、只读核验、导入撤销与预算往返', asyn
   const summary = page.locator('.bo-summary');
   // 文字操作不套用实体按钮的立体背景、阴影和伪元素描边。
   for (const link of [button(simple,'自定义目标及约束 →'), button(summary,'前往完全模式核对 →'),
-    button(simple,'按当前计划锁定 46 次'),button(simple,'自行配置选点策略 · 转到完全模式')]) {
+    button(simple,'按当前计划锁定 43 次'),button(simple,'自行配置选点策略 · 转到完全模式')]) {
     await visible(link);
     assert.deepEqual(await link.evaluate(el => {
       const css=getComputedStyle(el);
@@ -359,11 +361,12 @@ flow('10 混合 BO 三模式、只读核验、导入撤销与预算往返', asyn
     }), ['none','none','none']);
   }
   assert.notEqual(await button(simple,'提高功率').evaluate(el=>getComputedStyle(el).boxShadow),'none');
-  for (const phase of ['开局 13','搜索 30','历史复验 0','末尾复算 3','预计最多 46 次']) await visible(text(summary,phase));
+  for (const phase of ['开局 13','搜索 30','历史复验 0','预计最多 43 次']) await visible(text(summary,phase));
   assert.equal(await cap.inputValue(), '');
-  await button(simple,'按当前计划锁定 46 次').click();
-  assert.equal(await cap.inputValue(), '46');
-  await visible(text(summary, '总仿真次数上限 46 次'));
+  assert.doesNotMatch(await summary.innerText(), /MAGIC 复核/);
+  await button(simple,'按当前计划锁定 43 次').click();
+  assert.equal(await cap.inputValue(), '43');
+  await visible(text(summary, '总仿真次数上限 43 次'));
   assert.equal(await simple.getByLabel('起振时间（统计起点）', {exact:true}).getAttribute('placeholder'), '填写正整数');
   const band = simple.locator('.band .n-switch');
   const limit = simple.locator('.limits .n-switch');
@@ -381,6 +384,7 @@ flow('10 混合 BO 三模式、只读核验、导入撤销与预算往返', asyn
   await page.locator('.draft .n-checkbox').click();
   await button(page,'填入页面').click();
   assert.equal(await cap.inputValue(), '3');
+  assert.equal(await magic.count(),0);
   assert.equal(await llm.getAttribute('aria-checked'), 'false');
   assert.equal(await reuse.getAttribute('aria-checked'), 'false');
   assert.equal(await band.getAttribute('aria-checked'),'false');
@@ -421,6 +425,8 @@ flow('10 混合 BO 三模式、只读核验、导入撤销与预算往返', asyn
   const out = await exportedDraft();
   assert.equal(out.projectRevision,projectRevision);
   assert.equal(out.algo.bo.maxCalls,8);
+  assert.equal(out.algo.bo.confirmationMode, 'off');
+  assert.equal(out.algo.bo.confirmationCount, 0);
   assert.equal(out.algo.nGen,6);
   assert.equal(out.env.stableTime,0);
   assert.equal(out.env.solverTimeout,7200);
@@ -479,7 +485,8 @@ flow('10 混合 BO 三模式、只读核验、导入撤销与预算往返', asyn
   await button(page,'撤销导入').click();
   await visible(page.getByPlaceholder('选择或粘贴 .cst 工程路径'));
   assert.equal(await page.getByPlaceholder('选择或粘贴 .cst 工程路径').inputValue(),'');
-  assert.equal(await cap.inputValue(),'46');
+  assert.equal(await cap.inputValue(),'43');
+  assert.equal(await magic.count(),0);
   assert.equal(await llm.getAttribute('aria-checked'),'true');
   assert.equal(await reuse.getAttribute('aria-checked'),'true');
   assert.deepEqual(writes,[]);
@@ -577,7 +584,9 @@ flow('08 选装组件：第一次启动的下载页、暂不安装、设置页�
     await visible(wizard().getByText(/知识库内容（kb_data）还没放进去/));
     await button(page, '完成').click();
     await wizard().waitFor({ state: 'hidden' });
-    await knowledgeBase.getByRole('button', { name: '下载安装', exact: true }).waitFor({ state: 'hidden' });
+    await visible(knowledgeBase.getByText('模型文件 ✓', { exact: true }));
+    await visible(knowledgeBase.getByText('运行库 ✓', { exact: true }));
+    await knowledgeBase.getByRole('button', { name: /^(下载安装|修复模型)$/ }).waitFor({ state: 'hidden' });
   } finally {
     writeFileSync(selection, JSON.stringify({}));
   }

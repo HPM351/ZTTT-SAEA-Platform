@@ -72,6 +72,11 @@ const companionIssue = computed(() => {
 const draftError = ref("");
 const multiplier = computed(() => draft.value && unitMultiplier(draft.value));
 const initialDraft = ref("");
+let manualDraftPath = false;
+function setDraftPath(value) {
+  manualDraftPath = true;
+  draft.value.path = value || "";
+}
 const beginTarget = (quantity) => {
   if (props.busy || draft.value) return;
   draftError.value = "";
@@ -91,6 +96,7 @@ const beginTarget = (quantity) => {
       outputUnit: old.outputUnit ?? next.outputUnit, extractMethod: old.extractMethod,
       constraints: { ...next.constraints, enable: false, max_fluc: null, ...old.constraints } });
   }
+  manualDraftPath = !!old || !!other;
   initialDraft.value = JSON.stringify(next);
   draft.value = next;
 };
@@ -191,7 +197,7 @@ function setBandField(field, value) {
 watch(() => props.paths, paths => {
   if (!paths?.length) return;
   const d = draft.value;
-  if (d && d.path === defaultPath(d.quantity) && !objective.value) {
+  if (d && !manualDraftPath && d.path === defaultPath(d.quantity) && !objective.value) {
     const unchanged = JSON.stringify(d) === initialDraft.value;
     d.path = defaultPath(d.quantity, paths);
     if (unchanged) initialDraft.value = JSON.stringify(d);
@@ -217,7 +223,7 @@ function applyTarget() {
     else targets.value.unshift(target);
     bo.value.objective = target.name;
     updatePair(objective.value, old);
-    if (!unchanged && d.path === defaultPath(d.quantity)) autoPaths.set(objective.value, d.quantity);
+    autoPaths.delete(objective.value);
     if (addBand) setBand(true);
     cancelTarget();
   } catch (error) { draftError.value = error.message; }
@@ -290,7 +296,7 @@ defineExpose({ pending, discardPending, validate });
       </div>
       <div v-if="draft" class="editor">
         <label>CST 结果树路径
-          <n-auto-complete v-model:value="draft.path" :options="options(draft.quantity, draft.path)" :disabled="busy"
+          <n-auto-complete :value="draft.path" @update:value="setDraftPath" :options="options(draft.quantity, draft.path)" :disabled="busy"
             :input-props="{ 'aria-label': 'CST 结果树路径' }" placeholder="选择或粘贴结果路径" clearable blur-after-select />
         </label>
         <p v-if="missing(draft.path)" class="warn">当前工程的结果树中未找到这条路径。请选取实际曲线并核对单位。</p>
@@ -403,7 +409,7 @@ defineExpose({ pending, discardPending, validate });
             :input-props="{ 'aria-label': '起振时间（统计起点）', 'aria-required': 'true' }"
             placeholder="填写正整数" />
         </label>
-        <p>按 CST 原时间轴单位填写。只统计指定时刻后的样本，慢起振时请留足稳态时间。</p>
+        <p>按 CST 原时间轴单位填写，可填 0 或非负小数。只统计指定时刻后的样本，慢起振时请留足稳态时间。</p>
       </div>
     </section>
     <section>
@@ -470,14 +476,14 @@ defineExpose({ pending, discardPending, validate });
           </n-input-number>
         </label>
         <div v-if="maxCalls == null">
-          <p>含开局、搜索、历史复验和末尾复算。读取已有数据不占次数。</p>
+          <p>含开局、搜索和历史复验。读取已有数据不占次数。</p>
           <n-button v-if="plannedCalls" text type="primary" size="small" :disabled="busy"
             @click="emit('update:maxCalls', plannedCalls)">按当前计划锁定 {{ plannedCalls }} 次</n-button>
         </div>
         <p v-else-if="!Number.isSafeInteger(maxCalls) || maxCalls <= 0" class="warn">仿真上限须为正整数。</p>
         <p v-else-if="maxCalls != null && maxCalls < 3" class="warn">混合 BO 至少需要 1 个基准点、1 个铺开点和 1 次逐点选点。</p>
         <p v-else-if="budget?.search === 1">只有 1 次逐点选点，适合验证流程，尚不足以判断收敛。</p>
-        <p v-else>上限包含开局、逐点选点、历史复验和末尾复算。启动前请核对本次分配。</p>
+        <p v-else>上限包含开局、逐点选点和历史复验。启动前请核对本次分配。</p>
       </div>
       <n-button text type="primary" size="small" :disabled="busy" @click="emit('mode', 'full')">
         自行配置选点策略 · 转到完全模式

@@ -47,7 +47,7 @@ class Law:
         return text == self.statement or fingerprint in (self.legacy, *_EARLY.get(row["law_id"], ()))
 
 
-_AXIS = "12 腔 CST 仿真 sim_fa0e460ce7ab 与 sim_908fb5b4e621"
+_AXIS = "12 腔 CST 仿真 C12-A 与 C12-B"
 _SWEEPS = "2026-12-02 固定几何 CST 扫压 working_ratio_C12、working_ratio_ACO，各 7 点"
 
 CATALOG = {
@@ -68,7 +68,7 @@ CATALOG = {
     "L005": Law(("Va", "Bz"), "电压与效率", "active", _SWEEPS,
                 "每组磁场和几何固定，离散扫压中最高效率读数分别在 475 kV、209 kV。"
                 "有限采样不能证明连续单峰，也没有隔离磁场效应。效率峰值与功率峰值需分别核查。", "d447b628c7a8f11f", 4, 1),
-    "L006": Law(("cathode_r",), "输出功率", "candidate", "12 腔 CST 仿真 sim_908fb5b4e621，点 6、1、7",
+    "L006": Law(("cathode_r",), "输出功率", "candidate", "12 腔 CST 仿真 C12-B，点 6、1、7",
                 "阴极半径 10.8、11.0、11.2 mm 对应功率约 0.82、1.43、1.12 GW，最后一点效率相对波动约 63%。"
                 "这些读数不支持单调增功率或固定死区。发射面积的变化不足以单独解释微波输出。", "aa5aaa2404d18afb", 1, 1),
     "L007": Law(("slot_angle", "slot_z2"), "同轴腔耦合与谱峰", "candidate",

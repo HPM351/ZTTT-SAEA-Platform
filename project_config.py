@@ -462,7 +462,7 @@ def get_addons_dir() -> Path:
 
 def get_lawlib_db_path() -> Path:
     target = get_data_dir() / "knowledge" / "lawlib.db"
-    if target.exists():
+    if target.exists() or os.environ.get("HPM_MCP_READONLY") == "1":
         return target
     seed = APP_ROOT / "knowledge" / "lawlib.seed.db"
     if not seed.is_file() and is_desktop_mode():
@@ -543,6 +543,21 @@ def _register_dll_directory(directory: Path) -> None:
         pass
 
 
+def _recover_interrupted_addons(root):
+    """恢复在旧目录改名后、接管前中断的安装，仅在本机后端启动执行。"""
+    if os.environ.get("HPM_MCP_READONLY") == "1":
+        return
+    for name in ("pytorch", "embedding"):
+        site = Path(root) / name / "site-packages"
+        old = site.with_name("site-packages.old")
+        if old.is_dir() and not site.exists():
+            try:
+                old.replace(site)
+            except OSError:
+                # 另一个进程仍占用时保留旧目录，组件修复也会在切换前再次核对。
+                continue
+
+
 def mount_addon_paths() -> List[str]:
     """Attach optional addon site-packages directories (PyTorch / Embedding) to sys.path."""
     mounted: List[str] = []
@@ -605,8 +620,17 @@ def get_addons_status() -> Dict[str, Any]:
     has_chroma = importlib.util.find_spec("chromadb") is not None
     model_dir = get_rag_model_dir()
     kb_dir = get_rag_kb_dir()
-    model_ready = model_dir.is_dir() and any(model_dir.iterdir())
-    kb_ready = kb_dir.is_dir() and any(kb_dir.iterdir())
+    from engine.addon_installer import damaged_model_files
+    custom = bool(settings.get("embedding_model_dir") or os.getenv("HPM_EMBEDDING_MODEL_DIR"))
+    if custom:
+        # 自定义模型与内置模型清单不一定相同。状态查询不导入代码、不加载权重。
+        issues = [name for name in ("config.json", "tokenizer.json") if not (model_dir / name).is_file()]
+        if not any(path.is_file() and path.stat().st_size for path in model_dir.glob("*.safetensors")):
+            issues.append("*.safetensors")
+    else:
+        issues = damaged_model_files(model_dir)
+    model_ready = not issues
+    kb_ready = (kb_dir / "chroma.sqlite3").is_file()
     packages_ready = bool(torch_installed and has_st and has_chroma)
 
     return {
@@ -627,6 +651,8 @@ def get_addons_status() -> Dict[str, Any]:
             "has_sentence_transformers": has_st,
             "has_chromadb": has_chroma,
             "model_ready": model_ready,
+            "model_custom": custom,
+            "model_issues": issues,
             "kb_ready": kb_ready,
             "model_dir": str(model_dir),
             "kb_dir": str(kb_dir),
@@ -1568,4 +1594,5 @@ def resolve_chat_llm_config(
 
 
 # Attach installed optional addons automatically at import time.
+_recover_interrupted_addons(get_addons_dir())
 mount_addon_paths()

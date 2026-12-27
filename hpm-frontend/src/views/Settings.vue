@@ -73,7 +73,7 @@
             <div class="card-head">
               <div>
                 <h2 class="card-title">仿真软件路径</h2>
-                <p class="card-desc">扫描或验证本机 CST Studio Suite 安装路径，也可填写 MAGIC 3D 的程序和模板位置。</p>
+                <p class="card-desc">扫描或验证 CST Studio Suite。运行 MAGIC 复核时，请选择本机 MAGIC3D 求解器。</p>
               </div>
               <n-button size="small" quaternary @click="openCstWizard">
                 重新打开首次引导
@@ -150,7 +150,7 @@
 
             <div class="field-grid-2">
               <div class="field-block">
-                <label class="field-label">MAGIC 3D 可执行文件（可选）</label>
+                <label class="field-label">MAGIC3D 可执行文件（手动运行复核时需要）</label>
                 <div class="path-row">
                   <n-input
                     v-model:value="form.magic_exe_path"
@@ -165,7 +165,7 @@
               </div>
 
               <div class="field-block">
-                <label class="field-label">MAGIC 模板目录（可选）</label>
+                <label class="field-label">旧版 MAGIC 模板目录（从 CST 生成输入无需填写）</label>
                 <div class="path-row">
                   <n-input
                     v-model:value="form.magic_template_dir"
@@ -210,7 +210,7 @@
                 </n-button>
               </div>
               <span class="field-hint">
-                首次启动会自动建表；支持指向已有的 <code>saea_data.db</code> 迁移历史数据（修改后需重启生效）。
+                选择已有库会校验表结构并关联同目录的归档和配置。选择新目录会在重启后建库。需要复制旧数据，请用下方的导入功能。
               </span>
             </div>
 
@@ -227,7 +227,7 @@
                   浏览
                 </n-button>
               </div>
-              <span class="field-hint">桌面安装版默认使用安装包选定的数据路径，修改后需重启生效。</span>
+              <span class="field-hint">重启后生效。桌面版会把当前设置同步到新目录，已有 settings.json 会先另存备份。此操作不搬迁历史库和归档。</span>
             </div>
 
             <div class="field-block">
@@ -293,7 +293,7 @@
                 </n-button>
               </div>
               <span class="field-hint">
-                安全使用 SQLite 在线备份 API 复制数据库，并把旧项目的任务归档（<code>bo_runs</code>）、页面配置（<code>configs</code>）和规律库一并迁入数据目录，避免只拷单库导致历史记录缺失。
+                通过 SQLite 在线备份复制数据库，同时迁入 BO 和 MAGIC 归档、页面配置和规律库。MAGIC 归档默认从旧数据库旁的 <code>magic_runs</code> 读取。
               </span>
               <span v-if="runtime.import_backups?.count > 0" class="field-hint">
                 数据目录里已有 {{ runtime.import_backups.count }} 个导入备份，共 {{ formatMb(runtime.import_backups.size_mb) }}。备份不会自动清理，确认不再需要后可手动删除：<code>{{ runtime.data_dir }}</code>
@@ -307,9 +307,33 @@
                     <span v-if="importPreview.source.sibling_bo_runs">
                       、BO 归档 <strong>{{ importPreview.source.sibling_bo_runs_count }}</strong> 份（{{ importPreview.source.sibling_bo_runs_mb }} MB）
                     </span>
+                    <span v-if="importPreview.source.magic_run_count">
+                      、MAGIC 记录 <strong>{{ importPreview.source.magic_run_count }}</strong> 份
+                    </span>
                     <span v-if="importPreview.source.sibling_configs">
                       、页面配置 <strong>{{ importPreview.source.sibling_configs_count }}</strong> 份
                     </span>
+                  </div>
+                  <div v-if="importPreview.source.magic_problem" class="backup-warn-note">
+                    MAGIC 归档无法迁移。{{ importPreview.source.magic_problem }}
+                  </div>
+                  <div v-if="importPreview.source.magic_run_count" class="path-row">
+                    <code>{{ importPreview.source.sibling_magic_runs }}</code>
+                    <n-button secondary size="small" @click="pickMagicArchiveDir">另选 magic_runs 目录</n-button>
+                  </div>
+                  <div v-if="importPreview.source.lawlib_problem" class="backup-warn-note">
+                    规律库无法使用，已暂停导入。{{ importPreview.source.lawlib_problem }}
+                  </div>
+                  <div v-if="importPreview.target_conflicts?.length" class="backup-warn-note">
+                    将先备份 {{ importPreview.target_conflicts.length }} 个同名归档和配置，再完整替换。原任务目录会单独保留。
+                    <details><summary>查看冲突路径</summary><div v-for="p in importPreview.target_conflicts" :key="p"><code>{{ p }}</code></div></details>
+                  </div>
+                  <div v-if="importPreview.source_conflicts?.length" class="backup-warn-note">
+                    两处归档中存在同名任务 {{ importPreview.source_conflicts.join("、") }}。选择同名时使用的目录，其他任务都会导入。
+                    <n-radio-group v-model:value="importPreview.archive_preference">
+                      <n-radio value="backups">backups/bo_runs</n-radio>
+                      <n-radio value="direct">bo_runs</n-radio>
+                    </n-radio-group>
                   </div>
                   <div v-if="importPreview.target_existing?.has_data && !importPreview.same_db" class="backup-warn-note">
                     目标目录已有数据库（{{ importPreview.target_existing.size_mb }} MB / {{ importPreview.target_existing.task_count }} 个任务 /
@@ -322,7 +346,7 @@
                     type="primary"
                     size="small"
                     :loading="importingWorkspace"
-                    :disabled="importPreview.same_db"
+                    :disabled="!!(importPreview.same_db || importPreview.source.magic_problem || importPreview.source.lawlib_problem || (importPreview.source_conflicts?.length && !importPreview.archive_preference))"
                     @click="executeWorkspaceImport"
                   >
                     {{ importPreview.same_db ? "源与目标为同一数据库" : "确认导入并立即生效" }}
@@ -762,7 +786,7 @@
                 <p class="card-desc">Codex、ZCode 等客户端只需接入一次。换工程时在对话里给出本机 .cst 文件的完整路径即可，也可附上同工程的参考 JSON 路径。Agent 可预览已有结果并生成 BO 配置，不启动仿真。</p>
               </div>
             </div>
-            <BoAgentAccess />
+            <BoAgentAccess :database-path="runtime.db_path" :data-dir="runtime.data_dir" :workspace-revision="workspaceRevision" />
           </section>
 
           <!-- ==================== 4. 可选功能组件 ==================== -->
@@ -845,24 +869,26 @@
                     运行库 {{ addons.embedding.packages_ready ? "✓" : "✗" }}
                   </span>
                   <span class="mini-pill" :class="{ 'is-ok': addons.embedding.model_ready }">
-                    模型目录 {{ addons.embedding.model_ready ? "✓" : "✗" }}
+                    模型文件 {{ addons.embedding.model_ready ? "✓" : "✗" }}
                   </span>
                   <span class="mini-pill" :class="{ 'is-ok': addons.embedding.kb_ready }">
                     索引目录 {{ addons.embedding.kb_ready ? "✓" : "✗" }}
                   </span>
                 </div>
+                <p v-if="addons.embedding.model_custom" class="addon-desc">当前使用自定义模型。此处检查文件结构，实际加载以检索结果为准。安装内置模型前请先清空自定义路径并保存。</p>
+                <p v-if="addons.embedding.model_issues?.length" class="addon-desc">缺失或异常文件 {{ addons.embedding.model_issues.join("、") }}</p>
                 <p v-if="addons.embedding.kb_dir && !addons.embedding.kb_ready" class="addon-desc">
                   索引目录（kb_data）不在下载范围里：把它整个文件夹放到 {{ addons.embedding.kb_dir }}。
                 </p>
               </div>
               <div class="addon-control">
                 <n-button
-                  v-if="!addons.embedding.installed"
+                  v-if="!addons.embedding.installed && (!addons.embedding.model_custom || !addons.embedding.packages_ready)"
                   size="small"
                   secondary
                   @click="openAddonWizard(['embedding'])"
                 >
-                  下载安装
+                  {{ addons.embedding.packages_ready ? "修复模型" : "下载安装" }}
                 </n-button>
                 <span class="switch-label">启用</span>
                 <n-switch v-model:value="form.addons.embedding_enabled" />
@@ -1163,8 +1189,11 @@ const batchImportVisible = ref(false);
 const batchImportText = ref("");
 const accountStates = reactive({});
 const importSourcePath = ref("");
+const importMagicDir = ref("");
 const importPreview = ref(null);
-watch(importSourcePath, () => { importPreview.value = null; }, { flush: "sync" });
+const workspaceRevision = ref(0);
+const invalidateAccess = () => { workspaceRevision.value += 1; };
+watch(importSourcePath, () => { importPreview.value = null; importMagicDir.value = ""; }, { flush: "sync" });
 const previewingImport = ref(false);
 const importingWorkspace = ref(false);
 const cstNeedsUnverifiedConfirm = ref(false);
@@ -2143,18 +2172,33 @@ const pickImportSourceDir = async () => {
   }
 };
 
+const pickMagicArchiveDir = async () => {
+  const src = importSourcePath.value.trim();
+  try {
+    const res = await browseDirectory({ title: "选择旧数据目录中的 magic_runs 文件夹" });
+    if (res.path && src === importSourcePath.value.trim()) {
+      importMagicDir.value = res.path;
+      await previewWorkspaceImport();
+    } else if (res.status === "error") message.warning(res.message || "无法打开目录选择框");
+  } catch (err) {
+    message.warning(`浏览目录失败。 ${err.message}`);
+  }
+};
+
 const previewWorkspaceImport = async () => {
   const src = importSourcePath.value.trim();
+  const magicDir = importMagicDir.value;
   if (!src) return;
   previewingImport.value = true;
   importPreview.value = null;
   try {
     const res = await axios.post("/api/settings/import_workspace", {
       source_path: src,
+      ...(magicDir ? { magic_runs_dir: magicDir } : {}),
       dry_run: true,
     });
-    if (src === importSourcePath.value.trim()) {
-      importPreview.value = { ...res.data, requestedPath: src };
+    if (src === importSourcePath.value.trim() && magicDir === importMagicDir.value) {
+      importPreview.value = { ...res.data, requestedPath: src, requestedMagicDir: magicDir };
     }
   } catch (err) {
     message.error(err.response?.data?.message || err.response?.data?.detail || err.message);
@@ -2165,12 +2209,16 @@ const previewWorkspaceImport = async () => {
 
 const executeWorkspaceImport = async () => {
   const src = importSourcePath.value.trim();
-  if (!src || importPreview.value?.requestedPath !== src || importPreview.value.same_db || importingWorkspace.value) return;
+  if (!src || importPreview.value?.requestedPath !== src ||
+      importPreview.value.requestedMagicDir !== importMagicDir.value || importPreview.value.same_db ||
+      importPreview.value.source?.magic_problem || importingWorkspace.value) return;
   importingWorkspace.value = true;
   try {
     const res = await axios.post("/api/settings/import_workspace", {
       source_path: src,
+      ...(importMagicDir.value ? { magic_runs_dir: importMagicDir.value } : {}),
       dry_run: false,
+      ...(importPreview.value?.archive_preference ? { archive_preference: importPreview.value.archive_preference } : {}),
     });
     message.success(res.data.message || "历史数据导入成功");
     importPreview.value = null;
@@ -2306,12 +2354,14 @@ onMounted(() => {
   syncSection();
   fetchSettings();
   window.addEventListener("hpm-addons-changed", refreshAddons);
+  window.addEventListener("hpm-workspace-changed", invalidateAccess);
 });
 
 onBeforeUnmount(() => {
   sectionObserver?.disconnect();
   scrollAnchor = null;
   window.removeEventListener("hpm-addons-changed", refreshAddons);
+  window.removeEventListener("hpm-workspace-changed", invalidateAccess);
 });
 </script>
 

@@ -33,7 +33,7 @@ import uuid
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 import psutil
-from database import init_db
+from database import init_db, begin_read_snapshot
 import platform  # 引入系统判断库
 from PIL import Image
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, BackgroundTasks
@@ -304,6 +304,8 @@ app.add_middleware(_LoopbackHostGuard)  # 后加的在最外层，先于跨域�
 # 注册业务模块
 app.include_router(nn_router)
 app.include_router(data_center_router)
+from engine import api_magic
+app.include_router(api_magic.router)
 app.include_router(settings_router)
 app.include_router(chat_docs_router)
 app.include_router(api_wechat.router)
@@ -324,6 +326,8 @@ def on_startup():
         db.commit()
     finally:
         db.close()
+    if api_magic.store.busy():
+        api_magic.dispatcher.start()
     if api_wechat.enabled():
         api_wechat.assistant.startup()
     print("📦 数据库与 SAEA 引擎初始化完成")
@@ -331,6 +335,7 @@ def on_startup():
 
 @app.on_event("shutdown")
 def stop_wechat_assistant():
+    api_magic.dispatcher.stop()
     api_wechat.assistant.shutdown()
 
 
@@ -444,14 +449,22 @@ class LoadConfigRequest(BaseModel):
     configType: Optional[str] = None
 
 
+def _monitor_config(config):
+    """仅回显本次受理的编辑字段，避免在恢复响应重复发送归档样本与模型数据。"""
+    return {key: config[key] for key in ("taskName", "algo", "cstPath", "env", "paramsList", "targetsList",
+                                        "projectRevision", "projectParameterStamp") if key in config}
+
+
 @app.get("/api/get_task_data/{task_id}")
 async def get_task_data(task_id: str, include_waveforms: bool = True):
     """供前端刷新页面时，一键恢复所有历史数据（动态 JSON 版）"""
     from collections import Counter
-    from engine.api_data_center import task_waveforms
+    from engine.api_data_center import task_waveforms, task_magic_review
+    from engine.result_readings import display_metrics
 
     db = SessionLocal()
     try:
+        begin_read_snapshot(db)
         task = db.query(Task).filter(Task.id == task_id).first()
         if not task:
             return {"status": "error", "message": "任务不存在"}
@@ -460,12 +473,14 @@ async def get_task_data(task_id: str, include_waveforms: bool = True):
         inds = db.query(Individual).filter(Individual.task_id == task_id).all()
         waves = task_waveforms(db, task_id, inds, include_payload=include_waveforms)
 
+        cfg = task.config_json if isinstance(task.config_json, dict) else {}
+        read_cfg = (cfg.get("online") or {}) if task_id.startswith("nn_") else cfg
         scatter_data = [{
             "id": ind.id,
             "gen": ind.gen_index,
             "ind": ind.ind_index,
             "score": ind.score,
-            "metrics": ind.metrics_json or {},
+            "metrics": display_metrics(read_cfg, ind.metrics_json),
             "params": ind.params_json or {},
             "has_waveform": ind.id in waves,
             "is_valid": ind.is_valid,
@@ -501,7 +516,7 @@ async def get_task_data(task_id: str, include_waveforms: bool = True):
 
         # 遍历代数，将对应的指标填入
         for g in gens:
-            metrics = g.best_metrics_json or {}
+            metrics = display_metrics(read_cfg, g.best_metrics_json)
             for t_name in targets:
                 trend_data[t_name].append(metrics.get(t_name))
 
@@ -518,7 +533,8 @@ async def get_task_data(task_id: str, include_waveforms: bool = True):
             "total_gen": getattr(task, "total_gen", total_gen),
             "scatter_data": scatter_data,
             "trend_data": trend_data,
-            "all_data_pool": all_data_pool
+            "all_data_pool": all_data_pool,
+            "magic_review": task_magic_review(db, task),
         }
     except Exception as e:
         import traceback
@@ -706,6 +722,8 @@ def _running_task_summary(task_id: str) -> dict:
 @app.post("/api/stop_optimization/{task_id}")
 async def stop_optimization(task_id: str):
     """前端调用此接口强制停止指定任务"""
+    if task_status_flags.get(task_id) == "publishing":
+        return {"status": "error", "task_status": "publishing", "message": "微调模型已进入发布阶段，不能再停止"}
     if task_status_flags.get(task_id) == "running":
         # stopping 仍属于占用态，直到后台线程中止当前这次求解、收尾并确认退出。
         task_status_flags[task_id] = "stopping"
@@ -788,7 +806,9 @@ async def api_parse_cst_params(req: CstPathRequest):
     except (OSError, ValueError) as exc:
         return {"status": "error", "message": str(exc)}
     if params:
-        return {"status": "success", "params": params, "projectRevision": revision, "roleHints": hints}
+        from engine.project_evidence import parameter_stamp
+        return {"status": "success", "params": params, "projectRevision": revision, "roleHints": hints,
+                "projectParameterStamp": parameter_stamp(req.cstPath, params)}
     else:
         return {"status": "error", "message": "未找到有效变量或目录不存在"}
 
@@ -870,6 +890,7 @@ def get_recent_tasks(
     时间窗口里一个任务都没有时退回给最新的 5 个，返回里 fallback 为 true。"""
     db = SessionLocal()
     try:
+        begin_read_snapshot(db)
         return {"status": "success", **home_summary.recent_tasks(db, task_type, days, limit)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -882,6 +903,7 @@ def get_tube_records():
     """这根管子的纪录：最近一个任务那根管子上，混合 BO 的达标点里最高的效率和最大的功率（首页用）。"""
     db = SessionLocal()
     try:
+        begin_read_snapshot(db)
         return {"status": "success", **home_summary.tube_records(db)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -904,6 +926,8 @@ async def start_sweep(config: Dict[str, Any], background_tasks: BackgroundTasks)
         try:
             from engine.task_sweep import validate_sweep_config
             validate_sweep_config(config)
+            from engine.cst_wrapper import validate_project_parameters
+            await asyncio.to_thread(validate_project_parameters, config)
             config["projectRevision"] = await asyncio.to_thread(check_project_revision, config)
         except (ValueError, TypeError, OSError) as exc:
             return JSONResponse(status_code=422, content={"status": "error", "message": str(exc)})
@@ -949,7 +973,7 @@ async def start_sweep(config: Dict[str, Any], background_tasks: BackgroundTasks)
         print(f"收到扫参任务: {config.get('taskName')} | 分配 ID: {task_id}")
 
         # 投递到后台异步执行，绝不阻塞当前 HTTP 响应
-        background_tasks.add_task(run_sweep_task, task_id, config, manager, loop, task_status_flags)
+        background_tasks.add_task(partial(run_guarded, run_sweep_task), task_id, config, manager, loop, task_status_flags)
 
         return {"status": "success", "task_id": task_id, "message": "网格扫参引擎已成功启动..."}
     except Exception as e:
@@ -1015,6 +1039,8 @@ async def start_optimization(config: OptimizationConfig, background_tasks: Backg
         config_dict = config.model_dump()
         cold_bo = config.algo.type in COLD_BO_TYPES
         try:
+            from engine.cst_wrapper import validate_project_parameters
+            await asyncio.to_thread(validate_project_parameters, config_dict)
             config_dict["projectRevision"] = await asyncio.to_thread(check_project_revision, config_dict)
         except (ValueError, OSError) as exc:
             return JSONResponse(status_code=409, content={"status": "error", "message": str(exc)})
@@ -1135,7 +1161,10 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks,
         loop = asyncio.get_running_loop()
 
         # 1. 校验 checkpoint 是否存在
-        ckpt = load_checkpoint(task_id)
+        try:
+            ckpt = load_checkpoint(task_id)
+        except RuntimeError as exc:
+            return JSONResponse(status_code=409, content={"status": "error", "message": str(exc)})
         if not ckpt:
             return Response(status_code=404, content="无可恢复的断点")
 
@@ -1158,6 +1187,9 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks,
             if kind in COLD_BO_TYPES:
                 validate_cst_targets(config_dict["targetsList"])
                 validate_resume(ColdBO(config_dict), ckpt)
+            else:
+                from engine.task_saea import validate_ga_checkpoint
+                validate_ga_checkpoint(config_dict, ckpt, db, task_id)
             resume_revision = await asyncio.to_thread(check_resume_project, config_dict, ckpt, task_id,
                                                       ARCHIVE_ROOT if kind in COLD_BO_TYPES else None)
             waiting = kind in COLD_BO_TYPES and (ckpt.get("bo_state") or {}).get("baseline_review")
@@ -1171,7 +1203,10 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks,
                 raise ValueError("此任务没有待修正的基准结果，无法修改路径")
         except (TypeError, ValueError, KeyError, AttributeError, OSError) as exc:
             return JSONResponse(status_code=409, content={"status": "error", "message": str(exc)})
-        db.query(Task).filter(Task.id == task_id).update({"status": "running"})
+        changed = db.query(Task).filter(Task.id == task_id, Task.status == task.status).update({"status": "running"})
+        if changed != 1:
+            db.rollback()
+            return JSONResponse(status_code=409, content={"status": "error", "message": "任务已删除或状态已改变，请刷新"})
         db.commit()
 
         # 4. 用同一个 task_id 重新拉起（load_checkpoint 会匹配）
@@ -1180,7 +1215,7 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks,
 
         runner = run_cold_bo_task if ckpt["algo_type"] in COLD_BO_TYPES else run_optimization_task
         background_tasks.add_task(partial(run_guarded, runner), task_id, config_dict, manager.begin_run(task_id), loop, task_status_flags,
-                                  resume_revision=resume_revision)
+                                  resume_revision=resume_revision, previous_owner=ckpt.get("work_owner"))
 
         # 逐点选点的 BO 按点号说，按批的 GA / PSO 按代说（断点里记的是已经做完几个，接着跑的是下一个）
         unit = "点" if ckpt["algo_type"] in COLD_BO_TYPES else "代"
@@ -1188,6 +1223,7 @@ async def resume_optimization(task_id: str, background_tasks: BackgroundTasks,
             "status": "success",
             "task_id": task_id,
             "task_name": task_name,
+            "config_json": _monitor_config(config_dict),
             "resume_gen": ckpt["gen"] + 1,
             "message": f"任务 [{task_name}] 已从第 {ckpt['gen']+1} {unit}恢复运行"
         }
@@ -1211,7 +1247,12 @@ def _extend_targets(task_id: str, plan_out=None):
     db = SessionLocal()
     try:
         task = db.get(Task, task_id)
-        return (task_extend.availability(db, task, plan_out=plan_out), task) if task else (None, None)
+        if not task:
+            return None, None
+        info = task_extend.availability(db, task, plan_out=plan_out)
+        if api_magic.store.busy(db, task_id):
+            info.update(extendable=False, reason="该任务还有待完成的 MAGIC 复核，请结束或取消后追加")
+        return info, task
     finally:
         db.close()
 
@@ -1267,10 +1308,10 @@ async def extend_optimization(task_id: str, request: ExtendRequest, background_t
                     config_dict["bo_reuse_plan"] = policy.reuse_report
                 config_dict["bo_total_calls"] = policy.max_calls
                 new_total = policy.max_calls
-                # 仅已完成任务的显式追加允许增加锁定上限，包含这批点结束后的复核。
+                # 仅已完成任务的显式追加允许增加锁定上限。
                 bo = config_dict["algo"].get("bo") or {}
                 if bo.get("maxCalls") is not None:
-                    bo["maxCalls"] = max(bo["maxCalls"], new_total)
+                    bo["maxCalls"] = max(bo["maxCalls"], policy.total_solves)
             else:
                 new_total = task_extend.total_calls(config_dict, kind)
         except (TypeError, ValueError, KeyError) as exc:
@@ -1291,14 +1332,22 @@ async def extend_optimization(task_id: str, request: ExtendRequest, background_t
             checkpoint = db.get(Checkpoint, task_id)
             if checkpoint is not None:
                 checkpoint.finished = False
+                if cold_bo:
+                    envelope = checkpoint.state_json or {}
+                    state = dict(envelope.get("bo_state") or {})
+                    prior = state.pop("magic_review", None)
+                    if prior is not None:
+                        state["previous_magic_reviews"] = [*state.get("previous_magic_reviews", []), prior]
+                        checkpoint.state_json = {**envelope, "bo_state": state}
         task_status_flags[task_id] = "running"
         print(f"追加优化任务: {task.name} | ID: {task_id} | 追加 {extra} {report['unit']}"
               f"（{report['budget']} → {config_dict['algo']['nGen']}）")
         runner = run_cold_bo_task if cold_bo else run_optimization_task
         background_tasks.add_task(partial(run_guarded, runner), task_id, config_dict, manager.begin_run(task_id), loop,
-                                  task_status_flags, resume_revision=resume_revision)
+                                  task_status_flags, resume_revision=resume_revision, previous_owner=ckpt.get("work_owner"))
         return {
             "status": "success", "task_id": task_id, "task_name": task.name, "unit": report["unit"],
+            "config_json": _monitor_config(config_dict),
             "added": extra, "budget": report["budget"], "new_budget": config_dict["algo"]["nGen"],
             "total": report["total"], "new_total": new_total, "resume": report["resume"],
             "resume_note": report["resume_note"],
@@ -1348,7 +1397,8 @@ def _round_compact_dict(raw, limit: int = 12):
 
 def _build_task_chat_snapshot(db, task) -> dict:
     """Build a compact, factual read-only snapshot of a task for LLM discussion."""
-    from engine.chat_context import rank_samples, snapshot_number, variable_params
+    from engine.chat_context import _config, comparison_settings, rank_samples, snapshot_number, variable_params
+    from engine.result_readings import display_metrics, review_links
     all_inds = (
         db.query(Individual)
         .filter_by(task_id=task.id)
@@ -1367,7 +1417,7 @@ def _build_task_chat_snapshot(db, task) -> dict:
         "已保存的批次数": gen_count,
     }
 
-    cfg = task.config_json if isinstance(task.config_json, dict) else {}
+    cfg = _config(task)
     algo_cfg = cfg.get("algo") if isinstance(cfg.get("algo"), dict) else {}
     sweep = task.id.startswith("sweep_")
     cold_bo = not sweep and algo_cfg.get("type") in COLD_BO_TYPES
@@ -1402,15 +1452,20 @@ def _build_task_chat_snapshot(db, task) -> dict:
         ]
         snapshot["算法与配置摘要"] = {
             "算法": "联合扫参" if sweep else algo_cfg.get("type") or cfg.get("optimizer") or "",
+            **comparison_settings(task, cfg),
             "优化变量": opt_params,
             "目标指标": targets_summary,
         }
         if objective:
             snapshot["算法与配置摘要"].update({"主目标": objective, "优化方向": "最小化" if minimize else "最大化"})
 
+    links = review_links(cfg, all_inds) if cold_bo else {}
+
     def sample(ind):
-        metrics = ind.metrics_json if isinstance(ind.metrics_json, dict) else {}
+        metrics = display_metrics(cfg, ind.metrics_json)
         item = {
+            "记录ID": ind.id,
+            **links.get(ind.id, {}),
             "gen": ind.gen_index,
             "ind": ind.ind_index,
             "valid": bool(ind.is_valid),
@@ -1427,6 +1482,8 @@ def _build_task_chat_snapshot(db, task) -> dict:
             item["score"] = snapshot_number(ind.score)
         return item
 
+    if links:
+        snapshot["复核与历史来源"] = [{"点号": ind.gen_index, **links[ind.id]} for ind in all_inds if ind.id in links][-30:]
     ranked, _ = rank_samples(task, valid_inds)
     if ranked:
         snapshot["最优样本 Top 5"] = [sample(ind) for _, ind in ranked[:5]]
@@ -1467,6 +1524,7 @@ def _chat_context(db, req: "LlmDiscussRequest"):
         return _build_task_chat_snapshot(db, task)
 
     wanted = _chat_task_ids(req)
+    begin_read_snapshot(db)
     tasks = [task for task in (db.get(Task, task_id) for task_id in wanted) if task is not None]
     snapshot = chat_context.build_tasks_snapshot(db, tasks, detail) if tasks else None
     if _chat_mode(req) == "docs":
@@ -1677,7 +1735,7 @@ def llm_records(task_id: str):
             except ValueError:
                 continue  # 任务还在跑时最后一行可能没写完
             if isinstance(entry, dict):
-                response = str(entry.get("response") or "")
+                response = str(entry.get("response") or entry.get("text") or "")
                 usage = entry.get("usage") or {}
                 records.append({
                     "id": f"log-{index}", "source": "log", "tag": entry.get("tag"), "ts": entry.get("ts"),
@@ -1690,7 +1748,7 @@ def llm_records(task_id: str):
     if review.is_file():
         _, preview = _read_review(review)
         records.append({
-            "id": "review", "source": "review", "tag": "review_file", "ts": review.stat().st_mtime,
+            "id": "review", "version": hashlib.sha256(review.read_bytes()).hexdigest(), "source": "review", "tag": "review_file", "ts": review.stat().st_mtime,
             "model": None, "thinking": None, "latency_s": None, "fell_back": None, "tokens": None,
             "preview": preview[:160].strip(), "has_reasoning": False,
         })
@@ -1723,7 +1781,7 @@ def llm_record(task_id: str, record_id: str):
     if not isinstance(entry, dict):
         return JSONResponse(status_code=404, content={"status": "error", "message": "没有这条记录"})
     return {"status": "success", "id": record_id, "tag": entry.get("tag"), "model": entry.get("model"),
-            "response": str(entry.get("response") or ""), "reasoning": str(entry.get("reasoning") or ""),
+            "response": str(entry.get("response") or entry.get("text") or ""), "reasoning": str(entry.get("reasoning") or ""),
             "prompt": str(entry.get("prompt") or "")}
 
 

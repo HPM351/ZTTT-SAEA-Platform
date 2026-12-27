@@ -8,7 +8,7 @@ mod backend;
 mod update;
 mod window_layout;
 
-use backend::BackendManager;
+use backend::{BackendManager, ExitState};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -135,14 +135,28 @@ fn perform_guarded_quit(app: &AppHandle) {
         return;
     }
 
-    if let Some(task_name) = state.backend.has_running_task() {
+    let warning = match state.backend.exit_state() {
+        ExitState::Idle => None,
+        ExitState::Busy => {
+            app.dialog()
+                .message("正在安装组件、启动任务或切换工作区。请等待完成后重试。如需中止下载，请先在组件页面取消。")
+                .title("HPM-OPT Lab · 暂不能退出")
+                .kind(MessageDialogKind::Warning)
+                .blocking_show();
+            return;
+        }
+        ExitState::Running(id) => Some(format!(
+            "任务 {id} 仍在运行或收尾。退出会终止本地引擎进程。如需继续运行，请取消并最小化到托盘。确定强制退出吗？"
+        )),
+        ExitState::Unknown => Some(String::from(
+            "无法确认后台任务状态。强制退出可能中断仿真或文件写入。建议取消并稍后重试。确定强制退出吗？",
+        )),
+    };
+    if let Some(message) = warning {
         let confirmed = app
             .dialog()
-            .message(format!(
-                "检测到仿真任务“{}”仍在后台运行。\n\n直接退出会终止本地引擎进程；建议改点关闭缩到系统托盘挂机。确定仍要强制退出吗？",
-                task_name
-            ))
-            .title("HPM-OPT Lab · 任务运行中")
+            .message(message)
+            .title("HPM-OPT Lab · 确认退出")
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom(
                 "强制退出".into(),

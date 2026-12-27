@@ -256,7 +256,7 @@ class AssistantWorkflowTests(unittest.TestCase):
         self.stream(task_id="sweep_b")
         summary = self.model.latest_snapshot()["任务概览"][0]
         best = summary["最佳点"]
-        self.assertEqual((best["第几个点"], best["效率"]), (2, 9.0))
+        self.assertEqual((best["第几组"], best["效率"]), (2, 9.0))
         self.assertEqual(summary["优化变量"], ["x"])
         detail = self.model.latest_snapshot()["任务详细快照"][0]
         self.assertEqual([p["ind"] for p in detail["最优样本 Top 5"]], [2, 1])

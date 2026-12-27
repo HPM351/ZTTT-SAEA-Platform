@@ -4,10 +4,11 @@ import os
 import re
 from datetime import datetime, timedelta
 
-from sqlalchemy import desc, func
+from sqlalchemy import case, desc, func
 
 from database import Generation, Individual, NnOnlineLog, Task
 from .bo_cold import COLD_BO_TYPES, UNIT_SCALES, default_objective
+from .result_readings import display_metrics
 from .task_runtime import displayed_task_status
 
 FALLBACK = 5        # 时间窗口里一个任务都没有时，退回给最新的几个
@@ -32,10 +33,16 @@ def bo_objective(config):
     targets = [t for t in _measured_targets(config) if t.get("mode") in ("maximize", "minimize")]
     named = (algo.get("bo") or {}).get("objective")
     targets = [t for t in targets if isinstance(t.get("name"), str) and t["name"]]
-    if not named or not any(t["name"] == named for t in targets):
+    if not named:
         named = default_objective(targets)
     chosen = next((t for t in targets if t["name"] == named), None)
     return (chosen["name"], chosen["mode"] == "minimize") if chosen else (None, False)
+
+
+def missing_objective(config):
+    algo = config.get("algo") or {}
+    return (algo.get("type") in COLD_BO_TYPES and bool((algo.get("bo") or {}).get("objective"))
+            and bo_objective(config)[0] is None)
 
 
 def _progress(db, tasks):
@@ -46,15 +53,28 @@ def _progress(db, tasks):
         groups[kind].append(task.id)
     out = {}
     if groups["opt"]:
-        rows = db.query(Generation.task_id, func.max(Generation.gen_index), func.max(Generation.best_score))
-        for tid, gen, score in rows.filter(Generation.task_id.in_(groups["opt"])).group_by(Generation.task_id):
-            out[tid] = (gen or 0, score)
+        from sqlalchemy import select
+        # 整代进度与逐个写入的成绩分开聚合。只有 Generation 的旧库仍可显示已保存的代最优。
+        generations = (select(Generation.task_id.label("tid"), func.max(Generation.gen_index).label("gen"),
+                              func.max(Generation.best_score).label("best"))
+                       .where(Generation.task_id.in_(groups["opt"])).group_by(Generation.task_id).subquery())
+        batch = [t.id for t in tasks if t.id in groups["opt"]
+                 and ((t.config_json or {}).get("algo") or {}).get("type") not in COLD_BO_TYPES]
+        samples = (select(Individual.task_id.label("tid"),
+                          func.max(case((Individual.is_valid.is_(True), Individual.score), else_=None)).label("best"))
+                   .where(Individual.task_id.in_(batch)).group_by(Individual.task_id).subquery())
+        query = (db.query(Task.id, generations.c.gen, generations.c.best, samples.c.tid, samples.c.best)
+                 .outerjoin(generations, generations.c.tid == Task.id)
+                 .outerjoin(samples, samples.c.tid == Task.id).filter(Task.id.in_(groups["opt"])))
+        for tid, gen, finished_best, has_samples, best in query:
+            out[tid] = (gen or 0, best if has_samples else finished_best)
     if groups["sweep"]:
         rows = db.query(Individual.task_id, func.max(Individual.ind_index))
         for tid, step in rows.filter(Individual.task_id.in_(groups["sweep"])).group_by(Individual.task_id):
             out[tid] = (step or 0, None)
     if groups["nn"]:
-        rows = db.query(Individual.task_id, func.max(Individual.gen_index), func.max(Individual.score))
+        rows = db.query(Individual.task_id, func.max(Individual.gen_index),
+                        func.max(case((Individual.is_valid.is_(True), Individual.score), else_=None)))
         for tid, gen, score in rows.filter(Individual.task_id.in_(groups["nn"])).group_by(Individual.task_id):
             out[tid] = (gen or 0, score)
         logs = db.query(NnOnlineLog.task_id, func.max(NnOnlineLog.gen_index))
@@ -87,6 +107,8 @@ def _task_row(task, progress):
                 total = current if task.status == "completed" else config.get("bo_total_calls", total)
     # 混合 BO 的最高分不是综合分，是最优可行点的主目标（最小化目标在库里记的是相反数）：行里带上是哪个目标
     objective, objective_minimize = bo_objective(config)
+    if missing_objective(config):
+        max_score = None
     return {"id": task.id, "name": task.name, "status": displayed_task_status(task.id, task.status),
             "type": "sweep" if is_sweep else ("nn" if is_nn else "opt"),
             "currentGen": current, "totalGen": total,
@@ -227,7 +249,7 @@ def tube_records(db):
         rows = db.query(Individual.gen_index, Individual.metrics_json).filter(
             Individual.task_id == task.id, Individual.is_valid.is_(True)).all()
         for index, metrics in rows:
-            metrics = metrics if isinstance(metrics, dict) else {}
+            metrics = display_metrics(config, metrics)
             audit = metrics.get("_bo")
             if isinstance(audit, dict) and audit.get("phase") == "confirmation":
                 continue

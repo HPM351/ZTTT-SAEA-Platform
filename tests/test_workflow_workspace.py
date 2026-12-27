@@ -1,6 +1,8 @@
 """工作区端到端回归。每例独占临时数据库、设置和归档，用本地替身回答文档问题。"""
 
+import hashlib
 import io
+import json
 import os
 import sqlite3
 import tempfile
@@ -151,12 +153,205 @@ class WorkspaceWorkflowTests(unittest.TestCase):
     def migrate(self, preview=False):
         return self.post("settings/import_workspace", source_path=str(self.source), dry_run=preview)
 
+    def make_magic_source(self, status="completed"):
+        self.make_source()
+        rid = "a"*32
+        base = self.source / "magic_runs" / rid
+        files = {"data.m3d": b"deck", "data.log": b"log", "data.grd": b"grd", "data.par": b"particles"}
+        for n in (1, 2):
+            here = base / f"attempt-{n:03d}"
+            here.mkdir(parents=True)
+            for name, payload in files.items():
+                (here / name).write_bytes(payload)
+        engine = db._create_sqlite_engine(f"sqlite:///{self.source_db}")
+        try:
+            with sessionmaker(bind=engine).begin() as session:
+                session.add(db.MagicRun(id=rid, name="test", origin="external", status=status, batch="b"*32,
+                    ordinal=1, attempt=2, task_id="sim_imported", detail={"deck":"data.m3d", "archive":str(here),
+                    "hashes":{k:hashlib.sha256(v).hexdigest() for k,v in files.items()}, "has_results": True}))
+        finally:
+            engine.dispose()
+        return base
+
+    def test_magic_transfer_rebases_all_attempts_preserving_source_and_target_collision(self):
+        base = self.make_magic_source()
+        target = self.target / "magic_runs" / base.name
+        target.mkdir(parents=True)
+        (target / "old.txt").write_text("old")
+        (base.parent / ("b"*32)).mkdir()
+        preview = self.migrate(True)
+        self.assertEqual(preview["source"]["magic_run_count"], 1)
+        self.assertIn(str(target), preview["target_conflicts"])
+        result = self.migrate()
+        self.assertEqual((result["copied_magic_runs"], result["copied_runs"]), (1, 1))
+        self.assertFalse((target / "old.txt").exists())
+        self.assertFalse((target.parent / ("b"*32)).exists())
+        self.assertTrue(any((Path(p) / "old.txt").is_file() for p in result["backup_files"]))
+        for n in (1, 2):
+            self.assertEqual((target / f"attempt-{n:03d}" / "data.par").read_bytes(), b"particles")
+        for path, root in ((self.source_db, base), (self.target_db, target)):
+            with closing(sqlite3.connect(path)) as conn:
+                meta = json.loads(conn.execute("SELECT detail FROM magic_runs").fetchone()[0])
+                self.assertEqual(meta["archive"], str(root / "attempt-002"))
+
+    def test_magic_transfer_does_not_accept_missing_or_corrupt_evidence(self):
+        base = self.make_magic_source()
+        with self.session.begin() as session:
+            self.sample(session, "sim_local")
+        split = base.parent.rename(self.source / "other_magic_runs")
+        self.assertIn("magic_problem", self.migrate(True)["source"])
+        data = {"source_path":str(self.source)}
+        self.assertEqual(self.client.post("/api/settings/import_workspace", json=data).status_code, 409)
+        data["magic_runs_dir"] = str(split)
+        sample = split / base.name / "attempt-002" / "data.par"
+        sample.write_bytes(b"wrong")
+        bad = self.client.post("/api/settings/import_workspace", json=data)
+        self.assertEqual(bad.status_code, 409)
+        self.assertIn("摘要", bad.json()["message"])
+        self.assertEqual(self.get("tasks")[0]["id"], "sim_local")
+        sample.write_bytes(b"particles")
+        self.assertEqual(self.post("settings/import_workspace", **data)["copied_magic_runs"], 1)
+
+    def test_magic_transfer_never_adopts_a_running_queue(self):
+        self.make_magic_source("queued")
+        self.assertIn("排队", self.migrate(True)["source"]["magic_problem"])
+        res = self.client.post("/api/settings/import_workspace", json={"source_path":str(self.source)})
+        self.assertEqual(res.status_code, 409)
+        self.assertFalse(res.json()["target_replaced"])
+
     def document_turn(self):
         result = self.client.post("/api/llm/discuss", json={
             "mode": "docs", "task_id": "__docs__", "task_ids": [], "message": "original question",
         })
         self.assertEqual(result.json()["reply"], "local answer")
         self.assertEqual(self.get("llm/history/__docs__")["count"], 2)
+
+    def test_settings_validate_database_mode_and_keep_active_database_until_restart(self):
+        os.environ["HPM_DESKTOP_MODE"] = "1"
+        self.make_source()
+        self.post("settings", db_path=str(self.source_db))
+        saved = pc.read_settings()
+        self.assertEqual(saved["db_mode"], "existing")
+        self.assertEqual(Path(saved["configs_dir"]), self.source / "configs")
+        self.assertEqual(Path(db.DB_PATH), self.target_db)
+        before = (pc.get_settings_path().read_bytes(), pc.get_bootstrap_path().read_bytes())
+        invalid = self.source / "invalid.db"
+        with closing(sqlite3.connect(invalid)) as conn:
+            conn.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY)")
+        res = self.client.post("/api/settings", json={"db_path":str(invalid)})
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(before, (pc.get_settings_path().read_bytes(), pc.get_bootstrap_path().read_bytes()))
+        result = self.post("settings", db_path=str(self.source / "empty"))
+        self.assertTrue(result["restart_required"])
+        saved = pc.read_settings()
+        self.assertEqual((saved["db_mode"], saved["bo_runs_dir"], saved["configs_dir"]), ("new","",""))
+        self.assertEqual(Path(saved["db_path"]), self.source / "empty" / "saea_data.db")
+
+    def test_destination_settings_backup_sync_and_clear(self):
+        os.environ["HPM_DESKTOP_MODE"] = "1"
+        root = self.source / "settings.json"
+        root.write_text('{"other":"prior"}', encoding="utf-8")
+        out = self.post("settings", data_dir=str(self.source), project_copy_mode="keep")
+        self.assertTrue(out["restart_required"])
+        self.assertEqual(json.loads(Path(out["settings_backup"]).read_text(encoding="utf-8")), {"other":"prior"})
+        self.post("settings", work_dir=str(self.source / "work"))
+        self.assertEqual(json.loads(root.read_text(encoding="utf-8"))["work_dir"],str(self.source / "work"))
+        with patch.object(pc, "_default_desktop_data_dir", return_value=self.target):
+            self.post("settings", data_dir="")
+        self.assertFalse(pc.read_bootstrap()["data_dir"])
+        self.assertFalse(pc.read_bootstrap()["sync_pending_settings"])
+
+    def test_failure_writing_destination_or_bootstrap_rolls_back(self):
+        os.environ["HPM_DESKTOP_MODE"] = "1"
+        self.make_source()
+        pc.write_settings({"work_dir":"original"})
+        pc.write_bootstrap({"data_dir":str(self.target)})
+        before = (pc.get_settings_path().read_bytes(), pc.get_bootstrap_path().read_bytes())
+        with patch.object(api_settings.transfer,"atomic_bytes",side_effect=OSError("destination write denied")):
+            res = self.client.post("/api/settings", json={"data_dir":str(self.source)})
+        self.assertEqual(res.status_code,400)
+        self.assertEqual(before, (pc.get_settings_path().read_bytes(), pc.get_bootstrap_path().read_bytes()))
+        with patch.object(api_settings,"write_bootstrap",side_effect=PermissionError("cannot write")):
+            res = self.client.post("/api/setup/complete_cst", json={"skip":True,"db_path":str(self.source_db),
+                                                                   "db_mode":"existing"})
+        self.assertEqual(res.status_code,409)
+        self.assertEqual(Path(db.DB_PATH), self.target_db)
+        self.assertEqual(before, (pc.get_settings_path().read_bytes(), pc.get_bootstrap_path().read_bytes()))
+
+    def test_backup_conflicts_prevent_mixed_archives_and_inactive_status_is_local(self):
+        self.make_source()
+        with closing(sqlite3.connect(self.source_db)) as conn:
+            conn.execute("UPDATE tasks SET status='running'")
+            conn.commit()
+        old = pc.get_default_bo_runs_dir() / "sim_imported"
+        old.mkdir(parents=True)
+        (old / "prior.txt").write_text("prior", encoding="utf8")
+        cfg = self.target / "configs" / "conf_demo.json"
+        cfg.parent.mkdir(exist_ok=True)
+        cfg.write_text("old", encoding="utf8")
+        (self.source / "backups" / "bo_runs").rename(self.source / "bo_runs")
+        (self.source / "backups" / "bo_runs").mkdir()
+        preview = self.migrate(preview=True)
+        self.assertEqual(set(preview["target_conflicts"]), {str(old), str(cfg)})
+        self.assertEqual(preview["source"]["sibling_bo_runs_count"],1)
+        out = self.migrate()
+        self.assertEqual(out["stopped_tasks"],1)
+        self.assertEqual(self.get("tasks")[0]["status"],"stopped")
+        self.assertFalse((old / "prior.txt").exists())
+        copies = [Path(p) for p in out["backup_files"]]
+        self.assertTrue(any((p / "prior.txt").is_file() for p in copies))
+        self.assertTrue(any(p.is_file() and p.read_text() == "old" for p in copies))
+        with closing(sqlite3.connect(self.source_db)) as conn:
+            self.assertEqual(conn.execute("SELECT status FROM tasks").fetchone(), ("running",))
+
+    def test_import_rejects_empty_business_schema_and_requires_archive_choice(self):
+        self.make_source()
+        (self.source / "knowledge").mkdir()
+        library = self.source / "knowledge" / "lawlib.db"
+        with closing(sqlite3.connect(library)) as conn:
+            conn.execute("CREATE TABLE laws (id INTEGER PRIMARY KEY)")
+        result = self.migrate(preview=True)
+        self.assertIn("lawlib_problem",result["source"])
+        self.assertEqual(self.client.post("/api/settings/import_workspace", json={"source_path":str(self.source)}).status_code,409)
+        library.unlink()
+        alt = self.source / "bo_runs" / "sim_imported"
+        alt.mkdir(parents=True)
+        (alt / "only.txt").write_text("alt",encoding="utf8")
+        self.assertEqual(self.migrate(preview=True)["source_conflicts"],["sim_imported"])
+        bad = self.client.post("/api/settings/import_workspace",json={"source_path":str(self.source)})
+        self.assertEqual(bad.status_code,409)
+        self.post("settings/import_workspace",source_path=str(self.source),archive_preference="direct")
+        chosen = pc.get_default_bo_runs_dir() / "sim_imported"
+        self.assertTrue((chosen / "only.txt").is_file())
+        self.assertFalse((chosen / "llm").exists())
+
+    def test_import_failures_before_and_after_file_switch_restore_every_target(self):
+        base = self.make_magic_source()
+        target = self.target / "magic_runs" / base.name
+        target.mkdir(parents=True)
+        (target / "local.txt").write_bytes(b"previous MAGIC files")
+        with self.session.begin() as session:
+            self.sample(session, "sim_local")
+        root = pc.get_default_bo_runs_dir() / "sim_imported"
+        root.mkdir(parents=True)
+        (root / "previous.txt").write_text("old", encoding="utf8")
+        cfg = self.target / "configs" / "conf_demo.json"
+        cfg.parent.mkdir(exist_ok=True)
+        cfg.write_text("prior",encoding="utf8")
+        for op in ("copy2", "write_settings", "rebind_database", "clear_workspace"):
+            where = {"copy2":api_settings.shutil, "write_settings":api_settings, "rebind_database":db,
+                     "clear_workspace":chat_docs}[op]
+            with self.subTest(op=op), patch.object(where, op, side_effect=OSError("injected failure")):
+                res = self.client.post("/api/settings/import_workspace",json={"source_path":str(self.source)})
+                self.assertEqual(res.status_code,409,res.text[:500])
+                self.assertFalse(res.json()["target_replaced"])
+                self.assertEqual(cfg.read_text(),"prior")
+                self.assertEqual((target / "local.txt").read_bytes(), b"previous MAGIC files")
+                self.assertFalse((target / "attempt-001").exists())
+                self.assertEqual((base / "attempt-002" / "data.par").read_bytes(), b"particles")
+                self.assertEqual((root/"previous.txt").read_text(),"old")
+                self.assertFalse((root / "llm").exists())
+                self.assertEqual(self.get("tasks")[0]["id"],"sim_local")
 
     def test_corrupt_companion_database_stops_import_before_activation(self):
         self.make_source()

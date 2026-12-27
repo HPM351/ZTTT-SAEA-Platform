@@ -70,7 +70,8 @@ class WechatReports(unittest.TestCase):
         self.assertNotIn("粗估", timing)
         self.assertNotIn("PRIVATE", text + timing)
         self.assertTrue(statements)
-        self.assertTrue(all(s.lstrip().upper().startswith("SELECT") for s in statements))
+        self.assertTrue(all(s.strip().upper() == "BEGIN" or s.lstrip().upper().startswith("SELECT") for s in statements))
+        self.assertEqual(sum(s.strip().upper() == "BEGIN" for s in statements), 2)
 
     def test_pause_request_worker_and_stopping(self):
         self.bo(times=(10, 20, 30))

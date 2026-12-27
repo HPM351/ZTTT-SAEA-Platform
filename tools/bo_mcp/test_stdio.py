@@ -85,10 +85,14 @@ class DraftTests(unittest.TestCase):
         return compile_draft(spec, self.facts)[0]
 
     def test_explicit_zero_and_units(self):
-        cfg = self.compile(stable_time=0, frequency=None, max_calls=8, spread=2, confirm=1)
+        cfg = self.compile(stable_time=0, frequency=None, max_calls=8, spread=2, confirm=0)
         self.assertEqual(cfg["env"]["stableTime"], 0)
-        self.assertEqual(cfg["algo"]["nGen"], 4)
+        self.assertEqual(cfg["algo"]["nGen"], 5)
         self.assertEqual(cfg["algo"]["bo"]["maxCalls"], 8)
+        self.assertEqual(cfg["algo"]["bo"]["confirmationCount"], 0)
+        self.assertEqual(cfg["algo"]["bo"]["confirmationMode"], "off")
+        with self.assertRaises(ValueError):
+            self.compile(confirm=1)
         self.assertFalse(cfg["algo"]["bo"]["llmAssist"]["enabled"])
         self.assertEqual(cfg["paramsList"][-1]["val"], 2.525)
         self.assertEqual(cfg["targetsList"][0]["multiplier"], 100)
@@ -558,13 +562,13 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("reference", facts)
             key = (await call(c, "prepare_bo", brief=brief))["draft_id"]
             self.assertEqual((await call(c, "check_bo", draft_id=key))["status"], "review")
-            fresh = dict(brief, history=False, verify=0, max_calls=8, spread=2, confirm=1)
+            fresh = dict(brief, history=False, verify=0, max_calls=8, spread=2, confirm=0)
             key = (await call(c, "prepare_bo", brief=fresh))["draft_id"]
             report = await call(c, "check_bo", draft_id=key)
             self.assertEqual(report["status"], "ok", report)
             self.assertEqual(report["history"]["status"], "disabled")
             cfg = (await call(c, "export_bo", draft_id=key))["config"]
-            self.assertEqual(cfg["algo"]["nGen"], 4)
+            self.assertEqual(cfg["algo"]["nGen"], 5)
             self.assertEqual(cfg["targetsList"][0]["quantity"], brief["objective"]["quantity"])
 
 

@@ -9,14 +9,14 @@ import psutil
 from sqlalchemy import case, func
 from sqlalchemy.exc import SQLAlchemyError
 
-from database import Checkpoint, Individual, SessionLocal, Task
+from database import begin_read_snapshot, Checkpoint, Individual, SessionLocal, Task
 from project_config import get_bo_runs_dir
 from . import home_summary, task_runtime
 from .bo_cold import COLD_BO_TYPES
 
 _RESULTS = {"best", "trend", "params"}
 _FINISHED = {"completed": "已完成", "stopped": "已停止", "error": "出错", "failed": "失败"}
-_PHASES = {"baseline": "基准", "sensitivity": "开局设计", "search": "BO 选点", "confirmation": "复核"}
+_PHASES = {"reuse": "历史复验", "baseline": "基准", "sensitivity": "开局设计", "search": "BO 选点", "confirmation": "复核"}
 _ATTEMPTS = {"feasible": "达标", "infeasible": "未达标", "unavailable": "指标缺失",
              "solve_error": "求解失败", "interrupted": "中断"}
 _CST_PROCESSES = {"cst design environment.exe", "cst design environment_amd64.exe"}
@@ -157,7 +157,7 @@ def _attempts(db, task, detail, current, running_age):
             times.append(duration)
             # Require consecutive, fully evaluated points right up to the displayed counter.
             if (i == len(complete) < 5 and current and index == current - i
-                    and phase in ("baseline", "sensitivity", "search") and status in ("feasible", "infeasible")):
+                    and phase in ("reuse", "baseline", "sensitivity", "search") and status in ("feasible", "infeasible")):
                 complete.append(duration)
     if detail and times:
         lines.append(f"有计时的 {len(times)} 次尝试共用 {_duration(sum(times))}")
@@ -273,6 +273,7 @@ def render(query: str, index: int = 0) -> str:
         elif query in _RESULTS | {"recent", "progress", "time", "last"}:
             live = task_runtime.get_running_task_id()
             with SessionLocal() as db:
+                begin_read_snapshot(db)
                 lines = _report(db, query, index, live, now)
             if live != task_runtime.get_running_task_id():
                 lines = ["任务刚刚切换，请重新查询。"]

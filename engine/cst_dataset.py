@@ -33,7 +33,7 @@ def _prepare(config, *, run_root=None):
     if not any(t.get("mode") != "display_only" for t in targets):
         raise ValueError("请至少添加一个参与优化的目标")
     names = {p["name"] for p in config["paramsList"]}
-    editable = set(parse_cst_parameters(config["cstPath"]))
+    editable = set(parse_cst_parameters(config["cstPath"], require_numeric=True))
     missing = editable - names
     if missing:
         raise ValueError("当前配置缺少工程参数，请重新读取变量：" + "、".join(sorted(missing)))
@@ -42,6 +42,8 @@ def _prepare(config, *, run_root=None):
     if algo["type"] in COLD_BO_TYPES:
         with_saved_roles(config, run_root)
         return ColdBO(config)
+    from .bo_planning import validate_batch_targets
+    validate_batch_targets(targets)
     from .task_saea import _batch_parameters
     _batch_parameters(config)
     for t in targets:
@@ -139,7 +141,12 @@ def inspect_dataset(config, name=None, *, run_root=None, row_limit=200):
             if (p["opt"] and (lo < p["min"] or hi > p["max"])) or (not p["opt"] and lo != hi):
                 warnings.append(f"原工程中 {key} 的实测范围为 {lo:g} 至 {hi:g}，请核对变量设置。")
     if data and not any(row["valid"] for row in data):
-        warnings.append("当前条件下没有达标点，已提取的有效读数仍可用于建模。")
+        warnings.append("当前条件下没有达标点。入库仅保留观测，各模型会按有效读数分别筛选。")
+    if any(row["metrics"].get(t["name"]) == 0 and (t.get("constraints") or {}).get("enable")
+           and (t.get("constraints") or {}).get("max_fluc") is not None
+           and (t.get("constraints") or {}).get("fluc_type", "relative") == "relative"
+           for t in config['targetsList'] for row in data):
+        warnings.append("存在均值为零的记录，相对波动无定义，不能作为该波动或受其约束的目标训练样本。")
     preview = {"name": label, "total": len(rows), "accepted": len(data), "skipped": len(rows) - len(data),
                "rows": rows[:row_limit], "warnings": warnings, "fingerprint": fingerprint}
     config["taskName"] = label

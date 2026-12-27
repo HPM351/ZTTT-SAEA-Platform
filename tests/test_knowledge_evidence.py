@@ -65,6 +65,7 @@ class EvidenceTests(unittest.TestCase):
         for name in ("kb_evidence", "kb_sources", "law_catalog"):
             self.assertIn(f"engine/{name}.py", ENGINE)
         path = Path(__file__).resolve().parents[1] / "knowledge" / "lawlib.seed.db"
+        self.assertNotRegex(path.read_bytes(), rb"(?i)\b(?:sim|cst)_[a-f0-9]{10,}\b")
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             rows = {r["law_id"]: r for r in db.execute("SELECT * FROM laws")}

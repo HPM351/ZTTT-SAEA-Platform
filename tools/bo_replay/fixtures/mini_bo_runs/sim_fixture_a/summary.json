@@ -8,6 +8,8 @@
   "status": "completed",
   "source": "F:/fixture/cband_10_cavity.cst",
   "kind": "BO-COLD",
+  "objective_mode": "maximize",
+  "projectRevision": "synthetic-cband-1",
   "budget": 6,
   "completed": 6,
   "objective": "功率 (MW)",

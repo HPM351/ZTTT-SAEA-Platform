@@ -42,7 +42,10 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(config["paramsList"][1], dict(id="p1", name="fixed", opt=False,
                                                       val=1.231, min=1.231, max=1.231))
         bo = config["algo"]["bo"]
-        self.assertEqual((bo["hybridRandom"], bo["confirmationCount"], bo["parameterDecimals"]), (12, 3, 2))
+        self.assertEqual((bo["hybridRandom"], bo["confirmationMode"], bo["parameterDecimals"]), (12, "off", 2))
+        self.assertEqual(bo["confirmationCount"], 0)
+        with self.assertRaises(ValueError):
+            Budget(max_calls=40, spread=5, confirm=1, basis="不允许自动复核")
         self.assertTrue(bo["jointPerturbation"])
         self.assertEqual(bo["trust"], {"challengers": True, "margin": .15})
         self.assertEqual(bo["reuse"], dict(enabled=True, verify=0))

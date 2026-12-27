@@ -92,7 +92,7 @@ def browser_fixtures(main, root):
     cst.interface.DesignEnvironment = FakeEnvironment
     sys.modules.update({"cst": cst, "cst.interface": cst.interface})
     task_saea.run_single_simulation = task_sweep.run_single_simulation = simulate
-    cst_wrapper.parse_cst_parameters = lambda path: {"x": 1, "y": 2}
+    cst_wrapper.parse_cst_parameters = lambda path, **kwargs: {"x": 1, "y": 2}
     main._open_tk_dialog = lambda *a, **k: {"status": "success", "path": str(project)}
     api_settings.detect_cst_installations = lambda *a, **k: []
     main._run_cst_probe_sync = api_settings._run_cst_probe_sync = lambda: {
@@ -157,6 +157,27 @@ def browser_fixtures(main, root):
     sandbox.mkdir(parents=True, exist_ok=True)
     os.environ.update(HPM_ADDONS_DIR=str(sandbox / "addons"), HPM_ADDON_SELECTION_FILE=str(sandbox / "addon_selection.json"))
     addon_installer.usable_in_environment = lambda name: False
+    # The developer venv may already contain all three packages. Expose just the
+    # packages that the isolated installer has actually mounted to the settings page.
+    addons_status = api_settings.get_addons_status
+    def isolated_addons_status():
+        value = addons_status()
+        base = Path(os.environ["HPM_ADDONS_DIR"])
+        for name in ("pytorch", "embedding"):
+            site = addon_installer.addon_dir(base, name) / addon_installer.SITE_PACKAGES
+            if not addon_installer._runtime_files(site, name):
+                value[name].update(installed=False, ready=False)
+                if name == "embedding":
+                    value[name]["packages_ready"] = False
+        return value
+    api_settings.get_addons_status = isolated_addons_status
+    # The isolated downloader below writes empty bytes, never the published model.
+    # Verify the test payload against its own pinned digests via the production verifier.
+    import hashlib
+    addon_installer.EMBEDDING_MODEL_FILES = {
+        filename: (size, hashlib.sha256(bytes(size)).hexdigest())
+        for size, filename in enumerate(addon_installer.EMBEDDING_MODEL_FILES, start=128)
+    }
     addon_plans = {"requirements-addons-nn.txt": ["torch"], "requirements-addons-rag.txt": ["chromadb", "sentence-transformers"]}
 
     def fake_resolve(requirements, work, cancel, log, index_url="", extra_path=()):

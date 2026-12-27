@@ -22,6 +22,27 @@ class PayloadTests(unittest.TestCase):
         self.app = self.work / payload.APP
         self.segment = "6a4d665c-2b0b-443f-8c3b-8a28dfd57c16"
 
+    def test_embedded_interpreter_excludes_user_packages_and_checkout(self):
+        runtime = self.app.parent / "runtime"
+        stdlib = runtime / "python310.zip"
+        payload.put(stdlib, b"fixture")
+        paths = [stdlib, runtime, self.app, runtime / "Lib/site-packages"]
+        payload.check_runtime_paths(runtime, paths)
+        for unexpected in [self.root / "user/site-packages", self.source, "", runtime / "bo-mcp"]:
+            with self.subTest(path=unexpected), self.assertRaisesRegex(RuntimeError, "search path"):
+                payload.check_runtime_paths(runtime, [*paths, unexpected])
+        with self.assertRaisesRegex(RuntimeError, "search path"):
+            payload.check_runtime_paths(runtime, paths[1:])
+
+    def test_magic_workbench_runtime_is_included(self):
+        expected = {
+            "api_magic", "magic_bridge", "magic_confirmation", "magic_contract", "magic_deck", "magic_evidence",
+            "magic_frames", "magic_geometry", "magic_output", "magic_paths", "magic_post", "magic_queue",
+            "magic_readback", "magic_rebuild", "magic_report", "magic_results", "magic_sections",
+            "magic_source", "magic_store", "magic_table",
+        }
+        self.assertFalse({f"engine/{name}.py" for name in expected}.difference(payload.ENGINE))
+
     def test_planning_and_whitelisted_agent_runtime_are_included(self):
         self.assertIn("engine/bo_planning.py", payload.ENGINE)
         self.assertIn("engine/agent_access.py", payload.ENGINE)

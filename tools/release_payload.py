@@ -23,8 +23,10 @@ ENGINE = tuple(f"engine/{name}.py" for name in """
     __init__ addon_installer agent_access api_chat_docs api_data_center api_settings archived_slopes bo_cold
     bo_first_run bo_planning
     chat_context chat_docs checkpoint_manager cst_dataset cst_external cst_wrapper db_upgrade desktop_updater error_packager evaluator
-    home_summary job_files kb_evidence kb_sources law_catalog lawlib llm_advisor llm_garble llm_hooks llm_store magic_bridge nn_service
-    optimization_agent precheck project_evidence rag_local review_facts signal_diagnosis task_bo task_chat task_extend task_reuse task_runtime task_saea task_sweep
+    home_summary job_files kb_evidence kb_sources law_catalog lawlib llm_advisor llm_garble llm_hooks llm_store magic_bridge
+    api_magic magic_contract magic_evidence magic_frames magic_paths magic_queue magic_results magic_store magic_table
+    magic_source magic_post magic_geometry magic_deck magic_readback magic_sections magic_rebuild magic_confirmation magic_output magic_report nn_service
+    optimization_agent precheck project_evidence rag_local result_readings review_facts signal_diagnosis task_bo task_chat task_extend task_reuse task_runtime task_saea task_sweep workspace_transfer
     tube_archive tube_describe api_wechat wechat_ilink wechat_bot wechat_session
     wechat_reports wechat_results
 """.split())
@@ -250,6 +252,7 @@ def smoke_bo_agent(data):
     """Validate the real installed entry point and worker without a solver or a checkout."""
     from engine.agent_access import _probe
     from tools.bo_mcp.make_client import generate, runtime_info
+    from tools.bo_mcp.guidance import version_info
 
     runtime = runtime_info()
     if runtime["mode"] != "desktop" or Path(runtime["python"]) != Path(sys.executable).resolve():
@@ -269,8 +272,15 @@ def smoke_bo_agent(data):
             or not (kit / "hpm-bo-optimization/references/cases.md").is_file()):
         raise RuntimeError("Packaged BO assistant generated an incomplete client kit")
     connection = _probe(runtime, history_db=data / "saea_data.db")
+    expected = version_info()
+    guide = (kit / "hpm-bo-optimization/SKILL.md").read_text(encoding="utf-8-sig")
+    marker = f"Skill 版本 `{expected['skill_version']}` · 资料摘要前缀 `{expected['skill_sha256'][:12]}`"
+    if marker not in guide:
+        raise RuntimeError("Packaged MCP client guidance does not match the installed documents")
     if (not connection["workspace"] or not connection["history"] or connection.get("tools", 0) < 23
-            or connection.get("service_mode") != "desktop" or connection.get("skill_version") != "3.1"):
+            or connection.get("service_mode") != "desktop" or any(
+                connection.get(field) != expected[field]
+                for field in ("skill_version", "skill_sha256", "api_version", "app_version"))):
         raise RuntimeError("Packaged MCP could not connect without a project")
     result = _probe(runtime, project)
     if result["parameters"] != 1 or result["tools"] < 10:
@@ -278,6 +288,17 @@ def smoke_bo_agent(data):
     if "mcp" in sys.modules:
         raise RuntimeError("The MCP SDK leaked into the desktop application")
     print("Embedded BO assistant and read-only worker OK")
+
+
+def check_runtime_paths(runtime, paths):
+    """An embedded worker must not depend on user-installed packages or a checkout."""
+    runtime = runtime.resolve()
+    app = (runtime.parent / "app").resolve()
+    allowed = {runtime, app, (runtime / "Lib/site-packages").resolve()}
+    allowed.update(item.resolve() for item in runtime.glob("python*.zip") if item.is_file())
+    actual = {Path(p).resolve() for p in paths}
+    if actual != allowed or any(not Path(p).is_absolute() for p in paths):
+        raise RuntimeError("Unexpected embedded Python search path")
 
 
 def smoke(data, version):
@@ -341,6 +362,9 @@ def main():
     elif args.phase == "smoke":
         if Path(sys.executable).resolve() != work / APP.parent / "runtime/python.exe":
             raise RuntimeError("Use the staged Python executable")
+        if not sys.flags.isolated or not sys.flags.no_site:
+            raise RuntimeError("Embedded Python must use its own package paths")
+        check_runtime_paths(work / APP.parent / "runtime", sys.path)
         smoke(work / "smoke-data", args.version)
     elif args.phase == "verify":
         check_files((work / APP.parent).rglob("*"), ROOT, work)

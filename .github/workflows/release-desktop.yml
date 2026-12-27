@@ -79,6 +79,13 @@ jobs:
         with:
           python-version: "3.10"
 
+      - name: Check release source boundaries
+        shell: pwsh
+        run: |
+          python -I -B -X utf8 tools\check_source.py --release
+          if ($LASTEXITCODE) { throw "Release source contains local material or uncommitted changes" }
+          python -B -m unittest discover -s tests -p test_source_guard.py
+
       - name: Install release signing dependency
         run: 'python -m pip install --only-binary=:all: cryptography==49.0.0'
 
@@ -237,24 +244,20 @@ jobs:
             --out "$env:RUNNER_TEMP\site\index.html"
           if ($LASTEXITCODE -ne 0) { throw "build_download_page.py failed with code $LASTEXITCODE" }
 
-      # `site` is an orphan branch holding nothing but index.html, so it is rebuilt with git
-      # plumbing commands instead of a checkout and the working tree stays on the tag.
-      - name: Publish download page to the site branch
+      - name: Append download page to the site branch
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
-          $blob = git hash-object -w --no-filters "$env:RUNNER_TEMP\site\index.html"
-          if ($LASTEXITCODE -ne 0) { throw "git hash-object failed with code $LASTEXITCODE" }
-          $env:GIT_INDEX_FILE = "$env:RUNNER_TEMP\site.index"
-          git read-tree --empty
-          if ($LASTEXITCODE -ne 0) { throw "git read-tree failed with code $LASTEXITCODE" }
-          git update-index --add --cacheinfo "100644,$blob,index.html"
-          if ($LASTEXITCODE -ne 0) { throw "git update-index failed with code $LASTEXITCODE" }
-          $tree = git write-tree
-          if ($LASTEXITCODE -ne 0) { throw "git write-tree failed with code $LASTEXITCODE" }
-          Remove-Item Env:GIT_INDEX_FILE
-          $env:GIT_AUTHOR_NAME = $env:GIT_COMMITTER_NAME = "github-actions[bot]"
-          $env:GIT_AUTHOR_EMAIL = $env:GIT_COMMITTER_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
-          $commit = git commit-tree $tree -m "Download page for $env:GITHUB_REF_NAME"
-          if ($LASTEXITCODE -ne 0) { throw "git commit-tree failed with code $LASTEXITCODE" }
-          git push origin "${commit}:refs/heads/site" --force
-          if ($LASTEXITCODE -ne 0) { throw "git push to the site branch failed with code $LASTEXITCODE" }
+          @'
+          import os
+          from pathlib import Path
+          from tools.mirror_gitee_local import publish_page
+          page = Path(os.environ["RUNNER_TEMP"]) / "site" / "index.html"
+          print(publish_page(page, os.environ["RELEASE_TAG"], mirrored=False))
+          '@ | python -B -X utf8 -
+          if ($LASTEXITCODE -ne 0) { throw "Could not append the download page to the site branch" }

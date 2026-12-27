@@ -22,18 +22,18 @@ def _json(value):
     return None if value is None else json.loads(json.dumps(value, ensure_ascii=False, default=str))
 
 
-def record(task_id, entry, point_index=None, explanation=None, meta=None):
+def record(task_id, entry, point_index=None, explanation=None, meta=None, *, factory=None):
     """一条调用记录入库，返回行号；失败返回 None。entry 的键同 llm_log.jsonl 的一行。
     只给任务库里真实存在的任务记（体检那一次除外）：测试里的假任务号不会混进真库。"""
     try:
-        with SessionLocal.begin() as db:
+        with (factory or SessionLocal).begin() as db:
             if not str(task_id or "").startswith(STAGING_PREFIX) and db.get(Task, task_id) is None:
                 return None
             row = LlmCall(
                 task_id=task_id, ts=entry.get("ts"), tag=entry.get("tag"), model=entry.get("model"),
                 latency_s=entry.get("latency_s"), fell_back=entry.get("fell_back"), error=entry.get("error"),
                 system=entry.get("system"), prompt=entry.get("prompt"), reasoning=entry.get("reasoning"),
-                response=entry.get("response"), usage=_json(entry.get("usage")),
+                response=entry.get("response") or entry.get("text"), usage=_json(entry.get("usage")),
                 point_index=point_index, explanation=explanation, meta=_json(meta))
             db.add(row)
             db.flush()
@@ -43,19 +43,30 @@ def record(task_id, entry, point_index=None, explanation=None, meta=None):
         return None
 
 
-def explain(call_id, point_index, explanation, meta=None):
+def explain(call_id, point_index, explanation, meta=None, *, task_id=None):
     """把“结果怎么被采用”补到这条调用上：落到了第几个点、一段可读的说明、结构化的细节（设计清单、候选、取舍规则）。"""
     if call_id is None:
         return
     try:
         with SessionLocal.begin() as db:
             row = db.get(LlmCall, int(call_id))
-            if row is not None:
+            if row is not None and (task_id is None or row.task_id == task_id):
                 row.point_index, row.explanation = point_index, explanation
                 if meta:
                     row.meta = {**(row.meta or {}), **_json(meta)}
     except Exception:  # noqa: BLE001
         logger.exception("大模型调用的采用说明写库失败，任务照常运行")
+
+
+def finish_point(task_id, call_id, index, status):
+    """仅在对应点已落库后记录提议的最终结果。"""
+    try:
+        with SessionLocal.begin() as db:
+            row = db.get(LlmCall, int(call_id))
+            if row is not None and row.task_id == task_id and row.point_index == index:
+                row.meta = {**(row.meta or {}), "adoption": "completed", "result": status}
+    except Exception:
+        logger.exception("大模型选点结果写入失败")
 
 
 def record_agent_turn(task_id, messages, actions, extra=None):
@@ -64,12 +75,13 @@ def record_agent_turn(task_id, messages, actions, extra=None):
     逐条消息（它调了什么工具、工具返回了什么）放在 meta.messages 里。extra 是这一行另外的结构化细节
     （对照事实清单的核对结论等）。返回行号。"""
     turns, reasoning, reply, question = [], [], "", ""
+    model = (extra or {}).get("model")
     for message in messages or []:
         kind = getattr(message, "type", "")
         content = getattr(message, "content", "")
         content = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str)
-        extra = getattr(message, "additional_kwargs", None) or {}
-        thought = extra.get("reasoning_content") if isinstance(extra, dict) else None
+        attributes = getattr(message, "additional_kwargs", None) or {}
+        thought = attributes.get("reasoning_content") if isinstance(attributes, dict) else None
         turns.append({"type": kind, "content": content,
                       "tool_calls": _json(getattr(message, "tool_calls", None)),
                       "usage": _json((getattr(message, "response_metadata", None) or {}).get("token_usage"))})
@@ -78,12 +90,13 @@ def record_agent_turn(task_id, messages, actions, extra=None):
         if kind == "human" and not question:
             question = content
         if kind == "ai":
+            model = (getattr(message, "response_metadata", None) or {}).get("model_name") or model
             reply = content
     used = sorted({a.get("tool") for a in actions or [] if a.get("tool")})
     explanation = "收尾复盘（带工具的 agent，任务结束后运行，只出报告、不改配置）：" + (
         f"共 {sum(1 for t in turns if t['type'] == 'ai')} 次模型调用，" if turns else "") + (
         f"用了工具 {'、'.join(used)}。" if used else "没有调用工具。") + " 逐条消息和工具返回见 meta.messages。"
-    return record(task_id, {"ts": time.time(), "tag": "review_agent", "prompt": question or None,
+    return record(task_id, {"ts": time.time(), "tag": "review_agent", "model": model, "prompt": question or None,
                             "reasoning": "\n\n".join(reasoning), "response": reply or None},
                   explanation=explanation, meta={"messages": turns, "actions": actions, **(extra or {})})
 
@@ -123,15 +136,16 @@ def call(call_id):
         raise
 
 
-def import_archives(run_root, task_ids=None):
+def import_archives(run_root, task_ids=None, *, factory=None):
     """把任务归档目录里已有的 llm_log.jsonl 导进库（12-09 之前的调用只落在文件里）。
     每条调用按已有的份数去重，允许同一任务部分入库。返回 {任务号: 导入的条数}。"""
     from . import llm_hooks
 
+    sessions = factory or SessionLocal
     root = Path(run_root)
     imported = {}
     try:
-        with SessionLocal() as db:
+        with sessions() as db:
             known = {t for (t,) in db.query(Task.id) if t}       # 只导任务库里还在的任务（删掉的任务归档目录可能还在）
     except Exception:  # noqa: BLE001
         logger.exception("读已有的调用记录失败，没有导入")
@@ -144,7 +158,7 @@ def import_archives(run_root, task_ids=None):
             continue
         # Match the fields shared by the JSON log and the live database record.
         fields = ("ts", "tag", "model", "prompt", "response", "error")
-        with SessionLocal() as db:
+        with sessions() as db:
             existing = Counter(tuple(row) for row in db.query(
                 *(getattr(LlmCall, name) for name in fields)
             ).filter(LlmCall.task_id == folder.name))
@@ -156,6 +170,8 @@ def import_archives(run_root, task_ids=None):
                 continue          # 任务还在跑时最后一行可能没写完
             if not isinstance(entry, dict):
                 continue
+            if "response" not in entry and isinstance(entry.get("text"), str):
+                entry["response"] = entry["text"]
             key = tuple(entry.get(name) for name in fields)
             if any(isinstance(value, (list, dict)) for value in key):
                 continue
@@ -165,7 +181,7 @@ def import_archives(run_root, task_ids=None):
             entries.append(entry)
         if not entries:
             continue
-        policy, records = _archive_context(folder)
+        policy, records = _archive_context(folder, factory=factory)
         count = 0
         for entry in entries:
             try:
@@ -173,12 +189,12 @@ def import_archives(run_root, task_ids=None):
             except (ValueError, TypeError, KeyError, AttributeError):
                 # Older summaries can lack the fields needed to reconstruct an explanation.
                 explanation, point, meta = None, None, None
-            count += record(folder.name, entry, point, explanation, {**(meta or {}), "imported": True}) is not None
+            count += record(folder.name, entry, point, explanation, {**(meta or {}), "imported": True}, factory=factory) is not None
         imported[folder.name] = count
     return imported
 
 
-def _archive_context(folder):
+def _archive_context(folder, *, factory=None):
     """导入时要对回点记录：这个任务的策略对象（认设计落在哪）和它的点记录。拿不到策略对象时只导原文，不逐个对点。"""
     from .bo_cold import ColdBO
 
@@ -187,7 +203,7 @@ def _archive_context(folder):
     except (OSError, ValueError, KeyError):
         records = []
     try:
-        with SessionLocal() as db:
+        with (factory or SessionLocal)() as db:
             row = db.get(Task, folder.name)
             config = row.config_json if row is not None else None
         return ColdBO(config), records

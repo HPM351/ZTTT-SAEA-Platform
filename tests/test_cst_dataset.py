@@ -195,7 +195,7 @@ class DatasetTests(unittest.TestCase):
         changed["algo"]["bo"]["reuse"] = {"enabled": False}
         self.assertEqual(counts(changed), (0, 0))
 
-    def test_batch_reuses_measured_penalty_but_never_fills_missing_measurement(self):
+    def test_batch_excludes_invalid_and_missing_but_can_rescore_valid_observations(self):
         case = self.fixture()
         self.config["targetsList"][0]["constraints"] = {"enable": True, "min": 10}
         task_id = self.save()
@@ -203,8 +203,9 @@ class DatasetTests(unittest.TestCase):
         self.assertFalse(any(row["is_valid"] for row in case.rows(task_id)))
         with case.sessions() as db:
             points = task_reuse.batch_dataset_history(saved, db)
-            self.assertEqual(len(points), 2)
-            self.assertTrue(all(row["y"] > 0 for row in points))
+            self.assertEqual(points, [])
+            saved["targetsList"][0]["constraints"]["min"] = 0
+            self.assertEqual(len(task_reuse.batch_dataset_history(saved, db)), 2)
             saved["targetsList"][0]["constraints"]["max_fluc"] = 10
             self.assertEqual(task_reuse.batch_dataset_history(saved, db), [])
         self.config["targetsList"][0]["constraints"]["max_fluc"] = 10

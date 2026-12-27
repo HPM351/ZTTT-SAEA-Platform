@@ -144,6 +144,16 @@ class OpeningOrderTests(unittest.TestCase):
         self.assertNotIn("本轮目前只有这一条仿真记录", prompt)
         self.assertEqual(len(state["warm_points"]), 1)
 
+    def test_excess_warm_proposals_cannot_move_executed_points(self):
+        policy = late_policy()
+        state = policy.new_state()
+        prefix = list(policy.initial[:-2])
+        state["records"] = list(prefix)
+        task_bo.apply_warm_points(policy, state, [[a]*4 for a in (.11,.21,.31,.41,.51)])
+        self.assertEqual(policy.initial[:-2], prefix)
+        self.assertEqual(len(state["warm_points"]), 2)
+        self.assertEqual([row["label"] for row in policy.initial[-2:]], ["开局建议", "开局建议"])
+
     def test_default_prompt_has_no_rule_nine(self):
         prompt = llm_hooks.warm_start_prompt(ColdBO(config()), {"count": 4})
         self.assertNotIn("\n9. ", prompt)
@@ -284,10 +294,35 @@ class LlmCallStoreTests(unittest.TestCase):
         forced, entry = task_bo.quota_proposal(policy, state, SimpleNamespace(available=True, ask=ask), {"count": 3})
         self.assertIsNotNone(forced)
         self.assertNotIn("call_id", entry)                                         # 任务记录（quota_log）的格式不变
+        self.assertIsNone(llm_store.call(call_id)["point_index"])
+        expected = len(state["records"]) + 1
+        with patch.object(task_bo, "SessionLocal", self.session):
+            task_bo.execute_cold_bo("sim_x", policy, state, lambda params: {"Eff":10., "Freq":5.},
+                                     lambda payload: None, lambda: len(state["records"]) >= expected,
+                                     advisor=SimpleNamespace(available=True, ask=ask), inrun_cfg={"count":3})
         row = llm_store.call(call_id)
-        self.assertEqual(row["point_index"], len(state["records"]) + 1)
+        self.assertEqual(row["point_index"], expected)
+        self.assertEqual(row["meta"]["adoption"], "completed")
         self.assertIn("采纳了模型的“修正”候选", row["explanation"])
         self.assertEqual(row["meta"]["picked_role"], "repair")
+
+    def test_stop_while_waiting_for_quota_does_not_bind_a_point(self):
+        policy = ColdBO(config(search=5, physics={"quota": {"count": 1, "every": 1}}))
+        state = policy.new_state()
+        while len(state["records"]) < len(policy.initial):
+            policy.observe(state, policy.propose(state), {"Eff": 10.0, "Freq": 5.0}, 1)
+        call_id = llm_store.record("sim_x", {"ts": 1.0, "tag": "quota"})
+        stopped = []
+        def ask(*args, **kwargs):
+            stopped.append(True)
+            return {"json":{"candidates":[{"role":"repair", "params":DESIGN}]}, "meta":{"call_id":call_id}}
+        result = task_bo.execute_cold_bo("sim_x", policy, state, lambda p:self.fail("不应求解"),
+                    lambda p:None, lambda:bool(stopped), advisor=SimpleNamespace(available=True,ask=ask), inrun_cfg={})
+        self.assertEqual(result, "stopped")
+        row = llm_store.call(call_id)
+        self.assertIsNone(row["point_index"])
+        self.assertEqual(row["meta"]["adoption"], "not_submitted")
+        self.assertFalse(state.get("quota_log"))
 
     def test_quota_fallback_is_explained_too(self):
         policy = ColdBO(config(search=5, physics={"quota": {"count": 1, "every": 1}}))
@@ -300,6 +335,9 @@ class LlmCallStoreTests(unittest.TestCase):
         forced, entry = task_bo.quota_proposal(policy, state, advisor, {"count": 3})
         self.assertIsNone(forced)
         self.assertNotIn("call_id", entry)
+        with patch.object(policy, "propose", return_value=None):
+            task_bo.execute_cold_bo("sim_x", policy, state, None, lambda payload:None, lambda:False,
+                                     advisor=advisor, inrun_cfg={"count":3})
         row = llm_store.call(call_id)
         self.assertIsNone(row["point_index"])
         self.assertIn("还没有可行点，执行“修正”那个候选。没有采纳：候选全部落不了地或与已评估点重复，这一步退回采集函数选点。",

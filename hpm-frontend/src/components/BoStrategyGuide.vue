@@ -206,16 +206,16 @@
               </g>
             </g>
 
-            <!-- 右上角：末尾复算与复盘 -->
+            <!-- 右上角：MAGIC 复核与复盘 -->
             <g class="svg-clickable" :class="{ 'is-hit': overviewPath === 'confirm', 'is-dim': overviewPath !== 'confirm' }" @click="openLlmStage('report')">
               <rect x="460" y="18" width="162" height="54" rx="11" class="node-box is-success" />
-              <text x="541" y="40" text-anchor="middle" class="svg-node-title">5. 末尾复算与复盘</text>
-              <text x="541" y="58" text-anchor="middle" class="svg-node-sub">最多 3 次复算 + 机制报告</text>
+              <text x="541" y="40" text-anchor="middle" class="svg-node-title">5. MAGIC 复核与复盘</text>
+              <text x="541" y="58" text-anchor="middle" class="svg-node-sub">历史记录中手动发起</text>
             </g>
             <line x1="406" y1="45" x2="456" y2="45" class="flow-edge is-dashed-edge" :class="{ 'is-active': overviewPath === 'confirm' }" :marker-end="overviewPath === 'confirm' ? 'url(#arr-active)' : 'url(#arr-muted)'" />
             <text x="431" y="37" text-anchor="middle" class="svg-tiny">搜索结束</text>
 
-            <!-- 整轮预算：复验 + 基准 1 + 开局设计 + 搜索 nGen + 末尾复算 3。点数字换搜索步数，点「复验」换重测点数 -->
+            <!-- 整轮预算：复验 + 基准 1 + 开局设计 + 搜索 nGen。点数字换搜索步数，点「复验」换重测点数 -->
             <text x="18" y="340" class="svg-frame-kicker">整轮仿真预算（点数字换搜索步数）</text>
             <text x="288" y="322" class="svg-tiny">同一工程改目标后重测的点数</text>
             <g
@@ -300,7 +300,7 @@
               搜索 {{ budget.counts.search }}
             </text>
             <text v-if="budget.w.confirm > 36" :x="budget.x.confirm + budget.w.confirm / 2" y="365" text-anchor="middle" class="svg-seg-label">
-              复算 {{ budget.counts.confirm }}
+              复核 {{ budget.counts.confirm }}
             </text>
             <text x="18" y="388" class="svg-tiny tabular-nums">{{ budget.legend }}</text>
           </svg>
@@ -1727,7 +1727,7 @@ const lifecyclePhases = [
   { id: "pre", title: "启动前", desc: "体检认角色" },
   { id: "open", title: "开局设计", desc: "复验·基准·铺开·扰动" },
   { id: "search", title: "逐点选点", desc: "信赖域与策略" },
-  { id: "close", title: "末尾收尾", desc: "复算与复盘" },
+  { id: "close", title: "末尾收尾", desc: "独立复核与复盘" },
 ];
 
 // ================= 依据的四个档 =================
@@ -1783,21 +1783,21 @@ const strategyModules = [
       text: "流程按引擎代码核对。真机上接力验证过模块 1、模块 2 各一次；挑战者验证过一次，当时的要求是半径缩到 0.175 以下，12-10 起改成连续 4 步没刷新最佳，新条件还没上真机。都是单个种子。",
     },
     points: [
-      "简易、标准和完全模式共用一套新建策略。已保存的任务按原配置读取。开跑前体检默认开启，不占用 CST 仿真次数。随后依次进行开局设计、逐点搜索和末尾复算。",
+      "简易、标准和完全模式共用一套新建策略。已保存的任务按原配置读取。开跑前体检默认开启，不占用 CST 仿真次数。完成开局设计和逐点搜索即停止。可从历史记录手动发起 MAGIC 独立复核。",
       "「复用同一工程的历史设计」默认开启，只按当前目标和约束重新判断已有数据，复验次数为 0。只有指定重测点数时，选中的历史设计才会排在开局设计之前重测（历史复验）。",
       "搜索期每一步按先后顺序问四件事：这一步是不是 LLM 名额步（卡住后的大模型换片区也算）→ 还没有可行点、模块 1 有没有可拉的点 → 是不是挑战者会话 → 都不是才走常规选点。先问到的先执行。卡住后也是这个先后：进带模块有可拉、可救的点就先走它，走不动才请大模型换片区。",
       "常规搜索的默认半径固定为 0.35。连续 4 个常规步没有进展时尝试换中心。名额点、进带步、会话里的步和测量不完整的步不增加停滞计数。",
-      "仿真预算 = 历史复验 + 基准 1 次 + 铺开与联合扰动 + 逐点搜索 + 末尾复算。默认搜索 30 步，末尾最多复算 3 次。联合扰动点数随工程变化，合计以页面的仿真计划为准。LLM 建议、进带和挑战者都占用相应阶段的名额。",
+      "仿真预算 = 历史复验 + 基准 1 次 + 铺开与联合扰动 + 逐点搜索。默认搜索 30 步。联合扰动点数随工程变化，合计以页面的仿真计划为准。LLM 建议、进带和挑战者都占用相应阶段的名额。",
       "简易模式需填写或确认总仿真次数上限。锁定上限后，逐点搜索使用其余阶段分配后剩下的次数。跑完之后再点「追加」，逐点任务按点加、按批任务按代加，原记录不动，新点接着编号。",
       "开关缺前提时（例如没设定值频率目标、没认出电压角色），配置页会写出原因，引擎跳过这个模块照常跑。",
     ],
     terms: ["可行点", "名额", "信赖域", "历史复验", "完成快照"],
     configs: [
       { label: "驱动算法 (Optimizer)", where: "基本", desc: "选“混合 BO”时才有下面这些模块" },
-      { label: "总仿真次数上限", where: "基本", desc: "整轮最多新增多少次 CST 仿真，包含开局和末尾复算。重用已有读数不占次数。" },
+      { label: "总仿真次数上限", where: "基本", desc: "新增 CST 求解的次数上限，包含开局、历史复验和搜索。重用已有读数不占次数。" },
       { label: "逐点选点次数", where: "基本", desc: "默认 30 步，包括名额、进带和挑战者。设置总上限后自动分配。" },
       { label: "BO 主目标", where: "基本", desc: "要最大化的指标；留空时优先选名字含“效率”的" },
-      { label: "末尾复算次数（0 关闭）", where: "高级设置", desc: "默认上限为 3 次，复算结果单列，不参与搜索最优排名。" },
+      { label: "MAGIC 复核", where: "任务历史", desc: "可选择最优点或手选至多五个实测点。支持仅生成输入或同时运行。复核不改变 CST 排名。" },
       { label: "进带与锁频使用的频率目标", where: "基本", desc: "多个频率定值目标时可选择一个作为调频依据。留空使用第一条配置了路径的频率定值目标。" },
       { label: "复用同一工程的历史设计", where: "高级设置", desc: "默认开。改了目标、容差或取值范围后，同一工程先前任务里的原始观测按当前口径重判（不重算分数、不改旧任务），可用的点交给模型" },
       { label: "其中重测几个设计（0 = 只重判）", where: "高级设置", desc: "默认 0，上限 12；只有这一项才是新增的真实仿真，排在开局设计之前并占上面的仿真上限" },
@@ -2116,7 +2116,7 @@ const overviewScoringLabel = computed(() => {
   return extras.length ? `${scoringBase.value}（${extras.join("、")}）` : scoringBase.value;
 });
 
-// 整轮预算 = 历史复验 + 基准 1 + 开局设计 + 搜索步数 + 末尾复算最多 3，和联合优化页顶上那行算法相同
+// 整轮预算 = 历史复验 + 基准 1 + 开局设计 + 搜索步数，和联合优化页顶上那行算法相同
 // （复验点来自「复用同一工程的历史设计」，排在开局设计之前，同 engine/bo_cold.py 的 max_calls）
 const BUDGET_OPTIONS = [15, 30, 40];
 const BUDGET_KEYS = ["reuse", "baseline", "opening", "search", "confirm"];
@@ -2131,7 +2131,7 @@ const budget = computed(() => {
     baseline: 1,
     opening: openingState.hybridRandom + openingVisual.value.jointTotal,
     search: budgetState.nGen,
-    confirm: 3,
+    confirm: 0,
   };
   const total = BUDGET_KEYS.reduce((sum, key) => sum + counts[key], 0);
   const x = {};
@@ -2161,11 +2161,11 @@ const budget = computed(() => {
       baseline: "基准点 1 次：先实测，开局建议都以它为参照",
       opening: `开局设计 ${counts.opening} 次，含普通铺开 ${openingVisual.value.lhsPoints.length}、联合扰动 ${openingVisual.value.jointTotal} 和 LLM 建议 ${openingVisual.value.llmPoints.length}`,
       search: `逐点搜索 ${counts.search} 步：名额、进带、挑战者的步都算在里面`,
-      confirm: "末尾复算，最多 3 次",
+      confirm: "任务结束后按需复核",
     },
     legend:
       `合计 ${total} 次仿真 = ` + (counts.reuse ? `复验 ${counts.reuse} + ` : "")
-      + `基准 1 + 开局设计 ${counts.opening} + 搜索 ${counts.search} + 末尾复算最多 3`
+      + `基准 1 + 开局设计 ${counts.opening} + 搜索 ${counts.search}`
       + (overviewState.quotaOn && quotaMarks.length ? "。竖线标记 LLM 名额步" : ""),
   };
 });
@@ -2870,9 +2870,9 @@ const liveOutcome = computed(() => {
     if (p === "confirm") {
       return {
         tone: "success",
-        badge: "阶段：收尾复算",
-        title: "复算最好的达标点，写复盘",
-        detail: "逐点搜索结束后，有达标点时最多复算 3 次，已计入总上限。开启 LLM 和收尾复盘且满足生成条件时，报告在后台生成。",
+        badge: "阶段：独立复核",
+        title: "用 MAGIC 复核最优可行点",
+        detail: "优化结束后可在历史记录中手动选点，用 MAGIC 独立求解。两边结果分别报告。开启 LLM 和收尾复盘且满足生成条件时，报告在后台生成。",
       };
     }
     if (p === "quota") {

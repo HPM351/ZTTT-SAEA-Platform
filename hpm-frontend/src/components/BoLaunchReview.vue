@@ -10,13 +10,15 @@
       <div><span>主目标</span><b>{{primary?.mode==='minimize'?'最小化':'最大化'}}{{report.objective}}</b></div>
       <div v-for="r in constraints" :key="r.name"><span>{{r.name}}</span><b>{{r.text}}</b></div>
       <div><span>统计起点</span><b>{{config.env.stableTime}}（工程时间单位）</b></div>
+      <div v-for="r in roleRows" :key="r.role"><span>{{r.role}}</span><b>{{r.name}} · {{r.source}}</b></div>
       <div><span>优化变量</span><b>{{active.map(p=>p.name).join('、')}}</b></div>
-      <div><span>仿真分配</span><b>开局 {{b.opening}} · 搜索 {{b.search}} · 历史复验 {{b.verify_used}} · 末尾复算 {{b.confirmation}}</b></div>
+      <div><span>仿真分配</span><b>开局 {{b.opening}} · 搜索 {{b.search}} · 历史复验 {{b.verify_used}}</b></div>
       <div v-if="b.limit != null"><span>总仿真次数上限</span><b>{{b.limit}} 次</b></div>
       <div><span>内置大模型</span><b>{{config.algo.bo.llmAssist.enabled?'开启，可能产生模型费用':'关闭'}}</b></div>
       <div v-if="report.results?.runs_checked"><span>已有结果</span><b>已抽查 Run {{report.results.sample_run_id}} · {{report.results.checked}} 条路径</b></div>
     </div>
     <div class="duration" v-if="duration">{{duration}}</div>
+    <div class="note">CST 搜索结束即停止。可在任务历史中手动选择 MAGIC 复核点，不占本次预算。</div>
     <div class="note" v-if="warnings.length">
       <strong>{{report.needs_baseline_check?'待首次仿真验证':'请留意'}}</strong>
       <div v-for="w in warnings" :key="w">{{w}}</div>
@@ -48,9 +50,21 @@ const constraints=props.config.targetsList.filter(t=>t.path?.trim()).map(t=>{
   if(c.max_side_ratio!=null)pieces.push("旁峰比 ≤ "+c.max_side_ratio+"%");
   return {name:t.name,text:pieces.join(" · ")};
 }).filter(r=>r.text);
+const roleLabels = {voltage:"电压", cathode_radius:"阴极半径", anode_inner_radius:"阳极内半径", magnetic_field:"磁场",
+  cavity_radius:"谐振腔半径", slot_angle:"槽口角"};
+const roles = props.report.project?.roles || {};
+const strategy = props.config.algo.bo;
+const roleRows = Object.entries(roleLabels).map(([key, role]) => ({
+  role, name: roles[key] || "未映射",
+  source: !roles[key] ? "待确认" : strategy.roles?.[key] === roles[key] ? "配置指定" :
+    strategy.roleMode === "project" ? "工程已确认" : "工程或默认映射",
+})).filter(r=>r.name!=="未映射" || ["电压","阴极半径"].includes(r.role));
 const warnings=computed(()=>{
   const labels={band:"进带",lock:"锁频",anchor:"锚点",workingRatio:"工作比"};
   const notes=[...props.report.warnings];
+  if (props.report.project?.idle_modules) {
+    return [...new Set([...notes, ...props.report.project.idle_modules.map(s=>"按当前工程预检 · "+s)])];
+  }
   for(const [key,label] of Object.entries(labels)){
     if(props.idle[key]) notes.push(label+" · "+props.idle[key]);
   }

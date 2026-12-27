@@ -21,14 +21,11 @@
           <n-input-number :value="bo.maxCalls == null ? algo.nGen : plan.budget.search"
             :disabled="bo.maxCalls != null" :min="1" :precision="0" @update:value="v => algo.nGen = v" />
         </n-form-item>
-        <n-form-item label="末尾复算次数">
-          <n-input-number v-model:value="bo.confirmationCount" :min="0" :max="3" :precision="0" placeholder="默认 3 次" clearable />
-        </n-form-item>
         <n-form-item v-if="bo.reuse.enabled" label="历史复验次数">
           <n-input-number v-model:value="bo.reuse.verify" :min="0" :max="12" :precision="0" placeholder="默认 0 次" />
         </n-form-item>
       </div>
-      <p>总仿真次数包含开局、搜索、历史复验和末尾复算。填写上限后，剩余次数自动分给逐点搜索。留空可手动分配各阶段次数。</p>
+      <p>总仿真次数包含开局、搜索和历史复验。填写上限后，剩余次数自动分给逐点搜索。留空可手动分配各阶段次数。</p>
     </section>
     <section>
       <h3>常用策略</h3>

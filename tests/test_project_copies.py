@@ -63,6 +63,59 @@ class ProjectCopyTests(unittest.TestCase):
             for old, new in zip(original_keys, keys(path)):
                 self.assertNotEqual(old, new)
 
+    def test_same_size_and_mtime_still_require_a_new_project_signature(self):
+        info = self.source.stat()
+        before = job_files.project_revision(self.source)
+        self.source.write_bytes(b"X"*info.st_size)
+        os.utime(self.source, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assertNotEqual(before, job_files.project_revision(self.source))
+        cfg = {"cstPath": str(self.source)}
+        with self.assertRaisesRegex(ValueError, "缺少工程摘要"):
+            job_files.check_resume_project(cfg, {}, "sim_1")
+        with self.assertRaisesRegex(ValueError, "断点不匹配"):
+            job_files.check_resume_project({**cfg, "projectRevision": before}, {}, "sim_1")
+
+    def test_cleanup_is_bound_to_the_actual_folder_and_policy_at_launch(self):
+        for mode in ("clean", "keep"):
+            task, owner = f"sim_{mode}", {}
+            with copy_settings(self.root, work_dir=str(self.jobs), project_copy_mode=mode):
+                work = Path(job_files.working_project(task, self.source, ownership=owner))
+                work.with_suffix("").mkdir()
+                (work.with_suffix("") / "live").write_bytes(b"result")
+            with copy_settings(self.root, work_dir=str(self.custom), project_copy_mode="clean"):
+                backup = job_files.copy_location(task, self.source)
+                backup.with_suffix("").mkdir(parents=True)
+                backup.write_bytes(b"backup")
+                marker = backup.with_suffix("") / "keep"
+                marker.write_bytes(b"history")
+                self.assertEqual(job_files.remove_working_project(task, self.source, ownership=owner),
+                                 mode == "clean")
+            self.assertEqual(work.exists(), mode == "keep")
+            self.assertEqual(backup.read_bytes(), b"backup")
+            self.assertEqual(marker.read_bytes(), b"history")
+            self.assertEqual(self.source.read_bytes(), b"source project")
+
+    def test_clean_resume_only_recovers_the_owners_registered_directory(self):
+        with copy_settings(self.root, project_copy_mode="clean"):
+            owner = {}
+            task = "sim_resume"
+            work = Path(job_files.working_project(task, self.source, ownership=owner))
+            owner_snapshot = {"path": str(work), "directory": list(owner["directory"])}
+            recovered = {}
+            job_files.working_project(task, self.source, expected_revision=job_files.project_revision(work),
+                                      ownership=recovered, previous_owner=owner_snapshot)
+            self.assertEqual(owner, recovered)
+            work.parent.rename(work.parent.with_name("moved"))
+            work.parent.mkdir()
+            work.write_bytes(b"other")
+            self.assertFalse(job_files.remove_working_project(task, self.source, ownership=recovered))
+            self.assertEqual(work.read_bytes(), b"other")
+            work.unlink()
+            work.with_suffix("").mkdir()
+            job_files.working_project(task, self.source, ownership=recovered)
+            self.assertFalse(recovered)
+            self.assertTrue(work.with_suffix("").is_dir())
+
     def test_replacement_after_api_validation_is_not_published_as_a_work_copy(self):
         revision = job_files.project_revision(self.source)
         self.source.write_bytes(b"replaced")

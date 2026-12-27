@@ -101,7 +101,9 @@ class DatasetBridgeTests(unittest.TestCase):
         self.assertFalse(result["dataset"]["duplicate"])
         self.assertEqual((result["added_usable"], result["overlap"]), (1, 1))
         self.assertEqual((result["projected"]["usable"], result["projected"]["feasible"]), (3, 1))
-        self.assertTrue(any(m["excluded"] for m in result["projected"]["models"]))
+        self.assertTrue(result["projected"]["models"])
+        # 正值弱信号仍有可用的均值，是否满足最低功率独立判定。
+        self.assertTrue(all(m["count"] == 3 and m["excluded"] == 0 for m in result["projected"]["models"]))
         self.save(bridge.preview(self.config, None))
         with Session(self.engine) as db:
             actual = simulate(self.config, db)

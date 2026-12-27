@@ -434,6 +434,16 @@ class ScopedClaimTests(unittest.TestCase):
         self.facts = review_facts.bundle(self.policy, state)
         return state
 
+    def test_confirmation_subject_negation_and_split_metric(self):
+        self.mixed()
+        self.assertClaim("第 4 点复算通过。第 4 点不是最优点。")
+        self.assertClaim("第 4 点是最优点。", "best")
+        self.assertClaim("第 3 点，功率为 9999。", "number")
+        self.facts["evidence"].update(modes=True,peak_ratio_points=[1])
+        self.assertClaim("第 2 点观察到模式竞争。", "mechanism")
+        self.assertClaim("第 1 点观察到模式竞争。", "mechanism")
+        self.assertClaim("第 1 点可能存在模式竞争，需进一步验证。")
+
     def test_history_beats_own_but_only_own_is_confirmed(self):
         from engine import llm_hooks
         state = self.mixed()

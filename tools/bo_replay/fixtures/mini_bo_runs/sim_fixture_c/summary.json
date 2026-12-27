@@ -5,6 +5,8 @@
   "status": "stopped",
   "source": "F:/fixture/aco_fr.cst",
   "kind": "BO-COLD",
+  "objective_mode": "maximize",
+  "projectRevision": "synthetic-aco-1",
   "budget": 46,
   "completed": 3,
   "objective": "效率",

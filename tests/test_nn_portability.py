@@ -30,6 +30,18 @@ class HistoryBindingTests(unittest.TestCase):
         for key in ("Y_power", "Y"):
             self.assertEqual(self.read({**self.config, "X": [[0, 2]], key: [0]}), ([[0, 2]], [[0]]))
 
+    def test_replay_skips_missing_peaks_and_failed_classifications_only(self):
+        self.config["model_snapshot"]["outputs"] = [{"name":"Frequency"}, {"name":"Class_Logit"}]
+        data = {**self.config, "X": [[0, 1], [2, 4], [5, 7]], "Y": [[-1, 1], [4.8, -1], [4.85, 1]]}
+        self.assertEqual(self.read(data), ([[5, 7]], [[4.85, 1]]))
+
+    def test_online_training_threshold_is_stricter_than_batch_penalty(self):
+        target = dict(name="Power", mode="maximize", extractMethod="time_mean", path="P",
+                      constraints=dict(enable=True, max_fluc=10, fluc_type="relative"))
+        for measured, expected in [(.1, True), (.10000000000000002, True), (.20, False), (None, False)]:
+            self.assertEqual(nn._verified_reading({"Power": 100, "Power_fluc_rel": measured},
+                                                  [target], [{"name":"Power"}])[1], expected)
+
     def test_unbound_or_wrong_order_units_version_are_never_replayed(self):
         data = {"X": [[0, 2]], "Y_power": [0]}
         wrong_order = deepcopy(self.config)

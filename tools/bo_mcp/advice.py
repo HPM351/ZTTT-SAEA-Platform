@@ -91,7 +91,7 @@ def recommend(parts, evidence, history_enabled, llm):
             notes.append("基准已在带内，核对其余约束后再决定是否增加性能搜索名额。")
     if base and performance.get("baseline_feasible") is True:
         cases.append("D")
-        notes.append("基准满足本次约束，保留复算机会，优先比较可行点的主目标。")
+        notes.append("基准满足本次约束，保留独立复核机会，优先比较可行点的主目标。")
     elif base and performance.get("baseline_feasible") is False:
         notes.append("先检查没有通过的约束，再决定改善可行性所需的预算。")
     if llm is False:

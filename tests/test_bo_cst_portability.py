@@ -306,6 +306,13 @@ class CSTWorkflowTests(unittest.TestCase):
                 }):
             return run_single_simulation(Mock(model3d=modeler), params or {}, targets, cfg, "fake-only.cst")
 
+    def test_legacy_flag_cannot_accept_old_result_when_solver_did_not_start(self):
+        for flag in (False, True):
+            result = self.simulate([target("time_mean")], {}, fresh=flag, params={"offset": 1},
+                                   running=[False]*62)
+            self.assertIn("未进入求解状态", result["error"])
+            self.tree.get_result_item.assert_not_called()
+
     def test_subnanounit_parameter_change_is_written_and_stale_run_rejected(self):
         d = self.simulate([], {}, params={"offset": 1.e-13})
         self.modeler.StoreDoubleParameter.assert_called_once_with("offset", 1.e-13)

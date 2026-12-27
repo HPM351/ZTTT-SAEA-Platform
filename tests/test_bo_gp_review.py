@@ -31,9 +31,8 @@ class InputTests(unittest.TestCase):
         self.assertEqual(rows[1]["signal_source"][gf.POWER], "stored")
         self.assertIsNotNone(rows[1]["recomputed"][gf.POWER])
         entry = gp.bo_cold.ColdBO(b["config"]).admission(rows)[0]
-        self.assertEqual(entry["training"], [])
-        self.assertEqual([q["cause"] for q in entry["excluded"]],
-                         ["status", "unreliable", "unreliable", "status"])
+        self.assertEqual(entry["training"], [2, 3])
+        self.assertEqual([q["cause"] for q in entry["excluded"]], ["status", "status"])
 
     def test_worktree_predictions_include_the_actual_admission_and_replicates(self):
         b = gf.no_waveforms()
@@ -47,7 +46,7 @@ class InputTests(unittest.TestCase):
         result = gp.version_rows(b["config"], rows, [4], labels=["worktree"])
         self.assertEqual(len(result), 2)
         for r in result:
-            self.assertEqual(r["training"], [2, 3])
+            self.assertEqual(r["training"], [1, 2, 3] if r["model"].startswith("objective:") else [2, 3])
             for key in ("predicted", "noise_source", "sd", "alpha"):
                 self.assertEqual(r[key], ledger[r["model"]][key])
 

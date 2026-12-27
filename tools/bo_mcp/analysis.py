@@ -174,7 +174,11 @@ def analyze_performance(config, *, time_unit=None, units=None):
     if not config["env"].get("useStableTime", True) or config["env"].get("stableTime") is None:
         raise ValueError("请先确认统计起点。")
     policy = ColdBO(config)
-    result = dict(stable_time=config["env"]["stableTime"], time_unit=time_unit, matches_baseline=None,
+    project_baseline = baseline
+    baseline = policy.physical(policy.anchor)
+    result = dict(project_baseline=project_baseline, solver_baseline=baseline,
+                  grid_adjustment=cst_external.baseline_differences(project_baseline, baseline),
+                  stable_time=config["env"]["stableTime"], time_unit=time_unit, matches_baseline=None,
                   baseline_feasible=None, frequency_in_band=None, frequency_reliable=None, frequency_ambiguous=None)
     folder = Path(config["cstPath"]).with_suffix("") / "Result"
     missing = dict(result, status="missing", reason="尚无已保存的结果，基准表现未知。")
@@ -194,8 +198,11 @@ def analyze_performance(config, *, time_unit=None, units=None):
     differences = cst_external.baseline_differences(baseline, run["params"])
     result.update(_summarize(policy, run, units or {}))
     result.update(status="ok", sample_run_id=int(run["run_id"]), matches_baseline=not differences,
+                  sample_digest=cst_external.sample_digest(run), skipped=run.get("skipped", []),
                   parameter_differences=differences,
                   notice="仅抽查一条已保存的结果，未入库或求解。指标达标与信号可信度分别判断。")
+    if result["grid_adjustment"]:
+        result["notice"] += "工程原始参数与实际求解基准不同，已按精度及联动后的参数核验。"
     if differences:
         result["notice"] += "抽样参数与基准不同，不能作为当前基准性能。"
     elif result["assessment"] in ("feasible", "infeasible"):

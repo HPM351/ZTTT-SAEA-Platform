@@ -164,6 +164,50 @@ class DesktopWorkflowTests(unittest.TestCase):
             self.assertIn("任务", self.post("desktop/reserve_update", {}, 409)["message"])
         self.install.assert_not_called()
 
+    def test_tray_guard_includes_independent_magic_and_concurrent_cst(self):
+        def state():
+            return self.client.get("/api/desktop/exit_state", headers=self.headers).json()
+        with patch.object(api_settings, "magic_busy", return_value=True):
+            self.assertEqual(state(), {"state": "running", "task_id": "MAGIC 复核"})
+            with task_runtime.runner_slot("sim_main"):
+                status = state()
+                self.assertEqual(status["state"], "running")
+                self.assertIn("sim_main", status["task_id"])
+                self.assertIn("MAGIC", status["task_id"])
+            self.post("desktop/reserve_update", {}, 409)
+            self.post("desktop/install_update", {}, 409)
+            self.install.assert_not_called()
+
+    def test_tray_guard_skips_task_history_and_blocks_addon_swap(self):
+        def state():
+            return self.client.get("/api/desktop/exit_state", headers=self.headers).json()["state"]
+        with patch.object(main, "SessionLocal", side_effect=RuntimeError("locked")):
+            self.assertEqual(state(), "idle")
+            with task_runtime.runner_slot("sim_finishing"):
+                self.assertEqual(state(), "running")
+            with task_runtime._admission:
+                self.assertEqual(state(), "busy")
+        with patch.object(api_settings.addon_installer, "get_installer") as addon:
+            addon.return_value.snapshot.return_value = {"running": True}
+            self.assertEqual(state(), "busy")
+            self.post("desktop/reserve_update", {}, 409)
+            self.post("desktop/install_update", {}, 409)
+            addon.return_value.snapshot.return_value = {"running": False}
+            self.post("desktop/reserve_update")
+            self.post("setup/addons/install", {"names":["embedding"]}, 409)
+            addon.return_value.start.assert_not_called()
+
+    def test_stale_feed_error_requires_a_fresh_lookup(self):
+        with patch.object(desktop_updater,"check_for_update",side_effect=[
+                {"status":"success","version":"0.9.4"}, {"status":"success","version":"0.9.5"}]) as check:
+            body = {"reuse_recent":True}
+            self.assertEqual(self.post("desktop/check_update",body)["version"], "0.9.4")
+            self.assertTrue(self.post("desktop/check_update",body)["cached"])
+            self.install.side_effect = ValueError("官方清单已变化")
+            self.post("desktop/install_update", {"kind":"patch"}, 400)
+            self.assertEqual(self.post("desktop/check_update",body)["version"], "0.9.5")
+            self.assertEqual(check.call_count,2)
+
     def test_installer_reports_invalid_metadata_separately_from_download_failure(self):
         for error, code in ((ValueError("invalid checksum"), 400), (OSError("unavailable"), 502)):
             with self.subTest(code=code):

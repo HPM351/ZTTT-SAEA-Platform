@@ -57,6 +57,8 @@ def cst_preferences(config, install):
         settings = folder / "settings.json"
     saved = config._read_json_dict(settings)
     prefs = {}
+    if saved.get("project_copy_mode") in ("none", "keep", "clean"):
+        prefs["project_copy_mode"] = saved["project_copy_mode"]
     for key in ("cst_python_path", "cst_install_dir", "cst_unverified_trust_path"):
         if path := _local(saved.get(key)):
             prefs[key] = str(path)

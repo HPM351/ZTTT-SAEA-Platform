@@ -6,7 +6,6 @@
         <span>开局 {{ plan.budget.opening }}</span>
         <span>搜索 {{ plan.short ? '不足' : plan.budget.search }}</span>
         <span>历史复验 {{ plan.budget.verify_requested }}</span>
-        <span>末尾复算 {{ plan.budget.confirmation }}</span>
       </div>
       <n-button size="small" secondary type="primary" :loading="plan.pending" :disabled="busy || !!plan.needed"
         @click="plan.run(true)">核验配置</n-button>
@@ -21,6 +20,9 @@
         <span v-if="history?.status === 'disabled'">历史复用已关闭</span>
         <template v-else-if="['ok','empty'].includes(history?.status)">
           <span>可复用 {{ history.usable }} 点，其中 {{ history.feasible }} 点达标</span>
+          <span v-if="history.usable && history.models?.length">
+            预计入模 {{ history.models.map(m => m.key.replace(/^objective:/, '目标 ').replace(/^constraint:/, '约束 ').replace(/^auxiliary:/, '辅助 ') + ' ' + m.count + ' 点').join('，') }}
+          </span>
           <details v-if="missed.length" class="reuse">
             <summary>查看未复用原因</summary>
             <div class="reuse-list" role="region" aria-label="历史任务未复用原因" tabindex="0">
@@ -64,7 +66,7 @@
     <div v-if="plan.short" class="bad">
       至少需要一个逐点搜索名额。请增加预算或调整分配。
       <n-button v-if="plan.compact" size="tiny" @click="plan.useCompact">
-        改为铺开 {{ plan.compact.hybridRandom }} · 复算 {{ plan.compact.confirmationCount }} · 关闭联合扰动
+        改为铺开 {{ plan.compact.hybridRandom }} · 关闭联合扰动
       </n-button>
     </div>
     <div v-for="e in plan.preview?.errors" :key="e" class="bad">{{ e }}</div>

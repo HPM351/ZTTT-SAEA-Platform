@@ -115,6 +115,7 @@ export const isCompanion = t => t.mode === "constraint_only";
 
 // 标准、完全模式只同步已经存在的联动项，不改变用户手工建立或导入的单项筛选。
 const suspended = new WeakMap();
+export const forgetCompanion = list => suspended.delete(list);
 // 旧提取身份可能没有 quantity，且目标名允许自定义。已明确标注的配对仍可同步阈值，
 // 不根据路径猜物理量，也不替未配对的旧目标添加曲线。
 function legacyPair(primary, item) {
@@ -125,10 +126,10 @@ function legacyPair(primary, item) {
   return (!a || !b) && [a, b].every(q => !q || q === "power" || q === "efficiency")
     && path(primary) && path(item) && path(primary) !== path(item);
 }
-export function syncCompanion(list, primary, create) {
+export function syncCompanion(list, primary, create, enabled = true) {
   const quantity = pairedQuantity(primary);
   const item = list.find(isCompanion);
-  if (item && ((quantity && simpleQuantity(item) === quantity) || legacyPair(primary, item))) {
+  if (enabled && item && ((quantity && simpleQuantity(item) === quantity) || legacyPair(primary, item))) {
     item.constraints.max_fluc = primary.constraints.max_fluc;
     return item;
   }
@@ -136,12 +137,14 @@ export function syncCompanion(list, primary, create) {
     suspended.set(list, { primary, item });
     list.splice(list.indexOf(item), 1);
   }
-  if (!create) return;
+  // 临时切到按代算法时不发送联动目标，仍记住它属于哪个主目标。
+  if (!enabled) return;
   const cached = suspended.get(list);
-  const restore = cached && !list.some(t => t.name === cached.item.name)
-    && ((quantity && cached.item.quantity === quantity) ||
+  const restore = cached && cached.primary === primary && !list.some(t => t.name === cached.item.name)
+    && ((quantity && simpleQuantity(cached.item) === quantity) ||
         (cached.primary === primary && legacyPair(primary, cached.item)));
-  if (!quantity && !restore) return;
+  if (!restore && (!quantity || !create)) return;
+  suspended.delete(list);
   const result = restore ? cached.item : create(quantity);
   result.mode = "constraint_only";
   result.constraints = { ...emptyLimits(), enable: true, max_fluc: primary.constraints.max_fluc };

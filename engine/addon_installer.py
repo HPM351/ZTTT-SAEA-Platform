@@ -17,6 +17,7 @@ import importlib.metadata
 import importlib.util
 import json
 import logging
+from functools import lru_cache
 import os
 import re
 import shutil
@@ -172,18 +173,47 @@ def addon_dir(addons_dir, name: str) -> Path:
     return Path(addons_dir) / name
 
 
+@lru_cache(maxsize=96)
+def _model_hash(path, stamp):
+    # 大权重只在文件身份、大小或时间戳变化时重读，防止安装页每轮询一次读 1.2 GB。
+    return _sha256_of(path)
+
+
+def damaged_model_files(model, *, verify=False):
+    bad = []
+    for rel, (size, wanted) in EMBEDDING_MODEL_FILES.items():
+        path = Path(model) / rel
+        try:
+            info = path.stat()
+            stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            if info.st_size != size or (_sha256_of(path) if verify else _model_hash(path, stamp)) != wanted:
+                bad.append(rel)
+        except OSError:
+            bad.append(rel)
+    return bad
+
+
+def _runtime_files(site, name):
+    return all((site / probe).is_file() for probe in ADDON_SPECS[name]["probes"])
+
+
 def is_installed(addons_dir, name: str) -> bool:
-    """组件是不是已经装在扩展目录里：装完留下的记号在，关键文件也在。记号是最后一步才写的，装到一半不算。"""
     base = addon_dir(addons_dir, name)
     if name not in ADDON_SPECS or not (base / MARKER_NAME).is_file():
         return False
-    site = base / SITE_PACKAGES
-    if any(not (site / probe).is_file() for probe in ADDON_SPECS[name]["probes"]):
+    if not _runtime_files(base / SITE_PACKAGES, name):
+        return False
+    return name != "embedding" or not damaged_model_files(base / MODEL_DIR_NAME)
+
+
+def _available(addons_dir, name):
+    if is_installed(addons_dir, name):
+        return True
+    if not usable_in_environment(name):
         return False
     if name == "embedding":
-        model = base / MODEL_DIR_NAME
-        return all((model / rel).is_file() and (model / rel).stat().st_size == size
-                   for rel, (size, _digest) in EMBEDDING_MODEL_FILES.items())
+        from project_config import get_rag_model_dir
+        return not damaged_model_files(get_rag_model_dir())
     return True
 
 
@@ -203,7 +233,7 @@ def pending_addons(addons_dir, selection: Optional[Dict[str, Any]] = None) -> Li
     if not selection:
         return []
     return [name for name in selection["selected"]
-            if not is_installed(addons_dir, name) and not usable_in_environment(name)
+            if not _available(addons_dir, name)
             and not is_dismissed(name, selection)]
 
 
@@ -225,14 +255,17 @@ def addon_status() -> Dict[str, Any]:
             "selected": bool(selection and name in selection["selected"]),
             "installed": installed,
             # 扩展目录里没有，但当前环境里本来就有（开发环境），也不用再装
-            "available": installed or usable_in_environment(name),
+            "available": _available(addons_dir, name),
             "dismissed": is_dismissed(name, selection),
         }
         if name == "embedding":
             # 知识库内容（向量库 kb_data）不在下载范围里：安装包带了一份（app\knowledge\kb_data），找不到时提示自己放
             kb_dir = get_rag_kb_dir()
             item["kb_dir"] = str(kb_dir)
-            item["kb_ready"] = Path(kb_dir).is_dir() and any(Path(kb_dir).iterdir())
+            item["kb_ready"] = (Path(kb_dir) / "chroma.sqlite3").is_file()
+            item["packages_ready"] = _runtime_files(addon_dir(addons_dir, name) / SITE_PACKAGES, name) or usable_in_environment(name)
+            item["model_issues"] = damaged_model_files(addon_dir(addons_dir, name) / MODEL_DIR_NAME)
+            item["model_ready"] = not item["model_issues"]
         items[name] = item
     return {
         "addons_dir": str(addons_dir),
@@ -569,13 +602,24 @@ class AddonInstaller:
         work = addons_dir / WORK_DIR_NAME
         for name in wanted:
             label = ADDON_SPECS[name]["label"]
-            if is_installed(addons_dir, name):
+            if is_installed(addons_dir, name) or (name == "pytorch" and "embedding" in wanted and usable_in_environment(name)):
                 self._update(addon=name, stage="done", message=f"{label}已经装过")
                 self._finish_one(name)
                 continue
             self._update(addon=name)
             work.mkdir(parents=True, exist_ok=True)
-            self._install_one(name, addons_dir, downloads, work)
+            base = addon_dir(addons_dir, name)
+            if name == "embedding" and (_runtime_files(base / SITE_PACKAGES, name) or usable_in_environment(name)):
+                # 环境已有依赖时也可以独立修复缺失或损坏的模型文件。
+                model = base / MODEL_DIR_NAME
+                damaged = damaged_model_files(model, verify=True)
+                self._update(stage="downloading", item_count=len(damaged), message="正在验证和修复向量模型")
+                for index, rel in enumerate(damaged):
+                    self._update(detail=rel, item_index=index, item_done=0, item_total=0)
+                    self._download_model_file(rel, model / rel, *EMBEDDING_MODEL_FILES[rel])
+                self._publish_marker(base, name)
+            else:
+                self._install_one(name, addons_dir, downloads, work)
             self._finish_one(name)
         if all(is_installed(addons_dir, name) for name in ADDON_ORDER):
             # 两组都有了，留着接着断点往下下用的东西就用不上了
@@ -638,8 +682,7 @@ class AddonInstaller:
             raise AddonError("查不到要装哪些包（需要联网）：\n" + "\n".join(failures))
 
         to_install, kept = split_plan(items, _visible_distributions(extra))
-        model_files = [rel for rel in EMBEDDING_MODEL_FILES
-                       if name == "embedding" and not (base / MODEL_DIR_NAME / rel).is_file()]
+        model_files = damaged_model_files(base / MODEL_DIR_NAME, verify=True) if name == "embedding" else []
         if not to_install and not model_files:
             raise AddonError(f"当前运行环境里已经有 {label} 要的 {len(kept)} 个包，不需要另装。")
 
@@ -667,26 +710,53 @@ class AddonInstaller:
             staged = base / f"{SITE_PACKAGES}.new"
             old = base / f"{SITE_PACKAGES}.old"
             shutil.rmtree(staged, ignore_errors=True)
-            shutil.rmtree(old, ignore_errors=True)
             install_wheels(downloads, staged, to_install, self._cancel, log)
+            if self._cancel.is_set():
+                raise AddonCancelled()
             base.mkdir(parents=True, exist_ok=True)
-            # 先装到旁边，装完再换过去：装到一半被打断时，原来的组件目录还是好的
+            if old.is_dir() and not site.exists():
+                old.replace(site)
+            if old.exists():
+                # 旧版本留下的备份未经核对，绝不在重试时直接删除。
+                old.replace(old.with_name(f"{old.name}.saved-{time.time_ns()}"))
             if site.is_dir():
                 site.replace(old)
-            staged.replace(site)
+            try:
+                staged.replace(site)
+                self._publish_marker(base, name)
+            except BaseException:
+                if site.is_dir():
+                    site.replace(staged)
+                if old.is_dir():
+                    old.replace(site)
+                raise
             shutil.rmtree(old, ignore_errors=True)
-        marker = {"addon": name, "app_version": get_app_version(), "installed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
-        base.mkdir(parents=True, exist_ok=True)
-        (base / MARKER_NAME).write_text(json.dumps(marker, ensure_ascii=False, indent=2), encoding="utf-8")
-        # 装好一个就挂上一个：后面那个就算失败，这个也已经能用
+        else:
+            self._publish_marker(base, name)
         mount_addon_paths()
-        # 轮子装完就没用了（PyTorch 那个 109 MB），清掉省磁盘
+
         for item in to_install:
             try:
                 Path(item.get("local", "")).unlink(missing_ok=True)
             except OSError:
                 pass
         shutil.rmtree(work, ignore_errors=True)
+
+    def _publish_marker(self, base, name):
+        if self._cancel.is_set():
+            raise AddonCancelled()
+        if not _runtime_files(base / SITE_PACKAGES, name) and not usable_in_environment(name):
+            raise AddonError("组件缺少关键运行库文件，请重试")
+        if name == "embedding":
+            damaged = damaged_model_files(base / MODEL_DIR_NAME, verify=True)
+            if damaged:
+                raise AddonError("模型复核未通过，请重试。异常文件 " + "、".join(damaged))
+        marker = {"addon": name, "app_version": get_app_version(), "installed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        base.mkdir(parents=True, exist_ok=True)
+        temp = base / (MARKER_NAME + ".tmp")
+        temp.write_text(json.dumps(marker, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.replace(base / MARKER_NAME)
+        _model_hash.cache_clear()
 
     def _download_model_file(self, rel: str, dest: Path, size: int, digest: str) -> None:
         def fetch(attempt: int) -> None:

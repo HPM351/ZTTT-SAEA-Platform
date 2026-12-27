@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def restrict_worker(db_uri, *, import_path=None):
     """Defence in depth for the Python worker. Native libraries must still be trusted."""
-    os.environ.update(DB_PATH="sqlite:///:memory:", HPM_DESKTOP_MODE="0", HPM_PRODUCTION="0")
+    os.environ.update(DB_PATH="sqlite:///:memory:", HPM_DESKTOP_MODE="0", HPM_PRODUCTION="0", HPM_MCP_READONLY="1")
     sys.dont_write_bytecode = True
     blocked = {
         "os.remove", "os.rmdir", "os.rename", "os.mkdir", "os.link", "os.symlink",
@@ -195,7 +195,9 @@ def inspect_project(project):
         warnings.append(f"结果树或历史范围未核实。{str(exc)[:240]}")
     if project_revision(project) != revision:
         raise ValueError("检查期间工程发生变化，请保存关闭后重新读取。")
+    from engine.project_evidence import parameter_stamp
     return dict(status="success", cstPath=str(project), projectRevision=revision,
+                projectParameterStamp=parameter_stamp(project, params),
                 parameters=params, parameterInfo=info, projectUnits=units, modelVersion=version,
                 roleHints=parameter_role_hints(project, params, metadata=(rows, units)),
                 paths=paths, history=history, observedRanges=ranges, warnings=warnings)

@@ -12,8 +12,7 @@ machine after each release. It
    token is the one `git push` to gitee.com already uses (Git's credential helper) unless GITEE_TOKEN
    is set; it stays in memory and in the child's environment, and is never printed;
 4. verifies the public Gitee assets without a token;
-5. renders the download page with both links and force-pushes it to the `site` branch, the way the
-   workflow does.
+5. appends the download page with both links to the existing site history, using a fast-forward push.
 --page-only skips step 3 (the file was uploaded by hand on the Gitee page); --skip-page stops after
 step 4. The working tree is never changed. The exit code is 0 only when every requested step passed.
 """
@@ -184,21 +183,31 @@ def mirror_matches(folder: Path, installer: Path) -> bool:
     return True
 
 
-def publish_page(page: Path, tag: str) -> str:
-    """`site` is an orphan branch that holds nothing but index.html: built with git plumbing, force-pushed to origin."""
+def publish_page(page: Path, tag: str, *, mirrored: bool = True) -> str:
+    """Preserve the existing site history and refuse to overwrite a concurrent update."""
     def git(*arguments: str, index: Optional[Path] = None, capture: bool = True) -> str:
         env = {**os.environ, "GIT_INDEX_FILE": str(index)} if index else None
         done = subprocess.run(["git", *arguments], cwd=ROOT, env=env, capture_output=capture, text=True, encoding="utf-8",
                               errors="replace", check=True)
         return done.stdout.strip() if capture else ""
 
+    ref = "refs/heads/site"
+    head = git("ls-remote", "--refs", "origin", ref)
+    parent = head.split()[0] if head else None
+    if parent:
+        git("fetch", "--no-tags", "--no-write-fetch-head", "origin", ref)
     index = page.parent / "site.index"
     blob = git("hash-object", "-w", "--no-filters", str(page))
-    git("read-tree", "--empty", index=index)
+    git("read-tree", parent or "--empty", index=index)
     git("update-index", "--add", "--cacheinfo", f"100644,{blob},index.html", index=index)
     tree = git("write-tree", index=index)
-    commit = git("commit-tree", tree, "-m", f"Download page for {tag}, with the Gitee mirror")
-    git("push", "origin", f"{commit}:refs/heads/site", "--force", capture=False)
+    if parent and tree == git("rev-parse", f"{parent}^{{tree}}"):
+        commit = parent
+    else:
+        parents = ["-p", parent] if parent else []
+        suffix = ", with the Gitee mirror" if mirrored else ""
+        commit = git("commit-tree", tree, *parents, "-m", f"Download page for {tag}{suffix}")
+    git("push", "--no-follow-tags", "origin", f"{commit}:{ref}", capture=False)
     return commit
 
 

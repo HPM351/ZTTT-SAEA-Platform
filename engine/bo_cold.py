@@ -86,6 +86,18 @@ def ratio_conflict(policy, info=None):
     return any((info and info.get(key)) or getattr(policy, key, False) for key in TUBE_CONFLICTS)
 
 
+def parameter_roles(options, parameter_names):
+    """显式绑定优先，工程模式不补模板名，同一列不会被模板二次占用。"""
+    roles = options.get("roles") or {}
+    explicit = {k for k, v in roles.items() if k in DEFAULT_ROLES and v in parameter_names}
+    assigned = {roles[key] for key in explicit}
+    if len(assigned) != len(explicit):
+        raise ValueError("同一个参数不能同时用于多个物理角色，请核对物理角色对应表")
+    project = options.get("roleMode") == "project"
+    resolved = {k: None if project or v in assigned else v for k, v in DEFAULT_ROLES.items()}
+    return explicit, {**resolved, **roles}
+
+
 def default_objective(candidates):
     """显式物理量优先，旧目标缺少声明时才从名称识别效率。"""
     for target in candidates:
@@ -95,6 +107,25 @@ def default_objective(candidates):
         if not target.get("quantity") and ("效率" in target["name"] or "efficien" in target["name"].lower()):
             return target["name"]
     return candidates[0]["name"] if candidates else None
+
+
+def centered_slot_sum(start, end, decimals=None):
+    """终点是实际送入求解器的网格值，随后才对两端之和取整。"""
+    total = float(start) + float(end)
+    return round(total, int(decimals)) if decimals is not None else total
+
+
+def archived_slot_sum(params, start, end, decimals):
+    by_name = {p["name"]: p for p in params}
+    item = by_name[end]
+    value = float(item["val"])
+    if decimals is not None:
+        factor = 10 ** int(decimals)
+        def tick(v, rounding):
+            return int((Decimal(str(v)) * factor).to_integral_value(rounding=rounding))
+        value = min(max(tick(value, ROUND_HALF_UP), tick(item["min"], ROUND_CEILING)),
+                    tick(item["max"], ROUND_FLOOR)) / factor
+    return centered_slot_sum(by_name[start]["val"], value, decimals)
 
 
 def validate_target_names(targets):
@@ -190,6 +221,17 @@ def validate_cst_targets(targets, *, require_paths=False):
             if require_paths:
                 raise ValueError(f"请填写 {t['name']} 的 CST 结果树路径")
             continue
+        if method == "freq_point":
+            required_number(t.get("target_freq"), t["name"] + "查询频率")
+            if t.get("require_extremum") and t.get("extremum_type", "min") not in ("max", "min"):
+                raise ValueError(f"{t['name']} 的极值类型无效")
+        if method == "bandwidth":
+            required_number(t.get("bw_threshold", -10), t["name"] + "带宽阈值")
+            span = t.get("bw_freq_range")
+            if t.get("bw_compare", "less") not in ("less", "greater") or (span is not None and (
+                    not isinstance(span, (list, tuple)) or len(span) != 2
+                    or required_number(span[0], "带宽下限") >= required_number(span[1], "带宽上限"))):
+                raise ValueError(f"{t['name']} 的带宽比较方式或统计频段无效")
         multiplier = required_number(t.get("multiplier", 1), t["name"] + "量纲系数")
         if not multiplier:
             raise ValueError(f"{t['name']} 的量纲系数不能为零")
@@ -223,7 +265,12 @@ class Limit:
     required_for_objective: bool = False
 
     def violation(self, value):
-        return max(self.low - value, value - self.high, 0.0)
+        from .evaluator import exceeds
+        if isfinite(self.low) and exceeds(self.low, value):
+            return self.low - value
+        if isfinite(self.high) and exceeds(value, self.high):
+            return value - self.high
+        return 0.0
 
     def scale(self, values):
         """超限量相对允许区间宽度或单侧限值。零限值没有自身尺度，才借用典型非零读数。"""
@@ -356,7 +403,15 @@ class ColdBO:
         self.seed = int(options.get("seed", 7))
         self.search_calls = int(config["algo"]["nGen"])
         self.prior_confirmations = int(config.get("bo_prior_confirmations", 0))
-        self.confirm_calls = int(options.get("confirmationCount", 3))
+        # max_calls counts only rows in CST history. MAGIC has its own run and archive.
+        mode = options.get("confirmationMode")
+        if mode not in (None, "magic", "off") or (mode and options.get("confirmationCount", 0)):
+            raise ValueError("末尾复核设置冲突")
+        self.confirm_calls = 0 if mode else int(options.get("confirmationCount", 0))
+        self.magic_calls = int(mode == "magic")
+        self.prior_magic_calls = int(config.get("bo_prior_magic_calls", 0))
+        if self.prior_magic_calls < 0:
+            raise ValueError("历史 MAGIC 次数无效")
         self.step = required_number(options.get("perturbation", 0.10), "扰动比例")
         self.centered_slot = bool(options.get("centeredSlot", False))
         slot = (options.get("slotParameters") or {}) if self.centered_slot else {}
@@ -444,15 +499,8 @@ class ColdBO:
             raise ValueError("角色对应表 roles 须是一个对象")
         if any(v is not None and not isinstance(v, str) for v in (roles or {}).values()):
             raise ValueError("物理角色须对应参数名")
-        self.explicit_roles = {k for k, v in (roles or {}).items()
-                               if k in DEFAULT_ROLES and v in parameter_names}
-        assigned = {roles[key] for key in self.explicit_roles}
-        if len(assigned) != len(self.explicit_roles):
-            raise ValueError("同一个参数不能同时用于多个物理角色，请核对物理角色对应表")
+        self.explicit_roles, self.roles = parameter_roles(options, parameter_names)
         # 手动把 Bz 指给了别的角色时，旧模板不得再把它解释成磁场。
-        project_roles = options.get("roleMode") == "project"
-        self.roles = {**{k: None if project_roles or name in assigned else name for k, name in DEFAULT_ROLES.items()},
-                      **(roles or {})}
         # 腔数（12-21）：用户在“物理角色”里手填的，起振修复和工作比约束都用它；管型描述读到的和按角色表补的都不覆盖它。
         # 不填（None）就从管型描述读
         cavities = required_number(options["cavities"], "腔数") if options.get("cavities") is not None else None
@@ -910,6 +958,10 @@ class ColdBO:
                                + self.search_calls + self.confirm_calls + self.prior_confirmations)
         return self._max_calls
 
+    @property
+    def total_solves(self):
+        return self.max_calls + self.magic_calls + self.prior_magic_calls
+
     def _reuse_options(self, raw):
         """bo.reuse：同一工程改了目标之后复用历史观测。不开、不配都是原启动行为（见 task_reuse.plan）。
 
@@ -925,7 +977,7 @@ class ColdBO:
         enabled = raw.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ValueError("历史复用的开关须为布尔值")
-        verify = raw.get("verify", 0)
+        verify = raw.get("verify", 0) if enabled else 0
         if type(verify) is not int or not 0 <= verify <= 12:
             raise ValueError("历史复验点数必须为 0 到 12 的整数")
         return {"enabled": enabled, "verify": verify}
@@ -952,7 +1004,7 @@ class ColdBO:
                                 "cause": "opening_or_repeat" if duplicate else "grid"})
                 continue
             taken.add(self._point_key(x))
-            selected.append(item)
+            selected.append({**item, "x": x.tolist()})
             points.append(self._point(x, "reuse", REUSE_LABEL, origin="reuse", source=item.get("source"),
                                       source_index=item.get("source_index"), previous=item.get("previous")))
         budget = report.get("budget") if isinstance(report.get("budget"), dict) else {}
@@ -967,14 +1019,17 @@ class ColdBO:
                              "budget": {**budget, "verify_used": len(points), "opening": self.opening_count,
                                         "search": self.search_calls, "confirm": self.confirm_calls,
                                         "prior_confirmations": self.prior_confirmations,
-                                        "total": self.max_calls}}
+                                        "total": self.max_calls, "magic": self.magic_calls,
+                                        "total_solves": self.total_solves}}
         return points
 
     def reuse_evaluated(self, state):
         """无结果的新工程先核实基准，旧流程仍将复验排在基准前。"""
         rows = (state or {}).get("records") or []
-        start = int(bool(rows) and rows[0].get("phase") == "baseline"
-                    and bool(self.config.get("bo_verify_baseline")))
+        start = 0
+        if self.config.get("bo_verify_baseline"):
+            while start < len(rows) and rows[start].get("phase") == "baseline":
+                start += 1
         done = start
         while done < len(rows) and rows[done].get("origin") == "reuse":
             done += 1
@@ -985,7 +1040,7 @@ class ColdBO:
         rows = (state or {}).get("records") or []
         n = self.reuse_evaluated(state)
         if n and rows[0].get("phase") == "baseline":
-            return [rows[0], *rows[n + 1:]]
+            return [row for row in rows if row.get("origin") != "reuse"]
         return rows[n:]
 
     def rebuild_initial(self):
@@ -1038,9 +1093,7 @@ class ColdBO:
         if self.slot_end not in self.names or self.slot_start not in self.fixed:
             raise ValueError(f"保持耦合缝中心时须优化 {self.slot_end}，并将 {self.slot_start} 设为固定参数")
         index = self.names.index(self.slot_end)
-        self.slot_sum = self.fixed[self.slot_start] + baseline[index]
-        if self.parameter_decimals is not None:
-            self.slot_sum = round(float(self.slot_sum), self.parameter_decimals)
+        self.slot_sum = centered_slot_sum(self.fixed[self.slot_start], baseline[index], self.parameter_decimals)
         lower, upper = self.low[index], self.high[index]
         height = self.fixed.get(self.slot_height)
         if self.slot_height in self.names:
@@ -1302,14 +1355,12 @@ class ColdBO:
             # 带外峰是真实竞争模：不是假峰，频率响应面仍按它使用
             return None, ("主峰在带外但是真实竞争模，频率响应面仍按它使用"
                           if peaks.get("out_of_band_valid") else None)
+        if drift.get("verdict") == "unstable":
+            return "unreliable", "后段摆幅翻倍，均值被后段拉偏"
         if kind == "weak":
             snr = number(report.get("snr"))
-            reasons.append(f"主峰幅度只有频谱中位幅度的 {snr:.1f} 倍（阈值 {WEAK_SNR:g} 倍），均值不可靠"
-                           if snr is not None else "幅度贴着记录自身的抖动，均值不可靠")
-        if drift.get("verdict") == "unstable":
-            reasons.append("后段摆幅翻倍，均值被后段拉偏")
-        if reasons:
-            return "unreliable", "；".join(reasons)
+            ratio = f"（主峰为频谱中位幅度的 {snr:.1f} 倍）" if snr is not None else ""
+            return None, "周期成分较弱" + ratio + "，均值和波动按各自读数与约束判断"
         # 分块估算的起振时刻只供查看，不能推翻用户指定的统计起点。
         if kind == "monotone":
             return None, "整段曲线方向反转较少，请核对统计起点与波形"
@@ -1317,12 +1368,12 @@ class ColdBO:
             return None, window.get("reason") or "请核对统计起点是否合适"
         return None, None
 
-    def _admission_rows(self, records, keys=None):
+    def _admission_rows(self, records, keys=None, *, include_history=True):
         """每个模型的准入过程：入模的记录与读数、每个被排除的点为什么、复测和提醒。
 
         keys 给了就只算那几个模型（选点路径上只要频率模型时用）。返回 {模型键: {plan, report, rows}}。
         排在前面的历史复用观测（reuse_rows，点号带 H 前缀）也算进来：它们是按当前口径重判过的原始读数。"""
-        inherited = self.reuse_rows or []
+        inherited = (self.reuse_rows or []) if include_history else []
         records = [*inherited, *records] if inherited else records
         # 保留旧报告的 H 点号。同号来自多个任务时才在标签中追加来源。
         origins = {}
@@ -1389,7 +1440,7 @@ class ColdBO:
             if report["count"] >= 2:
                 values = [value for _, value in report["values"]]
                 try:
-                    _, offset, spread = _standardize(np.asarray(values, dtype=float), None)
+                    _, offset, spread = _standardize(np.asarray(values, dtype=float), self._flat_scale(entry, values))
                 except ValueError:
                     offset = spread = None
                 report["scale"] = ({"offset": offset, "spread": spread,
@@ -1420,12 +1471,16 @@ class ColdBO:
         """按准入结论拟合一个模型，返回 (模型, 训练读数)。约束模型沿用原有的尺度兜底：
         双侧限值用区间宽度，单侧限值借限值自身或典型读数，主目标模型不传 flat_scale。"""
         values = [self._row_value(entry, record) for record in rows]
+        scale = self._flat_scale(entry, values)
+        return gp([record["x"] for record in rows], values, flat_scale=scale, alpha=self.gp_alpha), values
+
+    def _flat_scale(self, entry, values):
         bound = self._bound_of(entry)
         scale = None
         if bound is not None:
             scale = bound.scale(values) if isfinite(bound.low) and isfinite(bound.high) else (
                 max(abs(values[0]), *(abs(v) for v in (bound.low, bound.high) if isfinite(v))) or 1.0)
-        return gp([record["x"] for record in rows], values, flat_scale=scale, alpha=self.gp_alpha), values
+        return scale
 
     def _ledger_item(self, entry, report, fit, index, *, skip=None, raw_frequency=None, anchored=None):
         """一个模型在一个点上的准入与预测记录。fit = (模型, 各候选点的均值, 各候选点的标准差)；
@@ -1520,7 +1575,7 @@ class ColdBO:
         # 建议点占哪几个铺开槽位：默认前几个，数量就是已有的建议点；排在最后时是最后 warm_reserve 个（到手之前先留位）
         offered = len(self.warm_points)
         if self.warm_last:
-            offered = min(self.hybrid_random, max(self.warm_reserve, offered))
+            offered = min(self.hybrid_random, self.warm_reserve)
         first_warm = self.hybrid_random - offered if self.warm_last else 0
         # 先保留原本可用的铺开槽位。建议点不能抢占另一个槽位或增加网格预算。
         slots = {}
@@ -1988,6 +2043,7 @@ class ColdBO:
         model = gp([r["x"] for r in rows], [r["constraints"][self.frequency] for r in rows], alpha=self.gp_alpha)
         points = np.asarray(pool, dtype=float)
         mu = np.asarray(model.predict(points), dtype=float)
+        mu, resampled, _ = self._frequency_mean(records, rows, model, points, mu, resampled)
         soft = self.lock_soft or 0.0
         outside = np.nonzero((mu < low - soft) | (mu > high + soft))[0]
         if not len(outside):
@@ -2320,12 +2376,19 @@ class ColdBO:
         return best
 
     def seeking_band(self, records):
-        """全部已观测载频都在带外时为真：这时杂模比里算进了载频本身，选点打分先不按它排。"""
-        frequency_limit = next((b for b in self.limits if b.metric == self.frequency), None)
-        return frequency_limit is not None and not any(
-            frequency_limit.violation(value) == 0 for r in records
-            if (value := r["constraints"].get(self.frequency)) is not None
-        )
+        """仅当所有可信主峰都落在杂模统计窗外时，才暂不按杂模比选点。"""
+        from .evaluator import outside_peak_window
+        b = next((limit for limit in self.limits if limit.metric == self.frequency), None)
+        if b is None:
+            return False
+        target = self.targets[self.frequency]
+        bounds = target.get("constraints") or {}
+        gap = bounds.get("max_diff") if bounds.get("enable") and bounds.get("max_side_ratio") is not None else None
+        def inside(value):
+            if gap is not None and target.get("target_val") is not None:
+                return not outside_peak_window(value, float(target["target_val"]), float(gap))
+            return b.violation(value) == 0
+        return not any(inside(row["constraints"][self.frequency]) for row in self._frequency_rows(records))
 
     def _candidate_pool(self, state, center=None, radius=None, near_indices=None):
         """搜索阶段的候选池：覆盖点（信赖域内，重启后全域）加敏感方向点，去掉已评估的。返回 (pool, labels, 已评估的键)。
@@ -2454,7 +2517,7 @@ class ColdBO:
             key = f"constraint:{b.metric}"
             if seeking_band and b.metric == f"{self.frequency}_side_ratio":
                 # 全部已观测的载频都在带外时，杂模比里算进了载频本身：先不按它排，等有了带内的证据再说
-                skipped[key] = "全部已观测载频都在带外，杂模比里算进了载频本身，本步不按它排"
+                skipped[key] = "尚无可信主峰在杂模统计窗内，杂模比可能包含载频本身，本步不按它排"
                 continue
             scoring_constraints.append(b.metric)
             report, rows = admitted[key]["report"], admitted[key]["rows"]

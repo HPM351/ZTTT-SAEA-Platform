@@ -47,6 +47,32 @@ class SolverRetryTests(unittest.TestCase):
                "useStableTime": False, "resultWaitTime": 0.}
         return cst_wrapper.run_single_simulation(self.project, {}, [TARGET], cfg, "fake-only.cst")
 
+    def test_solver_state_is_normalized_and_nonterminal_status_is_not_success(self):
+        self.model.get_solver_run_info.side_effect = [{"state":" running "}, {"state":"finished"}]
+        self.assertEqual(self.solve()["Power"], 42.)
+        self.assertEqual(self.model.get_solver_run_info.call_count, 2)
+        self.model.start_solver.assert_called_once()
+
+    def test_saved_pic_id_conflict_or_stale_log_cannot_fall_back_to_current_run(self):
+        import json
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            model = directory / "Model.log"
+            overview = directory / "simulation_overview.json"
+            model.write_text("PIC solver finished successfully\nCreating parametric 1D results for run id 7")
+            for rid, code in ((7, 0), (8, 1), (7, 1)):
+                overview.write_text(json.dumps({"solver_runs_and_tasks": {"solver_run": {
+                    "return_code":code, "opt_par_run_id":rid}}}))
+                if (rid, code) == (7, 1):
+                    self.assertEqual(cst_wrapper._saved_baseline_id(directory, {}, final=True), 7)
+                    before = {"Model.log": cst_wrapper._file_timestamp(model)}
+                    with self.assertRaisesRegex(RuntimeError, "未更新"):
+                        cst_wrapper._saved_baseline_id(directory, before, final=True)
+                else:
+                    self.assertIsNone(cst_wrapper._saved_baseline_id(directory, {}))
+                    with self.assertRaises(RuntimeError):
+                        cst_wrapper._saved_baseline_id(directory, {}, final=True)
+
     def test_late_postprocessing_read_without_restarting_solver(self):
         self.model.get_solver_run_info.side_effect = [{"state": "RUNNING"}] * 31 + [{"state": "FINISHED"}]
         result = self.solve()

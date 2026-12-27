@@ -1,8 +1,9 @@
-"""The local Gitee mirror (tools\\mirror_gitee_local.py) on synthetic files only: nothing is uploaded or pushed."""
+"""The local Gitee mirror (tools\\mirror_gitee_local.py) using synthetic files and temporary local Git repositories only."""
 import base64
 import hashlib
 import io
 import json
+import os
 import tempfile
 import subprocess
 import unittest
@@ -164,3 +165,53 @@ class MirrorTests(unittest.TestCase):
         self.assertFalse(any("token" in part.lower() for part in arguments))
         self.assertIn(str(self.folder / "latest-gitee.json"), arguments)
         self.assertIn(str(self.folder / "SHA256SUMS.txt"), arguments)
+
+
+class SiteHistoryTests(unittest.TestCase):
+    def test_publish_preserves_history_other_files_and_index_and_rejects_races(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            remote, work = root / "remote.git", root / "local"
+            env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_AUTHOR_NAME="Test", GIT_COMMITTER_NAME="Test",
+                       GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_EMAIL="test@example.invalid",
+                       GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0")
+            with patch.dict(os.environ, env, clear=True), patch.object(mirror, "ROOT", work):
+                def git(cwd, *args):
+                    return subprocess.check_output(["git", *args], cwd=cwd).decode().strip()
+
+                git(root, "init", "--quiet", "--bare", str(remote))
+                git(root, "init", "--quiet", "-b", "site", str(work))
+                git(work, "remote", "add", "origin", str(remote))
+                (work / "CNAME").write_bytes(b"example.invalid")
+                git(work, "add", "CNAME")
+                git(work, "commit", "--quiet", "-m", "previous page")
+                git(work, "push", "--quiet", "origin", "site")
+                old = git(remote, "rev-parse", "site")
+                index = (work / ".git/index").read_bytes()
+                page = root / "index.html"
+                page.write_bytes(b"first")
+                first = mirror.publish_page(page, "v1.0.0", mirrored=False)
+                page.write_bytes(b"both")
+                second = mirror.publish_page(page, "v1.0.0")
+                self.assertEqual(mirror.publish_page(page, "v1.0.0"), second)
+                self.assertEqual(git(remote, "rev-parse", "site"), second)
+                self.assertEqual(git(remote, "rev-parse", "site^"), first)
+                self.assertEqual(git(remote, "rev-parse", "site^^"), old)
+                self.assertEqual(git(remote, "show", "site:CNAME"), "example.invalid")
+                self.assertEqual(git(remote, "show", "site:index.html"), "both")
+                page.write_bytes(b"stale page")
+                real_run = subprocess.run
+
+                def stale_tip(cmd, **kwargs):
+                    if cmd[1] == "ls-remote":
+                        return subprocess.CompletedProcess(cmd, 0, stdout=first + "\trefs/heads/site\n")
+                    return real_run(cmd, **kwargs)
+
+                with patch.object(mirror.subprocess, "run", stale_tip):
+                    with self.assertRaises(subprocess.CalledProcessError) as rejected:
+                        mirror.publish_page(page, "v1.0.0")
+                self.assertEqual(rejected.exception.cmd[1], "push")
+                self.assertEqual(git(remote, "rev-parse", "site"), second)
+                self.assertEqual((work / ".git/index").read_bytes(), index)

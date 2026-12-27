@@ -12,9 +12,16 @@
 ## 环境
 
 - 使用安装了 `requirements.txt` 依赖的开发环境，完整套件需要 PyTorch、scikit-learn、geatpy、FastAPI、httpx 等。验证环境为 Windows、Python 3.10.11 和 Node 24.18.0。
+- 开发依赖中的 Shapely 2 供 MAGIC 离线几何检查使用。无需把它加入桌面运行时。
 - 首次检出或前端锁文件变化后运行 `npm --prefix hpm-frontend ci`。浏览器测试通过开发依赖 `playwright-core` 使用已安装的 Chrome、Edge 或 Chromium。搜索不到时用 `$env:CHROME_PATH` 指定浏览器可执行文件的绝对路径。
 - `--rust` 额外运行桌面外壳的 `cargo test --locked --offline -j 4`。需要桌面构建工具和本机 Cargo 依赖缓存。首次准备环境可在 `desktop/src-tauri` 执行 `cargo fetch --locked`。临时目录要有足够的编译空间。
 - 无需启动前后端服务，也无需安装真实求解器、提供工程文件或填写大模型密钥。
+
+## 检查提交范围
+
+运行 `python tools/check_source.py --staged` 核对暂存区里下一次提交的全部文件。此命令不添加、删除或改写任何项目文件。未暂存文件不在检查范围内，可另用 `git status --short --untracked-files=all` 查看。
+
+正式构建前执行 `python tools/check_source.py --release`。检查覆盖工程与结果文件、运行配置、本机回放材料、常见凭据、任务编号及内置索引归属。它检查当前提交及构建所需的工作区状态，不清理 Git 历史。规则无法识别所有自定义密钥或任意文件里的敏感内容，提交前仍需人工审阅差异。
 
 ## 选择运行范围
 
@@ -45,7 +52,7 @@
 | `test_workflow_nn.py` | 临时 TorchScript 模型、预测及梯度、三维扫描、离线演化、增量回放、在线训练、重新加载、写库失败 |
 | `test_workflow_desktop.py`、`test_workflow_desktop_entry.py` | 登录会话、引导、目录联动、探测、设置、更新与任务互斥，区分导入模块和脚本启动 |
 | `test_tube_describe.py`、`test_precheck.py`、`test_cold_bo.py` | 建模历史树从工程文件夹或 `.cst` 文件内部读取；工程结构读不出来时物理角色和手填腔数补齐管子参数；补充角色的校验与提示词；体检记下腔数和阳极内半径的来源，“这次不生效”写明缺的是哪一样 |
-| `test_bo_replay.py`、`test_bo_search_replay.py`、`test_bo_gp_window.py`、`test_bo_state_report.py`、`test_bo_history_readonly.py`、`test_bo_report_index.py` | 离线回放：底本冻结与三版本身份、存档轨迹与去重口径、决策重放与开关对照、GP 精度与稳态窗口、复用筛选与追加一致性、只读库快照与 WAL、以及报告分母的汇总索引（统一入口的报告见 `docs/bo_replay/UNIFIED_REPORT.md`） |
+| `test_bo_replay.py`、`test_bo_search_replay.py`、`test_bo_gp_window.py`、`test_bo_state_report.py`、`test_bo_history_readonly.py`、`test_bo_report_index.py` | 离线回放：底本冻结与三版本身份、存档轨迹与去重口径、决策重放与开关对照、GP 精度与稳态窗口、复用筛选与追加一致性、只读库快照与 WAL、以及报告分母的汇总索引。真实回放报告仅保存在本机的 `docs/bo_replay/` 中，公开测试使用合成夹具 |
 | [Vue 边界回归](../hpm-frontend/tests/contract-regressions.test.cjs) | 使用 Vue 编译器读取视图中的实际函数，在受控环境模拟预检返回顺序、配置重载、手动映射、频谱坐标轴、零概率和跨模型历史 |
 | [浏览器工作流](../hpm-frontend/e2e/workflows.test.mjs) | 首页到指定任务、波形和导出，设置保存与重载，扫参和优化分别保存、启动、接收 WS 并回查每条记录，文档上传和流式回答、保存和移除，神经网络加载和预测显示，切换波形后核对图表实际绘制的时间和频率轴 |
 | `test_home_summary.py`、`test_rag_model_lifecycle.py` | 首页多单位纪录、104 项混合任务的查询数上限，检索状态、路径隔离与模型生命周期 |

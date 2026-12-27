@@ -82,42 +82,9 @@ class TaskChatStreamingTests(ChatDbCase):
 
     def test_sse_stream_endpoint_and_delete_history_endpoint(self):
         client = TestClient(main.app)
-        fake_snapshot = {
-            "任务 ID": "sim_sse_demo",
-            "名称": "SSE Demo",
-            "状态": "completed",
-            "已保存的样本数": 4,
-            "有效样本数": 2,
-            "已保存的批次数": 4,
-        }
-
-        class FakeQuery:
-            # the task summary that now sits next to the snapshot asks for the task's points: none are stored here
-            def filter(self, *args, **kwargs):
-                return self
-
-            def group_by(self, *args, **kwargs):
-                return self
-
-            def all(self):
-                return []
-
-        class FakeSessionCtx:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def get(self, _model, task_id):
-                return SimpleNamespace(id=task_id, name="SSE Demo", status="completed", config_json={}, cst_path="", created_at=None)
-
-            def query(self, *args, **kwargs):
-                return FakeQuery()
-
-        with patch.object(main, "SessionLocal", return_value=FakeSessionCtx()), patch.object(
-            main, "_build_task_chat_snapshot", return_value=fake_snapshot
-        ), patch.object(task_chat, "_sessions", {}), patch.object(
+        with self.session.begin() as session:
+            session.add(Task(id="sim_sse_demo", name="SSE Demo", status="completed", config_json={}, cst_path=""))
+        with patch.object(main, "SessionLocal", self.session), patch.object(
             task_chat, "_get_llm", return_value=FakeStreamingModel()
         ):
             resp = client.post(

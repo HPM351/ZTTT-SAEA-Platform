@@ -6,20 +6,21 @@ from collections import defaultdict
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.sql import func
 from sqlalchemy import and_, case, or_, select, text
 
-from database import SessionLocal, Task, Individual, Generation, Waveform, NnOnlineLog, Checkpoint, LlmCall, TaskChatMessage
+from database import begin_read_snapshot, SessionLocal, Task, Individual, Generation, Waveform, NnOnlineLog, Checkpoint, LlmCall, TaskChatMessage
 
 from schemas import OptimizationConfig
 from . import cst_dataset, cst_external, task_chat, task_extend
 from .bo_cold import MODEL_CAUSE_LABELS, NOISE_SOURCES, metric_label
-from .home_summary import bo_objective
-from .task_runtime import ACTIVE_TASK_STATUSES, displayed_task_status, guard_task_start, task_status_flags
+from .result_readings import display_metrics, review_links
+from .home_summary import bo_objective, missing_objective
+from .task_runtime import ACTIVE_TASK_STATUSES, displayed_task_status, guard_task_start, task_status_flags, runner_active
 
 router = APIRouter(prefix="/api", tags=["DataCenter"])
 
@@ -126,15 +127,29 @@ def task_waveforms(db, task_id, individuals, *, include_payload=False, requested
 
 @router.get("/tasks")
 def get_tasks(db: Session = Depends(get_db)):
+    begin_read_snapshot(db)
     tasks = db.query(Task).order_by(Task.created_at.desc()).all()
     # 有断点的任务才能续跑；跑完的任务留着的是完成快照（finished），那是追加用的，不算断点
-    rows = db.query(Checkpoint.task_id, Checkpoint.finished).all()
-    resumable = {row[0] for row in rows if not row[1]}
+    # 列表只预筛有预算、记录及工程摘要的候选。选中或追加时仍做完整恢复校验。
+    candidates = {t.id for t in tasks if t.status == "completed" and not t.id.startswith(("nn_", "sweep_"))}
+    need_revision = {t.id for t in tasks if t.id in candidates and
+                     not (t.config_json if isinstance(t.config_json, dict) else {}).get("projectRevision")}
+    checkpoints = dict(db.query(Checkpoint.task_id, Checkpoint.finished).all())
+    work = set()
+    if need_revision:
+        digest = case((func.json_valid(Checkpoint.state_json),
+                       func.json_extract(Checkpoint.state_json, "$.work_revision")), else_=None)
+        work = {tid for tid, revision in db.query(Checkpoint.task_id, digest)
+                .filter(Checkpoint.task_id.in_(need_revision)) if revision}
+    recorded = {tid for tid, in db.query(Individual.task_id).filter(Individual.task_id.in_(candidates))
+                .distinct()} if candidates else set()
     result = []
     for t in tasks:
-        # 能不能追加按任务逐个算（不算总预算，那条要建策略对象）；原因和数字由
-        # GET /api/extend_optimization/{task_id} 给，页面选中任务时再取
-        report = task_extend.availability(db, t, totals=False)
+        algo = task_extend.algo_of(t.config_json).get("type")
+        possible = (t.id in recorded and (t.id not in need_revision or t.id in work)
+                    and (algo in task_extend.COLD_BO_TYPES or algo in task_extend.INHERIT_NOTES)
+                    and task_extend.budget_of(t.config_json) is not None
+                    and not runner_active(t.id) and task_status_flags.get(t.id) not in ACTIVE_TASK_STATUSES)
         result.append({
             "id": t.id,
             "name": t.name,
@@ -142,27 +157,40 @@ def get_tasks(db: Session = Depends(get_db)):
             "status": displayed_task_status(t.id, t.status),
             "created_at": str(t.created_at) if t.created_at else None,
             "config_json": t.config_json,
-            "has_checkpoint": t.id in resumable,
+            "has_checkpoint": t.id in checkpoints and not checkpoints[t.id],
             # 跑完留没留完成快照、现在能不能追加、按什么单位追加
-            "finish_snapshot": report["snapshot"],
-            "can_extend": report["extendable"],
-            "extend_unit": report["unit"],
+            "finish_snapshot": bool(checkpoints.get(t.id)),
+            "can_extend": possible,
+            "extend_check_pending": possible,
+            "extend_unit": task_extend.unit_of(algo),
         })
     return result
 
 
+def task_magic_review(db, task):
+    if task and (((task.config_json or {}).get("algo") or {}).get("bo") or {}).get("confirmationMode") == "magic":
+        from .magic_confirmation import public
+        return public(task, db.get(Checkpoint, task.id))
+    return None
+
+
 @router.get("/tasks/{task_id}/individuals")
 def get_task_individuals(task_id: str, db: Session = Depends(get_db)):
+    begin_read_snapshot(db)
+    task = db.get(Task, task_id)
+    cfg = task.config_json if task and isinstance(task.config_json, dict) else {}
     individuals = db.query(Individual).filter(Individual.task_id == task_id).order_by(Individual.gen_index,
                                                                                       Individual.ind_index).all()
     total_inds = len(individuals)
-    max_gen = db.query(func.max(Individual.gen_index)).filter(Individual.task_id == task_id).scalar() or 0
+    max_gen = max((row.gen_index or 0 for row in individuals), default=0)
     db_path = db.get_bind().url.database
     db_size_mb = round(os.path.getsize(db_path) / (1024 * 1024), 2) if db_path and os.path.isfile(db_path) else 0
     waves = task_waveforms(db, task_id, individuals)
 
     return {
-        "individuals": [{**jsonable_encoder(row), "has_waveform": row.id in waves} for row in individuals],
+        "individuals": [{**jsonable_encoder(row), "metrics_json": display_metrics(cfg, row.metrics_json),
+                         "has_waveform": row.id in waves} for row in individuals],
+        "magic_review": task_magic_review(db, task),
         "stats": {"totalGens": max_gen, "totalInds": total_inds, "storage": db_size_mb}
     }
 
@@ -185,13 +213,17 @@ def get_individual_waveform(individual_id: int, db: Session = Depends(get_db)):
 
 
 @router.delete("/tasks/{task_id}")
+@guard_task_start
 def delete_task(task_id: str, db: Session = Depends(get_db)):
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    if task.status in ACTIVE_TASK_STATUSES or task_status_flags.get(task_id) in ACTIVE_TASK_STATUSES:
+    if runner_active(task_id) or task.status in ACTIVE_TASK_STATUSES or task_status_flags.get(task_id) in ACTIVE_TASK_STATUSES:
         raise HTTPException(status_code=409, detail="运行中的任务不能删除，请先停止任务")
 
+    from . import magic_store
+    if magic_store.busy(db, task_id):
+        raise HTTPException(409, "此任务仍有进行中的 MAGIC 复核，请先结束或取消")
     db.query(Waveform).filter(Waveform.task_id == task_id).delete(synchronize_session=False)
     db.query(Individual).filter(Individual.task_id == task_id).delete(synchronize_session=False)
     db.query(Generation).filter(Generation.task_id == task_id).delete(synchronize_session=False)
@@ -228,8 +260,59 @@ def _admission_note(entry):
     return text
 
 
+@router.get("/tasks/{task_id}/magic-report")
+def download_magic_report(task_id: str, db: Session = Depends(get_db)):
+    """Download a recorded comparison, never regenerate evidence from a changed source."""
+    from starlette.background import BackgroundTask
+    from . import magic_confirmation, task_bo
+    from .magic_source import Unsupported
+    begin_read_snapshot(db)
+    task = db.get(Task, task_id)
+    report = task_magic_review(db, task)
+    if not report:
+        raise HTTPException(status_code=404, detail="该任务尚无 MAGIC 复核记录")
+    db.rollback()
+    try:
+        payload = magic_confirmation.package(task_bo.ARCHIVE_ROOT/task_id, report)
+    except (Unsupported, OSError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="复核附件不可用。"+str(exc)[:200]) from exc
+    return StreamingResponse(iter(lambda: payload.read(256*1024), b""), media_type="application/zip",
+                             background=BackgroundTask(payload.close), headers={
+                                 "Content-Disposition": 'attachment; filename="MAGIC-comparison.zip"',
+                                 "Cache-Control": "no-store"})
+
+
+@router.get("/tasks/{task_id}/magic-input")
+def export_magic_input(task_id: str, db: Session = Depends(get_db)):
+    """Read one consistent BO snapshot. No client-supplied path or solver command."""
+    from .magic_rebuild import export_task, zipped
+    from .magic_source import Unsupported
+
+    begin_read_snapshot(db)
+    task = db.get(Task, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="找不到该 BO 任务")
+    if task.status != "completed" or runner_active(task_id) or task_status_flags.get(task_id) in ACTIVE_TASK_STATUSES:
+        raise HTTPException(status_code=409, detail="只能为已完成且未在运行的 BO 任务生成输入")
+    if task_extend.algo_of(task.config_json).get("type") not in task_extend.COLD_BO_TYPES:
+        raise HTTPException(status_code=422, detail="仅支持混合 BO 或普通 BO 任务")
+    from .magic_confirmation import snapshot
+    stored = snapshot(db, task)
+    db.rollback()
+    try:
+        payload = zipped(export_task(*stored))
+    except Unsupported as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail="无法读取任务绑定的原工程，请检查文件位置和读取权限") from exc
+    return Response(payload, media_type="application/zip", headers={
+        "Content-Disposition": 'attachment; filename="MAGIC-input.zip"', "Cache-Control": "no-store",
+    })
+
+
 @router.get("/tasks/{task_id}/export")
 def export_to_excel(task_id: str, db: Session = Depends(get_db)):
+    begin_read_snapshot(db)
     inds = db.query(Individual).filter(Individual.task_id == task_id).order_by(Individual.gen_index,
                                                                                Individual.ind_index).all()
     if not inds:
@@ -237,22 +320,30 @@ def export_to_excel(task_id: str, db: Session = Depends(get_db)):
 
     # 混合 BO 没有综合分：只有可行点记主目标的值，最小化目标记的是相反数。表头写“可行点的 + 主目标名”，值换回真实值（同数据库页）
     task = db.get(Task, task_id)
-    objective, minimize = bo_objective(task.config_json if task is not None and isinstance(task.config_json, dict) else {})
+    cfg = task.config_json if task is not None and isinstance(task.config_json, dict) else {}
+    sweep = task_id.startswith("sweep_")
+    read_config = (cfg.get("online") or {}) if task_id.startswith("nn_") else cfg
+    objective, minimize = bo_objective(cfg)
     score_title = f"可行点的{objective}" if objective else "综合得分"
-
+    if missing_objective(cfg):
+        score_title = "存档原分（主目标失配）"
+    links = review_links(cfg, inds) if task_extend.algo_of(cfg).get("type") in task_extend.COLD_BO_TYPES else {}
     data_list = []
     for ind in inds:
         score = ind.score
-        row = {
-            "代数(Gen)": ind.gen_index, "个体编号(No.)": ind.ind_index,
-            score_title: None if score is None else (-score if minimize else score), "是否有效(起振)": ind.is_valid
-        }
+        if sweep:
+            row = {"组号": ind.ind_index, "所需读数完整": ind.is_valid}
+        else:
+            row = {"代数(Gen)": ind.gen_index, "个体编号(No.)": ind.ind_index,
+                   score_title: None if score is None else (-score if minimize else score), "是否有效": ind.is_valid}
+        row.update(links.get(ind.id, {}))
         if ind.params_json:
             for k, v in ind.params_json.items():
                 row[f"参数_{k}"] = v
-        for k, v in (ind.metrics_json or {}).items():
+        for k, v in display_metrics(read_config, ind.metrics_json).items():
             if k == "_bo":
-                row["是否满足约束"] = row.pop("是否有效(起振)")
+                if not sweep:
+                    row["是否满足约束"] = row.pop("是否有效")
                 audit = v if isinstance(v, dict) else {}
                 if "run_id" in audit:
                     row["CST Run ID"] = audit["run_id"]
@@ -289,6 +380,15 @@ def export_to_excel(task_id: str, db: Session = Depends(get_db)):
     stream = io.BytesIO()
     with pd.ExcelWriter(stream, engine='openpyxl') as writer:
         df.to_excel(writer, index=False, sheet_name='CST_Opt_Data')
+        from . import magic_evidence
+        from database import MagicRun
+        manual = db.query(MagicRun).filter_by(task_id=task_id).order_by(MagicRun.display_no).all()
+        if manual:
+            magic_evidence.worksheets(writer.book, manual)
+        review = task_magic_review(db, task)
+        if review:
+            from .magic_report import add_worksheet
+            add_worksheet(writer.book, review)
 
     stream.seek(0)
     return StreamingResponse(
@@ -303,4 +403,6 @@ def get_nn_logs(task_id: str, db: Session = Depends(get_db)):
     logs = db.query(NnOnlineLog).filter(NnOnlineLog.task_id == task_id).order_by(NnOnlineLog.gen_index).all()
     if not logs:
         raise HTTPException(status_code=404, detail="未找到微调日志")
-    return [{"gen_index": log.gen_index, "loss": log.loss, "error": log.error} for log in logs]
+    return [{"gen_index": log.gen_index, "loss": log.loss, "error": log.error,
+             **{key: log.details_json[key] for key in ("absolute_errors", "error_heads", "samples")
+                if isinstance(log.details_json, dict) and key in log.details_json}} for log in logs]

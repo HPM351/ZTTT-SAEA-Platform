@@ -173,6 +173,7 @@ class ReuseEdgeCases(unittest.TestCase):
                 active = ColdBO(deepcopy(cfg))
                 self.assertEqual(active.initial, original)
                 task_bo.apply_warm_points(active, active.new_state(), [x])
+                self.assertFalse(active.warm_points)
                 points = [p["x"] for p in active.reuse_points + active.initial]
                 self.assertEqual(len(points), len(original) + 1)
                 self.assertEqual(len({active._point_key(v) for v in points}), len(points))

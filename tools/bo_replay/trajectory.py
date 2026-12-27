@@ -5,11 +5,13 @@
   * 库用 mode=ro 和 query_only 建立只读事务，由 SQLite 在同一个快照中读取已提交的 WAL 内容。
 
 归一后的每点是一个 dict，键见 POINT_COLUMNS；分组结果的键见 GROUP_COLUMNS。
-字段分工与口径写在 docs/bo_replay/README.md。
+字段分工与口径可参阅本机的 docs/bo_replay/README.md，公开仓库只随附合成夹具。
 """
 from __future__ import annotations
 
 import hashlib
+import math
+import ntpath
 import json
 import re
 import sqlite3
@@ -24,7 +26,7 @@ POINT_COLUMNS = ("task", "point", "stored_index", "phase", "label", "status", "f
                  "error", "measured", "scored", "feasible", "objective", "objective_unit",
                  "objective_canonical", "objective_canonical_unit", "seconds",
                  "measured_before", "scored_before", "duplicate_of", "is_first_feasible",
-                 "best_so_far", "cumulative_seconds", "coord", "variables", "individual",
+                 "objective_mode", "best_so_far", "observed_best_so_far", "cumulative_seconds", "coord", "variables", "individual",
                  "reuse_source", "reuse_index")
 
 GROUP_COLUMNS = ("group", "group_by", "trajectories", "tasks", "attempts", "measured", "scored",
@@ -35,7 +37,13 @@ GROUP_COLUMNS = ("group", "group_by", "trajectories", "tasks", "attempts", "meas
 UNIT_FACTORS = {"Hz": 1.0, "kHz": 1e3, "MHz": 1e6, "GHz": 1e9,
                 "W": 1.0, "kW": 1e3, "MW": 1e6, "GW": 1e9,
                 "V": 1.0, "kV": 1e3, "MV": 1e6,
-                "mm": 1.0, "cm": 1e1, "um": 1e-3, "\u00b5m": 1e-3, "m": 1e3}
+                "mm": 1.0, "cm": 1e1, "um": 1e-3, "\u00b5m": 1e-3, "m": 1e3, "μm": 1e-3,
+                "%": 0.01, "1": 1.0}
+UNIT_FAMILY = {unit: family for family, units in {
+    "frequency": ("Hz", "kHz", "MHz", "GHz"), "power": ("W", "kW", "MW", "GW"),
+    "voltage": ("V", "kV", "MV"), "length": ("mm", "cm", "um", "µm", "μm", "m"),
+    "efficiency": ("%", "1"),
+}.items() for unit in units}
 CANONICAL = {"power": "MW", "frequency": "GHz", "efficiency": "%", "voltage": "V", "length": "mm"}
 FAMILY_WORDS = (("功率", "power"), ("power", "power"), ("频率", "frequency"), ("freq", "frequency"),
                 ("效率", "efficiency"), ("eff", "efficiency"), ("电压", "voltage"), ("volt", "voltage"),
@@ -55,6 +63,8 @@ def load_json(path: Path):
 
 def metric_unit(metric: str):
     """指标名尾部括号里的单位，如 "功率 (GW)" → "GW"。没有括号就是没声明单位。"""
+    if (metric or "").endswith("_fluc_abs"):
+        return metric_unit(metric[:-len("_fluc_abs")])
     found = re.search(r"\(([^()]+)\)\s*$", metric or "")
     return found.group(1).strip() if found else None
 
@@ -80,14 +90,14 @@ def canonical_unit(metric: str):
 
 
 def to_canonical(value, metric: str):
-    """换算到该量纲的规范单位。返回 (值, 单位)；单位没声明或表里没有时原样返回。"""
+    """换算到该量纲的规范单位。返回 (值, 单位)；没声明时保留原值与空单位，量纲矛盾时两列留空。"""
     if value is None:
         return None, None
     unit, target = metric_unit(metric), canonical_unit(metric)
     if unit is None or target is None:
         return float(value), unit
-    if unit not in UNIT_FACTORS or target not in UNIT_FACTORS:
-        return float(value), unit
+    if unit not in UNIT_FAMILY or UNIT_FAMILY[unit] != UNIT_FAMILY[target]:
+        return None, None
     return float(value) * UNIT_FACTORS[unit] / UNIT_FACTORS[target], target
 
 
@@ -101,6 +111,9 @@ def unit_report(trajectories) -> dict:
             rows[metric] = {"declared": metric_unit(metric), "family": metric_family(metric),
                             "canonical": canonical_unit(metric),
                             "converted": converted == canonical_unit(metric)}
+            if canonical_unit(metric) and converted is None:
+                rows[metric]["issue"] = ("单位未声明，不能跨单位比较" if metric_unit(metric) is None
+                                         else "单位未知或量纲冲突，不能比较")
         report[traj["task"]] = rows
     return report
 
@@ -158,6 +171,7 @@ def point_from(task: str, record: dict, position: int, *, variables=(), params=N
         "seconds": observed.get("seconds"),
         "coord": [float(value) for value in x] if isinstance(x, (list, tuple)) else None,
         "variables": {name: params[name] for name in variables if name in (params or {})},
+        "_parameters": dict(params or {}),
         "_metrics": measured,
         "_constraints": constraints,
         "_origin": origin,
@@ -201,23 +215,52 @@ def version_hint(summary: dict, origin: str = "archive") -> str:
     return "pre_v0.7.5" if origin == "archive" else "unknown"
 
 
+MODES = {"maximize": max, "minimize": min}
+
+
+def declared_direction(summary, config=None):
+    """仅用任务声明与模型元数据，不从后来的观测反推前缀。"""
+    name = summary.get("objective")
+    cfg = config or summary.get("config") or {}
+    modes = {t.get("mode") for t in cfg.get("targetsList") or []
+             if t.get("name") == name and t.get("mode") in MODES}
+    if modes:
+        return next(iter(modes)) if len(modes) == 1 else None
+    modes = {m.get("direction") for m in summary.get("models") or []
+             if isinstance(m, dict) and m.get("kind") == "objective" and m.get("metric") == name
+             and m.get("direction") in MODES}
+    if summary.get("objective_mode") in MODES:
+        modes.add(summary["objective_mode"])
+    return next(iter(modes)) if len(modes) == 1 else None
+
+
 def trajectory_from(task: str, summary: dict, *, origin: str, path=None, config=None,
-                    project=None, created_at=None) -> dict:
-    variables = list(summary.get("variable_names") or [])
+                    project=None, created_at=None, digest=None, digest_method=None) -> dict:
+    config = config or summary.get("config")
+    specs = (config or {}).get("paramsList") or []
+    variables = list(summary.get("variable_names") or [p["name"] for p in specs if p.get("opt")])
+    units = {**(summary.get("parameter_units") or {}),
+             **{p["name"]: p["unit"] for p in specs if p.get("unit")}}
+    fixed = {p["name"]: p.get("val") for p in specs if not p.get("opt")}
     params_by_point = summary.get("parameters_by_point") or {}
     points = []
     for position, record in enumerate(summary.get("records") or [], start=1):
         params = record.get("_params") or params_by_point.get(str(record.get("index", position))) or {}
-        points.append(point_from(task, record, position, variables=variables, params=params,
-                                 origin=origin))
+        point = point_from(task, record, position, variables=variables, params={**fixed, **params},
+                           origin=origin)
+        point["_units"] = units
+        point["_names"] = variables
+        points.append(point)
     return {
         "task": task, "origin": origin, "path": str(path) if path else None,
-        "digest": sha256(path) if path else None, "name": summary.get("name"),
+        "digest": digest, "digest_method": digest_method, "name": summary.get("name"),
+        "objective_mode": declared_direction(summary, config),
         "status": summary.get("status"), "kind": summary.get("kind"),
         "budget": summary.get("budget"), "completed": summary.get("completed"),
         "objective": summary.get("objective"), "constraints": summary.get("constraints"),
         "variables": variables, "project": project or summary.get("source"),
-        "project_revision": summary.get("projectRevision"), "version": version_hint(summary, origin),
+        "project_revision": summary.get("projectRevision") or (config or {}).get("projectRevision"),
+        "version": version_hint(summary, origin),
         "config": config, "created_at": created_at, "points": points,
     }
 
@@ -225,8 +268,9 @@ def trajectory_from(task: str, summary: dict, *, origin: str, path=None, config=
 def load_archive(path: Path) -> dict:
     """一份 bo_runs/<task>/summary.json。"""
     path = Path(path)
-    summary = load_json(path)
-    return trajectory_from(path.parent.name, summary, origin="archive", path=path)
+    content = path.read_bytes()
+    return trajectory_from(path.parent.name, json.loads(content), origin="archive", path=path,
+                           digest=hashlib.sha256(content).hexdigest(), digest_method="sha256:summary.json")
 
 
 def load_archive_root(root: Path, task: str | None = None) -> list[dict]:
@@ -240,19 +284,35 @@ def load_archive_root(root: Path, task: str | None = None) -> list[dict]:
     return [load_archive(item) for item in found]
 
 
+SNAPSHOT_DIGEST = "sha256:sqlite-query-v1:tasks(created_at,id)+individuals(task_id,gen_index,ind_index,id)"
+
+
+def _snapshot_rows(connection, digest, table, order_by):
+    cursor = connection.execute(f"SELECT * FROM {table} ORDER BY {order_by}")
+    digest.update(json.dumps([table, [item[0] for item in cursor.description]]).encode() + b"\n")
+    for row in cursor:
+        # 用相同一行同时生成输入和摘要，包含事务可见的 WAL。二进制与字符串分开编码。
+        data = [value if not isinstance(value, bytes) else {"blob": value.hex()} for value in row]
+        digest.update(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
+        yield dict(row)
+
+
 def load_db(path: Path) -> list[dict]:
     """保留个体的原始代号和个体号。逐点记录以库内可行性为准，按归档配置恢复有效目标。"""
     connection, note = open_readonly(Path(path))
     connection.row_factory = sqlite3.Row
     try:
-        tasks = [dict(row) for row in connection.execute("select * from tasks order by created_at, id")]
-        individuals = [dict(row) for row in connection.execute(
-            "select * from individuals order by task_id, gen_index, ind_index, id")]
+        digest = hashlib.sha256(SNAPSHOT_DIGEST.encode())
+        tasks = list(_snapshot_rows(connection, digest, "tasks", "created_at, id"))
+        by_task = {}
+        for row in _snapshot_rows(connection, digest, "individuals", "task_id, gen_index, ind_index, id"):
+            by_task.setdefault(row["task_id"], []).append(row)
+        snapshot = digest.hexdigest()
     finally:
         connection.close()
     trajectories = []
     for task in tasks:
-        rows = [row for row in individuals if row["task_id"] == task["id"]]
+        rows = by_task.get(task["id"], [])
         if not rows:
             continue
         config = json.loads(task["config_json"]) if task.get("config_json") else None
@@ -301,7 +361,8 @@ def load_db(path: Path) -> list[dict]:
                                       if p.get("opt")],
                    "records": records, "projectRevision": cfg.get("projectRevision")}
         traj = trajectory_from(task["id"], summary, origin="db", path=path, config=config,
-                               project=task.get("cst_path"), created_at=task.get("created_at"))
+                               project=task.get("cst_path"), created_at=task.get("created_at"),
+                               digest=snapshot, digest_method=SNAPSHOT_DIGEST)
         traj["read_note"] = note
         for point in traj["points"]:
             point["coord"] = normalized_coords(config, point["variables"], point)
@@ -314,11 +375,20 @@ def load_db(path: Path) -> list[dict]:
 # --------------------------------------------------------------------------------------
 
 def design_key(point: dict, decimals: int = 6):
-    """按设计去重的键：优先用声明过的变量取值，没有变量时退回归一化坐标。"""
-    if point["variables"]:
-        return tuple(round(float(point["variables"][name]), decimals) for name in sorted(point["variables"]))
-    if point["coord"]:
-        return tuple(round(float(value), decimals) for value in point["coord"])
+    """物理参数同时比较名字、单位和固定值。裸归一化坐标只能在同一任务内比较。"""
+    values = {**(point.get("_parameters") or {}), **(point.get("variables") or {})}
+    units, names = point.get("_units", {}), tuple(point.get("_names", ()))
+    try:
+        if values and all(name in values for name in names):
+            if not all(math.isfinite(float(v)) for v in values.values()):
+                return None
+            return ("physical", tuple((name, str(units.get(name) or ""), round(float(values[name]), decimals))
+                                      for name in sorted(values)))
+        coords = point.get("coord")
+        if coords and all(math.isfinite(float(v)) for v in coords):
+            return ("normalized", point["task"], names, tuple(round(float(v), decimals) for v in coords))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
     return None
 
 
@@ -349,7 +419,10 @@ def scope_key(traj: dict, scope: str) -> str:
     if scope == "all":
         return "*"
     if scope == "project":
-        return traj["project"] or "unknown"
+        path, revision = traj.get("project"), traj.get("project_revision")
+        if not path or not revision or revision in ("unknown", "pre_v0.7.5"):
+            return "task:" + traj["task"]
+        return json.dumps([ntpath.normcase(ntpath.normpath(path)), revision], sort_keys=True)
     if scope == "task":
         return traj["task"]
     raise ValueError(f"未知的去重范围 {scope}")
@@ -366,7 +439,7 @@ def first_feasible(points: list[dict]):
     return next((point["point"] for point in points if point["feasible"]), None)
 
 
-def annotate(points: list[dict], objective_metric: str | None = None) -> None:
+def annotate(points: list[dict], objective_metric: str | None = None, mode=None) -> None:
     """逐点补上前缀量与规范单位列。
 
     measured_before / scored_before / best_so_far / cumulative_seconds 都是前缀量：
@@ -374,14 +447,17 @@ def annotate(points: list[dict], objective_metric: str | None = None) -> None:
     的规范单位（功率→MW、频率→GHz），供跨单位对照；目标指标名没给就留空。
     """
     first = first_feasible(points)
-    best = None
+    best = observed = None
+    choose = MODES.get(mode)
     seconds = 0.0
     measured_before = scored_before = 0
     for point in points:
         point["measured_before"] = measured_before
         point["scored_before"] = scored_before
         point["is_first_feasible"] = int(point["feasible"] and first == point["point"])
+        point["objective_mode"] = mode
         point["best_so_far"] = best
+        point["observed_best_so_far"] = observed
         point["cumulative_seconds"] = round(seconds, 6)
         if objective_metric is None or point["objective"] is None:
             point["objective_unit"] = point["objective_canonical"] = point["objective_canonical_unit"] = None
@@ -390,8 +466,11 @@ def annotate(points: list[dict], objective_metric: str | None = None) -> None:
             point["objective_unit"] = metric_unit(objective_metric)
             point["objective_canonical"] = None if value is None else round(value, 9)
             point["objective_canonical_unit"] = unit
-        if point["feasible"] and point["objective"] is not None:
-            best = point["objective"] if best is None else max(best, point["objective"])
+        if choose and point["feasible"] and point["objective"] is not None:
+            value = point["objective"]
+            observed = value if observed is None else choose(observed, value)
+            if point.get("phase") != "confirmation":
+                best = value if best is None else choose(best, value)
         seconds += float(point["seconds"] or 0.0)
         measured_before += int(point["measured"])
         scored_before += int(point["scored"])
@@ -433,7 +512,7 @@ def groups(trajectories: list[dict], by: str) -> list[dict]:
                 key = design_key(point)
                 if key is None or not point["measured"]:
                     continue
-                bucket = rows.setdefault(key, {"trajectories": set(), "tasks": set(), "points": [],
+                bucket = rows.setdefault((scope_key(traj, "project"), key), {"trajectories": set(), "tasks": set(), "points": [],
                                                "objective": traj["objective"]})
                 bucket["trajectories"].add(traj["task"])
                 bucket["tasks"].add(traj["task"])

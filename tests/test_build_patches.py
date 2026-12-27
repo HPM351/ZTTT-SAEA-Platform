@@ -230,6 +230,57 @@ class PatchEngine(unittest.TestCase):
             self.run_patch(1, PATCH_FAIL=index)
             self.check_files(self.old, b"0.7.3")
 
+    def retry_with_quarantine(self, active):
+        remaining = {p.name:p.read_bytes() for p in active.iterdir() if p.is_file()}
+        self.run_patch()
+        self.assertFalse(active.exists())
+        retired = {}
+        for folder in self.install.glob(".hpm-recovered-*"):
+            self.assertTrue(folder.is_dir())
+            for item in folder.iterdir():
+                self.assertTrue(item.is_file())
+                self.assertEqual(item.read_bytes(), remaining[item.name])
+                retired[item.relative_to(self.install).as_posix()] = remaining[item.name]
+        self.check_files({**self.new, **retired}, b"0.7.4")
+
+    def test_unpublished_marker_is_recoverable(self):
+        for name in ("owner", "pending", "done"):
+            with self.subTest(marker=name):
+                self.install = self.root / self._testMethodName / name
+                self.write_files(self.install, {**self.old, **self.personal, "mock-registry": b"0.7.3"})
+                self.run_patch(73, PATCH_INTERRUPT_MARKER=name)
+                active = self.install / ".hpm-update-0.7.3-0.7.4"
+                self.assertFalse((active / name).exists())
+                self.retry_with_quarantine(active)
+
+    def test_legacy_truncated_owner_or_done_and_foreign_files_are_preserved(self):
+        for fail in ("owner", "done", "unknown"):
+            with self.subTest(case=fail):
+                self.install = self.root / self._testMethodName / fail
+                self.write_files(self.install, {**self.old, **self.personal, "mock-registry": b"0.7.3"})
+                active = self.install / ".hpm-update-0.7.3-0.7.4"
+                if fail == "owner":
+                    active.mkdir()
+                    (active / "owner").write_bytes(b"")
+                elif fail == "done":
+                    with zipfile.ZipFile(self.root / "payload.zip") as archive:
+                        last = len(archive.read("manifest").splitlines()) - 4
+                    self.run_patch(73, PATCH_INTERRUPT=str(last))
+                    (active / "done").write_bytes(b"")
+                else:
+                    self.run_patch(73, PATCH_INTERRUPT="2")
+                (active / "untracked.txt").write_bytes(b"keep")
+                self.retry_with_quarantine(active)
+                self.assertEqual([p.read_bytes() for p in self.install.glob(".hpm-recovered-*/untracked.txt")], [b"keep"])
+
+    def test_unidentified_backup_and_incomplete_files_cannot_be_cleaned(self):
+        self.run_patch(73, PATCH_INTERRUPT="2")
+        active = self.install / ".hpm-update-0.7.3-0.7.4"
+        (active/"owner").write_bytes(b"")
+        before = {p.name:p.read_bytes() for p in active.iterdir()}
+        self.run_patch(1)
+        self.assertEqual(before, {p.name:p.read_bytes() for p in active.iterdir()})
+
     def test_recovers_after_abrupt_interruption(self):
         self.run_patch(73, PATCH_INTERRUPT="3")
         self.run_patch()

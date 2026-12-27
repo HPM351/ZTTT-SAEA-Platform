@@ -125,20 +125,20 @@ class PointWorkflowTests(unittest.TestCase):
         self.options.update(confirmationCount=1, parameterDecimals=2)
         self.payload["env"].update(solverTimeout=7200, pollInterval=4)
         self.solver.side_effect = [{"cost": None}, {"cost": 4}, {"cost": 2}, {"cost": 2}]
-        task_id = self.start(expected=4)
+        task_id = self.start(expected=3)
         rows = self.rows(task_id)
-        self.assertEqual([r["score"] for r in rows], [None, -4, -2, -2])
-        self.assertEqual([r["is_valid"] for r in rows], [False, True, True, True])
+        self.assertEqual([r["score"] for r in rows], [None, -4, -2])
+        self.assertEqual([r["is_valid"] for r in rows], [False, True, True])
         self.assertEqual([r["metrics_json"]["_bo"]["phase"] for r in rows],
-                         ["baseline", "sensitivity", "search", "confirmation"])
+                         ["baseline", "sensitivity", "search"])
         self.assertEqual(rows[0]["metrics_json"]["_bo"]["status"], "unavailable")
-        self.assertEqual(rows[-1]["params_json"], rows[-2]["params_json"])
+        self.assertEqual(self.solver.call_count, 3)
         history = self.request("GET", f"get_task_data/{task_id}?include_waveforms=false")
-        self.assertEqual(history["total_gen"], 4)
-        self.assertEqual(history["trend_data"]["cost"], [None, 4, 2, 2])
+        self.assertEqual(history["total_gen"], 3)
+        self.assertEqual(history["trend_data"]["cost"], [None, 4, 2])
         summary = json.loads((self.archive / task_id / "summary.json").read_text(encoding="utf-8"))
-        self.assertEqual((summary["status"], summary["completed"], summary["budget"]), ("completed", 4, 4))
-        self.assertTrue(summary["candidate_confirmed"])
+        self.assertEqual((summary["status"], summary["completed"], summary["budget"]), ("completed", 3, 3))
+        self.assertFalse(summary["candidate_confirmed"])
         self.assertEqual(summary["pre_confirmation_candidate"]["index"], 3)
         for call in self.solver.call_args_list:
             self.assertEqual(call.args[3]["parameterPrecision"], {"x": 2})
@@ -198,17 +198,17 @@ class PointWorkflowTests(unittest.TestCase):
                   for item in rows[-1]["metrics_json"]["_bo"]["selection_audit"]["models"]}
         objective = ledger["objective:cost"]
         self.assertEqual([(entry["index"], entry["cause"]) for entry in objective["excluded"]],
-                         [(1, "missing"), (2, "unreliable")])
-        self.assertIn("3.1", objective["excluded"][1]["reason"])
-        self.assertEqual(objective["training"], [3])
-        self.assertEqual((objective["count"], objective["total"]), (1, 3))
+                         [(1, "missing")])
+        self.assertTrue(any("3.1" in note["reason"] for note in objective["notes"]))
+        self.assertEqual(objective["training"], [2, 3])
+        self.assertEqual((objective["count"], objective["total"]), (2, 3))
         # 推送里的遥测与记录同源：旧记录没有这两项时也不写默认值
         telemetry = [message["telemetry"] for message in sent if isinstance(message.get("telemetry"), dict)]
         pushed = [(key, value) for item in telemetry for key, value in item.items() if isinstance(value, str)]
         self.assertTrue(any("弱信号" in value for key, value in pushed))
         self.assertTrue(any(key == "信号状态" and value.startswith("cost：弱信号") for key, value in pushed))
-        self.assertTrue(any(key == "模型准入" and "主目标·cost 入模 1/3 点" in value
-                            and "读数缺失 1" in value and "信号不可信 1" in value for key, value in pushed))
+        self.assertTrue(any(key == "模型准入" and "主目标·cost 入模 2/3 点" in value
+                            and "读数缺失 1" in value and "信号不可信 1" not in value for key, value in pushed))
         self.assertTrue(any(key == "模型预测" and value.startswith("cost ") for key, value in pushed))
         # 数据中心导出：同一份准入写成一格
         from io import BytesIO
@@ -217,7 +217,7 @@ class PointWorkflowTests(unittest.TestCase):
         self.addCleanup(book.close)
         sheet = list(book.active.values)
         row = dict(zip(sheet[0], sheet[-1]))
-        self.assertEqual(row["逐模型准入"], "cost 1/3 点（读数缺失 1、信号不可信 1）")
+        self.assertEqual(row["逐模型准入"], "cost 2/3 点（读数缺失 1）")
         # 归档：summary.json 带逐模型准入与复用结论，旧任务没有这些键也不会被补上
         summary = json.loads((self.archive / task_id / "summary.json").read_text(encoding="utf-8"))
         self.assertEqual([item["key"] for item in summary["models"]], ["objective:cost"])
@@ -420,7 +420,7 @@ class PointWorkflowTests(unittest.TestCase):
             self.assertEqual((stable["pause_state"], stable["currentGen"]), ("paused", 1))
             self.assertIn((transition["pause_state"], transition["currentGen"]), [("pending", 0), ("paused", 1)])
 
-    def test_interrupted_attempt_survives_resume_and_is_not_submitted_again(self):
+    def test_interrupted_attempt_survives_resume_and_baseline_is_verified_again(self):
         self.solver.side_effect = [InterruptedError("fixture"), {"cost": 4}, {"cost": 3}]
         task_id = self.start()
         first, = self.rows(task_id)
@@ -433,6 +433,8 @@ class PointWorkflowTests(unittest.TestCase):
         self.assertEqual((resumed["task_id"], resumed["resume_gen"]), (task_id, 2))
         rows = self.rows(task_id)
         self.assertEqual(first, rows[0])
+        self.assertEqual(rows[1]["params_json"], first["params_json"])
+        self.assertTrue(self.solver.call_args_list[1].args[3]["verifyBaseline"])
         self.assertEqual([r["gen_index"] for r in rows], [1, 2, 3])
         self.assertEqual(self.solver.call_count, 3)
         with self.sessions() as db:
@@ -569,7 +571,8 @@ class PointWorkflowTests(unittest.TestCase):
             suggest.assert_not_called()
         rows = self.rows(task_id)
         self.assertEqual(len(rows), 3)
-        self.assertEqual(rows[1]["params_json"], {"x": plan[1]["x"][0]})
+        self.assertEqual(rows[1]["params_json"], {"x": plan[0]["x"][0]})
+        self.assertTrue(self.solver.call_args_list[1].args[3]["verifyBaseline"])
 
 
 if __name__ == "__main__":

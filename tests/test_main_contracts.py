@@ -96,8 +96,13 @@ class MainContractTests(unittest.IsolatedAsyncioTestCase):
                 return False
 
             def query(self, *args):
+                if len(args) == 4:
+                    rows = ([(i, {"x": .5}, 1., True) for i in range(1, 5)]
+                            if args[0].key == "ind_index" else [])
+                    return SimpleNamespace(filter=lambda *a: SimpleNamespace(
+                        order_by=lambda *columns: SimpleNamespace(all=lambda: rows)))
                 return SimpleNamespace(filter=lambda *a, **k: SimpleNamespace(
-                    first=lambda: task, update=lambda values: setattr(task, "status", values["status"])))
+                    first=lambda: task, update=lambda values: setattr(task, "status", values["status"]) or 1))
 
             def commit(self):
                 pass
@@ -105,10 +110,17 @@ class MainContractTests(unittest.IsolatedAsyncioTestCase):
             def close(self):
                 pass
 
+        import numpy as np
+        from engine.job_files import project_revision
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        source = Path(root.name) / "x.cst"
+        source.write_bytes(b"contract")
         for kind, unit in (("BO-COLD", "点"), ("SAEA-GA", "代")):
             task.status = "stopped"
             task.config_json = {
-                "algo": {"type": kind, "nGen": 15, "bo": {"hybridRandom": 11}}, "cstPath": "x.cst",
+                "algo": {"type": kind, "nGen": 15, "nPop": 4, "bo": {"hybridRandom": 11}},
+                "cstPath": str(source), "projectRevision": project_revision(source),
                 "paramsList": [{"name": "x", "min": 0, "max": 1, "opt": True, "val": .5}],
                 "targetsList": [{"name": "y", "mode": "maximize", "path": "y"}]}
             ckpt = {"algo_type": kind, "gen": 12}
@@ -118,6 +130,8 @@ class MainContractTests(unittest.IsolatedAsyncioTestCase):
                 for point in policy.initial:
                     policy.observe(state, point, {"y": 3.0}, 1.)
                 ckpt["bo_state"] = state
+            else:
+                ckpt.update(opt_names=["x"], Chrom=np.full((4, 1), .5), FitnV=np.ones((4, 1)))
             with patch.dict(task_status_flags, {}, clear=True), \
                     patch.object(main, "get_running_task_id", lambda **kwargs: None), \
                     patch.object(main, "load_checkpoint", lambda task_id: ckpt), \

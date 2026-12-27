@@ -65,6 +65,44 @@ class FixtureTrajectoryTests(unittest.TestCase):
         self.assertIsNone(stopped[1]["duplicate_of"])       # 中断点与第 3 点同设计也不判重
         self.assertEqual(points_of(trajectories, "sim_fixture_a")[2]["duplicate_of"], "sim_fixture_a#2")
 
+    def test_direction_prefix_ignores_confirmation_and_future_extrema(self):
+        traj = fixture_trajectories()[0]
+        rows = traj["points"]
+        for p, score in zip(rows, (3, 1, 9)):
+            p.update(feasible=True, objective=score, phase="search")
+        rows[1]["phase"] = "confirmation"
+        traj["config"] = {"targetsList": [{"name": traj["objective"], "mode": "minimize"}]}
+        replay.prepare([traj])
+        self.assertEqual([p["best_so_far"] for p in rows[:4]], [None, 3, 3, 3])
+        self.assertEqual(rows[2]["observed_best_so_far"], 1)
+        traj.update(config=None, objective_mode=None, best_feasible={"objective": 3})
+        replay.prepare([traj])
+        self.assertTrue(all(p["best_so_far"] is None for p in rows))
+
+    def test_design_identity_needs_same_revision_names_units_fixed_values_and_coord_space(self):
+        def sample(task, name="a", revision="r", fixed=1, unit="mm"):
+            return tr.trajectory_from(task, {"source": "p.cst", "projectRevision": revision,
+                "variable_names": [name], "parameter_units": {name: unit},
+                "records": [{"status": "feasible", "metrics": {"x": 1}, "x": [1.0],
+                             "_params": {name: 1, "fixed": fixed}}]}, origin="archive")
+        group = [sample("a"), sample("b", "b"), sample("c", revision="r2"), sample("d", fixed=2),
+                 sample("e", unit="m"), sample("f", revision=None), sample("g", revision=None),
+                 sample("h"), sample("i")]
+        group[-1]["points"][0].update(variables={}, _parameters={})
+        self.assertEqual(tr.dedupe_trajectories(group, scope="project"), 1)
+        self.assertEqual(group[-2]["points"][0]["duplicate_of"], "a#1")
+        self.assertIsNone(group[-1]["points"][0]["duplicate_of"])
+
+    def test_units_for_absolute_fluctuation_and_dimension_conflicts(self):
+        self.assertEqual(tr.to_canonical(1, "功率 (GW)_fluc_abs"), (1000, "MW"))
+        self.assertEqual(tr.to_canonical(.42, "效率 (1)"), (42, "%"))
+        self.assertEqual(tr.to_canonical(1, "功率 (GHz)"), (None, None))
+        traj = fixture_trajectories()[0]
+        traj["points"][0]["_metrics"]["功率 (GHz)"] = 1
+        row = tr.unit_report([traj])[traj["task"]]["功率 (GHz)"]
+        self.assertFalse(row["converted"])
+        self.assertIn("冲突", row["issue"])
+
     def test_scope_decides_which_repeats_count(self):
         self.assertEqual(tr.dedupe_trajectories(fixture_trajectories(), scope="task"), 1)
         self.assertEqual(tr.dedupe_trajectories(fixture_trajectories(), scope="project"), 3)
@@ -106,7 +144,7 @@ class FixtureTrajectoryTests(unittest.TestCase):
         self.assertEqual(wide["attempts"], 8)
         designs = {row["group"]: row for row in tr.groups(trajectories, "design")}
         self.assertEqual(len(designs), 5)                   # 五个不同的设计，跨任务合并
-        repeated = designs["(2.0, 1.5)"]
+        repeated = next(row for key, row in designs.items() if "('a', '', 2.0)" in key and "('b', '', 1.5)" in key)
         self.assertEqual((repeated["attempts"], repeated["duplicates"]), (2, 1))
         self.assertEqual(repeated["group_by"], "design")
         self.assertTrue(all(list(row) == list(tr.GROUP_COLUMNS) for row in designs.values()))
@@ -134,6 +172,19 @@ class ReadOnlyDatabaseTests(unittest.TestCase):
         after = {path.name: (path.stat().st_size, path.stat().st_mtime_ns)
                  for path in self.folder.iterdir()}
         self.assertEqual(before, after)                                  # 活库和 WAL 都没被改写
+
+    def test_snapshot_digest_includes_committed_wal_and_ignores_uncommitted(self):
+        before = tr.load_db(self.database)[0]
+        self.assertIn("sqlite-query", before["digest_method"])
+        self.connection.execute("UPDATE tasks SET name='更名'")
+        self.assertEqual(tr.load_db(self.database)[0]["digest"], before["digest"])
+        self.connection.commit()
+        with patch.object(tr, "sha256", side_effect=AssertionError("禁止反复读取主库文件")):
+            after = tr.load_db(self.database)[0]
+        self.assertNotEqual(after["digest"], before["digest"])
+        self.assertEqual(after["name"], "更名")
+        self.connection.execute("pragma wal_checkpoint(truncate)")
+        self.assertEqual(tr.load_db(self.database)[0]["digest"], after["digest"])
 
     def test_failures_and_missing_readings_survive_the_database_path(self):
         traj = tr.load_db(self.database)[0]

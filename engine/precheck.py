@@ -520,7 +520,8 @@ def run(config_dict, advisor=None, run_root=None):
                     + ("采用 " + "、".join(f"{ROLE_LABELS[r]} = {n}" for r, n in taken.items()) if taken else "没有新认出的角色")
                     + ("；没通过：" + "，".join(f"{ROLE_LABELS[r]}（{why}）" for r, why in rejected.items()) if rejected else "")
                     + (f"；它的备注：{call.get('note')}" if call.get("note") else "") + "。"),
-                    {"roles_taken": taken, "roles_rejected": rejected, "note": call.get("note")})
+                    {"roles_taken": taken, "roles_rejected": rejected, "note": call.get("note")},
+                    task_id=getattr(advisor, "task_id", None))
 
     # 角色齐了再重算一遍物理约束（工作比约束要认出电压才建），然后把管子参数交给策略对象——
     # 和任务启动时 prepare_warm_start 做的一样，下面判断哪些模块这次不生效要用。

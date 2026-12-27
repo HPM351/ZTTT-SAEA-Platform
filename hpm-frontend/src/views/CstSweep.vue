@@ -1483,7 +1483,9 @@ const connectWebSocket = (taskId, attaching = false) => {
       scrollToBottom();
     } else if (data.type === "finish") {
       resetSweepRuntime();
-      message.success("网格扫参任务全部完成！");
+      if (data.failed) message.warning(data.message);
+      else message.success(data.message || "网格扫参任务全部完成！");
+      if (data.message) logs.value.push(data.message);
     } else if (data.type === "stopped") {
       resetSweepRuntime();
       logs.value.push(
@@ -1492,6 +1494,7 @@ const connectWebSocket = (taskId, attaching = false) => {
       scrollToBottom();
     } else if (data.type === "error") {
       resetSweepRuntime();
+      message.error(data.message || "扫参失败，已保留记录");
       logs.value.push(
         `[ERROR] 引擎中断: ${data.message}`,
       );

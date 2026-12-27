@@ -131,7 +131,12 @@ for (const sweep of [false, true]) {
       extractMethod: "time_mean", path: "Result/B" }, { sweep, targets: config.targetsList });
     page.addTarget(target);
     assert.deepEqual(config.targetsList[0], old);
+    if (!sweep) config.targetsList[0].require_extremum = true;
     const sent = sweep ? page.sweepPayload() : page.buildConfigPayload();
+    if (!sweep) {
+      assert.equal(sent.targetsList[0].require_extremum, undefined);
+      assert.equal(config.targetsList[0].require_extremum, true);
+    }
     (sweep ? page.applySweepConfig : page.applyProjectConfig)(sent, "tube.cst");
     assert.equal(config.targetsList[0].multiplier, .75);
     assert.equal(config.targetsList[1].name, "功率 (MW)");

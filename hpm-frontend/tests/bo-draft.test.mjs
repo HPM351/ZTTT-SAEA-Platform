@@ -1,6 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseBoDraft, compareDraft, phaseBudget, requestedSearch, compactPlan, loadMode, saveMode, solveTimeHint } from "../src/utils/boDraft.js";
+import { batchConfigIssue, parseBoDraft, compareDraft, phaseBudget, requestedSearch, compactPlan, loadMode, saveMode, solveTimeHint } from "../src/utils/boDraft.js";
+
+test("按代算法只检查启用的目标限制和实际支持的基因注入", () => {
+  const doc = config();
+  const t = doc.targetsList[1];
+  doc.algo.type = "PSO";
+  t.constraints = { enable:true, max_diff:0.05 };
+  assert.match(batchConfigIssue(doc), /最大偏离/);
+  t.constraints.enable = false;
+  for (const injectJson of ['{"a":"2"}', '{"a":4}', '{"b":2}', '[1]', '{}', '{']) {
+    doc.algo.injectJson = injectJson;
+    assert.ok(batchConfigIssue(doc));
+  }
+  for (const injectJson of ["", '{"a":1}', '{"a":3}']) {
+    doc.algo.injectJson = injectJson;
+    assert.equal(batchConfigIssue(doc), "");
+  }
+  doc.algo.type = "BO";
+  doc.algo.injectJson = "{";
+  assert.equal(batchConfigIssue(doc), "");
+  doc.targetsList.forEach(target => { target.mode = "display_only"; });
+  assert.match(batchConfigIssue(doc), /计分/);
+});
 
 function config() {
   return { taskName:"A", cstPath:"D:/demo/A.cst", projectRevision:"a".repeat(64),
@@ -103,13 +125,21 @@ test("布尔字符串、非法嵌套选项和相互矛盾的策略不会被编�
   }
 });
 
+test("历史复核字段不占用新任务 CST 预算，三点方案仍有一次搜索", () => {
+  const bo={hybridRandom:12, confirmationMode:"magic", reuse:{enabled:true,verify:0}};
+  assert.equal(requestedSearch(44,phaseBudget(bo,13,30)),31);
+  assert.equal(requestedSearch(44,phaseBudget({...bo,confirmationMode:"off"},13,30)),31);
+  assert.deepEqual(compactPlan(3,bo),{hybridRandom:1,confirmationMode:"off",confirmationCount:0,jointPerturbation:false});
+  assert.deepEqual(compactPlan(4,bo),{hybridRandom:1,confirmationMode:"off",confirmationCount:0,jointPerturbation:false});
+});
+
 test("预算压缩保留用户复验名额，复用关闭后不预留", () => {
   const bo={hybridRandom:10, reuse:{enabled:true,verify:2}, jointPerturbation:true};
   assert.equal(compactPlan(4,bo),null);
-  assert.deepEqual(compactPlan(5,bo),{hybridRandom:1,confirmationCount:0,jointPerturbation:false});
-  assert.equal(requestedSearch(8,phaseBudget(bo,2,12)),1);
+  assert.deepEqual(compactPlan(5,bo),{hybridRandom:1,confirmationMode:"off",confirmationCount:0,jointPerturbation:false});
+  assert.equal(requestedSearch(8,phaseBudget(bo,2,12)),4);
   bo.reuse.enabled=false;
-  assert.equal(requestedSearch(8,phaseBudget(bo,2,12)),3);
+  assert.equal(requestedSearch(8,phaseBudget(bo,2,12)),6);
   assert.equal(requestedSearch(null,phaseBudget(bo,2,12)),12);
   assert.equal(bo.hybridRandom,10);
 });

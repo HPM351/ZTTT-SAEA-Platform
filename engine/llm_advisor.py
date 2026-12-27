@@ -94,6 +94,8 @@ class LLMAdvisor:
             self.max_seconds = float((cfg or {}).get("maxSeconds") or DEFAULT_MAX_SECONDS)
         except (TypeError, ValueError):
             self.max_seconds = DEFAULT_MAX_SECONDS
+        if not math.isfinite(self.max_seconds) or self.max_seconds <= 0:
+            self.max_seconds = DEFAULT_MAX_SECONDS
         self._rate_limited_until = {}     # {model: 时间戳}：被限流的模型在此时之前不再尝试
         self.log_path = None
         if task_id and run_root:
@@ -210,9 +212,11 @@ class LLMAdvisor:
             self._log({"tag": tag, "error": "LLM 配置不可用，跳过"})
             return None
         try:
-            limit = float(DEFAULT_MAX_SECONDS if max_seconds is None else max_seconds)
+            limit = float(self.max_seconds if max_seconds is None else max_seconds)
         except (TypeError, ValueError):
-            limit = DEFAULT_MAX_SECONDS
+            limit = self.max_seconds
+        if not math.isfinite(limit) or limit <= 0:
+            limit = self.max_seconds
         deadline = time.monotonic() + limit
         payload = {"model": model or self.model,
                    "messages": [{"role": "system", "content": system},
@@ -288,7 +292,7 @@ class LLMAdvisor:
                     budget -= 1
                     if budget > 0:
                         waits += 1
-                        time.sleep(5.0 * waits)      # 短暂等待后重试同一模型
+                        time.sleep(min(5.0 * waits, max(0.0, deadline - time.monotonic())))      # 短暂等待后重试同一模型
             if used_model:
                 break
         else:
@@ -305,8 +309,8 @@ class LLMAdvisor:
             try:
                 result["json"] = extract_json(text)
             except ValueError as exc:
-                self._log({"tag": tag, "error": f"JSON 解析失败: {exc}", "text": text,
-                           "latency_s": result["meta"]["latency_s"]})
+                self._log({**result["meta"], "error": f"JSON 解析失败: {exc}", "system": system,
+                           "prompt": user, "response": text, "reasoning": result["reasoning"]})
                 return None
         result["meta"]["call_id"] = self._log(
             {**result["meta"], "system": system, "prompt": user, "response": text, "reasoning": result["reasoning"]})

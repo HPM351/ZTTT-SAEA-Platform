@@ -165,7 +165,7 @@ class ChatContextTests(TaskDbCase):
             ga = chat_context.task_summary(db, db.get(Task, "sim_c"), 3)
             sweep = chat_context.task_summary(db, db.get(Task, "sweep_d"), 2)
         self.assertEqual((plain["算法"], plain["可行点"], plain["最佳点"]), ("普通 BO", 0, None))
-        self.assertEqual((ga["算法"], ga["最佳点"]["第几个点"], ga["最佳点"]["效率"]), ("SAEA-GA", 3, 20.0))
+        self.assertEqual((ga["算法"], ga["最佳点"]["代号"], ga["最佳点"]["效率"]), ("SAEA-GA", 3, 20.0))
         self.assertNotIn("可行点", ga)                                          # only the BO records feasibility
         self.assertEqual((sweep["算法"], sweep["最佳点"]["效率"]), ("联合扫参", 9.0))
 

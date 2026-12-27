@@ -359,7 +359,7 @@
                 {{
                   currentModelConfig?.meta?.metric_value ??
                   currentModelConfig?.meta?.r2 ??
-                  "--"
+                  (currentModelConfig?.meta?.evaluation_status === "not_evaluated" ? "未评估" : "--")
                 }}
               </span>
             </n-descriptions-item>
@@ -398,6 +398,7 @@
               ></n-button>
             </div>
           </template>
+          <div class="text-sub">{{ gradientHint || "各输出头分别计算绝对梯度占比，再对非零输出头取平均。" }}</div>
           <div
             ref="globalImportanceChartRef"
             class="echarts-container"
@@ -465,14 +466,9 @@
             >
               <span>
                 {{ out.display }}
-                <span
-                  v-if="out.name.toLowerCase().includes('freq')"
-                  style="color: var(--n-text-color-3)"
-                  >(逼近权重)</span
-                >
-                <span v-else style="color: var(--n-text-color-3)"
-                  >(最大化权重)</span
-                >
+                <span style="color:var(--n-text-color-3)">
+                  （{{ config.online.enable ? ({target:"逼近", minimize:"最小化", maximize:"最大化",display_only:"仅展示"}[onlineTarget(out.name)?.mode] || "按在线配置") : /freq|频率/i.test(out.name) ? "逼近" : "最大化" }}权重）
+                </span>
               </span>
               <span
                 :style="{
@@ -485,15 +481,16 @@
                   fontWeight: 'bold',
                 }"
               >
-                {{ config.algo.weights[out.name] || 0 }}%
+                {{ (config.online.enable ? onlineTarget(out.name)?.weight : config.algo.weights[out.name]) ?? 0 }}%
               </span>
             </div>
             <n-slider
-              v-model:value="config.algo.weights[out.name]"
+              :value="config.online.enable ? onlineTarget(out.name)?.weight : config.algo.weights[out.name]"
+              @update:value="setWeight(out.name, $event)"
               :step="5"
               :min="0"
               :max="100"
-              :disabled="optimizableTargets.length === 1"
+              :disabled="isRunning || (!config.online.enable && optimizableTargets.length === 1)"
             />
           </div>
         </n-card>
@@ -1060,6 +1057,7 @@
                   <n-icon><Maximize /></n-icon>
                 </n-button>
               </div>
+              <div v-if="onlineLossData.note" class="text-sub">{{onlineLossData.note}}</div>
               <div ref="onlineLossChartRef" class="echarts-container" style="flex: 1"></div>
             </n-card>
           </div>
@@ -1339,9 +1337,9 @@
       <n-form label-placement="top" size="small">
         <n-grid :x-gap="24" :cols="2">
           <n-gi>
-            <n-form-item label="每代验证样本数 (Top-K)">
-              <n-input-number v-model:value="config.online.kSamples" :min="1" :max="100">
-                <template #suffix>个个体</template>
+            <n-form-item label="每代 CST 验证样本数">
+              <n-input-number v-model:value="config.online.kSamples" :min="1" :max="config.algo.popSize">
+                <template #suffix>个</template>
               </n-input-number>
             </n-form-item>
           </n-gi>
@@ -1353,6 +1351,7 @@
           </n-gi>
         </n-grid>
 
+        <p class="text-sub">每代验证 1 个时只取预测最优。少于种群总数且至少验证 2 个时，留 1 个名额随机探索，其余按预测排名选取。选满时全部验证。</p>
         <n-divider dashed>指标约束矩阵 (CST Reality Check)</n-divider>
 
         <n-scrollbar style="max-height: 50vh; padding-right: 12px;">
@@ -1670,6 +1669,7 @@ const maskFrostedStyle = computed(() => ({
   WebkitBackdropFilter: 'blur(6px)'
 }));
 const config = reactive({
+  plotTargets: null,
   online: {
     enable: false,
     kSamples: 5,
@@ -1689,6 +1689,13 @@ const config = reactive({
     mutPhases: [0.5, 0.7],
   },
 });
+const onlineTarget = name => config.online.targetsList.find(t => t.name === name);
+const setWeight = (name, value) => {
+  if (config.online.enable) {
+    const t = onlineTarget(name);
+    if (t) t.weight = value;
+  } else config.algo.weights[name] = value;
+};
 const currentParams = ref([]);
 const scanX = ref(null);
 const scanY = ref(null);
@@ -1772,8 +1779,8 @@ const updateBoxplotChart = () => {
 
   // 2. 特例判断：如果当前看的是频率(Frequency)，画一条耀眼的绿色目标基准线
   let markLineOpt = null;
-  const targetVal = config.online.enable
-    ? config.online.targetsList.find(t => t.name === targetKey && t.mode === "target")?.target_val
+  const targetVal = config.plotTargets || config.online.enable
+    ? (config.plotTargets ?? config.online.targetsList).find(t => t.name === targetKey && t.mode === "target")?.target_val
     : config.algo.targetFreq;
   if (/freq|频率/i.test(targetKey) && Number.isFinite(targetVal)) {
     markLineOpt = {
@@ -1830,7 +1837,7 @@ const outputOptions = computed(() => {
     )
     .map(({ out, originalIndex }) => {
       // 直接推演输出原始单位，演化监控已经乘过目标的量纲系数。
-      const target = config.online.targetsList.find(t => t.name === out.name);
+      const target = (config.plotTargets ?? config.online.targetsList).find(t => t.name === out.name);
       const legacyPercent = out.name === "Efficiency" && out.display?.includes("%") && !out.unit;
       const displayScale = out.scale_factor ?? (legacyPercent ? 100 : 1);
       return {
@@ -1844,6 +1851,15 @@ const outputOptions = computed(() => {
     });
 });
 
+const scaleParallelRow = row => {
+  const copy = row.slice();
+  const first = outputOptions.value[0], second = outputOptions.value[1] || first;
+  if (first && row.length >= 2) {
+    copy[copy.length-2] *= second.chartScale;
+    copy[copy.length-1] *= first.chartScale;
+  }
+  return copy;
+};
 const scatterAxisOptions = computed(() => {
   const opts = [{ label: "代数 (Gen)", value: "Gen" }];
   outputOptions.value.forEach((o) => {
@@ -1976,7 +1992,14 @@ const parallelData = []; // 平行坐标系数据
 const paretoData = []; // 帕累托散点数据
 const boxplotData = []; // 箱线图数据 (现在存储的是包含多个指标的字典数组)
 const replayNotice = ref("");
-const onlineLossData = { gen: [], loss: [], error: [] };
+const onlineLossData = reactive({ gen: [], loss: [], error: [], note: "" });
+const gradientHint = ref("");
+const errorNote = row => {
+  const heads = Object.entries(row?.absolute_errors || {});
+  if (!heads.length) return "";
+  return "第 " + row.gen_index + " 代 · " + (row.error == null ? "相对误差无法计算" : "计入误差的输出 " + row.error_heads + " 项")
+    + " · 平均绝对误差 " + heads.map(([k,v]) => k + " " + Number(v.toPrecision(4))).join("，");
+};
 const boxplotTarget = ref(null); // 箱线图当前选中的下拉目标
 const localShapTarget = ref(null);
 
@@ -2070,6 +2093,7 @@ const renderGlobalShap = (realData) => {
     globalImportanceChart = echarts.init(globalImportanceChartRef.value, CHART_THEME);
   const params = currentParams.value.map((p) => p.name).reverse();
 
+  gradientHint.value = realData?.length && realData.every(x=>x===0) ? "本次采样没有可分辨的梯度。" : "";
   const data = realData ? [...realData].reverse() : [];
 
   globalImportanceChart.setOption({
@@ -2397,6 +2421,7 @@ const attachRunningTask = async (taskId) => {
     currentModelKey.value = active.model_id;
     applyModelConfig(model);
     Object.assign(config.online, saved.online);
+    config.plotTargets = JSON.parse(JSON.stringify(saved.online?.targetsList || []));
     config.algo.nGen = saved.n_gen ?? config.algo.nGen;
     config.algo.popSize = saved.pop_size ?? config.algo.popSize;
     config.algo.pc = saved.pc ?? config.algo.pc;
@@ -2458,10 +2483,7 @@ const loadModel = async () => {
       if (data.manifest) modelRegistry.value[requestedModel] = data.manifest;
       historyRequest?.abort();
       clearAllData();
-      predictionResults.value = {};
-      freqDeltaText.value = "";
-      scanX.value = scanY.value = scanZ.value = null;
-      surfaceChart?.clear();
+      invalidatePredictions();
       applyModelConfig(modelRegistry.value[requestedModel]);
       const loaded = currentModelConfig.value;
       message.success(`模型载入完毕: 识别到 ${data.input_dim} 维输入特征`);
@@ -2527,7 +2549,15 @@ const clearParallelBrush = () => {
 };
 
 // 2. 全局清空所有图表数据
+function invalidatePredictions() {
+  predictionResults.value = {};
+  freqDeltaText.value = "";
+  gradientHint.value = "";
+  scanX.value = scanY.value = scanZ.value = null;
+  for (const chart of [surfaceChart, shapWaterfallChart, globalImportanceChart, gaugeChart]) chart?.clear();
+}
 const clearAllData = () => {
+  config.plotTargets = null;
   currentGen.value = 0;
   replayNotice.value = "";
   bestGlobalMetrics.value = { power: null, eff: null, freq: null };
@@ -2538,6 +2568,7 @@ const clearAllData = () => {
   onlineLossData.gen = [];
   onlineLossData.loss = [];
   onlineLossData.error = [];
+  onlineLossData.note = "";
 
   // 强制向 ECharts 注入空数组，覆盖残留的画面
   if (parallelChart) parallelChart.setOption({ series: [{ data: [] }] });
@@ -2611,6 +2642,7 @@ const mergeMonitorLoss = (rows) => {
   onlineLossData.gen = ordered.map(row => `G${row.gen_index}`);
   onlineLossData.loss = ordered.map(row => row.loss);
   onlineLossData.error = ordered.map(row => row.error);
+  if (ordered.at(-1)?.absolute_errors) onlineLossData.note = errorNote(ordered.at(-1));
   if (!onlineLossChart && onlineLossChartRef.value) initOnlineLossChart();
   onlineLossChart?.setOption({
     xAxis: { data: onlineLossData.gen },
@@ -2695,6 +2727,12 @@ const connectWebSocket = (taskId, finishing = false) => {
             currentModelConfig.value === previousModel && currentModelKey.value === previousModel?.model_id) {
           currentModelKey.value = data.model_id;
           currentModelConfig.value = updatedModel;
+          invalidatePredictions();
+          const loaded = currentModelConfig.value;
+          fetch(`${API_BASE}/nn/global_importance`).then(r=>r.ok ? r.json() : {}).then(imp=>{
+            if (!isPageUnmounting && currentModelConfig.value === loaded && imp.model_id === loaded.model_id && imp.importance)
+              renderGlobalShap(imp.importance);
+          }).catch(()=>{});
         }
       }
       return;
@@ -2707,7 +2745,7 @@ const connectWebSocket = (taskId, finishing = false) => {
     }
 
     if (data.best_global_metrics) bestGlobalMetrics.value = data.best_global_metrics;
-    if (parallelChart) parallelChart.setOption({ series: [{ data: data.parallel_data }] });
+    if (parallelChart) parallelChart.setOption({ series: [{ data: data.parallel_data.map(scaleParallelRow) }] });
     
     paretoData.push(...data.pareto_data);
     if (paretoChart) updateScatterChart();
@@ -2765,7 +2803,23 @@ const startOptimization = async () => {
       return message.warning("请按 CST 时间轴原单位填写有效的非负稳态起始时间");
     }
   }
-  for (const target of config.online.targetsList) {
+  // 请求使用独立副本。在线面板仍保留原来的提取条件，切回时可以继续编辑。
+  const submitted = config.online.targetsList.map(t => {
+    const c = { ...t.constraints };
+    if (t.extractMethod !== "time_mean") c.max_fluc = null;
+    if (t.extractMethod !== "freq_peak") c.max_side_ratio = null;
+    if (t.mode !== "target") c.max_diff = null;
+    else c.min = c.max = null;
+    if (config.online.enable) return { ...t, constraints:c };
+    const frequency = /freq|频率/i.test(t.name);
+    const out = currentModelConfig.value?.outputs?.find(o=>o.name===t.name);
+    const percent = out?.name === "Efficiency" && out.display?.includes("%") && !out.unit && out.scale_factor == null;
+    return { name:t.name, mode:frequency ? "target" : "maximize",
+      extractMethod:frequency ? "freq_peak" : "time_mean", multiplier:percent ? 100 : 1,
+      reference_scale: frequency ? (config.algo.targetFreq || 1) : 100, target_val: frequency ? config.algo.targetFreq : 0,
+      weight:config.algo.weights?.[t.name] ?? t.weight ?? 1, constraints:{enable:false} };
+  });
+  for (const target of submitted) {
     const frequency = ["freq_peak", "time_fft"].includes(target.extractMethod);
     const multiplier = target.multiplier === undefined ? 1 : Number(target.multiplier);
     if (!Number.isFinite(multiplier) || !multiplier || (frequency && multiplier < 0)) {
@@ -2799,6 +2853,7 @@ const startOptimization = async () => {
   onlineLossData.gen = [];
   onlineLossData.loss = [];
   onlineLossData.error = [];
+  onlineLossData.note = "";
   bestGlobalMetrics.value = { power: null, eff: null, freq: null };
   parallelData.length = 0;
   paretoData.length = 0;
@@ -2814,25 +2869,7 @@ const startOptimization = async () => {
   const bounds = currentParams.value.map((p) => [p.min, p.max]);
 
   // 强制同步左右面板的数据，确保后端 The Dreamer 引擎拿到的是用户真实调整的值
-  if (!config.online.enable) {
-    // 离线模式：以左侧简易面板的滑动条和靶心为准，强行注入到底层 targetsList
-    config.online.targetsList.forEach(t => {
-      if (config.algo.weights[t.name] !== undefined) {
-        t.weight = config.algo.weights[t.name];
-      }
-      if (/freq|频率/i.test(t.name)) {
-        t.target_val = config.algo.targetFreq;
-      }
-    });
-  } else {
-    // 在线模式：以高级控制台 (targetsList) 的精细配置为准，反向更新左侧 UI 保持视觉一致
-    config.online.targetsList.forEach(t => {
-      if (config.algo.weights[t.name] !== undefined) {
-        config.algo.weights[t.name] = t.weight;
-      }
-    });
-  }
-
+  config.plotTargets = JSON.parse(JSON.stringify(submitted));
   const wsConfig = {
     model_id: currentModelConfig.value?.model_id,
     bounds: bounds,
@@ -2842,10 +2879,10 @@ const startOptimization = async () => {
     pc: config.algo.pc ?? 0.7,
     pm: config.algo.pm ?? 0.2,
     target_freq: config.algo.targetFreq,
-    weights: config.algo.weights,
+    weights: Object.fromEntries(submitted.map(t=>[t.name,t.weight])),
     use_adaptive_mut: config.algo.useAdaptiveMut,
     mut_phases: config.algo.mutPhases,
-    online: config.online,
+    online: { ...config.online, targetsList:submitted },
   };
 
   onlineLogs.value.push("> [SYSTEM] 正在下发演化配置到独立后台引擎...");
@@ -3339,6 +3376,7 @@ const restoreHistoryTask = async () => {
           onlineLossData.gen.push(`G${log.gen_index}`);
           onlineLossData.loss.push(log.loss);
           onlineLossData.error.push(log.error);
+          onlineLossData.note = errorNote(log);
         });
 
         // 注入数据并渲染图表
@@ -3375,13 +3413,14 @@ const restoreHistoryTask = async () => {
     const indData = await indRes.json();
     if (!stillViewing()) return;
     // 早期任务可能没有源模型 ID。逐行检查输入和测量值，保留真实的 0，跳过缺失值。
+    config.plotTargets = JSON.parse(JSON.stringify(sourceConfig?.online?.targetsList || []));
     const rows = indData.individuals || [];
-    const inds = rows.filter(ind =>
+    const inds = rows.filter(ind => ind.is_valid !== false &&
       pNames.every(name => Number.isFinite(ind.params_json?.[name])) &&
       outputs.every(out => Number.isFinite(ind.metrics_json?.[out.name]))
     );
     if (inds.length < rows.length) {
-      replayNotice.value = `有 ${rows.length - inds.length} 条历史样本缺少当前模型需要的字段或读数，已跳过。请核对模型或在数据库查看原始记录。`;
+      replayNotice.value = `有 ${rows.length - inds.length} 条历史样本无效或缺少当前模型需要的字段或读数，已跳过。请核对模型或在数据库查看原始记录。`;
       message.warning(replayNotice.value);
       if (!inds.length) return;
     }
@@ -3407,7 +3446,7 @@ const restoreHistoryTask = async () => {
             const p2 = ind.metrics_json[secondaryTarget];
             parallelRow.push(p2, p1);
         }
-        parallelData.push(parallelRow);
+        parallelData.push(scaleParallelRow(parallelRow));
 
         // 为箱线图分组
         if (!gensMap[ind.gen_index]) gensMap[ind.gen_index] = {};

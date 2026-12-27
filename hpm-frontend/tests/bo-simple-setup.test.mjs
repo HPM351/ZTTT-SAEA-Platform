@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { compileScript, parse } from "vue/compiler-sfc";
-import { nextTick, reactive } from "vue";
+import { computed, nextTick, reactive, ref, watch } from "vue";
+import vm from "node:vm";
 import {
   defaultPath, frequencyResultUnit, variableIssue, objectiveDraft, hasOtherLimits, isFiltered, toggleFluctuation,
-  newSimpleTarget, resultChoices, syncCompanion,
+  newSimpleTarget, resultChoices, syncCompanion, forgetCompanion, isCompanion,
 } from "../src/utils/boSimpleSetup.js";
 
 test("效率、功率、频谱预填旧版路径，优先采用 CST 原文且不能猜选功率端口", () => {
@@ -153,7 +154,7 @@ test("手动关闭频带后可设置功率和联动波动，重新开启后保�
   assert.equal(JSON.stringify(props.config.targetsList),before);
 });
 
-test("允许先填写频带，延时返回的结果树只修正默认路径", async () => {
+test("允许先填写频带，延时返回的结果树不覆盖已应用的路径", async () => {
   const {props,page}=setup();
   page.setBandField("target_val",3);
   page.setBandField("path","custom/fft");
@@ -162,7 +163,7 @@ test("允许先填写频带，延时返回的结果树只修正默认路径", as
   const eff=defaultPath("efficiency").replace("EFF","Eff");
   props.paths=[eff,defaultPath("frequency")];
   await nextTick();
-  assert.equal(page.objective.value.path,eff);
+  assert.equal(page.objective.value.path,defaultPath("efficiency"));
   assert.equal(page.band.value.path,"custom/fft");
   assert.equal(page.band.value.target_val,3);
   assert.equal(props.config.targetsList.length,3);
@@ -267,6 +268,45 @@ test("MCP 复用旧提取身份和自定义名称时，已声明的配对仍共�
     page.setLimitType(main,"relative");
     assert.equal(page.companion.value,peer);
   }
+});
+
+test("实际优化页跨算法切换后恢复同一条联动曲线，换工程后不带回", async () => {
+  const { props, page } = setup();
+  const config = props.config;
+  config.algo.type = "BO-COLD";
+  page.setBand(false);
+  page.beginTarget("power");
+  page.setLimit(page.draft.value, 10);
+  page.applyTarget();
+  const peer = page.companion.value;
+  peer.path = "custom/Eff";
+  const file = new URL("../src/views/CstOpt.vue", import.meta.url);
+  const { descriptor } = parse(readFileSync(file, "utf8"), { filename: file.pathname });
+  const body = descriptor.scriptSetup.content;
+  const effect = compileScript(descriptor, { id: "pair" }).scriptSetupAst
+    .map(n => body.slice(n.start, n.end)).find(s => s.startsWith("watch(") && s.includes("syncCompanion(next.list,"));
+  assert.ok(effect);
+  const stop = vm.runInNewContext(effect, { watch, config, isRunning: ref(false),
+    isColdBo: computed(() => config.algo.type === "BO-COLD"), syncCompanion, isCompanion, forgetCompanion });
+  try {
+    for (const kind of ["SAEA-GA", "PSO", "BO"]) {
+      config.algo.type = kind;
+      await nextTick();
+      assert.equal(config.targetsList.length, 1);
+      config.algo.type = "BO-COLD";
+      await nextTick();
+      assert.equal(page.companion.value, peer);
+      assert.equal(peer.path, "custom/Eff");
+      assert.equal(peer.constraints.max_fluc, 10);
+    }
+    config.algo.type = "PSO";
+    await nextTick();
+    config.cstPath = "other.cst";
+    await nextTick();
+    config.algo.type = "BO-COLD";
+    await nextTick();
+    assert.equal(config.targetsList.length, 1);
+  } finally { stop(); }
 });
 
 test("未声明配对时不从旧目标名、路径或另一条结果推断联动", () => {

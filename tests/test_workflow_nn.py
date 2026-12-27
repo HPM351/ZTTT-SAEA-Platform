@@ -199,6 +199,43 @@ class NeuralNetworkWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.status_code, status)
                 self.assertEqual(nn.task_status_flags, {})
 
+    def test_incomplete_scaler_does_not_replace_working_model(self):
+        self.load()
+        previous = nn.NN_STATE["model"]
+        nn.torch.save({"scaler_X": StandardScaler().fit([[1, 4], [3, 8]])}, self.models / "pair_meta.pth")
+        result = self.client.post("/api/nn/load", json={"model_name": "pair"})
+        self.assertEqual(result.status_code, 422)
+        self.assertIn("输出缩放器", result.json()["detail"])
+        self.assertIs(nn.NN_STATE["model"], previous)
+
+    def test_opposite_gradients_do_not_cancel_or_attribute_unused_input(self):
+        self.load()
+        nn.NN_STATE["model"] = lambda x: (x[:, :1], -x[:, :1])
+        result = self.client.get("/api/nn/global_importance").json()
+        self.assertEqual(result["importance"], [100, 0])
+        nn.NN_STATE["model"] = lambda x: (x[:, :1]*0, x[:, 1:]*0)
+        result = self.client.get("/api/nn/global_importance").json()
+        self.assertEqual(result["importance"], [0, 0])
+
+    def test_offline_champion_advances_with_new_maximum(self):
+        self.load()
+        self.config["online"]["targetsList"][0]["reference_scale"] = 1
+        with patch.object(nn.ea, "crtpc", return_value=np.array([[1.,4.],[1.,5.],[1.,6.],[1.,7.],[1.,8.],[2.,8.]])), \
+             patch.object(nn.ea, "mutate", return_value=np.tile([[3.,4.]], (5,1))):
+            task_id = self.start()
+        frames, terminal = self.monitor(task_id)
+        self.assertEqual(terminal.get("status"), "complete", terminal)
+        self.assertEqual([f["best_global_metrics"]["quality"] for f in frames], [8, 16])
+
+    def test_all_classifier_rejected_does_not_recommend_any_point(self):
+        make_bundle(self.models, classifier=True)
+        self.load("triple")
+        nn.NN_STATE["model"] = lambda x: (-nn.torch.ones_like(x[:, :1]), x[:, :1], x[:,1:])
+        frames, terminal = self.monitor(self.start())
+        self.assertEqual(terminal.get("type"), "error", terminal)
+        self.assertTrue(frames)
+        self.assertTrue(all(f["best_global_metrics"]["params"] is None for f in frames))
+
     def test_predictions_and_gradients_respect_selected_output(self):
         self.load()
         for index, gradient in enumerate(([66.67, -33.33], [33.33, 66.67])):
@@ -206,8 +243,10 @@ class NeuralNetworkWorkflowTests(unittest.TestCase):
             self.assertEqual(result.status_code, 200, result.text)
             self.assertEqual(result.json()["raw_predictions"], [16, -1])
             self.assertEqual(result.json()["local_shap"], gradient)
-        importance = self.client.get("/api/nn/global_importance").json()["importance"]
-        np.testing.assert_allclose(importance, [75, 25], atol=1e-4)
+        result = self.client.get("/api/nn/global_importance").json()
+        np.testing.assert_allclose(result["heads"]["quality"], [200/3, 100/3], atol=1e-4)
+        np.testing.assert_allclose(result["heads"]["cost"], [100/3, 200/3], atol=1e-4)
+        np.testing.assert_allclose(result["importance"], [50, 50], atol=1e-4)
 
     def test_scan_matches_analytical_grid_for_both_outputs(self):
         self.load()
@@ -258,7 +297,7 @@ class NeuralNetworkWorkflowTests(unittest.TestCase):
                 if expected == "error":
                     self.assertIn("fixture error", terminal["message"])
 
-    def run_with_solver(self, model="pair", values=(8, 3)):
+    def run_with_solver(self, model="pair", values=(8, 3), *, stop_on_read=False, cost=1, count=1):
         # 隔离按需导入的求解器。只恢复替换的三个模块，避免影响 PyTorch 在首次微调时导入的库。
         package = ModuleType("cst")
         package.interface = ModuleType("cst.interface")
@@ -269,7 +308,9 @@ class NeuralNetworkWorkflowTests(unittest.TestCase):
 
         def measure(project, params, targets, env, path):
             # 与真实接口一致，路径为空的目标没有对应读数。
-            readings = {"quality": next(qualities), "cost": 1}
+            if stop_on_read:
+                nn.task_status_flags[env["task_id"]] = "stopping"
+            readings = {"quality": next(qualities), "cost": cost}
             metrics = {t["name"]: readings[t["name"]] for t in targets if t.get("path")}
             metrics["quality_curve"] = {"x": [0, 1], "y": [0, metrics["quality"]]}
             return metrics
@@ -284,7 +325,7 @@ class NeuralNetworkWorkflowTests(unittest.TestCase):
             sys.modules[name] = module
         source = self.root / "synthetic.cst"
         source.write_bytes(b"synthetic")
-        self.config["online"].update(enable=True, cstPath=str(source), kSamples=1, taskName="synthetic")
+        self.config["online"].update(enable=True, cstPath=str(source), kSamples=count, taskName="synthetic")
         for target in self.config["online"]["targetsList"]:
             target.setdefault("path", "synthetic/" + target["name"])
         self.load(model)
@@ -292,6 +333,28 @@ class NeuralNetworkWorkflowTests(unittest.TestCase):
         frames, terminal = self.monitor(task_id)
         environment.close.assert_called_once()
         return task_id, frames, terminal
+
+    def test_stop_after_last_measurement_prevents_training_and_model_publication(self):
+        self.config["n_gen"] = 1
+        task_id, frames, terminal = self.run_with_solver(stop_on_read=True)
+        self.assertEqual(terminal["status"], "stopped")
+        self.assertEqual(nn.NN_STATE["model_id"], "pair")
+        self.assertFalse(list(self.models.glob("Finetuned_*")))
+        with self.session() as session:
+            self.assertEqual(session.query(db.NnOnlineLog).count(), 0)
+            self.assertEqual(session.get(db.Task, task_id).status, "stopped")
+
+    def test_zero_denominator_retains_absolute_errors_and_selection_reason(self):
+        self.config["n_gen"] = 1
+        task_id, frames, terminal = self.run_with_solver(values=(0,0), cost=0, count=2)
+        self.assertEqual(terminal.get("status"), "complete", terminal)
+        self.assertIsNone(frames[0]["online_metrics"]["error"])
+        self.assertEqual(frames[0]["online_metrics"]["error_heads"], 0)
+        self.assertGreater(frames[0]["online_metrics"]["absolute_errors"]["quality"], 0)
+        with self.session() as session:
+            self.assertEqual({i.metrics_json["_nn_selection"] for i in session.query(db.Individual)}, {"random", "ranked"})
+            self.assertIsNone(session.query(db.NnOnlineLog).one().error)
+        self.assertEqual(nn.NN_STATE["config"]["meta"]["evaluation_status"], "not_evaluated")
 
     def synthetic_online_run(self):
         task_id, frames, terminal = self.run_with_solver()

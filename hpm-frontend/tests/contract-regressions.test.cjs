@@ -452,7 +452,7 @@ async function replay(modelId, legacy = false) {
   const models = { A: model("A", ["x", "y"], ["result", "cost"]), B: model("B", ["u", "v"], ["gain", "loss"]) };
   const sample = { gen_index: 1, params_json: { x: 2, y: 3 }, metrics_json: { result: 7, cost: 4 } };
   const warnings = [], plotted = [];
-  const page = handlers("NeuralNet", ["applyModelConfig", "optimizableTargets", "restoreHistoryTask"], {
+  const page = handlers("NeuralNet", ["applyModelConfig", "optimizableTargets", "outputOptions", "scaleParallelRow", "restoreHistoryTask"], {
     historyTasks: ref([{ id: "nn_A", config_json: legacy ? {} : { model_id: "A" } }]),
     AbortController, historyRequest: null, selectedHistoryTaskId: ref("nn_A"), replayNotice: ref(""),
     config: { algo: {}, online: {} }, currentModelConfig: ref(null), currentModelMeta: ref({}),

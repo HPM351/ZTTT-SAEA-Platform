@@ -34,6 +34,33 @@ def fixture_trajectories():
 class ReconstructionTests(unittest.TestCase):
     """反解出来的配置要能装起策略，且反解与假定分得开。"""
 
+    def test_direction_checks_model_and_does_not_guess_from_confirmations(self):
+        rows = [dict(feasible=True, objective=x, phase=phase, origin=origin)
+                for x, phase, origin in [(5, "search", "engine"), (3, "search", "engine"),
+                                         (9, "search", "reuse"), (12, "confirmation", "engine")]]
+        view = {"objective": "p", "best_feasible": {"objective": 9},
+                "pre_confirmation_candidate": {"objective": 5}}
+        self.assertEqual(sr.objective_mode(view, rows), "maximize")
+        view["best_feasible"]["objective"] = 3
+        self.assertIsNone(sr.objective_mode(view, rows))
+        view["models"] = [{"metric": "p", "kind": "objective", "direction": "minimize"}]
+        self.assertEqual(sr.objective_mode(view, rows), "minimize")
+        self.assertIsNone(sr.objective_mode({"best_feasible": {"objective": 5}}, rows[:1]))
+
+    def test_search_report_marks_unknown_direction_without_producing_decisions(self):
+        traj = fixture_trajectories()[0]
+        summary, records, parameters = sr.archive_records(traj)
+        summary.pop("objective_mode")
+        traj["objective_mode"] = None
+        with self.assertRaisesRegex(ValueError, "方向未知"):
+            sr.reconstruct(traj, summary, records, parameters)
+        from unittest.mock import patch
+        with patch.object(sr, "archive_records", return_value=(summary, records, parameters)):
+            result = sr.build([traj], ids={traj["project"]: "p"}, decision_tasks=[traj["task"]],
+                              decision_steps=1, labels=["worktree"])
+        self.assertIn("skipped_reason", result["reconstruction"][traj["task"]])
+        self.assertFalse(result["decisions"])
+
     def test_spans_and_limits_come_from_the_archive(self):
         traj = fixture_trajectories()[0]
         summary, records, parameters = sr.archive_records(traj)

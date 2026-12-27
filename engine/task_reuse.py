@@ -127,8 +127,8 @@ def batch_dataset_history(config, db):
             params, metrics = point.params_json or {}, point.metrics_json or {}
             if parameter_mismatch(config, params) or any(number(metrics.get(t["name"])) is None for t in targets):
                 continue
-            score, _ = score_and_validity(metrics, targets, "BO", distinguish_missing=True)
-            if score is None:
+            score, usable = score_and_validity(metrics, targets, "BO", distinguish_missing=True)
+            if score is None or not usable:
                 continue
             x = tuple(params[name] for name in variables)
             seen.setdefault(x, {"source": task.id, "source_index": point.gen_index,
@@ -435,13 +435,15 @@ def _screen_tasks(policy, report, exclude, tasks, points, load_curves):
             continue
         individuals, covered = points(task)
         changed_band = any(_band_changes(policy, cfg))
+        batch = not external and (cfg.get("algo") or {}).get("type") in {"BO", "PSO", "SAEA-GA"}
         for individual in individuals:
+            source_index = (f"{individual.gen_index}-{individual.ind_index}" if batch else individual.gen_index)
             entry["points"] += 1
             metrics = individual.metrics_json if isinstance(individual.metrics_json, dict) else {}
             parameters = individual.params_json if isinstance(individual.params_json, dict) else {}
             shown = {name: parameters.get(name) for name in policy.names}
             cause, reason = row_causes(policy, cfg, metrics, parameters)
-            if external and cause is None:
+            if cause is None:
                 reason = parameter_mismatch(policy.config, parameters, policy)
                 if reason:
                     cause = "variables"
@@ -453,7 +455,7 @@ def _screen_tasks(policy, report, exclude, tasks, points, load_curves):
                 cause, reason = ((None, None) if x is not None
                                  else ("variables", "参数按当前取值范围换不出坐标"))
             if cause is not None:
-                report["excluded"].append({"source": task.id, "source_index": individual.gen_index,
+                report["excluded"].append({"source": task.id, "source_index": source_index,
                                            "parameters": shown, "cause": cause, "reason": reason})
                 entry["excluded"] += 1
                 continue
@@ -461,7 +463,7 @@ def _screen_tasks(policy, report, exclude, tasks, points, load_curves):
             if key in seen:
                 earlier = seen[key]
                 report["duplicates"] += 1
-                report["excluded"].append({"source": task.id, "source_index": individual.gen_index,
+                report["excluded"].append({"source": task.id, "source_index": source_index,
                                            "parameters": shown, "cause": "duplicate",
                                            "reason": f"与 {earlier['source']} 第 {earlier['source_index']} 点"
                                                      "是同一个设计，保留较新的那次读数"})
@@ -472,7 +474,16 @@ def _screen_tasks(policy, report, exclude, tasks, points, load_curves):
             if changed_band:
                 notes = update_band(policy, cfg, readings, load_curves(individual))
             judged = policy.assess(readings)
-            seen[key] = {"source": task.id, "source_index": individual.gen_index, "x": x,
+            if judged["status"] == "unavailable":
+                trial = {"x": x, "index": source_index, "metrics": readings, **judged}
+                if not any(model["rows"] for model in policy._admission_rows([trial], include_history=False).values()):
+                    missing = [b.metric for b in policy.limits if number(judged["constraints"].get(b.metric)) is None]
+                    report["excluded"].append({"source": task.id, "source_index": source_index,
+                                               "parameters": shown, "cause": "data",
+                                               "reason": "没有可入模读数，请核对约束 " + "、".join(missing)})
+                    entry["excluded"] += 1
+                    continue
+            seen[key] = {"source": task.id, "source_index": source_index, "x": x,
                          "parameters": shown, "objective": judged["objective"], "feasible": judged["feasible"],
                          "status": judged["status"], "constraints": judged["constraints"],
                          "metrics": readings, "previous": _previous(metrics, individual),
@@ -488,7 +499,7 @@ def _coordinates(policy, parameters):
     values = [number(parameters.get(name)) for name in policy.names]
     if any(value is None for value in values) or not bool((policy.width > 0).all()):
         return None
-    return [float(v) for v in (asarray(values) - policy.low) / policy.width]
+    return policy._snap((asarray(values) - policy.low) / policy.width).tolist()
 
 
 def _rank(policy, candidates):
@@ -498,24 +509,15 @@ def _rank(policy, candidates):
     known = {id(item) for item in ready} | {id(item) for item in measured}
     rest = [item for item in candidates if id(item) not in known]
     ready.sort(key=lambda item: -policy.sign * (item["objective"] or 0.0))
-    measured.sort(key=lambda item: _gap(policy, item))
-    return ready + measured + rest
+    ranked = policy._constraint_ranking(measured)
+    ordered = [gap.record for gap in ranked]
+    picked = {id(item) for item in ordered}
+    return ready + ordered + [item for item in measured if id(item) not in picked] + rest
 
 
 def _complete(policy, item):
     measured = item.get("constraints") or {}
     return all(number(measured.get(bound.metric)) is not None for bound in policy.limits)
-
-
-def _gap(policy, item):
-    """相对超限量之和，尺度与选点排序同一份口径（Limit.scale）。读数不全的点排到最后。"""
-    if not policy.limits or not _complete(policy, item):
-        return float("inf")
-    measured = item["constraints"]
-    scales = [bound.scale([measured.get(bound.metric) for bound in policy.limits]) for bound in policy.limits]
-    return sum(bound.violation(measured.get(bound.metric)) / scale
-               for bound, scale in zip(policy.limits, scales)
-               if number(measured.get(bound.metric)) is not None)
 
 
 def _verdict_text(policy, judged):

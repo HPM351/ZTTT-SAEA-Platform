@@ -885,11 +885,12 @@ const normalizeStoredMessage = (raw) => {
   return {
     id: nextMsgId(),
     role: raw.role === "user" ? "user" : "ai",
-    content: String(raw.content || ""),
+    content: raw.status === "interrupted" ? String(raw.content || "") + "\n\n> 回答中断，内容不完整，请重试。"
+      : raw.status === "empty" ? "模型未返回正文，请重试。" : String(raw.content || ""),
     reasoning: String(raw.reasoning || ""),
     contextFacts: facts,
     streaming: false,
-    error: Boolean(raw.error),
+    error: Boolean(raw.error || ["interrupted", "empty"].includes(raw.status)),
   };
 };
 
@@ -1189,7 +1190,8 @@ async function sendMessage() {
       if (reactiveAiMsg.streaming) throw new Error("连接已关闭，尚未收到完整回复。");
       reactiveAiMsg.streaming = false;
       if (!reactiveAiMsg.content) {
-        reactiveAiMsg.content = "(空回复)";
+        reactiveAiMsg.error = true;
+        reactiveAiMsg.content = "模型未返回正文，请重试。";
       }
     }
   } catch (err) {
