@@ -749,7 +749,7 @@ padding: 0 20px 48px;
 </nav>
 <div class="nav-right">
 <a class="nav-gh" href="https://github.com/HPM351/ZTTT-SAEA-Platform" target="_blank" rel="noopener noreferrer">GitHub</a>
-<a class="nav-cta" id="nav-download" href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_1.0.0_x64-setup.exe"><svg aria-hidden="true"><use href="#windows-icon"></use></svg>下载</a>
+<a class="nav-cta" id="nav-download" href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.1/HPM-OPT-Lab_1.0.1_x64-setup.exe"><svg aria-hidden="true"><use href="#windows-icon"></use></svg>下载</a>
 </div>
 </header>
 </div>
@@ -760,11 +760,11 @@ padding: 0 20px 48px;
 
 <div class="hero-inner">
 <h1 class="hero-title" id="product-title">HPM-OPT Lab<br>高功率微波优化平台</h1>
-<p class="hero-sub">集成 CST 联合扫参、混合贝叶斯优化与数据归档。<br>桌面版内置 Python 3.10 运行时。</p>
+<p class="hero-sub">集成 CST 联合扫参、混合贝叶斯优化、MAGIC 转译与结果分析。<br>桌面版内置 Python 3.10 运行时。</p>
 
 <div class="download-cluster">
-<div class="actions"><a class="btn btn-primary" href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_1.0.0_x64-setup.exe" title="官方发布源"><svg aria-hidden="true"><use href="#download-icon"></use></svg>从 GitHub 下载</a><a class="btn btn-ghost" href="https://gitee.com/HPM-ZTTT/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_1.0.0_x64-setup.exe" title="国内镜像备选"><svg aria-hidden="true"><use href="#download-icon"></use></svg>从 Gitee 下载</a></div>
-<p class="release-meta"><span class="version">v1.0.0</span><span>发布于 2026-12-27</span><span>完整安装包 92.7 MB</span></p><p class="filename">HPM-OPT-Lab_1.0.0_x64-setup.exe</p>
+<div class="actions"><a class="btn btn-primary" href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.1/HPM-OPT-Lab_1.0.1_x64-setup.exe" title="官方发布源"><svg aria-hidden="true"><use href="#download-icon"></use></svg>从 GitHub 下载</a></div>
+<p class="release-meta"><span class="version">v1.0.1</span><span>发布于 2026-12-28</span><span>完整安装包 92.7 MB</span></p><p class="filename">HPM-OPT-Lab_1.0.1_x64-setup.exe</p>
 <a class="patch-link" href="#patches">已安装旧版？选择升级补丁 <span aria-hidden="true">→</span></a>
 <button class="detail-pill" type="button" id="open-details">
 <span id="detail-pill-text">安装指南 · SHA256 校验 · 更新日志</span>
@@ -786,21 +786,22 @@ padding: 0 20px 48px;
 <div class="env-strip" aria-label="运行环境要求">
 <span class="env-tag">Windows 10 / 11 x64</span>
 <span class="env-tag">内置 Python 运行时</span>
-<span class="env-tag">运行仿真需本地 CST，推荐 2024 及以上版本</span>
+<span class="env-tag">CST 求解推荐使用本机 CST 2024 或更高版本</span>
+<span class="env-tag">运行 MAGIC 仿真需本机 MAGIC3D</span>
 </div>
 
 
     <section class="reference" id="patches" aria-labelledby="patch-title">
       <div class="section-head">
         <span class="section-label" lang="en">UPDATE</span>
-        <h2 id="patch-title">升级到 v1.0.0</h2>
+        <h2 id="patch-title">升级到 v1.0.1</h2>
       </div>
       <p>按当前版本选择一个补丁。在下载目录打开 PowerShell 核对 SHA256。确认无误后，结束仿真任务、备份工作区，从托盘选择“彻底退出”，再双击补丁。</p>
       <p>每个补丁都能从标示版本直接升级。找不到对应补丁或原程序文件已修改时，请使用完整包覆盖原安装目录，无需卸载。升级前请为旧程序和数据库备份预留空间。</p>
       
         <div class="patch">
           <div class="history">
-            <h3>从 v0.9.3 升级 <span>4.0 MB</span></h3><a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_0.9.3_to_1.0.0_x64-patch.exe" aria-label="从 GitHub 下载适用于 v0.9.3 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>GitHub</a><a href="https://gitee.com/HPM-ZTTT/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_0.9.3_to_1.0.0_x64-patch.exe" aria-label="从 Gitee 下载适用于 v0.9.3 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>Gitee</a>
+            <h3>从 v1.0.0 升级 <span>3.5 MB</span></h3><a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.1/HPM-OPT-Lab_1.0.0_to_1.0.1_x64-patch.exe" aria-label="从 GitHub 下载适用于 v1.0.0 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>GitHub</a>
           </div>
           <details>
             <summary>校验补丁 SHA256</summary>
@@ -810,9 +811,9 @@ padding: 0 20px 48px;
           <span lang="en"><i aria-hidden="true"></i><i aria-hidden="true"></i><i aria-hidden="true"></i>PowerShell · SHA256</span>
           <button class="copy" id="copy-cmd-patch-0" data-copy="verify-cmd-patch-0" type="button" aria-live="polite">复制命令</button>
         </div>
-        <div class="terminal-cmd"><code id="verify-cmd-patch-0">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_0.9.3_to_1.0.0_x64-patch.exe' -Algorithm SHA256</code></div>
+        <div class="terminal-cmd"><code id="verify-cmd-patch-0">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_1.0.0_to_1.0.1_x64-patch.exe' -Algorithm SHA256</code></div>
         <div class="digest">
-          <div><span class="digest-label">SHA256</span><code id="sha-patch-0">395fad5a502053d749baa25d1e03c4c224590d6194ce0105035c83bbd94a9a04</code></div>
+          <div><span class="digest-label">SHA256</span><code id="sha-patch-0">2cba405fce5c582b1e74c7f7cb15d33a6f7e8d6b4466a5da0b5bd571b8502eff</code></div>
           <button class="copy" id="copy-sha-patch-0" data-copy="sha-patch-0" type="button" aria-live="polite">复制校验码</button>
         </div>
       </div>
@@ -820,7 +821,7 @@ padding: 0 20px 48px;
         </div>
         <div class="patch">
           <div class="history">
-            <h3>从 v0.9.2 升级 <span>4.0 MB</span></h3><a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_0.9.2_to_1.0.0_x64-patch.exe" aria-label="从 GitHub 下载适用于 v0.9.2 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>GitHub</a><a href="https://gitee.com/HPM-ZTTT/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_0.9.2_to_1.0.0_x64-patch.exe" aria-label="从 Gitee 下载适用于 v0.9.2 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>Gitee</a>
+            <h3>从 v0.9.3 升级 <span>4.0 MB</span></h3><a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.1/HPM-OPT-Lab_0.9.3_to_1.0.1_x64-patch.exe" aria-label="从 GitHub 下载适用于 v0.9.3 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>GitHub</a>
           </div>
           <details>
             <summary>校验补丁 SHA256</summary>
@@ -830,9 +831,9 @@ padding: 0 20px 48px;
           <span lang="en"><i aria-hidden="true"></i><i aria-hidden="true"></i><i aria-hidden="true"></i>PowerShell · SHA256</span>
           <button class="copy" id="copy-cmd-patch-1" data-copy="verify-cmd-patch-1" type="button" aria-live="polite">复制命令</button>
         </div>
-        <div class="terminal-cmd"><code id="verify-cmd-patch-1">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_0.9.2_to_1.0.0_x64-patch.exe' -Algorithm SHA256</code></div>
+        <div class="terminal-cmd"><code id="verify-cmd-patch-1">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_0.9.3_to_1.0.1_x64-patch.exe' -Algorithm SHA256</code></div>
         <div class="digest">
-          <div><span class="digest-label">SHA256</span><code id="sha-patch-1">b937bed858f2f4547d9a9dd6c28c4f22b64bae0ce9581a768ca31c898aad04b3</code></div>
+          <div><span class="digest-label">SHA256</span><code id="sha-patch-1">451839c90908a5d56537655fbad15c92917fd246817393ff3fe1c98cd878ca3a</code></div>
           <button class="copy" id="copy-sha-patch-1" data-copy="sha-patch-1" type="button" aria-live="polite">复制校验码</button>
         </div>
       </div>
@@ -840,7 +841,7 @@ padding: 0 20px 48px;
         </div>
         <div class="patch">
           <div class="history">
-            <h3>从 v0.9.1 升级 <span>4.0 MB</span></h3><a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_0.9.1_to_1.0.0_x64-patch.exe" aria-label="从 GitHub 下载适用于 v0.9.1 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>GitHub</a><a href="https://gitee.com/HPM-ZTTT/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_0.9.1_to_1.0.0_x64-patch.exe" aria-label="从 Gitee 下载适用于 v0.9.1 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>Gitee</a>
+            <h3>从 v0.9.2 升级 <span>4.0 MB</span></h3><a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.1/HPM-OPT-Lab_0.9.2_to_1.0.1_x64-patch.exe" aria-label="从 GitHub 下载适用于 v0.9.2 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>GitHub</a>
           </div>
           <details>
             <summary>校验补丁 SHA256</summary>
@@ -850,9 +851,9 @@ padding: 0 20px 48px;
           <span lang="en"><i aria-hidden="true"></i><i aria-hidden="true"></i><i aria-hidden="true"></i>PowerShell · SHA256</span>
           <button class="copy" id="copy-cmd-patch-2" data-copy="verify-cmd-patch-2" type="button" aria-live="polite">复制命令</button>
         </div>
-        <div class="terminal-cmd"><code id="verify-cmd-patch-2">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_0.9.1_to_1.0.0_x64-patch.exe' -Algorithm SHA256</code></div>
+        <div class="terminal-cmd"><code id="verify-cmd-patch-2">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_0.9.2_to_1.0.1_x64-patch.exe' -Algorithm SHA256</code></div>
         <div class="digest">
-          <div><span class="digest-label">SHA256</span><code id="sha-patch-2">086422ab5699ee07aa7c26a6e2c6b169dd57d43080b00fe8312b91118bb489be</code></div>
+          <div><span class="digest-label">SHA256</span><code id="sha-patch-2">9505a43e59dffa63a2db066aee404cf8d9fc8101afeb85f7a73d0978371df9be</code></div>
           <button class="copy" id="copy-sha-patch-2" data-copy="sha-patch-2" type="button" aria-live="polite">复制校验码</button>
         </div>
       </div>
@@ -860,7 +861,7 @@ padding: 0 20px 48px;
         </div>
         <div class="patch">
           <div class="history">
-            <h3>从 v0.9.0 升级 <span>4.0 MB</span></h3><a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_0.9.0_to_1.0.0_x64-patch.exe" aria-label="从 GitHub 下载适用于 v0.9.0 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>GitHub</a><a href="https://gitee.com/HPM-ZTTT/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_0.9.0_to_1.0.0_x64-patch.exe" aria-label="从 Gitee 下载适用于 v0.9.0 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>Gitee</a>
+            <h3>从 v0.9.1 升级 <span>4.0 MB</span></h3><a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.1/HPM-OPT-Lab_0.9.1_to_1.0.1_x64-patch.exe" aria-label="从 GitHub 下载适用于 v0.9.1 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>GitHub</a>
           </div>
           <details>
             <summary>校验补丁 SHA256</summary>
@@ -870,9 +871,9 @@ padding: 0 20px 48px;
           <span lang="en"><i aria-hidden="true"></i><i aria-hidden="true"></i><i aria-hidden="true"></i>PowerShell · SHA256</span>
           <button class="copy" id="copy-cmd-patch-3" data-copy="verify-cmd-patch-3" type="button" aria-live="polite">复制命令</button>
         </div>
-        <div class="terminal-cmd"><code id="verify-cmd-patch-3">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_0.9.0_to_1.0.0_x64-patch.exe' -Algorithm SHA256</code></div>
+        <div class="terminal-cmd"><code id="verify-cmd-patch-3">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_0.9.1_to_1.0.1_x64-patch.exe' -Algorithm SHA256</code></div>
         <div class="digest">
-          <div><span class="digest-label">SHA256</span><code id="sha-patch-3">482bd685bda11c682a52f6739c31653959b44736532d3862ef9308c36c4fc5cb</code></div>
+          <div><span class="digest-label">SHA256</span><code id="sha-patch-3">8f83cde6e7e5a29b088fc94835fd04ab79575d3937ccc5a26d468280169f3d95</code></div>
           <button class="copy" id="copy-sha-patch-3" data-copy="sha-patch-3" type="button" aria-live="polite">复制校验码</button>
         </div>
       </div>
@@ -880,7 +881,7 @@ padding: 0 20px 48px;
         </div>
         <div class="patch">
           <div class="history">
-            <h3>从 v0.8.1 升级 <span>13.4 MB</span></h3><a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_0.8.1_to_1.0.0_x64-patch.exe" aria-label="从 GitHub 下载适用于 v0.8.1 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>GitHub</a><a href="https://gitee.com/HPM-ZTTT/ZTTT-SAEA-Platform/releases/download/v1.0.0/HPM-OPT-Lab_0.8.1_to_1.0.0_x64-patch.exe" aria-label="从 Gitee 下载适用于 v0.8.1 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>Gitee</a>
+            <h3>从 v0.9.0 升级 <span>4.0 MB</span></h3><a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases/download/v1.0.1/HPM-OPT-Lab_0.9.0_to_1.0.1_x64-patch.exe" aria-label="从 GitHub 下载适用于 v0.9.0 的补丁"><svg aria-hidden="true"><use href="#download-icon"></use></svg>GitHub</a>
           </div>
           <details>
             <summary>校验补丁 SHA256</summary>
@@ -890,9 +891,9 @@ padding: 0 20px 48px;
           <span lang="en"><i aria-hidden="true"></i><i aria-hidden="true"></i><i aria-hidden="true"></i>PowerShell · SHA256</span>
           <button class="copy" id="copy-cmd-patch-4" data-copy="verify-cmd-patch-4" type="button" aria-live="polite">复制命令</button>
         </div>
-        <div class="terminal-cmd"><code id="verify-cmd-patch-4">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_0.8.1_to_1.0.0_x64-patch.exe' -Algorithm SHA256</code></div>
+        <div class="terminal-cmd"><code id="verify-cmd-patch-4">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_0.9.0_to_1.0.1_x64-patch.exe' -Algorithm SHA256</code></div>
         <div class="digest">
-          <div><span class="digest-label">SHA256</span><code id="sha-patch-4">939c16846f2c9bc6090b41932699fdf74b11c22a3275484d8897d067258616f1</code></div>
+          <div><span class="digest-label">SHA256</span><code id="sha-patch-4">f66be974cabd9f12cc647c2861f913a74ddb575993a5f300e4cd62f6167952b3</code></div>
           <button class="copy" id="copy-sha-patch-4" data-copy="sha-patch-4" type="button" aria-live="polite">复制校验码</button>
         </div>
       </div>
@@ -916,11 +917,11 @@ padding: 0 20px 48px;
 </li>
 <li>
 <span class="step-num" aria-hidden="true">03</span>
-<div><h3>首次启动</h3><p>选择新建数据库或指向已有数据库。暂时没有 CST 时，选择“保存数据库选择，暂不配置 CST”即可进入首页。</p></div>
+<div><h3>首次启动</h3><p>选择新建数据库或指向已有数据库。暂时没有 CST 时，选择“保存数据库选择，暂不配置 CST”即可进入首页。转译已适配的 A8、A12 工程或导入 MAGIC 结果无需安装求解器。实际运行前请在「设置 → MAGIC 求解与归档」配置 MAGIC3D。</p></div>
 </li>
 <li>
 <span class="step-num" aria-hidden="true">04</span>
-<div><h3>退出与更新</h3><p>关闭窗口默认会最小化到托盘。更新前先结束任务、备份工作区，从托盘选择“彻底退出”，再安装到原目录并保留数据。</p></div>
+<div><h3>退出与更新</h3><p>关闭窗口默认会最小化到托盘。更新前先结束任务，备份数据库、工程和归档，别漏掉单独存放的 MAGIC 文件。从托盘选择“彻底退出”，再安装到原目录并保留数据。</p></div>
 </li>
 <li>
 <span class="step-num" aria-hidden="true">05</span>
@@ -942,9 +943,9 @@ padding: 0 20px 48px;
           <span lang="en"><i aria-hidden="true"></i><i aria-hidden="true"></i><i aria-hidden="true"></i>PowerShell · SHA256</span>
           <button class="copy" id="copy-cmd" data-copy="verify-cmd" type="button" aria-live="polite">复制命令</button>
         </div>
-        <div class="terminal-cmd"><code id="verify-cmd">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_1.0.0_x64-setup.exe' -Algorithm SHA256</code></div>
+        <div class="terminal-cmd"><code id="verify-cmd">Get-FileHash -LiteralPath '.\HPM-OPT-Lab_1.0.1_x64-setup.exe' -Algorithm SHA256</code></div>
         <div class="digest">
-          <div><span class="digest-label">SHA256</span><code id="sha">32dca41e181c9c9115d1c8ee63dabd09813e7e23aebbff6030786cf1917cbb18</code></div>
+          <div><span class="digest-label">SHA256</span><code id="sha">8709e8bbeadef92894c34225f8eefac5326fb314f01331b5b1dd63bd3f8dcaee</code></div>
           <button class="copy" id="copy-sha" data-copy="sha" type="button" aria-live="polite">复制校验码</button>
         </div>
       </div>
@@ -957,12 +958,11 @@ padding: 0 20px 48px;
       </div>
       <div class="notes-panel">
         <div class="notes"><ul>
-<li>在数据库或联合优化中打开已完成的 BO 任务，可选择最优可行点，或按点击顺序手选最多 5 个设计点，用本机 MAGIC 并行复核。BO 搜索结束后不再自动追加 CST 复算，复核结果单独保存，不参与原任务排名和训练。</li>
-<li>新增 MAGIC 工作台，支持导入已有结果、查看波形与二维场分布、按选定时间区间统计并对照 CST。同次仿真切换通道会保留区间，平滑显示不改变原始读数。</li>
-<li>工作台的按钮、复核选点、结果切换和播放控件沿用明暗主题的新拟态样式。从历史任务打开复核结果，会自动定位到对应记录。</li>
-<li>CST 转 MAGIC 为实验性功能，限已适配的 A8、CTX12 建模历史。可先导出输入包，运行前需预览并核对几何与电参数。预览通过不代表两种求解器物理等价。</li>
-<li>修正波动筛选和历史数据复用中的边界问题，完善续跑、数据库迁移备份及桌面运行环境隔离。外部 Agent 可通过 MCP 读取随包的 Skill 3.3。</li>
-<li>升级前请停止仿真及 hpm-bo-draft 服务，备份数据库、工作区和外部结果，再从托盘彻底退出。升级后可重载 MCP，单独复制的旧 Skill 可在设置中重新生成接入提示词后更新。</li>
+<li>在数据库页选择「CST 转 MAGIC」，可用单个已保存的 CST 工程生成 M3D 输入，无需优化记录或 CST 仿真结果。目前支持已适配建模历史的 A8 和 A12 工程。</li>
+<li>转译完成后只保存待核对记录。可预览几何截面、工程参数和 M3D 原文，也可直接导出。确认输入后才可手动运行一次 MAGIC，结果保存在「MAGIC 工作台 → 独立转译」，不参与 BO 排名和训练。</li>
+<li>设置新增「MAGIC 求解与归档」，支持扫描本机求解器、检查归档目录、按记录查找文件。更换归档目录时先复制和校验，保留原目录中的文件。</li>
+<li>同步更新软件内手册、转译与复核指南、下载页和备份说明。升级前请备份数据库、工程及 MAGIC 归档。</li>
+<li>为 1.0.0、0.9.3、0.9.2、0.9.1、0.9.0 提供直达补丁，更早版本请使用完整安装包覆盖安装。</li>
 </ul></div>
         <div class="history">
           <a href="https://github.com/HPM351/ZTTT-SAEA-Platform/releases" target="_blank" rel="noopener noreferrer">GitHub 发布记录 <svg aria-hidden="true"><use href="#external-icon"></use></svg></a>
