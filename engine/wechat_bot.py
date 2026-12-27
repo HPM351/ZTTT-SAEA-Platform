@@ -15,7 +15,7 @@ from engine.wechat_ilink import Cancelled, Expired, ILink, Problem, Transient
 from engine.wechat_session import SessionStore, session_path
 
 
-# One catalog drives the desktop preview, help and the strict text allowlist.
+# Offline shortcuts also populate the preview. Natural questions use a separate read-only agent.
 _QUERIES = (
     ("progress", "进度", "算到哪了", "当前任务、已完成量和运行阶段",
      "任务进度 目前进度 运行进度 当前进度 查询进度 查看进度 进度如何 进度怎么样 进度怎么样了 现在进度怎么样了 现在进度怎么样 现在进度 现在算到哪了 算到哪里了 算完了吗 跑完了吗 跑到哪了 当前任务 运行状态 状态 报告进度 /hpm"),
@@ -41,10 +41,10 @@ COMMANDS = [dict(id=key, label=name, example=example, description=desc)
 _ALIASES = {word: key for key, name, example, _, extras in _QUERIES
             for word in (key, name, example, *extras.split())}
 INDEXED = frozenset({"progress", "best", "params", "trend", "time"})
-HELP = ("HPM-OPT Lab · 只读查询\n" +
+HELP = ("HPM-OPT Lab · 只读助手\n可以直接提问，例如「这轮和基准相比提升多少？」「它的 MAGIC 复核怎么样？」\n\n快捷查询\n" +
         "\n".join(f"{label} · {desc}" for key, label, _, desc, _ in _QUERIES if key != "help") +
         "\n\n发「最近任务」后，可按编号查进度、最优结果、最优参数、收敛趋势或运行时间。"
-        "\n例如「最优结果 2」查当前列表第 2 项。\n不会执行暂停、停止或其他操作。")
+        "\n例如发「最优结果 2」，再问「它的参数呢」。发「当前任务」可切回正在运行的任务。\n不会执行暂停、停止或其他操作。")
 
 
 def parse(text):
@@ -109,6 +109,7 @@ class _Connection:
         self.started_ms = int(time.time() * 1000)
         self.pins = queue.Queue(maxsize=1)
         self.api = None
+        self.dialogue = None
 
     def check(self):
         if self.stop.is_set():
@@ -123,7 +124,7 @@ class _Connection:
 class WechatBot:
     """Keep one poller per desktop process. Network and SQL never run under the UI lock."""
 
-    def __init__(self, store=None, client=ILink, respond=answer):
+    def __init__(self, store=None, client=ILink, respond=None):
         self.lock = threading.RLock()
         self.store = store
         self.client, self.respond = client, respond
@@ -131,6 +132,7 @@ class WechatBot:
         self.state, self.message, self.qr = "idle", "尚未连接微信。", None
         self.saved = self.auto_start = False
         self.reply_count, self.last_reply_at = 0, None
+        self.preview = None
 
     def _state(self, state, message, qr=None):
         self.state, self.message, self.qr = state, message, qr
@@ -153,29 +155,54 @@ class WechatBot:
             if self.connection or self.account:
                 return
             try:
-                self.saved = self._store().exists()
+                store = self._store()
+                if isinstance(store, SessionStore):
+                    store.adopt_previous()
+                self.saved = store.exists()
                 if self.saved:
                     self.account, self.auto_start = self.store.load()
                     self._state("idle", "已有本地会话，可以恢复连接。")
                     if self.auto_start and allow_auto:
                         self.start()
-                    elif self.auto_start:
-                        self.preferences(False)
+
             except Problem as exc:
                 self._state("error", str(exc))
             except Exception:
                 self._state("error", "无法读取本地会话，微信助手未启动。")
 
+    def ask_on_desktop(self, text, conversation):
+        """A local trial never sends a message to WeChat or shares its conversation."""
+        from .wechat_agent import Dialogue
+        with self.lock:
+            if not self.preview or self.preview[0] != conversation:
+                self.preview = (conversation, Dialogue())
+            preview = self.preview
+        def check():
+            if self.preview is not preview:
+                raise Cancelled
+        try:
+            answer = preview[1].ask(text, check=check)
+            check()
+            return answer
+        except Cancelled:
+            raise Problem("数据源或会话已切换，请重新提问。") from None
+
     @contextmanager
     def changing_workspace(self):
-        """Discard the old reader before a live SQLite switch. No automatic opt-in in the new one."""
+        """Retain the owner, but invalidate pending replies and all old task references."""
         with self.lock:
-            self.shutdown()
+            listening = bool(self.connection and self.account)
+            self._cancel()
+            self.preview = None
             try:
                 yield
             finally:
-                self.store = None
-                self.startup(allow_auto=False)
+                if listening:
+                    self.start()
+                elif self.account:
+                    self._state("idle", "工作区已切换，绑定已保留。可按需恢复接收。")
+                else:
+                    self._state("idle", "尚未连接微信。")
 
     def _launch(self, remember, auto_start):
         if self.connection:
@@ -214,9 +241,10 @@ class WechatBot:
 
     def preferences(self, auto_start):
         with self.lock:
-            if not self.saved or not self.account:
-                raise Problem("仅已加密保存的会话可以设置自动连接。")
+            if not self.account or not self._store().available:
+                raise Problem("需要已绑定的账号和本机加密存储。")
             self.store.save(self.account, auto_start)
+            self.saved = True
             self.auto_start = auto_start
             return self.status()
 
@@ -229,6 +257,7 @@ class WechatBot:
     def shutdown(self):
         with self.lock:
             self._cancel()
+            self.preview = None
             self.account = None
             self.auto_start = self.saved = False
             self.reply_count, self.last_reply_at = 0, None
@@ -243,6 +272,7 @@ class WechatBot:
     def forget(self):
         with self.lock:
             self._cancel()
+            self.preview = None
             self._store().forget()
             self.account = None
             self.saved = self.auto_start = False
@@ -294,17 +324,9 @@ class WechatBot:
         except Cancelled:
             return
         except Expired as exc:
-            with self.lock:
-                if self.connection is not conn:
-                    return
-                error = str(exc)
-                if self.auto_start:
-                    try:
-                        self.preferences(False)
-                    except Problem:
-                        error += " 无法关闭自动连接，请检查本机目录权限。"
-                if self.account:
-                    error += " 请先清除本机会话再重新绑定。"
+            error = str(exc)
+            if account:
+                error += " 已保留绑定，可先恢复接收。若微信已撤销授权，请清除本机会话后重新绑定。"
         except Problem as exc:
             error = str(exc)
         except Exception:
@@ -317,9 +339,39 @@ class WechatBot:
     def _receive(self, conn, account):
         delay, timeout = 2, 42
         while not conn.stop.is_set():
+            wait = min(3600, account.resume_at - time.time())
+            if wait > 0:
+                until = datetime.fromtimestamp(time.time() + wait).strftime("%H:%M:%S")
+                with self.lock:
+                    conn.check()
+                    self._state("retry", f"微信要求暂停连接，绑定已保留。将在 {until} 自动重试，请勿同时开启其他客户端。")
+                if conn.stop.wait(wait):
+                    return
+            with self.lock:
+                conn.check()
+                account.resume_at = 0.0
             start = time.monotonic()
             try:
                 data = conn.api.updates(account, timeout)
+                delay = 2
+                with self.lock:
+                    conn.check()
+                    if self.state == "retry":
+                        self._state("online", "微信已重新连接。")
+                duration = data.get("longpolling_timeout_ms")
+                if isinstance(duration, int) and 0 < duration < 120000:
+                    timeout = max(15, 7 + math.ceil(duration / 1000))
+                self._batch(conn, account, data)
+            except Expired as exc:
+                if not exc.retry_after:
+                    raise
+                # Keep iLink's -14 pause across shutdown or an in-place upgrade.
+                with self.lock:
+                    conn.check()
+                    account.resume_at = time.time() + exc.retry_after
+                    if self.saved:
+                        self.store.save(account, self.auto_start)
+                continue
             except Transient as exc:
                 with self.lock:
                     conn.check()
@@ -327,16 +379,20 @@ class WechatBot:
                 conn.stop.wait(delay)
                 delay = min(60, delay * 2)
                 continue
-            delay = 2
-            with self.lock:
-                conn.check()
-                if self.state == "retry":
-                    self._state("online", "微信已重新连接。")
-            duration = data.get("longpolling_timeout_ms")
-            if isinstance(duration, int) and 0 < duration < 120000:
-                timeout = max(15, 7 + math.ceil(duration / 1000))
-            self._batch(conn, account, data)
             conn.stop.wait(max(0, 0.8 - (time.monotonic() - start)))
+
+    def _reply(self, conn, text, parsed):
+        if self.respond is not None:
+            return self.respond(*parsed)
+        try:
+            from .wechat_agent import Dialogue
+            if conn.dialogue is None:
+                conn.dialogue = Dialogue()
+            return conn.dialogue.ask(text, check=conn.check)
+        except Cancelled:
+            raise
+        except Exception:
+            return "这次未能读取项目，请稍后再问。"
 
     def _batch(self, conn, account, data):
         messages = data.get("msgs") or []
@@ -349,7 +405,7 @@ class WechatBot:
             if not decoded or msg["create_time_ms"] < conn.started_ms:
                 continue
             tag, context, (query, index) = decoded
-            reply = self.respond(query, index)
+            reply = self._reply(conn, msg["item_list"][0]["text_item"]["text"], (query, index))
             with self.lock:
                 conn.check()
                 # Advance deduplication before delivery. Never replay a timed-out reply.
@@ -374,7 +430,7 @@ class WechatBot:
         cursor = data.get("get_updates_buf")
         with self.lock:
             conn.check()
-            if isinstance(cursor, str) and cursor and cursor != account.cursor:
+            if isinstance(cursor, str) and 0 < len(cursor) <= 256_000 and cursor != account.cursor:
                 account.cursor = cursor
                 if self.saved:
                     self.store.save(account, self.auto_start)

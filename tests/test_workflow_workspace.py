@@ -247,6 +247,110 @@ class WorkspaceWorkflowTests(unittest.TestCase):
         self.assertEqual((saved["db_mode"], saved["bo_runs_dir"], saved["configs_dir"]), ("new","",""))
         self.assertEqual(Path(saved["db_path"]), self.source / "empty" / "saea_data.db")
 
+    def test_workspace_picker_follows_root_without_moving_the_running_library(self):
+        os.environ["HPM_DESKTOP_MODE"] = "1"
+        path = self.source / "HPM_Data"
+        old = self.target / "magic_runs" / "existing"
+        old.mkdir(parents=True)
+        (old / "original.grd").write_bytes(b"untouched")
+        pc.write_settings({"db_path": str(self.target_db)})
+        result = self.post("settings", workspace_root=str(self.source), db_path=str(self.target_db))
+        self.assertTrue(result["restart_required"])
+        runtime = self.get("settings")["runtime"]
+        self.assertTrue(runtime["path_restart_pending"])
+        self.assertEqual(runtime["configured_data_dir"], str(path))
+        self.assertEqual(runtime["configured_db_path"], str(path / "saea_data.db"))
+        self.assertEqual(self.get("setup/status")["configured_db_path"], str(path / "saea_data.db"))
+        self.assertEqual(runtime["data_dir"], str(self.target))
+        self.assertEqual(runtime["db_path"], str(self.target_db))
+        self.assertEqual(runtime["magic_runs_dir"], str(old.parent))
+        self.assertEqual(pc.read_bootstrap()["data_dir"], str(path))
+        self.assertEqual(pc.read_bootstrap()["db_path"], "")
+        self.assertEqual(pc.read_settings()["magic_runs_dir"], "")
+        self.assertFalse((path / "magic_runs").exists())
+        with patch.dict(os.environ, HPM_DATA_DIR=str(path), HPM_SETTINGS_FILE=str(path / "settings.json")):
+            self.assertEqual(pc.get_db_path(), path / "saea_data.db")
+            self.assertEqual(pc.get_task_projects_dir(), path / "task_projects")
+            self.assertEqual(pc.get_bo_runs_dir(), path / "bo_runs")
+            self.assertEqual(pc.get_configs_dir(), path / "configs")
+            self.assertEqual(pc.get_magic_runs_dir(), path / "magic_runs")
+            self.assertEqual(pc.get_assistant_docs_dir(), path / "assistant_docs")
+            self.assertEqual(pc.get_logs_dir(), path / "logs")
+        self.assertEqual((old / "original.grd").read_bytes(), b"untouched")
+
+    def test_wizard_and_settings_accept_an_existing_root_and_keep_advanced_paths(self):
+        os.environ["HPM_DESKTOP_MODE"] = "1"
+        path = self.source / "HPM_Data"
+        path.mkdir()
+        previous = path / "settings.json"
+        previous.write_text('{"existing":true}', encoding="utf8")
+        custom = dict(work_dir=str(self.target / "cst"), magic_runs_dir=str(self.target / "separate"),
+                      assistant_docs_dir=str(self.target / "documents"), db_path=str(self.source_db),
+                      bo_runs_dir=str(self.target / "bo_other"), configs_dir=str(self.target / "configs_other"))
+        pc.write_settings(custom)
+        result = self.post("setup/complete_cst", skip=True, workspace_root=str(path))
+        self.assertTrue(result["restart_required"])
+        self.assertEqual(result["db_path"], str(self.target_db))
+        self.assertEqual(result["data_dir"], str(path))
+        self.assertEqual(json.loads(Path(result["settings_backup"]).read_text(encoding="utf8")), {"existing": True})
+        self.assertFalse((path / "HPM_Data").exists())
+        fresh = json.loads(previous.read_text(encoding="utf8"))
+        for name, value in custom.items():
+            self.assertEqual(fresh[name], value)
+        self.assertTrue(fresh["cst_setup_skipped"])
+
+    def test_new_wizard_selects_workspace_not_just_db(self):
+        os.environ["HPM_DESKTOP_MODE"] = "1"
+        result = self.post("setup/complete_cst", skip=True, workspace_root=str(self.source), use_default_db=True)
+        self.assertEqual(result["data_dir"], str(self.source / "HPM_Data"))
+        self.assertEqual(pc.read_settings()["db_path"], "")
+        self.assertEqual(pc.read_settings()["data_dir"], result["data_dir"])
+        self.assertEqual(self.get("setup/status")["configured_data_dir"], result["data_dir"])
+        self.assertTrue(result["restart_required"])
+
+    def test_pending_root_keeps_open_database_and_archives_together(self):
+        os.environ["HPM_DESKTOP_MODE"] = "1"
+        self.make_source()
+        with self.session.begin() as session:
+            self.sample(session, "sim_local")
+        old_bo = self.target / "current_bo"
+        old_configs = self.target / "current_configs"
+        pc.write_settings({"bo_runs_dir": str(old_bo), "configs_dir": str(old_configs)})
+        new = self.source / "HPM_Data"
+        self.post("settings", workspace_root=str(new))
+        self.post("settings", project_copy_mode="clean", db_path="")
+        self.assertEqual(pc.get_db_path(), self.target_db)
+        self.assertEqual(pc.get_bo_runs_dir(), old_bo)
+        self.assertEqual(pc.get_configs_dir(), old_configs)
+        self.assertEqual(pc.read_settings()["bo_runs_dir"], "")
+        for api, param in [("settings/import_workspace", {"source_path": str(self.source)}),
+                           ("setup/complete_cst", {"skip": True, "db_mode": "existing", "db_path": str(self.source_db)}),
+                           ("settings", {"db_path": str(self.source_db)})]:
+            response = self.client.post("/api/" + api, json=param)
+            self.assertEqual(response.status_code, 409, response.text)
+        self.assertFalse((new / "saea_data.db").exists())
+        self.assertEqual(Path(db.DB_PATH), self.target_db)
+        self.assertEqual(self.get("tasks")[0]["id"], "sim_local")
+
+    def test_workspace_picker_fails_without_replacing_files_or_pending_settings(self):
+        os.environ["HPM_DESKTOP_MODE"] = "1"
+        pc.write_settings({"data_dir":str(self.target)})
+        before = pc.get_settings_path().read_bytes()
+        path = self.source / "HPM_Data"
+        path.mkdir()
+        broken = path / "saea_data.db"
+        broken.write_bytes(b"unrelated file")
+        for bad in ("", "relative", str(self.source_db), str(path / "HPM_Data"), str(path)):
+            response = self.client.post("/api/settings", json={"workspace_root": bad})
+            self.assertEqual(response.status_code, 400, bad)
+        with patch.object(api_settings, "get_running_task_id", return_value="busy"):
+            result = self.client.post("/api/settings", json={"workspace_root":str(self.target / "other")})
+            self.assertEqual(result.status_code, 400)
+            self.assertIn("队列", result.json()["message"])
+        self.assertEqual(before, pc.get_settings_path().read_bytes())
+        self.assertEqual(broken.read_bytes(), b"unrelated file")
+        self.assertFalse((path / "settings.json").exists())
+
     def test_destination_settings_backup_sync_and_clear(self):
         os.environ["HPM_DESKTOP_MODE"] = "1"
         root = self.source / "settings.json"

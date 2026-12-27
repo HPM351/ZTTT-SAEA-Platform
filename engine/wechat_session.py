@@ -1,4 +1,4 @@
-"""Optional user-scoped Windows storage for the ClawBot binding.
+"""Version-independent, user-scoped Windows storage for the ClawBot binding.
 
 Keep the token out of settings, database backups, project exports and support bundles.
 """
@@ -46,11 +46,15 @@ def session_path() -> Path | None:
     local = os.environ.get("LOCALAPPDATA")
     if os.name != "nt" or not local or not Path(local).is_absolute():
         return None
-    # Bind to the data source in use at startup. Don't opt a different database into sharing.
+    return Path(local) / "HPM-OPT-Lab-WeChat" / "binding-v2.dpapi"
+
+
+def legacy_path(folder: Path) -> Path:
+    """The only previous binding eligible for import is the current database's."""
     import database
     current = os.path.normcase(os.path.abspath(database.DB_PATH))
     scope = hashlib.sha256(current.encode("utf-8")).hexdigest()[:32]
-    return Path(local) / "HPM-OPT-Lab-WeChat" / (scope + ".dpapi")
+    return folder / (scope + ".dpapi")
 
 
 class SessionStore:
@@ -64,10 +68,30 @@ class SessionStore:
     def exists(self):
         return self.available and self.path.is_file()
 
+    def adopt_previous(self):
+        """Upgrade only a readable, matching v1 record. Never pick another user's old database."""
+        if not self.available or self.exists() or self.path.name != "binding-v2.dpapi":
+            return
+        folder = self.path.parent
+        if not folder.is_dir() or (folder / "binding-v2.disabled").exists():
+            return
+        old = legacy_path(folder)
+        if old.is_file():
+            # The file format and DPAPI user scope are unchanged. Atomic rename, no plaintext.
+            previous = SessionStore(old)
+            previous.load()
+            try:
+                old.rename(self.path)
+            except OSError:
+                if not self.exists():
+                    raise Problem("升级微信绑定时无法保存。原绑定已保留，请检查用户目录权限后重试。") from None
+
     def load(self) -> tuple[Account, bool]:
         try:
+            if self.path.stat().st_size > 4 * 1024 * 1024:
+                raise ValueError
             raw = self.path.read_bytes()
-            if not raw or len(raw) > 4 * 1024 * 1024:
+            if not raw:
                 raise ValueError
             data = json.loads(_dpapi(raw, decrypt=True))
             account = Account(**data["account"])
@@ -90,16 +114,24 @@ class SessionStore:
             with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
                 tmp = Path(f.name)
                 f.write(encrypted)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self.path)
         except OSError:
             raise Problem("无法保存加密会话，请检查本机用户目录的可写权限。") from None
         finally:
             if tmp:
-                tmp.unlink(missing_ok=True)
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def forget(self):
         if self.available:
             try:
+                if self.path.name == "binding-v2.dpapi" and self.path.parent.is_dir():
+                    # Clearing the new binding must not resurrect an older one on a different workspace.
+                    (self.path.parent / "binding-v2.disabled").touch()
                 self.path.unlink(missing_ok=True)
             except OSError:
                 raise Problem("无法删除本地微信会话，请检查文件权限。") from None

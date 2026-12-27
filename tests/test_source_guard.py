@@ -54,7 +54,7 @@ class SourceBoundaryTests(unittest.TestCase):
         self.assertIn("Commit the reviewed sources", str(guard.inspect(self.root, release=True)[1]))
 
     def test_forced_operational_files_are_rejected_even_if_gitignored(self):
-        local = ["docs/bo_replay/out/state.json", "configs/conf_demo.json", "logs/a.txt",
+        local = ["HPM_Data/settings.json", "project/hpm_data/notes.md", "docs/bo_replay/out/state.json", "configs/conf_demo.json", "logs/a.txt",
                  "docs/CST_TO_MAGIC3D_HANDOFF.md", "a.CST", "input/test.M3D", "work/result.fLd",
                  "saea_data.db", "private.db-wal", "p.sqlite3-shm", "nested/.env.local",
                  "agent-kit/setup.json", ".ordewell/sub/work.md", "key.pfx", "p.pem", "output.zip"]

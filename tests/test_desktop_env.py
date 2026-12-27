@@ -134,10 +134,19 @@ class DesktopPathAndConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             install, legacy = self._packaged_backend(Path(tmp))
             self.assertFalse(legacy.exists())
+            self.assertEqual(pc.get_data_dir(), install / "HPM_Data")
+            self.assertEqual(list((install / "HPM_Data").iterdir()), [])
+            self.assertEqual(pc.get_settings_path(), install / "HPM_Data" / "settings.json")
+            self.assertEqual(pc.get_logs_dir(), install / "HPM_Data" / "logs")
+
+    def test_existing_install_data_precedes_a_fresh_workspace_and_mcp_kit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install, legacy = self._packaged_backend(Path(tmp))
+            (legacy / "bo-mcp-clients").mkdir(parents=True)
+            (install / "data").mkdir()
+            (install / "data" / "settings.json").write_text("{}", encoding="utf-8")
             self.assertEqual(pc.get_data_dir(), install / "data")
-            self.assertEqual(list((install / "data").iterdir()), [])
-            self.assertEqual(pc.get_settings_path(), install / "data" / "settings.json")
-            self.assertEqual(pc.get_logs_dir(), install / "data" / "logs")
+            self.assertFalse((install / "HPM_Data").exists())
 
     def test_a_data_folder_left_by_an_earlier_version_stays_in_use(self):
         # 从 0.7.0 及更早的版本升上来：设置、归档、组件都在旧位置，接着用，不另起一个数据目录
@@ -147,7 +156,7 @@ class DesktopPathAndConfigTests(unittest.TestCase):
             (legacy / "settings.json").write_text("{}", encoding="utf-8")
             self.assertEqual(pc.get_data_dir(), legacy)
             self.assertEqual(pc.get_settings_path(), legacy / "settings.json")
-            self.assertFalse((install / "data").exists())
+            self.assertFalse((install / "HPM_Data").exists())
 
     def test_bootstrap_json_alone_does_not_pull_a_fresh_install_back_to_the_old_folder(self):
         # 引导文件不管数据目录在哪都写在旧位置，只有它不算“旧位置在用”
@@ -155,14 +164,14 @@ class DesktopPathAndConfigTests(unittest.TestCase):
             install, legacy = self._packaged_backend(Path(tmp))
             legacy.mkdir(parents=True)
             (legacy / "bootstrap.json").write_text("{}", encoding="utf-8")
-            self.assertEqual(pc.get_data_dir(), install / "data")
+            self.assertEqual(pc.get_data_dir(), install / "HPM_Data")
 
     def test_an_install_folder_that_cannot_take_the_data_folder_falls_back_and_is_left_as_it_was(self):
         with tempfile.TemporaryDirectory() as tmp:
             install, legacy = self._packaged_backend(Path(tmp))
-            (install / "data").write_bytes(b"not a folder")
-            self.assertEqual(pc.get_data_dir(), legacy)
-            self.assertEqual((install / "data").read_bytes(), b"not a folder")
+            (install / "HPM_Data").write_bytes(b"not a folder")
+            self.assertEqual(pc.get_data_dir(), legacy / "HPM_Data")
+            self.assertEqual((install / "HPM_Data").read_bytes(), b"not a folder")
 
     def test_the_development_layouts_keep_the_old_default(self):
         # 开发目录不叫 app：和以前一样落在 %LOCALAPPDATA%\HPM_Opt

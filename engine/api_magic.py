@@ -63,7 +63,7 @@ class Destination(Request):
 
 
 class Reveal(Request):
-    kind: Literal["attempt", "archive", "exports", "solver", "database", "logs", "settings", "bo"]
+    kind: Literal["attempt", "archive", "exports", "solver", "database", "logs", "settings", "bo", "data", "projects", "documents", "configs", "errors", "program"]
     run_id: Optional[str] = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     attempt: Optional[PositiveInt] = None
 

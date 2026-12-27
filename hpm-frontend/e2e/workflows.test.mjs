@@ -141,10 +141,18 @@ flow('02 设置写入临时目录、刷新后读取、切换主题', async page 
   await action(page, 'settings', () => page.goto(origin + '/settings'), 'GET');
   const folder = page.locator('.field-block').filter({ hasText: 'AI 助手文档保存位置' }).locator('input');
   const destination = join(root, 'exports');
+  const storage = page.locator('#sec-storage');
+  const advanced = storage.locator('#storage-advanced > summary');
+  assert.equal(await storage.locator('input:visible').count(), 1);
+  assert.equal(await folder.isVisible(), false);
+  await advanced.click();
   await folder.fill(destination);
   const result = await action(page, 'settings', () => button(page, '保存设置').click());
   assert.equal(result.status, 'success');
   await page.reload();
+  await visible(advanced);
+  assert.equal(await folder.isVisible(), false);
+  await advanced.click();
   await visible(folder);
   await page.waitForFunction(path => Array.from(document.querySelectorAll('input')).some(e => e.value === path), destination);
   assert.equal(await folder.inputValue(), destination);
@@ -178,7 +186,7 @@ flow('11 设置导航跟随内部滚动、点击与卡片高度变化', async pa
   await current('sec-sim');
   await page.mouse.move(940, 400);
   await page.mouse.wheel(0, await page.locator('#sec-sim').evaluate(el => el.offsetHeight + 160));
-  await current('sec-magic');
+  await current('sec-storage');
   await button(nav, '数据与存储').click();
   await current('sec-storage');
   assert.equal(await page.evaluate(() => window.scrollY), 0);
@@ -655,27 +663,33 @@ flow('14 独立转译、保存核对单、目录迁移和一次显式仿真', as
   assert.deepEqual(readFileSync(deck.path), readFileSync(join(row.archive,'verify.m3d')));
   await button(wb,'求解与归档设置').click();
   const card = page.locator('#sec-magic');
-  await visible(card.locator('.mg-state'));
+  await visible(card.locator('#mg-solver'));
+  const storage = page.locator('#sec-storage');
+  assert.equal(await storage.locator('#mg-root').isVisible(), false);
   await button(card,'自动扫描 MAGIC').click();
   await visible(card.locator('.mg-choice').first());
   assert.equal(await card.locator('.mg-choice').count(), 2);
   assert.match(await card.locator('#mg-solver').inputValue(), /magic3d_Dbl.exe$/);
   await action(page, 'magic/installation/verify', () => button(card,'验证识别').click());
   const dest = join(root,'独立归档');
-  await card.locator('#mg-root').fill(dest);
-  await button(card,'仅保存 MAGIC 设置').click();
+  await action(page, 'settings', () => button(card,'仅保存求解器').click());
+  await button(card, '归档设置').click();
+  await visible(storage.locator('.mg-state'));
+  await storage.locator('#mg-root').fill(dest);
+  await button(storage, '仅保存 MAGIC 归档').click();
   const saved = await action(page, 'settings', () => button(page, '复制并切换').click());
   assert.equal(saved.magic_change.records,1);
   assert.equal(saved.magic_change.exports,1);
   assert.ok(existsSync(join(dest,row.id,'attempt-001','verify.m3d')));
   assert.ok(existsSync(join(row.archive,'verify.m3d')));
-  await page.waitForFunction(path => Array.from(document.querySelectorAll('.mg-location code')).some(el=>el.innerText===path), dest);
-  await visible(card.getByText(/历史归档目录/));
-  await card.locator('.mg-details summary').click();
-  await visible(text(card,deck.filename));
-  await card.locator('.mg-inventory .n-base-selection').first().click();
+  await storage.locator('#storage-locations > summary').click();
+  await visible(storage.locator('.mg-location').getByText(dest, {exact:true}));
+  await visible(storage.getByText(/历史 MAGIC 归档目录/));
+  await storage.locator('.mg-details summary').click();
+  await visible(text(storage,deck.filename));
+  await storage.locator('.mg-inventory .n-base-selection').first().click();
   await page.locator('.n-base-select-option').filter({hasText:'独立转译'}).first().click();
-  await visible(text(card,'submitted/verify.m3d'));
+  await visible(text(storage,'submitted/verify.m3d'));
   await button(card, '返回转译核对').click();
   await visible(start);
   assert.equal(new URL(page.url()).searchParams.get("magic"),row.id);
@@ -719,4 +733,166 @@ flow('15 浏览器拖入工程保留快照，桌面拖入只取本机路径', as
   await page.evaluate(path => window.dispatchEvent(new CustomEvent('hpm-cst-dropped',{detail:{path}})), source);
   assert.equal(await wb.getByLabel('待转译 CST 工程路径').inputValue(),source);
   assert.equal(await button(wb, '运行一次 MAGIC').count(),0);
+});
+
+flow('16 单一数据目录、取消切换、确认及重新加载', async page => {
+  await action(page, 'settings', () => page.goto(origin + '/settings'), 'GET');
+  const panel = page.locator('#sec-storage');
+  const field = panel.locator('#workspace-path');
+  await button(page.locator('.settings-nav'), '数据与存储').click();
+  await visible(field);
+  await page.waitForFunction(() => document.querySelector('#workspace-path')?.value);
+  assert.equal(await panel.locator('input:visible').count(), 1);
+  assert.equal(await panel.locator('.storage-panel[open]').count(), 0);
+  await page.waitForFunction(() => {
+    const box = document.querySelector('#sec-storage').getBoundingClientRect();
+    return box.top > 0 && box.bottom < window.innerHeight;
+  });
+  await panel.screenshot({ path: join(report, 'storage.png'), animations: 'disabled' });
+  assert.equal(await page.locator('.settings-nav [aria-controls="sec-magic"]').count(), 0);
+  await panel.locator('#storage-locations > summary').click();
+  await visible(panel.locator('.mg-location').getByText("MAGIC 归档", {exact:true}));
+  const labels = await panel.locator('.mg-location > span').allTextContents();
+  assert.equal(new Set(labels).size, labels.length);
+  await panel.locator('#storage-locations > summary').click();
+  const active = await field.inputValue();
+  const destination = join(root, '新位置');
+  const target = join(destination, 'HPM_Data');
+  await field.fill(destination);
+  await button(page,'保存设置').click();
+  await visible(page.getByText('切换 HPM_Data 位置？',{exact:true}));
+  await button(page,'取消').click();
+  assert.ok(!existsSync(target));
+  await button(panel,'撤销选择').click();
+  assert.equal(await field.inputValue(),active);
+  await field.fill(target);
+  await button(page,'保存设置').click();
+  const saved = await action(page,'settings',()=>button(page,'保存并在重启后切换').click());
+  assert.equal(saved.restart_required,true);
+  await page.reload();
+  await visible(panel.getByText(/已保存新位置/));
+  assert.equal(await field.inputValue(),target);
+  await panel.locator('#storage-locations > summary').click();
+  await visible(panel.locator('.mg-location').getByText(active,{exact:true}));
+  await panel.locator('#storage-import > summary').click();
+  assert.equal(await panel.locator('#storage-import input:visible').count(),0);
+  assert.ok(!existsSync(join(target,'HPM_Data')));
+});
+
+flow('17 首次引导切换整套目录，返回设置页并复查默认数据库', async page => {
+  await action(page, 'settings', () => page.goto(origin + '/settings'), 'GET');
+  const openWizard = () => button(page, '重新打开首次引导').click();
+  const input = page.locator('#setup-workspace');
+  const destination = join(root, '首次引导新位置');
+  const target = join(destination, 'HPM_Data');
+  const settings = page.locator('#workspace-path');
+  await openWizard();
+  await visible(input);
+  assert.equal(await page.locator('.setup-advanced[open]').count(), 0);
+  assert.equal(await input.inputValue(), await settings.inputValue());
+  await input.fill(destination);
+  await visible(page.locator('.db-hint').getByText(target, {exact: true}));
+  const result = await action(page, 'setup/complete_cst', () => button(page, '保存并暂不配置 CST').click());
+  assert.equal(result.restart_required, true);
+  assert.equal(result.data_dir, target);
+  await page.waitForFunction(value => document.querySelector('#workspace-path')?.value === value, target);
+  assert.ok(!existsSync(join(target, 'saea_data.db')));
+  await openWizard();
+  await visible(input);
+  assert.equal(await input.inputValue(), target);
+  await visible(text(page, '高级设置 · 关联已有数据库'));
+  await visible(page.locator('.db-hint').filter({hasText:/重启后生效/}));
+  await button(page, '保存并暂不配置 CST').click();
+  await input.waitFor({state:'hidden'});
+});
+
+flow('18 默认数据目录只展示一个输入框，浅色和深色布局可用', async page => {
+  // A synthetic fresh desktop profile. Keep the backend's live sandbox and paths untouched.
+  const folder = 'D:\\HPM_Data';
+  await page.route('**/api/settings', async route => {
+    assert.equal(route.request().method(), 'GET');
+    const response = await route.fetch();
+    const json = await response.json();
+    Object.assign(json.settings, { data_dir: '', db_path: '', work_dir: '', assistant_docs_dir: '', magic_runs_dir: '' });
+    Object.assign(json.runtime, { data_dir: folder, configured_data_dir: folder, path_restart_pending: false,
+      is_desktop_mode: true, db_path: folder + '\\saea_data.db', db_size_mb: 0 });
+    await route.fulfill({response, json});
+  });
+  await action(page, 'settings', () => page.goto(origin + '/settings'), 'GET');
+  const card = page.locator('#sec-storage');
+  await button(page.locator('.settings-nav'), '数据与存储').click();
+  await page.waitForFunction(value => document.querySelector('#workspace-path')?.value === value, folder);
+  await visible(text(card, '使用默认位置'));
+  assert.equal(await card.locator('input:visible').count(), 1);
+  assert.equal(await card.locator('.override-note').count(), 0);
+  await page.waitForFunction(() => document.querySelector('#sec-storage').getBoundingClientRect().bottom < innerHeight);
+  await card.screenshot({path: join(report,'storage-default.png'), animations:'disabled'});
+  await button(page, '深色主题').click();
+  await visible(page.locator('[aria-label="深色主题"][aria-pressed="true"]'));
+  await card.screenshot({path: join(report,'storage-dark.png'), animations:'disabled'});
+  await page.setViewportSize({width: 900, height: 700});
+  for (const section of ['advanced', 'locations']) {
+    const entry = card.locator('#storage-' + section);
+    await entry.locator('summary').first().click();
+    await visible(entry.locator('.storage-body'));
+    assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'horizontal overflow in ' + section);
+  }
+});
+
+flow('19 微信只读助手默认保存连接，试问独立，取消绑定移除二维码', async page => {
+  await page.addInitScript(() => { window.__TAURI_INTERNALS__ = { invoke: async () => true }; });
+  await page.route('**/api/desktop/check_update', route =>
+    route.fulfill({ json: { status: 'success', has_update: false } }));
+  const commands = [
+    ['progress', '进度'], ['best', '最优结果'], ['params', '最优参数'], ['trend', '收敛趋势'],
+    ['time', '运行时间'], ['recent', '最近任务'], ['last', '上次任务'], ['system', '电脑状态'], ['help', '帮助'],
+  ].map(([id, label]) => ({ id, label, example: label, description: label }));
+  const state = { state: 'idle', bound: false, saved: false, can_save: true, commands };
+  const asks = [], changes = [];
+  await page.route('**/api/wechat/**', route => {
+    const req = route.request();
+    const name = new URL(req.url()).pathname.split('/').pop();
+    if (name === 'ask') {
+      asks.push(req.postDataJSON());
+      return route.fulfill({ json: { text: asks.length === 1 ? '这轮测试共有三条记录。' : '其中两条已达标。' } });
+    }
+    if (name === 'preview') return route.fulfill({ json: { text: '最近任务 · 浏览器样例\n进度 3 / 3' } });
+    if (name === 'pair') {
+      changes.push(req.postDataJSON());
+      Object.assign(state, { state: 'qr', qr: 'mock-only-not-a-wechat-code' });
+    } else if (name === 'stop') Object.assign(state, { state: 'idle', qr: null });
+    else assert.equal(name, 'status');
+    return route.fulfill({ json: state });
+  });
+  await action(page, 'settings', () => page.goto(origin + '/settings'), 'GET');
+  const card = page.locator('#sec-wechat');
+  await button(page.locator('.settings-nav'), '微信只读助手').click();
+  await visible(button(card, '生成微信绑定码'));
+  assert.equal(asks.length, 0);
+  assert.equal(changes.length, 0);
+  const input = card.locator('textarea:visible').first();
+  await visible(input);
+  await card.screenshot({ path: join(report, 'wechat-default.png') });
+  await input.fill('一共多少条记录？');
+  await button(card, '试问').click();
+  await visible(text(card, '这轮测试共有三条记录。'));
+  await input.fill('有几条达标了？');
+  await button(card, '继续追问').click();
+  await visible(text(card, '其中两条已达标。'));
+  assert.equal(asks.length, 2);
+  assert.equal(asks[0].conversation, asks[1].conversation);
+  assert.equal(changes.length, 0);
+  await button(card, '新对话').click();
+  assert.equal(await card.locator('[role=log]').count(), 0);
+  await button(card, '生成微信绑定码').click();
+  await visible(card.getByRole('img', { name: '微信绑定二维码' }));
+  assert.deepEqual(changes, [{ remember: true, auto_start: true }]);
+  await button(card, '取消绑定').click();
+  await visible(button(card, '生成微信绑定码'));
+  assert.equal(await card.locator('.binding-code').count(), 0);
+  await page.setViewportSize({ width: 1120, height: 820 });
+  assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await button(page, '深色主题').click();
+  await visible(page.locator('[aria-label="深色主题"][aria-pressed="true"]'));
+  await card.screenshot({ path: join(report, 'wechat-dark.png'), animations: 'disabled' });
 });

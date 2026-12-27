@@ -355,8 +355,10 @@ class InstallerTemplateTests(unittest.TestCase):
         # 说明要点明数据目录的新位置（安装目录下的 data）和旧版本用的位置
         for language in ("LANG_SIMPCHINESE", "LANG_ENGLISH"):
             note = re.search(r"LangString HpmDeleteDataNote \$\{" + language + r'\} "(.*)"', text).group(1)
+            self.assertIn("HPM_Data", note)
             self.assertIn("data", note)
             self.assertIn("AppData\\Local\\HPM_Opt", note)
+            self.assertIn("微信" if language == "LANG_SIMPCHINESE" else "WeChat", note)
 
     @unittest.skipUnless(all(Path(p).is_file() for p in UNINSTALL_NOTE_FONTS), "量宽度要用的系统字体不在这台机器上")
     def test_the_uninstall_note_fits_the_two_lines_of_the_confirm_page(self):
@@ -392,7 +394,7 @@ class InstallerTemplateTests(unittest.TestCase):
         walk = text[text.index("Function un.HpmRemoveTree"):text.index("Function .onInit")]
         self.assertLess(walk.index("0x400"), walk.index("FindFirst"))
         self.assertIn("Call un.HpmRemoveTree", walk)
-        for tree in (r"$INSTDIR\app", r"$INSTDIR\runtime", r"$INSTDIR\data", r"$LOCALAPPDATA\HPM_Opt"):
+        for tree in (r"$INSTDIR\app", r"$INSTDIR\runtime", r"$INSTDIR\HPM_Data", r"$INSTDIR\data", r"$LOCALAPPDATA\HPM_Opt"):
             self.assertRegex(text, rf'Push "{re.escape(tree)}"\s+Call un\.HpmRemoveTree')
         app = text.index('Push "$INSTDIR\\app"')
         self.assertLess(text.index("Section Uninstall"), app)
@@ -402,6 +404,8 @@ class InstallerTemplateTests(unittest.TestCase):
         tick = text.index("${If} $DeleteAppDataCheckboxState = 1")
         old_data_dir = text.index('Push "$LOCALAPPDATA\\HPM_Opt"')
         data_dir = text.index('Push "$INSTDIR\\data"')
+        self.assertIn(r'!insertmacro HpmRejectLink "$INSTDIR\HPM_Data"', text)
+        self.assertIn(r'Push "$INSTDIR\HPM_Data"', text[tick:old_data_dir])
         self.assertLess(tick, old_data_dir)
         self.assertLess(old_data_dir, data_dir)
         self.assertLess(data_dir, text.index("${EndIf}", data_dir))

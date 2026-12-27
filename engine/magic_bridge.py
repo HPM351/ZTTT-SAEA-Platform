@@ -119,7 +119,7 @@ def configured_solver() -> Path:
     """Manual verification uses only the local solver setting, never an imported executable path."""
     raw = get_magic_config()["exe"]
     if not raw:
-        raise FileNotFoundError("请在设置的「MAGIC 求解与归档」中选择 MAGIC3D 可执行文件")
+        raise FileNotFoundError("请在「设置 → 仿真软件」中选择 MAGIC3D 可执行文件")
     try:
         return Path(describe(raw)["path"])
     except (ValueError, OSError) as exc:

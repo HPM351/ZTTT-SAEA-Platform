@@ -635,6 +635,8 @@ class CompleteCstSetupRequest(BaseModel):
     trust_path: str = ""
     db_mode: str = "keep"  # "keep" | "new" | "existing"
     db_path: str = ""
+    workspace_root: str = ""
+    use_default_db: bool = False
     link_sibling_workspace: bool = True
 
 
@@ -744,6 +746,8 @@ async def get_setup_status(force_wizard: bool = False):
         "db_mode": settings.get("db_mode") or "new",
         "db_path": str(get_db_path()),
         "default_data_dir": str(get_data_dir()),
+        "configured_data_dir": _configured_root(settings),
+        "configured_db_path": str(_configured_db(settings)),
         "detected_cst": detected,
     }
 
@@ -773,6 +777,67 @@ def _next_data_dir(updates):
     if updates["data_dir"]:
         return Path(updates["data_dir"]).expanduser().resolve()
     return paths._default_desktop_data_dir() if is_desktop_mode() else paths.PROJECT_ROOT
+
+
+def _configured_root(settings):
+    raw = settings.get("data_dir") or (read_bootstrap().get("data_dir") if is_desktop_mode() else "")
+    return str(raw or get_data_dir())
+
+
+def _configured_db(settings):
+    return paths.configured_db_path(settings, Path(_configured_root(settings)))
+
+
+def _root_switch_pending():
+    return Path(_configured_root(read_settings())) != get_data_dir()
+
+
+def _workspace_folder(raw):
+    """Only the ordinary workspace picker adds HPM_Data. Advanced paths are exact."""
+    value = str(raw or "").strip().strip('"')
+    if not value:
+        raise ValueError("请选择 HPM_Data 文件夹或它的上级目录。")
+    parent = Path(value)
+    if parent.suffix.lower() == ".db" or (parent.name.casefold() == "hpm_data" and
+                                           parent.parent.name.casefold() == "hpm_data"):
+        raise ValueError("请选择存放 HPM_Data 的目录，避免使用数据库文件或重复嵌套。")
+    folder = parent if parent.name.casefold() == "hpm_data" else parent / "HPM_Data"
+    folder = magic_storage.local(folder, file=False)
+    if os.name == "nt" and any(part.endswith((" ", ".")) or Path(part).is_reserved()
+                               or any(ch in part for ch in '<>"|?*') for part in folder.parts[1:]):
+        raise ValueError("数据目录中含有 Windows 保留名称或字符。")
+    install = paths._packaged_install_dir()
+    if install and any(install / name in folder.parents for name in ("app", "runtime")):
+        raise ValueError("请将 HPM_Data 放在程序的 app 和 runtime 目录之外。")
+    if folder.exists() and not folder.is_dir():
+        raise ValueError("所选 HPM_Data 位置已被文件占用。")
+    for name in ("settings.json", "saea_data.db", "bo_runs", "configs", "task_projects",
+                 "magic_runs", "logs", "assistant_docs", "backups"):
+        child = magic_storage.local(folder / name, file=False)
+        if not child.exists():
+            continue
+        if name in ("settings.json", "saea_data.db"):
+            magic_storage.local(child)
+        elif not child.is_dir():
+            raise ValueError(f"数据目录中的 {name} 已被文件占用。")
+    return folder
+
+
+def _prepare_workspace_root(updates, current, raw, *, use_default_db=False):
+    """Choose a workspace without moving files or overriding advanced locations."""
+    target = _workspace_folder(raw)
+    if get_running_task_id() or magic_busy():
+        raise ValueError("请等仿真和 MAGIC 队列结束后再切换数据目录。")
+    if "magic_runs_dir" in updates:
+        raise ValueError("请先单独保存 MAGIC 归档目录，再切换 HPM_Data 位置。")
+    previous = Path(_configured_root(current))
+    updates["data_dir"] = str(target)
+    # Older wizards stored a literal path even for the default database.
+    configured = current.get("db_path") or (read_bootstrap().get("db_path") if is_desktop_mode() else "")
+    if use_default_db or ("db_path" not in updates and
+                          (not configured or Path(configured) == previous / "saea_data.db")):
+        updates["db_path"] = ""
+    return target
 
 
 def _prepare_settings_db(updates, current, payload):
@@ -809,8 +874,9 @@ def _prepare_settings_db(updates, current, payload):
 def _settings_transaction(updates):
     """活动设置、下次启动的设置副本以及引导指针一起成功或回退。"""
     active = get_settings_path()
+    target_root = _next_data_dir(updates) if "data_dir" in updates else None
     boot = get_bootstrap_path()
-    desktop = is_desktop_mode() or boot.is_file()
+    desktop = is_desktop_mode() or bool(os.getenv("HPM_BOOTSTRAP_FILE") and boot.is_file())
     previous = read_bootstrap() if desktop else {}
     boot_updates = {k: updates[k] for k in ("data_dir", "db_path") if k in updates} if desktop else {}
     destination = None
@@ -821,7 +887,7 @@ def _settings_transaction(updates):
             destination = target
         boot_updates["sync_pending_settings"] = destination is not None
     files = [active] + ([destination] if destination else []) + ([boot] if boot_updates else [])
-    with transfer.restore_files_on_error(files):
+    with paths.defer_workspace_change(target_root, Path(database.DB_PATH)), transfer.restore_files_on_error(files):
         backup = ""
         if destination:
             merged = paths._deep_merge(read_settings(), updates)
@@ -872,7 +938,11 @@ async def api_complete_cst_setup(req: CompleteCstSetupRequest):
 
     # 1. Database selection (new empty DB or point to existing saea_data.db)
     db_mode = (req.db_mode or "keep").strip().lower()
+    if req.workspace_root and (db_mode != "keep" or req.db_path):
+        return JSONResponse(status_code=400, content={"status": "error", "message": "数据目录与独立数据库请分开设置。"})
     if db_mode in {"new", "existing"}:
+        if _root_switch_pending():
+            return JSONResponse(status_code=409, content={"status": "error", "message": "请先重启完成数据目录切换，再关联数据库。"})
         raw_db = (req.db_path or "").strip().strip('"')
         if db_mode == "existing":
             if not raw_db:
@@ -941,6 +1011,23 @@ async def api_complete_cst_setup(req: CompleteCstSetupRequest):
         updates["cst_install_dir"] = cst_result["install_dir"]
         updates["cst_python_path"] = cst_result["python_path"]
 
+    if req.workspace_root:
+        # Only the shell can switch logs, settings and the database together, on restart.
+        try:
+            current = read_settings()
+            target = await asyncio.to_thread(_prepare_workspace_root, updates, current, req.workspace_root,
+                                             use_default_db=req.use_default_db)
+            await asyncio.to_thread(_prepare_settings_db, updates, current, {})
+            with magic_storage.change_root(updates, current, None, switching_workspace=True):
+                with _settings_transaction(updates) as backup:
+                    pass
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "message": f"数据目录未切换。{exc}"})
+        if cst_result is not None:
+            invalidate_cst_probe()
+        return {"status": "success", "skipped": bool(req.skip), "db_path": str(database.DB_PATH),
+                "data_dir": str(target), "settings_backup": backup, "restart_required": True,
+                "message": "数据目录已保存。请重启应用，数据库与默认归档将一起切换。"}
     if rebind_db_to:
         if get_running_task_id() or magic_busy():
             return JSONResponse(status_code=409, content={
@@ -1026,6 +1113,8 @@ def api_dismiss_addons(req: AddonInstallRequest):
 @guard_task_start
 async def api_import_workspace(req: ImportWorkspaceRequest):
     """Preview or import the DB, BO and MAGIC archives, configs and law library."""
+    if _root_switch_pending():
+        return JSONResponse(status_code=409, content={"status": "error", "message": "请先重启完成数据目录切换，再导入历史数据。"})
     inspected = await asyncio.to_thread(_inspect_db_target, req.source_path)
     if not inspected["exists"] or not inspected["is_valid_sqlite"]:
         return JSONResponse(
@@ -1310,7 +1399,7 @@ async def api_get_settings():
     }
 
     active_db = Path(database.DB_PATH)
-    configured_db = get_db_path()
+    configured_db = _configured_db(settings)
     return {
         "status": "success",
         "settings": safe_settings,
@@ -1323,6 +1412,9 @@ async def api_get_settings():
             "is_production_mode": is_production_mode(),
             "app_root": str(APP_ROOT),
             "data_dir": str(get_data_dir()),
+            "configured_data_dir": _configured_root(settings),
+            "path_restart_pending": (Path(_configured_root(settings)) != get_data_dir()
+                                     or configured_db.resolve() != active_db.resolve()),
             "db_path": str(active_db),
             "configured_db_path": str(configured_db),
             "db_size_mb": _file_size_mb(active_db),
@@ -1427,7 +1519,14 @@ async def api_save_settings(payload: Dict[str, Any]):
     if "assistant_docs_dir" in payload:
         updates["assistant_docs_dir"] = str(payload.get("assistant_docs_dir") or "").strip()
 
-    if "data_dir" in payload:
+    if "workspace_root" in payload:
+        try:
+            target = await asyncio.to_thread(_prepare_workspace_root, updates, current, payload["workspace_root"])
+            if target != get_data_dir():
+                restart_fields.append("data_dir")
+        except (OSError, ValueError, RuntimeError) as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "message": f"设置未保存。{exc}"})
+    elif "data_dir" in payload:
         new_data_dir = str(payload.get("data_dir") or "").strip().strip('"')
         old_dir = current.get("data_dir") or (read_bootstrap().get("data_dir") if is_desktop_mode() else "")
         if new_data_dir != str(old_dir or "").strip():
@@ -1441,12 +1540,15 @@ async def api_save_settings(payload: Dict[str, Any]):
             p = Path(new_db_path)
             if p.is_dir() or (not p.suffix and new_db_path.endswith(("\\", "/"))):
                 new_db_path = str(p / "saea_data.db")
-        clear_bootstrap = not new_db_path and is_desktop_mode() and read_bootstrap().get("db_path")
-        if new_db_path != str(current.get("db_path") or "").strip() or clear_bootstrap:
+        previous_db = current.get("db_path") or (read_bootstrap().get("db_path") if is_desktop_mode() else "")
+        if new_db_path != str(previous_db or "").strip():
             updates["db_path"] = new_db_path
             if not new_db_path:
                 updates["db_mode"] = "new"
 
+    if ("data_dir" not in updates and ("db_path" in updates or "magic_runs_dir" in updates)
+            and _root_switch_pending()):
+        return JSONResponse(status_code=409, content={"status": "error", "message": "请先重启完成数据目录切换，再单独更改数据库或 MAGIC 归档。"})
     # 4. Optional embedding overrides
     if "embedding_model_dir" in payload:
         updates["embedding_model_dir"] = str(payload.get("embedding_model_dir") or "").strip()
@@ -1643,7 +1745,8 @@ async def api_save_settings(payload: Dict[str, Any]):
     try:
         await asyncio.to_thread(_prepare_settings_db, updates, current, payload)
         def save_and_rebind():
-            with magic_storage.change_root(updates, current, payload.get("magic_plan_id")) as change:
+            with magic_storage.change_root(updates, current, payload.get("magic_plan_id"),
+                                           switching_workspace="workspace_root" in payload) as change:
                 with _settings_transaction(updates) as backup:
                     if change:
                         change[1].commit()
@@ -1652,7 +1755,7 @@ async def api_save_settings(payload: Dict[str, Any]):
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
         return JSONResponse(status_code=400, content={"status": "error", "message": f"设置未保存。{exc}"})
 
-    if "db_path" in updates and get_db_path().resolve() != Path(database.DB_PATH).resolve():
+    if "db_path" in updates and _configured_db(read_settings()).resolve() != Path(database.DB_PATH).resolve():
         restart_fields.append("db_path")
 
     # Apply immediate hot-reloadable effects when safe; notify restart if a task is currently active

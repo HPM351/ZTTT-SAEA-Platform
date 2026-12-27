@@ -1,7 +1,9 @@
 """Desktop-only, authenticated ClawBot settings. No bot credentials leave the backend."""
 from __future__ import annotations
 
+import asyncio
 import os
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, SecretStr, StrictBool
@@ -34,7 +36,8 @@ class Preferences(BaseModel):
 
 
 class Pair(Preferences):
-    remember: StrictBool = False
+    remember: StrictBool = True
+    auto_start: StrictBool = True
 
 
 def _invoke(action, *args):
@@ -56,9 +59,27 @@ def preview(query: str = "progress", index: int = Query(0, ge=0, le=5)):
     return {"text": answer(query, index)}
 
 
+@router.post("/ask")
+async def ask(request: Request):
+    """Manual local trial. Neither the question nor the conversation ID goes in a URL."""
+    try:
+        data = await request.json()
+        if not isinstance(data, dict) or set(data) != {"conversation", "text"}:
+            raise ValueError()
+        question, conversation = data["text"], data["conversation"]
+        if (not isinstance(question, str) or not question.strip() or len(question) > 1200
+                or not isinstance(conversation, str) or not re.fullmatch("[a-zA-Z0-9-]{12,64}", conversation)):
+            raise ValueError()
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "请填写 1 至 1200 个字的问题，并使用有效的本机试问会话。") from None
+    reply = await asyncio.to_thread(_invoke, assistant.ask_on_desktop, question, conversation)
+    return {"text": reply}
+
+
 @router.post("/pair")
 def pair(request: Pair):
-    return _invoke(assistant.pair, request.remember, request.auto_start)
+    auto = request.auto_start if "auto_start" in request.model_fields_set else request.remember
+    return _invoke(assistant.pair, request.remember, auto)
 
 
 @router.post("/pin")

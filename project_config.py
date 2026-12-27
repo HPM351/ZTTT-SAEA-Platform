@@ -23,8 +23,9 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -72,7 +73,7 @@ def _folder_in_use(path: Path) -> bool:
     # bootstrap.json is always written at the default location, whatever data folder is in use, so it alone
     # does not count.
     try:
-        return any(entry.name != "bootstrap.json" for entry in path.iterdir())
+        return any(entry.name not in {"bootstrap.json", "bo-mcp-clients"} for entry in path.iterdir())
     except PermissionError:
         # Do not treat another user's temporarily inaccessible workspace as empty.
         return True
@@ -120,26 +121,33 @@ def _can_write_in(path: Path) -> bool:
 _DEFAULT_DESKTOP_DATA_DIR: Optional[Path] = None
 
 
-def _default_desktop_data_dir() -> Path:
-    """The data folder of a packaged program when nothing else says where it is.
+def existing_desktop_data_dir(install_dir: Optional[Path], legacy_dir: Path) -> Optional[Path]:
+    """Read-only lookup shared with the MCP launcher. Keep in sync with backend.rs."""
+    if _folder_in_use(legacy_dir):
+        fallback = legacy_dir / "HPM_Data"
+        if fallback.is_dir() and not any((legacy_dir / name).exists() for name in
+                                         ("settings.json", "saea_data.db", "bo_runs", "magic_runs")):
+            return fallback
+        return legacy_dir
+    if install_dir is not None:
+        for name in ("data", "HPM_Data"):
+            if _folder_in_use(install_dir / name):
+                return install_dir / name
+    return None
 
-    The desktop shell applies the same order in backend.rs (resolve_default_data_dir) and hands its result
-    to the back end, so this only decides when the back end is started by hand. Keep the two in step:
-    1. The data folder of an earlier version (%LOCALAPPDATA%\\HPM_Opt) stays in use as soon as it holds
-       anything but bootstrap.json.
-    2. Otherwise keep any existing workspace in <install>\\data, even if it is temporarily read-only.
-    3. Fall back to %LOCALAPPDATA%\\HPM_Opt for new installations without a writable data directory.
-    """
+
+def _default_desktop_data_dir() -> Path:
+    """Preserve older workspaces, including read-only ones. Only a new install gets HPM_Data."""
     global _DEFAULT_DESKTOP_DATA_DIR
     if _DEFAULT_DESKTOP_DATA_DIR is None:
         legacy_dir = _default_user_app_dir()
-        chosen = legacy_dir
-        if not _folder_in_use(legacy_dir):
-            install_dir = _packaged_install_dir()
-            if install_dir is not None and (
-                _folder_in_use(install_dir / "data") or _can_write_in(install_dir / "data")
-            ):
-                chosen = install_dir / "data"
+        install_dir = _packaged_install_dir()
+        chosen = existing_desktop_data_dir(install_dir, legacy_dir)
+        if chosen is None:
+            chosen = legacy_dir
+            if install_dir is not None:
+                candidate = install_dir / "HPM_Data"
+                chosen = candidate if _can_write_in(candidate) else legacy_dir / "HPM_Data"
         _DEFAULT_DESKTOP_DATA_DIR = chosen
     return _DEFAULT_DESKTOP_DATA_DIR
 
@@ -198,10 +206,56 @@ def _dev_settings_path() -> Path:
     return PROJECT_ROOT / "configs" / "app_settings.json"
 
 
+class _ActiveWorkspace(NamedTuple):
+    source: Path
+    root: Path
+    database: Path
+    bo: Path
+    configs: Path
+
+
+_active_workspace: Optional[_ActiveWorkspace] = None
+
+
+def _workspace_source() -> Path:
+    # The desktop shell fixes both paths in the environment. The web server has a fixed settings file.
+    return (_clean_path(os.getenv("HPM_SETTINGS_FILE")) or _clean_path(os.getenv("HPM_DATA_DIR"))
+            or (get_bootstrap_path() if is_desktop_mode() else _dev_settings_path()))
+
+
+def _pending_workspace() -> Optional[_ActiveWorkspace]:
+    current = _active_workspace
+    if current and current.source == _workspace_source():
+        return current
+    return None
+
+
+@contextmanager
+def defer_workspace_change(target: Optional[Path], active_db: Path):
+    """Keep the open database paired with its current archives until restart, even during writes."""
+    global _active_workspace
+    if target is None:
+        yield
+        return
+    previous = _active_workspace
+    root = get_data_dir()
+    _active_workspace = _ActiveWorkspace(_workspace_source(), root, active_db, get_bo_runs_dir(), get_configs_dir())
+    try:
+        yield
+    except BaseException:
+        _active_workspace = previous
+        raise
+    if target == root:
+        _active_workspace = None
+
+
 def get_data_dir() -> Path:
     env_dir = _clean_path(os.getenv("HPM_DATA_DIR"))
     if env_dir is not None:
         return env_dir
+    current = _pending_workspace()
+    if current:
+        return current.root
     if is_desktop_mode():
         bootstrap = read_bootstrap()
         boot_dir = _clean_path(bootstrap.get("data_dir"))
@@ -209,7 +263,8 @@ def get_data_dir() -> Path:
             return boot_dir
         return _default_desktop_data_dir()
     # Non-desktop mode: honor user-configured data_dir from the fixed dev settings file
-    dev_settings = _read_json_dict(_dev_settings_path())
+    settings_file = _dev_settings_path()
+    dev_settings = _read_json_dict(settings_file)
     configured_dir = _clean_path(dev_settings.get("data_dir"))
     if configured_dir is not None:
         return configured_dir
@@ -342,10 +397,15 @@ def write_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def get_db_path() -> Path:
+    current = _pending_workspace()
+    return current.database if current else configured_db_path(read_settings(), get_data_dir())
+
+
+def configured_db_path(settings: Dict[str, Any], root: Path) -> Path:
+    """Resolve a database for a specific root without changing the running one."""
     env_db = _clean_path(os.getenv("DB_PATH"))
     if env_db is not None:
         return env_db
-    settings = read_settings()
     settings_db = _clean_path(settings.get("db_path"))
     if settings_db is not None:
         return settings_db
@@ -354,7 +414,7 @@ def get_db_path() -> Path:
         boot_db = _clean_path(bootstrap.get("db_path"))
         if boot_db is not None:
             return boot_db
-    return get_data_dir() / "saea_data.db"
+    return root / "saea_data.db"
 
 
 def _uses_custom_data_dir() -> bool:
@@ -367,6 +427,9 @@ def _uses_custom_data_dir() -> bool:
 
 
 def get_configs_dir() -> Path:
+    current = _pending_workspace()
+    if current:
+        return current.configs
     custom = _clean_path(read_settings().get("configs_dir"))
     if custom is not None:
         return custom
@@ -406,6 +469,9 @@ def get_project_copy_dir() -> Optional[Path]:
 
 
 def get_bo_runs_dir() -> Path:
+    current = _pending_workspace()
+    if current:
+        return current.bo
     custom = _clean_path(read_settings().get("bo_runs_dir"))
     return custom if custom is not None else get_default_bo_runs_dir()
 
@@ -431,7 +497,7 @@ def get_error_packages_dir() -> Path:
 
 
 def get_assistant_docs_dir() -> Path:
-    """AI 助手“存为文档”写到哪：设置页“数据与存储路径”里定的，每次保存时现读；留空就是数据目录下的 assistant_docs。"""
+    """AI 助手“存为文档”写到哪：设置页“数据与存储 → 高级设置”里定的，每次保存时现读；留空就是数据目录下的 assistant_docs。"""
     custom = _clean_path(read_settings().get("assistant_docs_dir"))
     if custom is not None:
         return custom

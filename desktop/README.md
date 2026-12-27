@@ -32,7 +32,7 @@
 ```powershell
 .\desktop\build_release.ps1
 # 也可指定版本、更新说明和独立输出目录
-.\desktop\build_release.ps1 -Version 1.0.1 -NotesFile .\release_notes.md -OutputDir .\release_out
+.\desktop\build_release.ps1 -Version 1.0.2 -NotesFile .\release_notes.md -OutputDir .\release_out
 ```
 
 - 提交前运行 `python tools/check_source.py --staged` 检查完整暂存区。正式打包会再执行 `python tools/check_source.py --release`，检查已提交的源码、运行文件和内置索引，拒绝混用未提交代码与旧版内置数据。预览未提交修改可使用 `run_sandbox.ps1`。
@@ -44,7 +44,7 @@
 - **工作流不往 Gitee 传安装包**：GitHub 的机器传到 Gitee 不到 0.8 Mbps，12-15 和 12-16 两次都超时，所以刚发完时下载页只有 GitHub 链接。发版后在本机运行下面这条命令补镜像：
 
   ```powershell
-  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 1.0.1
+  .\.venv\Scripts\python.exe tools\mirror_gitee_local.py --version 1.0.2
   ```
 
   它从 GitHub 下载发布的安装包、补丁和清单，核对签名和文件后用本机 Git 保存的 Gitee 登录上传。也可以用环境变量 `GITEE_TOKEN` 指定令牌。上传后逐个匿名下载并比对，通过后才在 `site` 分支追加下载页提交。只允许快进推送，远端页面在发布期间变化时请核对后再试。手工在 Gitee 网页上传过时，加 `--page-only` 只核对和生成下载页。之后在 [zttt-lab.com](https://zttt-lab.com/) 复核版本、链接和 SHA256。
@@ -56,8 +56,8 @@
 本地打包使用 7-Zip、Windows 自带的 .NET Framework 4.x 编译器和装有 `cryptography` 的 Python。将 7z.exe 加入 PATH 或用 `-SevenZip` 指定路径。本地签名优先从同名环境变量读取私钥，未指定时读取当前用户的 `~\.hpm-opt-release\update-ed25519.key`。构建机只从密钥环境变量读取。示例命令在仓库根目录运行。
 
 ```powershell
-.\desktop\build_release.ps1 -PatchFrom 0.9.3,0.9.2,0.9.1,0.9.0,0.8.1 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\local-test
-.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 1.0.1 --require-signature
+.\desktop\build_release.ps1 -PatchFrom 1.0.1,1.0.0,0.9.3,0.9.2,0.9.1 -BaseDir "$env:TEMP\hpm-mirror" -OutputDir .\release_out\local-test
+.\.venv\Scripts\python.exe -B tools\check_release.py --folder .\release_out\local-test --version 1.0.2 --require-signature
 ```
 
 - [生成脚本](../tools/build_patches.py)从缓存或 GitHub 读取历史安装包并验证。0.7.1 至 0.7.3 使用已核对的正式版 SHA256，后续版本同时验证签名。按解包后的实际文件比较，包括 Python 依赖和前端分块。体积达到完整包 70% 的补丁会被略过。下载时按来源、大小和内容摘要区分断点，服务器不支持 Range 时从头下载。
@@ -65,7 +65,7 @@
 - [客户端](../engine/desktop_updater.py)按当前版本、目标版本及官方地址选择包，重新读取清单后下载。桌面外壳校验 Ed25519 签名和 SHA256，再检查任务占用并启动独立更新器。签名绑定包类型、起始版本、目标版本和文件摘要，因此两个镜像可以共用签名。它与 Windows Authenticode 代码签名相互独立。
 - [独立补丁](updater/Patch.cs)从当前用户的注册表核对安装位置及版本，等待主进程退出，核对旧文件后才替换。只操作清单中指定的程序文件，保留卸载程序、数据和选装组件。普通错误触发回滚，强制中断后再次运行同一补丁可恢复未完成的更新。安装完成时同步 Windows 显示版本。手动运行需要用户确认，应用内启动成功后会自动重启。
 - 0.7.1 的卸载逻辑不同。仅在干净的 Windows 发布环境中，分别从正式旧包和本次构建提取实际生成的卸载器，参与补丁校验、替换及回滚。0.7.1 至 0.7.3 的旧客户端只能手动下载补丁，软件内更新入口仍指向整包。用过自编译版本、非公开过渡补丁、缺少安装登记或手动改过程序文件时，请使用完整安装包。
-- 整包升级会在同一磁盘暂存新程序，将原程序目录和卸载器保留在安装目录下的 `.hpm-program-backups`。原有 `data`、用户配置、组件选择与外部工作区均保留。数据库首次升级时，在实际数据库旁的 `backups/db_upgrades` 创建 SQLite 快照，迁移失败时回滚。请为程序副本和数据库备份预留磁盘空间。
+- 整包升级会在同一磁盘暂存新程序，将原程序目录和卸载器保留在安装目录下的 `.hpm-program-backups`。原有 `HPM_Data`、`data`、用户配置、组件选择与外部工作区均保留。数据库首次升级时，在实际数据库旁的 `backups/db_upgrades` 创建 SQLite 快照，迁移失败时回滚。请为程序副本和数据库备份预留磁盘空间。
 
 ## 安装包内容
 
@@ -82,18 +82,28 @@
 
 用户任务库、工作区配置、密钥文件、工程、归档、文档、日志、自训练模型和本机扩展目录均不属于发布资源。PyTorch 及本地知识库的运行库和向量模型由用户选择下载，默认存放在数据目录的 `addons\` 下。
 
+## 微信助手与升级
+
+桌面端仅在本机回环地址启用微信助手。绑定信息使用当前 Windows 账户的 DPAPI 加密，保存在 `%LOCALAPPDATA%\HPM-OPT-Lab-WeChat\binding-v2.dpapi`。不要将此目录打包、同步到项目仓库或发送给他人。程序升级和更换数据目录不清除绑定。1.0.2 首次启动按正在使用的数据库路径接续旧版加密会话，保留原有自动连接开关。主动清除后，不再自动导入旧会话。多台电脑请分别管理微信授权。
+
+在「设置 → 微信只读助手」先做本机试问。测试扫码前请确认是否允许替换原 ClawBot。回复与模型数据范围、停止接收和换绑流程见[微信只读助手](../docs/WECHAT_ASSISTANT.md)。
+
 ## 数据目录与卸载
 
-「设置 → MAGIC 求解与归档」可扫描 MAGIC3D、手动验证文件和按记录查找输入、原始结果、报告与导出文件。检查求解器时不执行程序。转译和导入无需安装 MAGIC3D。默认归档在数据目录的 `magic_runs` 下，选用独立目录后直接使用所选目录，已有文件经确认后复制并逐一校验，旧文件保留。升级本身不会迁移这些文件。
+在「设置 → 仿真软件」扫描或验证本机 MAGIC3D，点「仅保存求解器」可单独保存。检查时不执行程序。转译和导入无需安装 MAGIC3D。归档默认在数据目录的 `magic_runs` 下，在「数据与存储 → 文件位置与追溯」可查输入、原始结果、报告与导出文件。需要独立归档时，在「高级设置」中选择目标并点「仅保存 MAGIC 归档」。已有文件经确认后复制并逐一校验，旧文件保留。
 
 请将数据库和 MAGIC 归档一起备份。通过本机路径选择的 CST 工程及 BO 归档中的 `magic_review` 快照仍在各自位置，也需保留。卸载时若选择删除用户数据，请先检查这些目录是否位于清理范围内。详见[工作台与复核指南](../docs/MAGIC_BO_REVIEW.md)。
 
 默认引导文件是 `%LOCALAPPDATA%\HPM_Opt\bootstrap.json`。桌面外壳和 Python 后端分别在 [backend.rs](src-tauri/src/backend.rs) 和 [project_config.py](../project_config.py) 决定数据目录。
 
 1. 显式指定的 `HPM_DATA_DIR` 优先，其次是引导文件中的 `data_dir`。
-2. 如果旧版目录 `%LOCALAPPDATA%\HPM_Opt` 已有数据，继续沿用它。只有 `bootstrap.json` 时按新安装处理。
-3. 新安装默认使用 `<安装目录>\data`，无法写入时回退到旧版目录。具体位置以「设置 → 数据与存储路径」为准。
+2. 沿用旧版 `%LOCALAPPDATA%\HPM_Opt` 下的工作区或其中的 `HPM_Data`。仅有 `bootstrap.json` 或 `bo-mcp-clients` 时继续查找安装目录中已有的 `data`、`HPM_Data`。
+3. 新安装默认使用 `<安装目录>\HPM_Data`，无法写入时回退到 `%LOCALAPPDATA%\HPM_Opt\HPM_Data`。
+
+首次引导和「设置 → 数据与存储」都接受父目录或已有的 `HPM_Data`。新位置在彻底退出并重启后生效。保存时同步桌面设置，覆盖目标设置前先在同目录备份为 `settings.json.bak_时间戳`。切换前请结束仿真和 MAGIC 队列。显式关联的数据库、工程副本、AI 文档和独立 MAGIC 归档继续沿用。若保留独立数据库，已有的默认 MAGIC 归档也会保留关联。
+
+「文件位置与追溯」显示当前使用的文件。只改位置不会移动旧数据库和仿真文件。需要迁移时，重启后展开「导入历史数据」，核对源、目标以及覆盖范围。没有列入导入清单的工程和文档需要单独备份。
 
 升级前先备份工作区。`app\` 和 `runtime\` 由安装器管理，不要把个人文件放进去。普通卸载会移除程序文件和快捷方式，保留数据及上次安装位置。重装时使用原位置即可复用保留的数据。
 
-选择「同时删除数据目录」会删除 `<安装目录>\data`、`%LOCALAPPDATA%\HPM_Opt`、`%LOCALAPPDATA%\HPM-OPT-Lab-WeChat` 以及该程序的 WebView 缓存。位于这些路径之外的工作区会留下。卸载时不会沿目录联接继续删除目标文件。旧版卸载器的行为可能不同，卸载旧版时请先备份并取消勾选删除数据。
+选择「同时删除数据目录」会删除 `<安装目录>\HPM_Data`、`<安装目录>\data`、`%LOCALAPPDATA%\HPM_Opt`、`%LOCALAPPDATA%\HPM-OPT-Lab-WeChat` 以及该程序的 WebView 缓存。位于这些路径之外的工作区会留下。卸载时不会沿目录联接继续删除目标文件。旧版卸载器的行为可能不同，卸载旧版时请先备份并取消勾选删除数据。

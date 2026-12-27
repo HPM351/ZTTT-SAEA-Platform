@@ -75,7 +75,7 @@ class DownloadPageTests(unittest.TestCase):
     def test_installation_guide_covers_first_run_and_both_data_choices(self):
         out = page.render_page(_manifest(GITHUB_URL), None)
         for text in ("WebView2", "暂不配置 CST", "彻底退出", "卸载", "默认保留数据", "旧版", "仍要运行",
-                     "MAGIC 求解与归档", "无需安装求解器", "MAGIC3D"):
+                     "HPM_Data", "高级设置", "设置 → 仿真软件", "无需安装求解器", "MAGIC3D"):
             self.assertIn(text, out)
 
     def test_unreadable_gitee_manifest_falls_back_to_github(self):

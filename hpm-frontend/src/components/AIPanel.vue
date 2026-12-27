@@ -120,7 +120,7 @@
           />
         </div>
 
-        <!-- 文档模式：上传文档、已上传的清单。存到哪里在设置页“数据与存储路径”里定 -->
+        <!-- 文档模式：上传文档、已上传的清单。存到哪里在设置页“数据与存储 → 高级设置”里定 -->
         <div v-if="mode === 'docs'" class="ai-docs-bar">
           <button type="button" class="ai-doc-btn" :disabled="uploading" @click="fileInput?.click()">
             <Upload :size="13" :stroke-width="1.9" aria-hidden="true" />

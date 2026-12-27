@@ -484,21 +484,28 @@ fn default_local_app_dir() -> PathBuf {
     env::temp_dir().join("HPM_Opt")
 }
 
-/// The data folder when nothing else says where it is. The back end applies the same order in
-/// project_config.get_data_dir, so keep the two in step:
-/// 1. The data folder of an earlier version (%LOCALAPPDATA%\HPM_Opt) stays in use as soon as it holds anything
-///    but bootstrap.json, so an upgrade finds the settings, archives and components already there.
-/// 2. Existing <install>\data stays selected even if temporarily read-only.
-/// 3. Fall back to %LOCALAPPDATA%\HPM_Opt for a new installation without a writable data directory.
+/// Match project_config.existing_desktop_data_dir. Never silently move an existing workspace.
 fn resolve_default_data_dir(install_dir: Option<&Path>, legacy_dir: &Path) -> PathBuf {
     if folder_in_use(legacy_dir) {
+        let fallback = legacy_dir.join("HPM_Data");
+        if fallback.is_dir()
+            && !["settings.json", "saea_data.db", "bo_runs", "magic_runs"]
+                .iter().any(|name| legacy_dir.join(name).exists())
+        {
+            return fallback;
+        }
         return legacy_dir.to_path_buf();
     }
     if let Some(install) = install_dir {
-        let candidate = install.join("data");
+        let old = install.join("data");
+        if folder_in_use(&old) {
+            return old;
+        }
+        let candidate = install.join("HPM_Data");
         if folder_in_use(&candidate) || can_write_in(&candidate) {
             return candidate;
         }
+        return legacy_dir.join("HPM_Data");
     }
     legacy_dir.to_path_buf()
 }
@@ -507,7 +514,9 @@ fn resolve_default_data_dir(install_dir: Option<&Path>, legacy_dir: &Path) -> Pa
 /// does not count.
 fn folder_in_use(dir: &Path) -> bool {
     match fs::read_dir(dir) {
-        Ok(entries) => entries.flatten().any(|entry| entry.file_name().to_string_lossy() != "bootstrap.json"),
+        Ok(entries) => entries.flatten().any(|entry| {
+            !matches!(entry.file_name().to_str(), Some("bootstrap.json" | "bo-mcp-clients"))
+        }),
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => true,
         Err(_) => false,
     }
@@ -628,13 +637,14 @@ fn resolve_launch_config() -> LaunchConfig {
         .unwrap_or_else(|| default_local_app_dir().join("bootstrap.json"));
 
     let legacy_data_dir = default_local_app_dir();
-    let default_data_dir = resolve_default_data_dir(packaged_install_dir().as_deref(), &legacy_data_dir);
 
     // An empty HPM_DATA_DIR counts as not set.
     let data_dir = match env::var("HPM_DATA_DIR").ok().filter(|s| !s.trim().is_empty()) {
         Some(explicit) => PathBuf::from(explicit.trim()),
         None if is_dev_hot_mode => app_dir.clone(),
-        None => read_bootstrap_data_dir(&bootstrap_file).unwrap_or(default_data_dir),
+        None => read_bootstrap_data_dir(&bootstrap_file).unwrap_or_else(|| {
+            resolve_default_data_dir(packaged_install_dir().as_deref(), &legacy_data_dir)
+        }),
     };
 
     let settings_file = env::var("HPM_SETTINGS_FILE")
@@ -767,9 +777,21 @@ mod default_data_dir_tests {
         let root = scratch();
         let (install, legacy) = (install_layout(&root), legacy_layout(&root));
         let chosen = resolve_default_data_dir(Some(&install), &legacy);
-        assert_eq!(chosen, install.join("data"));
+        assert_eq!(chosen, install.join("HPM_Data"));
         assert!(chosen.is_dir());
         assert_eq!(fs::read_dir(&chosen).unwrap().count(), 0, "the probe leaves nothing behind");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_existing_install_data_folder_survives_an_upgrade() {
+        let root = scratch();
+        let (install, legacy) = (install_layout(&root), legacy_layout(&root));
+        fs::create_dir_all(install.join("data")).unwrap();
+        fs::create_dir_all(legacy.join("bo-mcp-clients")).unwrap();
+        fs::write(install.join("data").join("settings.json"), b"{}").unwrap();
+        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), install.join("data"));
+        assert!(!install.join("HPM_Data").exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -779,7 +801,7 @@ mod default_data_dir_tests {
         let (install, legacy) = (install_layout(&root), legacy_layout(&root));
         fs::write(legacy.join("settings.json"), b"{}").unwrap();
         assert_eq!(resolve_default_data_dir(Some(&install), &legacy), legacy);
-        assert!(!install.join("data").exists(), "no second data folder is started beside the first");
+        assert!(!install.join("HPM_Data").exists(), "no second data folder is started beside the first");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -789,7 +811,7 @@ mod default_data_dir_tests {
         let root = scratch();
         let (install, legacy) = (install_layout(&root), legacy_layout(&root));
         fs::write(legacy.join("bootstrap.json"), b"{}").unwrap();
-        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), install.join("data"));
+        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), install.join("HPM_Data"));
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -797,10 +819,10 @@ mod default_data_dir_tests {
     fn an_install_folder_that_cannot_take_the_data_folder_falls_back_and_is_left_as_it_was() {
         let root = scratch();
         let (install, legacy) = (install_layout(&root), legacy_layout(&root));
-        // Something else already uses the name "data", so the folder cannot be created there.
-        fs::write(install.join("data"), b"not a folder").unwrap();
-        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), legacy);
-        assert_eq!(fs::read(install.join("data")).unwrap(), b"not a folder");
+        // Something else already uses the name "HPM_Data", so the folder cannot be created there.
+        fs::write(install.join("HPM_Data"), b"not a folder").unwrap();
+        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), legacy.join("HPM_Data"));
+        assert_eq!(fs::read(install.join("HPM_Data")).unwrap(), b"not a folder");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -810,7 +832,7 @@ mod default_data_dir_tests {
         let install = install_layout(&root);
         let legacy = root.join("Local").join("HPM_Opt");
         assert!(!legacy.exists());
-        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), install.join("data"));
+        assert_eq!(resolve_default_data_dir(Some(&install), &legacy), install.join("HPM_Data"));
         fs::remove_dir_all(&root).unwrap();
     }
 

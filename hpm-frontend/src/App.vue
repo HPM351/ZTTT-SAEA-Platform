@@ -225,7 +225,7 @@
           </div>
         </div>
         <PlatformManual />
-        <CstSetupModal ref="cstSetupModalRef" :blocked="updatePromptVisible" @visibility="onCstSetupVisibility" />
+        <CstSetupModal ref="cstSetupModalRef" :blocked="updatePromptVisible" @visibility="onCstSetupVisibility" @completed="setupResult = $event" />
         <AddonSetupModal ref="addonSetupModalRef" :blocked="cstSetupVisible || updatePromptVisible"
           @visibility="addonSetupVisible = $event" />
         <n-modal
@@ -365,6 +365,8 @@ const setTheme = (nextDark) => {
 provide("setGlobalTheme", setTheme);
 
 const cstSetupModalRef = ref(null);
+const setupResult = ref(null);
+provide("cstSetupResult", setupResult);
 // CST 引导窗口开着时，选装组件的下载页先等一等，两个窗口不同时弹
 const cstSetupVisible = ref(false);
 const onCstSetupVisibility = (value) => {

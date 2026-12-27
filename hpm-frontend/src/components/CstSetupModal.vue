@@ -12,9 +12,9 @@
           <Cpu :size="16" :stroke-width="2" aria-hidden="true" />
           <span>首次启动环境配置</span>
         </div>
-        <h2 id="cst-setup-title" class="setup-title">配置 CST 路径与实验数据库</h2>
+        <h2 id="cst-setup-title" class="setup-title">配置仿真软件和数据目录</h2>
         <p class="setup-desc">
-          定位本机 <strong>CST Studio Suite</strong> 安装目录，并选择新建空数据库或直接指向已有数据库（<code>saea_data.db</code>）。
+          选择 <strong>CST Studio Suite</strong> 安装位置和一个数据目录。只使用 MAGIC 时可以暂不配置 CST。
         </p>
       </div>
 
@@ -85,106 +85,81 @@
         </div>
       </div>
 
-      <!-- ================= 第二块：数据库存放方式 ================= -->
       <div class="setup-block">
         <div class="section-row">
-          <span class="section-label">2. 实验数据库（saea_data.db）</span>
+          <label for="setup-workspace" class="section-label">2. HPM_Data 文件夹位置</label>
+          <n-button v-if="rootChanged" size="tiny" quaternary @click="newDbDir = initialDbSelection.root">撤销选择</n-button>
         </div>
-
-        <div class="mode-switch" role="radiogroup" aria-label="数据库初始化方式">
-          <button
-            type="button"
-            class="mode-option"
-            :class="{ 'is-selected': dbMode === 'new' }"
-            @click="switchDbMode('new')"
-          >
-            <div class="mode-title">
-              <Database :size="15" />
-              <span>使用数据库目录</span>
+        <div class="path-input-row">
+          <n-input v-model:value="newDbDir" :input-props="{id:'setup-workspace'}"
+            placeholder="选择 HPM_Data 或它的上级目录" />
+          <n-button secondary @click="browseNewDbDir">
+            <template #icon><FolderOpen :size="15" /></template>选择位置
+          </n-button>
+        </div>
+        <div v-if="!newDbDir.trim()" class="db-hint">请选择 HPM_Data 的位置，或撤销选择。</div>
+        <div v-else-if="rootChanged" class="db-hint">
+          重启后使用 <code>{{ storageRoot(newDbDir) }}</code>。原库和归档不会自动迁移，目标已有设置会先备份。
+        </div>
+        <div v-else-if="pendingRoot" class="db-hint">已保存新位置，重启后生效。当前仍使用原目录。</div>
+        <div v-else class="db-hint">
+          选择父目录时自动添加 HPM_Data。默认在这里保存数据库、仿真归档和文档。可在设置中单独指定路径。
+        </div>
+        <details class="setup-advanced">
+          <summary>高级设置 · {{ dbMode === "existing" ? "已单独关联数据库" : "关联已有数据库" }}</summary>
+          <n-checkbox :checked="dbMode === 'existing'" @update:checked="v => switchDbMode(v ? 'existing' : 'new')">
+            单独使用已有的 saea_data.db 文件
+          </n-checkbox>
+          <div v-if="dbMode === 'existing'" class="db-subpanel">
+            <div class="path-input-row">
+              <n-input
+                v-model:value="existingDbPath"
+                placeholder="选择已有的 saea_data.db 文件路径"
+                clearable
+                @update:value="dbInspect = null"
+                @blur="inspectExistingDb"
+              />
+              <n-button secondary @click="browseExistingDbFile">
+                <template #icon><FolderOpen :size="15" /></template>
+                选 .db 文件
+              </n-button>
             </div>
-            <div class="mode-sub">首次使用时创建数据库，目录中已有同名库时沿用</div>
-          </button>
 
-          <button
-            type="button"
-            class="mode-option"
-            :class="{ 'is-selected': dbMode === 'existing' }"
-            @click="switchDbMode('existing')"
-          >
-            <div class="mode-title">
-              <HardDrive :size="15" />
-              <span>指向已有数据库</span>
-            </div>
-            <div class="mode-sub">直接沿用已有 saea_data.db，零拷贝保留历史记录</div>
-          </button>
-        </div>
-
-        <!-- 新建模式 -->
-        <div v-if="dbMode === 'new'" class="db-subpanel">
-          <div class="path-input-row">
-            <n-input
-              v-model:value="newDbDir"
-              placeholder="数据库存放目录（留空则使用默认数据目录）"
-              clearable
-            />
-            <n-button secondary @click="browseNewDbDir">
-              <template #icon><FolderOpen :size="15" /></template>
-              选目录
-            </n-button>
-          </div>
-          <div class="db-hint">将在该目录下自动初始化 <code>saea_data.db</code> 及所有数据表。</div>
-        </div>
-
-        <!-- 已有库模式 -->
-        <div v-else class="db-subpanel">
-          <div class="path-input-row">
-            <n-input
-              v-model:value="existingDbPath"
-              placeholder="选择已有的 saea_data.db 文件路径"
-              clearable
-              @update:value="dbInspect = null"
-              @blur="inspectExistingDb"
-            />
-            <n-button secondary @click="browseExistingDbFile">
-              <template #icon><FolderOpen :size="15" /></template>
-              选 .db 文件
-            </n-button>
-          </div>
-
-          <div
-            v-if="dbInspect"
-            class="verify-banner"
-            :class="dbInspect.is_valid_sqlite ? 'is-ok' : 'is-err'"
-          >
-            <CheckCircle2 v-if="dbInspect.is_valid_sqlite" :size="15" class="banner-icon" />
-            <AlertCircle v-else :size="15" class="banner-icon" />
-            <div class="banner-text">
-              <div>{{ dbInspect.detail }}</div>
-              <div
-                v-if="dbInspect.is_valid_sqlite && (dbInspect.sibling_bo_runs || dbInspect.sibling_configs)"
-                class="sibling-check"
-              >
-                <n-checkbox v-model:checked="linkSiblingWorkspace" size="small">
-                  自动联动同级目录的
-                  <span v-if="dbInspect.sibling_bo_runs">
-                    BO 归档（{{ dbInspect.sibling_bo_runs_count }} 个任务）
-                  </span>
-                  <span v-if="dbInspect.sibling_bo_runs && dbInspect.sibling_configs">与</span>
-                  <span v-if="dbInspect.sibling_configs">
-                    页面配置（{{ dbInspect.sibling_configs_count }} 份）
-                  </span>
-                  ，避免历史 LLM 记录和灵敏度来源缺失
-                </n-checkbox>
+            <div
+              v-if="dbInspect"
+              class="verify-banner"
+              :class="dbInspect.is_valid_sqlite ? 'is-ok' : 'is-err'"
+            >
+              <CheckCircle2 v-if="dbInspect.is_valid_sqlite" :size="15" class="banner-icon" />
+              <AlertCircle v-else :size="15" class="banner-icon" />
+              <div class="banner-text">
+                <div>{{ dbInspect.detail }}</div>
+                <div
+                  v-if="dbInspect.is_valid_sqlite && (dbInspect.sibling_bo_runs || dbInspect.sibling_configs)"
+                  class="sibling-check"
+                >
+                  <n-checkbox v-model:checked="linkSiblingWorkspace" size="small">
+                    自动联动同级目录的
+                    <span v-if="dbInspect.sibling_bo_runs">
+                      BO 归档（{{ dbInspect.sibling_bo_runs_count }} 个任务）
+                    </span>
+                    <span v-if="dbInspect.sibling_bo_runs && dbInspect.sibling_configs">与</span>
+                    <span v-if="dbInspect.sibling_configs">
+                      页面配置（{{ dbInspect.sibling_configs_count }} 份）
+                    </span>
+                    ，避免历史 LLM 记录和灵敏度来源缺失
+                  </n-checkbox>
+                </div>
               </div>
             </div>
           </div>
-        </div>
+        </details>
       </div>
 
       <!-- 操作区 -->
       <div class="setup-footer">
         <button type="button" class="skip-link" :disabled="submitting || (dbMode === 'existing' && !existingDbPath.trim())" @click="skipForNow">
-          保存数据库选择，暂不配置 CST
+          保存并暂不配置 CST
         </button>
         <div class="footer-actions">
           <n-button
@@ -193,7 +168,7 @@
             :disabled="!selectedPath.trim() || (dbMode === 'existing' && !existingDbPath.trim())"
             @click="confirmAndEnter"
           >
-            识别并进入平台
+            {{ rootChanged ? "识别并保存" : "识别并进入平台" }}
           </n-button>
         </div>
       </div>
@@ -202,18 +177,17 @@
 </template>
 
 <script setup>
-import { ref, onMounted, watch } from "vue";
+import { computed, ref, onMounted, watch } from "vue";
 import axios from "axios";
 import { useMessage } from "naive-ui";
 import {
   AlertCircle,
   CheckCircle2,
   Cpu,
-  Database,
   FolderOpen,
-  HardDrive,
   RefreshCw,
 } from "lucide-vue-next";
+import { childPath, samePath, setupLocation, storageRoot } from "../utils/workspacePaths";
 import { browseDirectory, browseFile } from "../utils/desktopBridge";
 
 // completed：引导做完或跳过；visibility：窗口开着还是关着（App 用它错开别的引导窗口）
@@ -252,6 +226,10 @@ const existingDbPath = ref("");
 const dbInspect = ref(null);
 const linkSiblingWorkspace = ref(true);
 const initialDbSelection = ref(null);
+const pendingRoot = ref(false);
+const rootChanged = computed(() => Boolean(initialDbSelection.value
+  && !samePath(newDbDir.value, initialDbSelection.value.root)
+  && !samePath(storageRoot(newDbDir.value), initialDbSelection.value.root)));
 
 const isSamePath = (a, b) =>
   Boolean(a && b && a.trim().toLowerCase() === b.trim().toLowerCase());
@@ -293,20 +271,14 @@ const loadStatus = async (forceOpen = false) => {
       selectedPath.value = detectedList.value[0].install_dir;
     }
 
-    newDbDir.value = data.db_path && data.db_mode !== "existing"
-      ? data.db_path.replace(/[\\/]saea_data\.db$/i, "")
-      : data.default_data_dir || "";
+    newDbDir.value = data.configured_data_dir || data.default_data_dir || "";
     linkSiblingWorkspace.value = true;
-    if (data.db_mode === "existing" && data.db_path) {
-      dbMode.value = "existing";
-      existingDbPath.value = data.db_path;
-    } else {
-      dbMode.value = "new";
-    }
-
-    initialDbSelection.value = data.setup_completed || data.cst_setup_skipped
-      ? { mode: dbMode.value, path: dbMode.value === "existing" ? existingDbPath.value : newDbDir.value }
-      : null;
+    pendingRoot.value = !samePath(newDbDir.value, data.default_data_dir);
+    const configured = data.configured_db_path || data.db_path;
+    const custom = configured && !samePath(configured, childPath(newDbDir.value, "saea_data.db"));
+    dbMode.value = custom ? "existing" : "new";
+    existingDbPath.value = custom ? configured : "";
+    initialDbSelection.value = { mode: dbMode.value, root: newDbDir.value, path: existingDbPath.value };
     if (forceOpen || data.needs_cst_setup) {
       onPathEdited();
       dbInspect.value = null;
@@ -364,11 +336,11 @@ const browseCstDir = async () => {
 const browseNewDbDir = async () => {
   try {
     const res = await browseDirectory({
-      title: "选择新数据库存放目录",
+      title: "选择 HPM_Data 或它的上级目录",
       initialDir: newDbDir.value || "",
     });
     if (res.status === "success" && res.path) {
-      newDbDir.value = res.path;
+      newDbDir.value = samePath(res.path, initialDbSelection.value.root) ? initialDbSelection.value.root : storageRoot(res.path);
     } else if (res.status === "error") {
       message.warning(res.message || "无法打开目录选择框");
     }
@@ -447,24 +419,17 @@ const testPath = async () => {
   }
 };
 
-const buildDbPayload = () => {
-  const mode = dbMode.value;
-  const path = mode === "existing" ? existingDbPath.value.trim() : newDbDir.value.trim();
-  const initial = initialDbSelection.value;
-  if (initial && initial.mode === mode && initial.path === path && linkSiblingWorkspace.value) {
-    return { db_mode: "keep" };
-  }
-  return { db_mode: mode, db_path: path, link_sibling_workspace: Boolean(linkSiblingWorkspace.value) };
-};
+const buildDbPayload = () => setupLocation(
+  dbMode.value, existingDbPath.value, newDbDir.value, initialDbSelection.value, linkSiblingWorkspace.value,
+);
 
 const completeSetup = async (options) => {
   const db = buildDbPayload();
   const res = await axios.post("/api/setup/complete_cst", { ...options, ...db });
-  // restart_required 仅表示部分路径需要重启生效，数据库已经切换。
-  if (db.db_mode !== "keep" && res.data.status === "success") {
+  if (db.db_mode && db.db_mode !== "keep" && res.data.status === "success") {
     window.dispatchEvent(new CustomEvent("hpm-workspace-changed"));
   }
-  return res;
+  return { data: { ...res.data, workspaceChanged: Boolean(db.workspace_root || db.db_mode !== "keep") } };
 };
 
 const confirmAndEnter = async () => {
@@ -482,7 +447,7 @@ const confirmAndEnter = async () => {
       requiresConfirm: false,
       detail: res.data.detail || "配置完成",
     };
-    if (res.data.restart_required) message.warning("配置已保存，请重启应用以切换数据库。");
+    if (res.data.restart_required) message.warning(res.data.message || "请重启应用以切换数据目录。");
     else message.success(res.data.message || "环境配置完成");
     visible.value = false;
     emit("completed", res.data);
@@ -504,7 +469,7 @@ const skipForNow = async () => {
   try {
     const res = await completeSetup({ skip: true });
     visible.value = false;
-    if (res.data.restart_required) message.warning("已跳过 CST 配置，请重启应用以切换数据库。");
+    if (res.data.restart_required) message.warning(res.data.message || "请重启应用以切换数据目录。");
     else message.info(res.data.message || "已保存数据库选择，可随时在设置中配置 CST。");
     emit("completed", res.data);
   } catch (err) {
@@ -673,47 +638,11 @@ onMounted(() => {
   align-items: center;
 }
 
-.mode-switch {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.mode-option {
-  appearance: none;
-  text-align: left;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border-default);
-  background-color: var(--surface-card);
-  color: var(--text-primary);
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  transition:
-    border-color var(--dur-fast) var(--ease-out),
-    background-color var(--dur-fast) var(--ease-out);
-}
-
-.mode-option.is-selected {
-  border-color: var(--accent-primary-solid);
-  background-color: var(--accent-primary-soft);
-}
-
-.mode-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--fs-body);
-  font-weight: 600;
-}
-
-.mode-sub {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  line-height: 1.4;
-}
+.setup-advanced { font-size:var(--fs-caption); color:var(--text-secondary); }
+.setup-advanced summary { cursor:pointer; color:var(--accent-primary); padding:4px 0; }
+.setup-advanced[open] summary { margin-bottom:6px; }
+.setup-advanced .db-subpanel { margin-top:10px; }
+.db-hint { line-height:1.6; overflow-wrap:anywhere; }
 
 .db-subpanel {
   display: flex;
@@ -802,8 +731,8 @@ onMounted(() => {
 }
 
 @media (max-width: 600px) {
-  .mode-switch {
-    grid-template-columns: 1fr;
-  }
+  .setup-modal-card { padding: 16px; }
+  .path-input-row { flex-wrap: wrap; }
+  .path-input-row .n-input { flex: 1 1 180px; }
 }
 </style>

@@ -327,6 +327,7 @@ Function HpmValidateTarget
   StrCmp "$PreviousInstallDir" "" check_target
   StrCmp "$PreviousInstallDir" "$INSTDIR" check_target
   IfFileExists "$PreviousInstallDir\${MAINBINARYNAME}.exe" keep_original
+  IfFileExists "$PreviousInstallDir\HPM_Data\*.*" keep_original
   IfFileExists "$PreviousInstallDir\data\*.*" keep_original check_target
   keep_original:
     Pop $1
@@ -337,6 +338,7 @@ Function HpmValidateTarget
   !insertmacro HpmRejectLink "$INSTDIR"
   !insertmacro HpmRejectLink "$INSTDIR\app"
   !insertmacro HpmRejectLink "$INSTDIR\runtime"
+  !insertmacro HpmRejectLink "$INSTDIR\HPM_Data"
   !insertmacro HpmRejectLink "$INSTDIR\data"
   !insertmacro HpmRejectLink "$INSTDIR\.hpm-program-backups"
   !insertmacro HpmRejectLink "$INSTDIR\.hpm-full-pending"
@@ -357,6 +359,7 @@ Function HpmValidateTarget
   StrCmp "$1" "$INSTDIR" done
   IfFileExists "$INSTDIR\.hpm-program-backups\*.*" invalid
   IfFileExists "$INSTDIR\addon_selection.json" invalid
+  IfFileExists "$INSTDIR\HPM_Data\*.*" invalid
   IfFileExists "$INSTDIR\data\*.*" invalid done
   existing:
     IfFileExists "$INSTDIR\app\main.py" done
@@ -966,11 +969,9 @@ Section Uninstall
     Call un.HpmRemoveTree
     Push "$LOCALAPPDATA\${BUNDLEID}"
     Call un.HpmRemoveTree
-    ; HPM: the same tick also removes the program's own data folder: the database, the task archives, the
-    ; settings, the law library copy and the downloaded optional components. It is <install>\data since this
-    ; version and was %LOCALAPPDATA%\HPM_Opt before, so both go. Without the tick they stay, so a later
-    ; installation goes on with the same data. A data folder moved elsewhere in the program's settings is not
-    ; looked up here and stays.
+    ; Explicit data removal only. Never follow a configured external workspace.
+    Push "$INSTDIR\HPM_Data"
+    Call un.HpmRemoveTree
     Push "$LOCALAPPDATA\HPM_Opt"
     Call un.HpmRemoveTree
     Push "$LOCALAPPDATA\HPM-OPT-Lab-WeChat"

@@ -19,6 +19,7 @@ dist/
 .vscode/
 
 # 数据库
+HPM_Data/
 *.db
 *.db-shm
 *.db-wal

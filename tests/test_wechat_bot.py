@@ -15,7 +15,7 @@ import database
 from engine import api_settings, api_wechat
 from engine.wechat_bot import COMMANDS, HELP, WechatBot, answer, incoming, parse
 from engine.wechat_ilink import Account, Cancelled, Expired, Problem, Transient
-from engine.wechat_session import SessionStore, session_path
+from engine.wechat_session import SessionStore, legacy_path, session_path
 
 
 def owner():
@@ -163,11 +163,40 @@ class BotTests(unittest.TestCase):
         self.wait_for(state="online")
         self.wire.events.put({"msgs": [message("帮助")]})
         self.wire.events.put(Expired("微信会话失效"))
-        self.wait_for(state="error", auto_start=False)
-        self.assertFalse(self.store.load()[1])
+        self.wait_for(state="error", auto_start=True, bound=True)
+        self.assertTrue(self.store.load()[1])
         self.assertEqual(self.wire.replies, [])
 
-    def test_stop_while_reading_blocks_delivery_and_workspace_rebind_is_manual(self):
+    def test_server_cooling_period_keeps_owner_and_resumes_without_pairing(self):
+        self.store.save(owner(), True)
+        self.bot.startup()
+        self.wait_for(state="online")
+        self.wire.events.put(Expired("暂时不可用", retry_after=1))
+        self.wait_for(state="retry", bound=True, auto_start=True)
+        self.wire.events.put({"msgs": [message("帮助")]})
+        self.wait_for(state="online", reply_count=1)
+        self.assertEqual(self.wire.replies, [("test-context", HELP)])
+        self.assertTrue(self.store.load()[1])
+
+    def test_restart_observes_server_pause_and_stop_interrupts_wait(self):
+        self.store.save(owner(), True)
+        self.bot.startup()
+        self.wait_for(state="online")
+        self.wire.events.put(Expired("请暂停", retry_after=3600))
+        self.wait_for(state="retry")
+        deadline = self.store.load()[0].resume_at
+        self.assertGreater(deadline, time.time() + 3500)
+        self.bot.shutdown()
+        self.wire = Wire()
+        self.wire.updates = Mock(side_effect=AssertionError("poll before pause elapsed"))
+        self.bot.startup()
+        self.wait_for(state="retry", auto_start=True)
+        self.wire.updates.assert_not_called()
+        self.assertTrue(self.bot.stop()["bound"])
+        self.assertEqual(self.store.load()[0].resume_at, deadline)
+        self.assertFalse(self.store.load()[1])
+
+    def test_switch_workspace_discards_old_delivery_but_keeps_owner_and_preferences(self):
         self.store.save(owner(), True)
         started, resume = threading.Event(), threading.Event()
         self.bot.respond = lambda *_: (started.set(), resume.wait(3), "旧回复")[-1]
@@ -176,19 +205,39 @@ class BotTests(unittest.TestCase):
         self.wire.events.put({"msgs": [message(message_id=1, create_time_ms=self.bot.connection.started_ms - 10),
                                        message(message_id=2)]})
         self.assertTrue(started.wait(2))
-        other = MemoryStore()
-        other.save(owner(), True)
-        with patch("engine.wechat_bot.session_path", return_value=None), \
-                patch("engine.wechat_bot.SessionStore", return_value=other), \
-                patch.object(api_wechat, "assistant", self.bot), \
+        old = self.wire
+        self.wire = Wire()
+        with patch.object(api_wechat, "assistant", self.bot), \
                 patch.dict(os.environ, HPM_DESKTOP_MODE="1"):
             with api_settings._switch_wechat_workspace():
                 self.assertIsNone(self.bot.connection)
-                self.assertTrue(self.wire.closed.is_set())
+                self.assertTrue(old.closed.is_set())
+        resume.set()
+        self.wait_for(state="online", saved=True, auto_start=True, reply_count=0)
+        self.assertIs(self.bot.store, self.store)
+        self.assertTrue(self.store.load()[1])
+        self.bot.respond = lambda *_: "新回复"
+        self.wire.events.put({"msgs": [message(message_id=3)]})
+        self.wait_for(reply_count=1)
+        self.assertEqual(self.wire.replies, [("test-context", "新回复")])
+        self.assertEqual(old.replies, [])
+        self.bot.stop()
+        with self.bot.changing_workspace():
+            pass
+        self.wait_for(state="idle", bound=True, auto_start=False)
+
+    def test_stop_while_reading_blocks_delivery(self):
+        self.store.save(owner(), True)
+        started, resume = threading.Event(), threading.Event()
+        self.bot.respond = lambda *_: (started.set(), resume.wait(3), "旧回复")[-1]
+        self.bot.startup()
+        self.wait_for(state="online")
+        self.wire.events.put({"msgs": [message()]})
+        self.assertTrue(started.wait(2))
+        self.bot.stop()
         resume.set()
         self.wait_for(state="idle", saved=True, auto_start=False, reply_count=0)
-        self.assertIs(self.bot.store, other)
-        self.assertFalse(other.load()[1])
+        self.assertFalse(self.store.load()[1])
         self.assertEqual(self.wire.replies, [])
 
     def test_send_failure_is_not_automatically_replayed(self):
@@ -222,7 +271,7 @@ class BotTests(unittest.TestCase):
                     SessionStore(None).save(owner(), True)
                 return
             with patch.object(database, "DB_PATH", str(Path(tmp) / "b.db")):
-                self.assertNotEqual(path, session_path())
+                self.assertEqual(path, session_path())
             self.assertTrue(path.is_relative_to(Path(tmp)))
             store = SessionStore(path)
             store.save(owner(), True)
@@ -234,7 +283,37 @@ class BotTests(unittest.TestCase):
             with self.assertRaises(Problem):
                 store.load()
             store.forget()
-            self.assertEqual(list(path.parent.iterdir()), [])
+            self.assertEqual([p.name for p in path.parent.iterdir()], ["binding-v2.disabled"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
+    def test_upgrade_only_adopts_previous_matching_db_and_forget_cannot_resurrect_other_db(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp):
+            path = session_path()
+            store = SessionStore(path)
+            with patch.object(database, "DB_PATH", str(Path(tmp) / "old.db")):
+                old = SessionStore(legacy_path(path.parent))
+                old.save(owner(), True)
+                payload = old.path.read_bytes()
+            with patch.object(database, "DB_PATH", str(Path(tmp) / "other.db")):
+                store.adopt_previous()
+                self.assertFalse(store.exists())
+                other = SessionStore(legacy_path(path.parent))
+                other.save(Account("other", "other-bot", "other-token"), False)
+            with patch.object(database, "DB_PATH", str(Path(tmp) / "old.db")):
+                self.bot.store = store
+                self.bot.startup()
+                self.wait_for(state="online", saved=True, auto_start=True)
+                self.assertTrue(self.bot.status()["bound"])
+                self.assertFalse(old.exists())
+                self.assertEqual(path.read_bytes(), payload)
+                self.bot.shutdown()
+            with patch.object(database, "DB_PATH", str(Path(tmp) / "other.db")):
+                store.adopt_previous()
+                self.assertEqual(store.load(), (owner(), True))
+                store.forget()
+                store.adopt_previous()
+                self.assertFalse(store.exists())
+                self.assertTrue(other.exists())
 
 
 class DesktopApiTests(unittest.TestCase):
@@ -278,10 +357,22 @@ class DesktopApiTests(unittest.TestCase):
             self.assertEqual(self.get("status").status_code, 403)
         with patch.dict(os.environ, HPM_DESKTOP_MODE="0"):
             self.post("pair", {}, 403)
+            self.post("ask", {}, 403)
         remote = TestClient(self.client.app, client=("192.0.2.5", 4321))
         self.addCleanup(remote.close)
         self.assertEqual(remote.get(path, headers=self.headers).status_code, 403)
         self.assertIsNone(self.bot.connection)
+
+    def test_local_conversation_never_sends_a_message_or_echoes_invalid_payload(self):
+        data = {"text": "帮助", "conversation": "trial-local-0001"}
+        result = self.post("ask", data)
+        self.assertEqual(result.headers["cache-control"], "no-store")
+        self.assertEqual(result.json(), {"text": HELP})
+        self.assertEqual(self.wire.replies, [])
+        self.assertIsNone(self.bot.connection)
+        for invalid in [dict(data, extra="private-question"), dict(data, text="private-question" * 1201),
+                        dict(data, conversation="private-question/"), "private-question", {}, None]:
+            self.assertNotIn("private-question", self.post("ask", invalid, 400).text)
 
     def test_preview_and_complete_lifecycle(self):
         status = self.get("status")
@@ -291,14 +382,14 @@ class DesktopApiTests(unittest.TestCase):
         self.assertEqual(self.get("preview?query=delete").status_code, 400)
         self.assertEqual(self.get("preview?query=progress&index=6").status_code, 422)
         self.post("start", status=409)
-        self.post("pair", {"remember": True})
+        self.post("pair", {})
         self.assertEqual(self.wait_for("qr")["qr"], "test-only")
         self.wire.scan.set()
         self.wait_for("pin")
         self.assertNotIn("0123", self.post("pin", {"pin": ["0123"]}, 400).text)
         self.assertNotIn("0123", self.post("pin", {"pin": "0123_"}, 409).text)
         self.post("pin", {"pin": "0123"})
-        self.wait_for("online")
+        self.assertTrue(self.wait_for("online")["auto_start"])
         for secret in ("test-context", "test-owner", "test-token", "test-bot", "test-only", "0123"):
             self.assertNotIn(secret, self.get("status").text)
         self.assertTrue(self.post("preferences", {"auto_start": True}).json()["auto_start"])

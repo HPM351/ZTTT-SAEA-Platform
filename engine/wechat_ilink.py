@@ -26,7 +26,9 @@ class Transient(Problem):
 
 
 class Expired(Problem):
-    pass
+    def __init__(self, message, *, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class Cancelled(Exception):
@@ -56,6 +58,7 @@ class Account:
     base: str = BASE
     cursor: str = ""
     seen: list = field(default_factory=list)
+    resume_at: float = 0.0
 
     def __post_init__(self):
         self.base = clean_base(self.base)
@@ -63,17 +66,22 @@ class Account:
             required(vars(self), key)
         if not self.token.isascii():
             raise Problem("微信凭据格式异常。")
+        if type(self.resume_at) not in (int, float) or not 0 <= self.resume_at < 10**11:
+            raise Problem("微信会话暂停时间异常。")
 
 
-def check(data):
+def check(data, *, polling=False):
     if not isinstance(data, dict):
         raise Problem("微信接口返回格式异常。")
     if any(data.get(key) in (-14, "-14") for key in ("ret", "errcode")):
-        raise Expired("微信会话失效，请停止其他连接后重新扫码。")
+        raise Expired("微信暂停了会话，请检查是否有其他客户端同时连接。", retry_after=3600)
     for field_name in ("ret", "errcode"):
         code = data.get(field_name, 0)
         if code in (0, "0"):
             continue
+        if str(code) in ("-1", "429", "500", "502", "503", "504") or (
+                polling and re.fullmatch(r"-?\d{1,9}", str(code))):
+            raise Transient("微信服务暂时繁忙。")
         label = str(code) if re.fullmatch(r"-?\d{1,9}", str(code)) else "未知"
         raise Problem(f"微信未接受请求，错误码 {label}。")
     return data
@@ -127,7 +135,7 @@ class ILink:
                 raise Problem("收到了超出大小限制的响应。")
             if not raw.strip() and name == "sendmessage":
                 return {}
-            return check(json.loads(raw))
+            return check(json.loads(raw), polling=name == "getupdates")
         except ssl.SSLCertVerificationError:
             raise Problem("微信连接证书校验失败，已停止。") from None
         except (socket.timeout, TimeoutError):
@@ -140,10 +148,15 @@ class ILink:
             self._connection = None
             conn.close()
 
-    def login(self, stop, emit, get_pin):
+    def _qr(self, emit):
         data = self.request(BASE, "get_bot_qrcode", {"local_token_list": []}, params={"bot_type": 3})
         qr, content = required(data, "qrcode"), required(data, "qrcode_img_content", 1800)
         emit("qr", content)
+        return qr
+
+    def login(self, stop, emit, get_pin):
+        qr = self._qr(emit)
+        issued = 1
         base, pin = BASE, None
         deadline = time.monotonic() + 240
         while not stop.is_set() and time.monotonic() < deadline:
@@ -173,8 +186,12 @@ class ILink:
                 emit("scanned", "已扫码，请在手机上确认绑定。")
             elif status == "binded_redirect":
                 raise Problem("微信提示已绑定，请使用原连接或在微信端管理绑定。")
+            elif status in ("expired", "verify_code_blocked") and issued < 3:
+                issued += 1
+                base, pin = BASE, None
+                qr = self._qr(emit)
             elif status in ("expired", "verify_code_blocked"):
-                raise Problem("二维码过期或验证码受限，请重新获取绑定码。")
+                raise Problem("二维码过期或验证码受限，请稍后重新获取绑定码。")
             elif status != "wait":
                 raise Problem("微信暂未完成授权，请在手机上查看提示。")
             stop.wait(0.7)

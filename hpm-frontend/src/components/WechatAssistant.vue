@@ -23,6 +23,10 @@
           <n-checkbox v-if="remember && status.can_save !== false" v-model:checked="autoStart" :disabled="!!busy">
             启动 HPM-OPT Lab 时自动连接
           </n-checkbox>
+          <p class="small" v-if="remember && status.can_save !== false">
+            绑定跟随本机 Windows 用户。重启、升级或更换数据目录后可继续使用，微信撤销授权后需要重新扫码。
+          </p>
+          <p class="small" v-else>仅本次运行有效。退出程序后需要重新扫码。</p>
         </div>
         <template v-if="phase === 'qr' && status.qr">
           <n-qr-code
@@ -65,6 +69,15 @@
           >
             启动 HPM-OPT Lab 时自动连接
           </n-checkbox>
+          <n-button
+            v-else-if="status.can_save"
+            size="small"
+            secondary
+            :disabled="!!busy"
+            @click="change('preferences', { auto_start: true })"
+          >
+            加密保存并开启自动连接
+          </n-button>
           <p v-if="running && status.auto_start" class="small">停止接收后将保留会话并关闭自动连接。</p>
         </template>
         <p v-else-if="status.saved" class="small">清除无法读取的本机会话后，可重新扫码绑定。</p>
@@ -108,12 +121,44 @@
           </n-popconfirm>
         </div>
       </template>
-      <p class="small">电脑需联网并保持程序运行。查询结果或参数时，相关数值会经微信发送给你。</p>
+      <p class="small">电脑需联网并保持程序运行。回复经微信发送，切换数据目录后可查询新工作区。发送「新对话」可清除对话上下文。</p>
     </div>
 
     <div class="preview">
       <div class="section-row">
-        <h3>回复预览</h3>
+        <h3>本机试问</h3>
+        <n-tag size="small" :bordered="false" round>BO 顾问 · 默认思考</n-tag>
+      </div>
+      <p class="small">
+        无需扫码，试问不会发到微信。两端的自然语言提问都会把问题、近期对话和所需项目摘要发给已配置的 BO 顾问服务。未配置时只展示本机查询结果。
+      </p>
+      <div v-if="trial.length || asking" class="trial-results" role="log" aria-label="试问记录">
+        <div v-for="(turn, i) in trial" :key="i">
+          <p class="small">{{ turn.question }}</p>
+          <p>{{ turn.answer }}</p>
+        </div>
+        <p v-if="asking" role="status">正在查阅项目…</p>
+      </div>
+      <n-input
+        v-model:value="question"
+        type="textarea"
+        :autosize="{ minRows: 2, maxRows: 4 }"
+        :maxlength="1200"
+        :disabled="asking"
+        placeholder="例如，这轮最好的结果比基准提高了多少？"
+        @keydown.ctrl.enter.prevent="ask"
+      />
+      <div class="section-row">
+        <n-button size="small" quaternary :disabled="!asking && !trial.length" @click="resetTrial">
+          {{ asking ? "取消并清空" : "新对话" }}
+        </n-button>
+        <n-button size="small" type="primary" :loading="asking" :disabled="!question.trim() || asking" @click="ask">
+          {{ trial.length ? "继续追问" : "试问" }}
+        </n-button>
+      </div>
+      <div class="divider"></div>
+      <div class="section-row">
+        <h3>快捷查询预览</h3>
         <n-button size="tiny" quaternary :disabled="!selected || previewLoading" @click="preview(selected.id)">
           <template #icon><RefreshCw :size="13" /></template>
           刷新预览
@@ -141,9 +186,9 @@
       <p v-if="selected" class="small">微信发送「{{ example }}」 · {{ selected.description }}</p>
       <div class="reply" :aria-busy="previewLoading" role="status">{{ previewLoading ? "正在查询…" : reply }}</div>
       <p v-if="numbered.has(command)" class="small">
-        发送「最近任务」查看编号，再发「{{ selected?.label }} 2」查询第 2 项。新增任务后编号会变。
+        在微信发送「最近任务」后，再发「{{ selected?.label }} 2」可查询刚才列表中的第 2 项。
       </p>
-      <p class="small">预览使用本机数据，不会向微信发送消息。</p>
+      <p class="small">快捷查询直接读取本机数据，不调用模型。这里按当前列表预览，不会发送微信消息。</p>
     </div>
   </div>
 </template>
@@ -178,8 +223,8 @@ const badge = computed(() => {
 });
 const busy = ref("");
 const error = ref("");
-const remember = ref(false);
-const autoStart = ref(false);
+const remember = ref(true);
+const autoStart = ref(true);
 const pin = ref("");
 const digitsOnly = value => /^\d*$/.test(value);
 const command = ref("");
@@ -197,6 +242,40 @@ const reply = ref("");
 const api = "/api/wechat/";
 let timer, stateRequest, previewRequest;
 let disposed = false;
+const question = ref("");
+const asking = ref(false);
+const trial = ref([]);
+let conversation, trialRequest;
+
+function resetTrial() {
+  trialRequest?.abort();
+  asking.value = false;
+  question.value = "";
+  trial.value = [];
+  conversation = null;
+}
+
+async function ask() {
+  const text = question.value.trim();
+  if (disposed || !visible.value || asking.value || !text) return;
+  const request = trialRequest = new AbortController();
+  conversation ||= globalThis.crypto?.randomUUID?.() || "trial-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+  asking.value = true;
+  question.value = "";
+  let answer;
+  try {
+    const res = await axios.post(api + "ask", { text, conversation }, { timeout: 46000, signal: request.signal });
+    answer = res.data.text;
+  } catch (err) {
+    const detail = err.response?.data?.detail;
+    answer = typeof detail === "string" ? detail : "暂时没有收到回答，请稍后重试。";
+  } finally {
+    if (!request.signal.aborted) {
+      trial.value = [...trial.value.slice(-2), { question: text, answer }];
+      asking.value = false;
+    }
+  }
+}
 
 async function preview(id, index = taskIndex.value) {
   if (!visible.value || disposed) return;
@@ -266,7 +345,10 @@ async function change(action, payload = {}) {
   try {
     const { data } = await axios.post(api + action, payload, { timeout: 20000 });
     if (visible.value && !disposed) applyStatus(data);
-    if (action === "forget") remember.value = autoStart.value = false;
+    if (action === "forget") {
+      remember.value = autoStart.value = true;
+      resetTrial();
+    }
   } catch (err) {
     const detail = err.response?.data?.detail;
     error.value = typeof detail === "string" ? detail : "操作结果未确认，请重新读取状态。";
@@ -287,6 +369,7 @@ function submitPin() {
 
 function hide() {
   stopPolling();
+  resetTrial();
   previewRequest?.abort();
   pin.value = reply.value = command.value = "";
   taskIndex.value = 0;
@@ -331,6 +414,23 @@ h3 { font-size: var(--fs-label); font-weight: 600; color: var(--text-primary); }
 .error { color: var(--accent-danger); }
 .small { color: var(--text-muted); font-size: var(--fs-caption); }
 .binding-code { align-self: center; box-sizing: content-box; }
+.divider { border-top: 1px solid var(--border-color, rgba(127,127,127,.22)); margin-block: 2px; }
+.trial-results {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+.trial-results > div {
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-card);
+  max-height: 16em;
+  overflow: auto;
+}
+.trial-results .small { color: var(--accent-primary); margin-bottom: 4px; }
 .preview {
   padding: 14px;
   background: var(--tray-bg);

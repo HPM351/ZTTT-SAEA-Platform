@@ -28,7 +28,7 @@ ENGINE = tuple(f"engine/{name}.py" for name in """
     magic_source magic_post magic_geometry magic_deck magic_readback magic_sections magic_rebuild magic_confirmation magic_output magic_report nn_service
     optimization_agent precheck project_evidence rag_local result_readings review_facts signal_diagnosis task_bo task_chat task_extend task_reuse task_runtime task_saea task_sweep workspace_transfer
     tube_archive tube_describe api_wechat wechat_ilink wechat_bot wechat_session
-    wechat_reports wechat_results
+    wechat_reports wechat_results wechat_agent wechat_workspace
 """.split())
 # Only the stdio server, generator, and reviewed guide. Never package a generated client kit,
 # developer venv, tests, absolute machine-specific paths or example configuration.
@@ -333,6 +333,12 @@ def smoke(data, version):
         assistant = client.get("/api/wechat/status", headers=headers).raise_for_status().json()
         if not assistant["commands"] or assistant["state"] != "idle" or assistant["bound"]:
             raise RuntimeError("Expected an unbound, idle WeChat assistant on first run")
+        # Load the optional dialogue and read-only workspace modules from the actual installed payload.
+        # A shortcut must never need a provider, a live WeChat session or an external request.
+        trial = client.post("/api/wechat/ask", headers=headers,
+                            json={"text": "最近任务", "conversation": "release-check-001"}).raise_for_status()
+        if "本页没有任务" not in trial.json().get("text", "") or trial.headers.get("cache-control") != "no-store":
+            raise RuntimeError("Packaged WeChat dialogue did not read the empty workspace correctly")
         if not (data / "knowledge/lawlib.db").is_file():
             raise RuntimeError("First-run law library was not initialized")
     smoke_bo_agent(data)

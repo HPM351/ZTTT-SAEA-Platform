@@ -53,7 +53,7 @@ def cst_preferences(config, install):
         folder = _local(config.read_bootstrap().get("data_dir"))
         if not folder:
             legacy = config._default_user_app_dir()
-            folder = legacy if config._folder_in_use(legacy) else install / "data"
+            folder = config.existing_desktop_data_dir(install, legacy) or install / "HPM_Data"
         settings = folder / "settings.json"
     saved = config._read_json_dict(settings)
     prefs = {}

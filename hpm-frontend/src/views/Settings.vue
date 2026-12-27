@@ -68,12 +68,12 @@
 
         <!-- 右侧设置卡片列 -->
         <main class="settings-content">
-          <!-- ==================== 1. 仿真软件路径 ==================== -->
+          <!-- ==================== 1. 仿真软件 ==================== -->
           <section id="sec-sim" class="settings-card">
             <div class="card-head">
               <div>
-                <h2 class="card-title">仿真软件路径</h2>
-                <p class="card-desc">扫描或验证 CST Studio Suite。独立转译 CST 工程无需启动 CST。</p>
+                <h2 class="card-title">仿真软件</h2>
+                <p class="card-desc">扫描或选择本机的 CST Studio Suite 和 MAGIC3D。</p>
               </div>
               <n-button size="small" quaternary @click="openCstWizard">
                 重新打开首次引导
@@ -146,200 +146,173 @@
               </div>
             </div>
 
+            <MagicSettings ref="solverPanel" :form="form" :saving="saving" :info="magicInfo" :storage-changed="storagePanel?.unsaved"
+              @pick-file="pickFile" @saved="storagePanel?.loadLocations()" @archive="showArchiveSettings" />
           </section>
 
-          <section id="sec-magic" class="settings-card">
-            <MagicSettings ref="magicPanel" :form="form" :runtime="runtime" :saving="saving"
-              @pick-file="pickFile" @pick-dir="pickDir" />
-          </section>
-
-          <!-- ==================== 2. 数据与存储路径 ==================== -->
           <section id="sec-storage" class="settings-card">
             <div class="card-head">
               <div>
-                <h2 class="card-title">数据与存储路径</h2>
-                <p class="card-desc">
-                  程序本体与用户仿真数据分离存放，软件更新不会覆盖您的实验记录。
-                  在 PyCharm 开发模式下留空将自动使用项目根目录。
-                </p>
+                <h2 class="card-title">数据与存储</h2>
+                <p class="card-desc">只需选择一个数据目录。大型仿真文件也可以单独放到其他磁盘。</p>
               </div>
-              <span class="db-size-pill">当前库体积：{{ runtime.db_size_mb }} MB</span>
+              <span class="db-size-pill">数据库 {{ runtime.db_size_mb }} MB</span>
             </div>
-
-            <div class="field-block">
-              <label class="field-label">数据库文件路径（<code>saea_data.db</code>）</label>
-              <div class="path-row">
-                <n-input
-                  v-model:value="form.db_path"
-                  :placeholder="runtime.db_path || '留空则默认存放在数据根目录下的 saea_data.db'"
-                  clearable
-                />
-                <n-button secondary @click="pickFile('db_path', '选择已有数据库文件 (.db)', ['db'])">
-                  选文件
-                </n-button>
-                <n-button secondary @click="pickDbFolder">
-                  选目录
-                </n-button>
-              </div>
-              <span class="field-hint">
-                选择已有库会校验表结构并关联同目录的归档和配置。选择新目录会在重启后建库。需要复制旧数据，请用下方的导入功能。
-              </span>
-            </div>
-
-            <div class="field-block">
-              <label class="field-label">用户数据根目录（配置、归档、日志、错误包）</label>
-              <div class="path-row">
-                <n-input
-                  v-model:value="form.data_dir"
-                  :placeholder="runtime.data_dir || '留空使用默认数据目录'"
-                  clearable
-                />
-                <n-button secondary @click="pickDir('data_dir', '选择用户数据根目录')">
-                  <template #icon><FolderOpen :size="15" /></template>
-                  浏览
-                </n-button>
-              </div>
-              <span class="field-hint">重启后生效。桌面版会把当前设置同步到新目录，已有 settings.json 会先另存备份。此操作不搬迁历史库和归档。</span>
-            </div>
-
-            <div class="field-block">
-              <label class="field-label">工程副本</label>
-              <n-select v-model:value="form.project_copy_mode" :options="PROJECT_COPY_OPTIONS" />
-              <span class="field-hint">{{ projectCopyHint }}</span>
-            </div>
-
-            <div v-if="form.project_copy_mode !== 'none'" class="field-block">
-              <label class="field-label">工程副本目录（建议大容量磁盘）</label>
-              <div class="path-row">
-                <n-input
-                  v-model:value="form.work_dir"
-                  :placeholder="runtime.work_dir || '默认位于数据目录下的 task_projects'"
-                  clearable
-                />
-                <n-button secondary @click="pickDir('work_dir', '选择工程副本目录')">
-                  <template #icon><FolderOpen :size="15" /></template>
-                  浏览
-                </n-button>
-              </div>
-              <span class="field-hint">
-                留空：联合扫参、原批次算法和神经网络在线任务的副本在数据目录的 task_projects 下，混合 BO 和普通 BO 的副本在各自的归档目录下。
-                填了目录：所有任务的副本都放到它的 <code>&lt;任务号&gt;</code> 子目录。
-                程序只复制 <code>.cst</code> 这一个文件，工程文件夹里 GB 级的内容是仿真跑出来的结果和缓存。有任务运行时，更改将在重启后生效。
-              </span>
-            </div>
-
-            <div class="field-block">
-              <label class="field-label">AI 助手文档保存位置（Word / Markdown）</label>
-              <div class="path-row">
-                <n-input
-                  v-model:value="form.assistant_docs_dir"
-                  :placeholder="runtime.assistant_docs_dir || '留空使用数据目录下的 assistant_docs'"
-                  clearable
-                />
-                <n-button secondary @click="pickDir('assistant_docs_dir', '选择 AI 助手文档的保存位置')">
-                  <template #icon><FolderOpen :size="15" /></template>
-                  浏览
-                </n-button>
-              </div>
-              <span class="field-hint">
-                AI 助手里点“存为 Word / 存为 Markdown”的文件放在这里。保存设置后立即生效，不用重启；要填本地磁盘上的完整路径。
-              </span>
-            </div>
-
-            <div class="card-divider"></div>
-
-            <!-- 一键导入旧项目全部数据（saea_data.db + bo_runs + configs + lawlib.db） -->
-            <div class="field-block">
-              <div class="field-label-row">
-                <label class="field-label">从已有项目一键导入全部历史数据（数据库 + 归档 + 配置）</label>
-              </div>
-              <div class="path-row">
-                <n-input
-                  v-model:value="importSourcePath"
-                  placeholder="选择旧工作区目录或其中的 saea_data.db 文件"
-                  clearable
-                />
-                <n-button secondary @click="pickImportSourceDir">选项目目录</n-button>
-                <n-button secondary :loading="previewingImport" :disabled="!importSourcePath.trim()" @click="previewWorkspaceImport">
-                  预览清单
-                </n-button>
-              </div>
-              <span class="field-hint">
-                通过 SQLite 在线备份复制数据库，同时迁入 BO 和 MAGIC 归档、页面配置和规律库。MAGIC 归档默认从旧数据库旁的 <code>magic_runs</code> 读取。
-              </span>
-              <span v-if="runtime.import_backups?.count > 0" class="field-hint">
-                数据目录里已有 {{ runtime.import_backups.count }} 个导入备份，共 {{ formatMb(runtime.import_backups.size_mb) }}。备份不会自动清理，确认不再需要后可手动删除：<code>{{ runtime.data_dir }}</code>
-              </span>
-
-              <div v-if="importPreview" class="import-preview-box">
-                <div class="import-preview-summary">
-                  <div>
-                    将从 <code>{{ importPreview.source.base_dir }}</code> 导入到 <code>{{ importPreview.target_data_dir }}</code>：
-                    数据库 <strong>{{ importPreview.source.size_mb }} MB</strong>（{{ importPreview.source.task_count }} 个任务 / {{ importPreview.source.individual_count }} 条样本）
-                    <span v-if="importPreview.source.sibling_bo_runs">
-                      、BO 归档 <strong>{{ importPreview.source.sibling_bo_runs_count }}</strong> 份（{{ importPreview.source.sibling_bo_runs_mb }} MB）
-                    </span>
-                    <span v-if="importPreview.source.magic_run_count">
-                      、MAGIC 记录 <strong>{{ importPreview.source.magic_run_count }}</strong> 份
-                    </span>
-                    <span v-if="importPreview.source.sibling_configs">
-                      、页面配置 <strong>{{ importPreview.source.sibling_configs_count }}</strong> 份
-                    </span>
+            <StorageSettings ref="storagePanel" :form="form" :runtime="runtime" :saving="saving"
+              @pick-dir="pickDir" @loaded="magicInfo = $event">
+              <template #advanced>
+                <div class="field-block">
+                  <label class="field-label">数据库文件路径（<code>saea_data.db</code>）</label>
+                  <div class="path-row">
+                    <n-input
+                      v-model:value="form.db_path"
+                      :placeholder="runtime.data_dir ? childPath(runtime.data_dir, 'saea_data.db') : '留空则默认存放在数据根目录下的 saea_data.db'"
+                      clearable
+                    />
+                    <n-button secondary @click="pickFile('db_path', '选择已有数据库文件 (.db)', ['db'])">
+                      选文件
+                    </n-button>
+                    <n-button secondary @click="pickDbFolder">
+                      选目录
+                    </n-button>
                   </div>
-                  <div v-if="importPreview.source.magic_problem" class="backup-warn-note">
-                    MAGIC 归档无法迁移。{{ importPreview.source.magic_problem }}
+                  <span class="field-hint">
+                    留空使用数据目录下的 saea_data.db。选择已有库时关联同目录的 BO 归档和页面配置，重启后生效。
+                  </span>
+                </div>
+
+                <div class="field-block">
+                  <label class="field-label">工程副本</label>
+                  <n-select v-model:value="form.project_copy_mode" :options="PROJECT_COPY_OPTIONS" />
+                  <span class="field-hint">{{ projectCopyHint }}</span>
+                </div>
+
+                <div v-if="form.project_copy_mode !== 'none'" class="field-block">
+                  <label class="field-label">CST 工程副本目录</label>
+                  <div class="path-row">
+                    <n-input
+                      v-model:value="form.work_dir"
+                      :placeholder="runtime.data_dir ? childPath(runtime.data_dir, 'task_projects') : '默认位于数据目录下的 task_projects'"
+                      clearable
+                    />
+                    <n-button secondary @click="pickDir('work_dir', '选择工程副本目录')">
+                      <template #icon><FolderOpen :size="15" /></template>
+                      浏览
+                    </n-button>
                   </div>
-                  <div v-if="importPreview.source.magic_run_count" class="path-row">
-                    <code>{{ importPreview.source.sibling_magic_runs }} → {{ importPreview.target_magic_runs }}</code>
-                    <n-button secondary size="small" @click="pickMagicArchiveDir">另选 MAGIC 归档目录</n-button>
+                  <span class="field-hint">
+                    留空时，普通任务使用 task_projects，BO 工程副本跟随各自任务归档。指定目录后，所有副本都存入其中的任务号子目录。
+                  </span>
+                </div>
+
+                <div class="field-block">
+                  <label class="field-label">AI 助手文档保存位置（Word / Markdown）</label>
+                  <div class="path-row">
+                    <n-input
+                      v-model:value="form.assistant_docs_dir"
+                      :placeholder="runtime.data_dir ? childPath(runtime.data_dir, 'assistant_docs') : '留空使用数据目录下的 assistant_docs'"
+                      clearable
+                    />
+                    <n-button secondary @click="pickDir('assistant_docs_dir', '选择 AI 助手文档的保存位置')">
+                      <template #icon><FolderOpen :size="15" /></template>
+                      浏览
+                    </n-button>
                   </div>
-                  <div v-if="importPreview.source.lawlib_problem" class="backup-warn-note">
-                    规律库无法使用，已暂停导入。{{ importPreview.source.lawlib_problem }}
+                  <span class="field-hint">
+                    留空使用 assistant_docs。仅影响今后保存的 Word 和 Markdown 文件。
+                  </span>
+                </div>
+
+                <details class="legacy-template">
+                  <summary>旧版模板目录（仅供兼容旧脚本）</summary>
+                  <div class="path-row">
+                    <n-input v-model:value="form.magic_template_dir" clearable placeholder="从 CST 转译时无需填写" />
+                    <n-button secondary @click="pickDir('magic_template_dir','选择旧版 MAGIC 模板目录')">浏览</n-button>
                   </div>
-                  <div v-if="importPreview.target_conflicts?.length" class="backup-warn-note">
-                    将先备份 {{ importPreview.target_conflicts.length }} 个同名归档和配置，再完整替换。原任务目录会单独保留。
-                    <details><summary>查看冲突路径</summary><div v-for="p in importPreview.target_conflicts" :key="p"><code>{{ p }}</code></div></details>
+                </details>
+              </template>
+              <template #import>
+                <!-- 一键导入旧项目全部数据（saea_data.db + bo_runs + configs + lawlib.db） -->
+                <div class="field-block">
+                  <div class="field-label-row">
+                    <label class="field-label">选择旧项目或数据库</label>
                   </div>
-                  <div v-if="importPreview.source_conflicts?.length" class="backup-warn-note">
-                    两处归档中存在同名任务 {{ importPreview.source_conflicts.join("、") }}。选择同名时使用的目录，其他任务都会导入。
-                    <n-radio-group v-model:value="importPreview.archive_preference">
-                      <n-radio value="backups">backups/bo_runs</n-radio>
-                      <n-radio value="direct">bo_runs</n-radio>
-                    </n-radio-group>
+                  <div class="path-row">
+                    <n-input
+                      v-model:value="importSourcePath"
+                      placeholder="选择旧工作区目录或其中的 saea_data.db 文件"
+                      clearable
+                    />
+                    <n-button secondary @click="pickImportSourceDir">选项目目录</n-button>
+                    <n-button secondary :loading="previewingImport" :disabled="!importSourcePath.trim()" @click="previewWorkspaceImport">
+                      预览清单
+                    </n-button>
                   </div>
-                  <div v-if="importPreview.target_existing?.has_data && !importPreview.same_db" class="backup-warn-note">
-                    目标目录已有数据库（{{ importPreview.target_existing.size_mb }} MB / {{ importPreview.target_existing.task_count }} 个任务 /
-                    {{ importPreview.target_existing.chat_count || 0 }} 条对话消息 / {{ importPreview.target_existing.llm_call_count || 0 }} 条模型调用）。
-                    导入前会为该数据库创建带时间戳的备份，备份失败则取消导入。
+                  <span class="field-hint">
+                    通过 SQLite 在线备份复制数据库，同时迁入 BO 和 MAGIC 归档、页面配置和规律库。MAGIC 归档默认从旧数据库旁的 <code>magic_runs</code> 读取。
+                  </span>
+                  <span v-if="runtime.import_backups?.count > 0" class="field-hint">
+                    数据目录里已有 {{ runtime.import_backups.count }} 个导入备份，共 {{ formatMb(runtime.import_backups.size_mb) }}。备份不会自动清理，确认不再需要后可手动删除：<code>{{ runtime.data_dir }}</code>
+                  </span>
+
+                  <div v-if="importPreview" class="import-preview-box">
+                    <div class="import-preview-summary">
+                      <div>
+                        将从 <code>{{ importPreview.source.base_dir }}</code> 复制到 <code>{{ importPreview.target_data_dir }}</code>。
+                        数据库 <strong>{{ importPreview.source.size_mb }} MB</strong>（{{ importPreview.source.task_count }} 个任务 / {{ importPreview.source.individual_count }} 条样本）
+                        <span v-if="importPreview.source.sibling_bo_runs">
+                          、BO 归档 <strong>{{ importPreview.source.sibling_bo_runs_count }}</strong> 份（{{ importPreview.source.sibling_bo_runs_mb }} MB）
+                        </span>
+                        <span v-if="importPreview.source.magic_run_count">
+                          、MAGIC 记录 <strong>{{ importPreview.source.magic_run_count }}</strong> 份
+                        </span>
+                        <span v-if="importPreview.source.sibling_configs">
+                          、页面配置 <strong>{{ importPreview.source.sibling_configs_count }}</strong> 份
+                        </span>
+                      </div>
+                      <div v-if="importPreview.source.magic_problem" class="backup-warn-note">
+                        MAGIC 归档无法迁移。{{ importPreview.source.magic_problem }}
+                      </div>
+                      <div v-if="importPreview.source.magic_run_count" class="path-row">
+                        <code>{{ importPreview.source.sibling_magic_runs }} → {{ importPreview.target_magic_runs }}</code>
+                        <n-button secondary size="small" @click="pickMagicArchiveDir">选择旧 MAGIC 归档来源</n-button>
+                      </div>
+                      <div v-if="importPreview.source.lawlib_problem" class="backup-warn-note">
+                        规律库无法使用，已暂停导入。{{ importPreview.source.lawlib_problem }}
+                      </div>
+                      <div v-if="importPreview.target_conflicts?.length" class="backup-warn-note">
+                        将先备份 {{ importPreview.target_conflicts.length }} 个同名归档和配置，再完整替换。原任务目录会单独保留。
+                        <details><summary>查看冲突路径</summary><div v-for="p in importPreview.target_conflicts" :key="p"><code>{{ p }}</code></div></details>
+                      </div>
+                      <div v-if="importPreview.source_conflicts?.length" class="backup-warn-note">
+                        两处归档中存在同名任务 {{ importPreview.source_conflicts.join("、") }}。选择同名时使用的目录，其他任务都会导入。
+                        <n-radio-group v-model:value="importPreview.archive_preference">
+                          <n-radio value="backups">backups/bo_runs</n-radio>
+                          <n-radio value="direct">bo_runs</n-radio>
+                        </n-radio-group>
+                      </div>
+                      <div v-if="importPreview.target_existing?.has_data && !importPreview.same_db" class="backup-warn-note">
+                        目标目录已有数据库（{{ importPreview.target_existing.size_mb }} MB / {{ importPreview.target_existing.task_count }} 个任务 /
+                        {{ importPreview.target_existing.chat_count || 0 }} 条对话消息 / {{ importPreview.target_existing.llm_call_count || 0 }} 条模型调用）。
+                        导入前会为该数据库创建带时间戳的备份，备份失败则取消导入。
+                      </div>
+                    </div>
+                    <div class="import-preview-actions">
+                      <n-button
+                        type="primary"
+                        size="small"
+                        :loading="importingWorkspace"
+                        :disabled="!!(importPreview.same_db || importPreview.source.magic_problem || importPreview.source.lawlib_problem || (importPreview.source_conflicts?.length && !importPreview.archive_preference))"
+                        @click="executeWorkspaceImport"
+                      >
+                        {{ importPreview.same_db ? "源与目标为同一数据库" : "确认导入并立即生效" }}
+                      </n-button>
+                    </div>
                   </div>
                 </div>
-                <div class="import-preview-actions">
-                  <n-button
-                    type="primary"
-                    size="small"
-                    :loading="importingWorkspace"
-                    :disabled="!!(importPreview.same_db || importPreview.source.magic_problem || importPreview.source.lawlib_problem || (importPreview.source_conflicts?.length && !importPreview.archive_preference))"
-                    @click="executeWorkspaceImport"
-                  >
-                    {{ importPreview.same_db ? "源与目标为同一数据库" : "确认导入并立即生效" }}
-                  </n-button>
-                </div>
-              </div>
-            </div>
 
-            <div class="readonly-paths-box">
-              <div class="readonly-title">当前生效运行路径（只读参考）</div>
-              <div class="readonly-grid">
-                <div class="ro-item"><span>程序目录</span><code :title="runtime.app_root">{{ runtime.app_root }}</code></div>
-                <div class="ro-item"><span>生效数据库</span><code :title="runtime.db_path">{{ runtime.db_path }}</code></div>
-                <div class="ro-item"><span>工程副本目录</span><code :title="runtime.work_dir">{{ runtime.project_copy_mode === "none" ? "不复制，直接在源工程上跑" : runtime.work_dir }}</code></div>
-                <div class="ro-item"><span>归档与 LLM 记录</span><code :title="runtime.bo_runs_dir">{{ runtime.bo_runs_dir }}</code></div>
-                <div class="ro-item"><span>MAGIC 归档</span><code :title="runtime.magic_runs_dir">{{ runtime.magic_runs_dir }}</code></div>
-                <div class="ro-item"><span>MAGIC 导出文件</span><code :title="runtime.magic_exports_dir">{{ runtime.magic_exports_dir }}</code></div>
-                <div class="ro-item"><span>设置文件</span><code :title="runtime.settings_file">{{ runtime.settings_file }}</code></div>
-                <div class="ro-item"><span>日志目录</span><code :title="runtime.logs_dir">{{ runtime.logs_dir }}</code></div>
-              </div>
-            </div>
+              </template>
+            </StorageSettings>
           </section>
 
           <!-- ==================== 3. 后端 BO 顾问 (LLM) ==================== -->
@@ -906,7 +879,7 @@
             <div>
               <h2 class="card-title">微信只读助手</h2>
               <p class="card-desc">
-                在微信里向 ClawBot 询问任务进度。仅回复绑定本人的私聊，不主动推送，不调用大模型，也不能控制任务。
+                在微信里私聊 ClawBot，查正在运行的任务、历史样本和 MAGIC 记录。只回复绑定本人的文字消息，不能修改数据或控制任务。
               </p>
             </div>
             <WechatAssistant />
@@ -1051,7 +1024,6 @@ import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } fr
 import axios from "axios";
 import { useMessage } from "naive-ui";
 import {
-  Activity,
   AlertCircle,
   AlertTriangle,
   Bot,
@@ -1077,10 +1049,18 @@ import { installDesktopUpdate, updateDownloadLabel } from "../utils/desktopUpdat
 import SegmentedToggle from "../components/SegmentedToggle.vue";
 import WechatAssistant from "../components/WechatAssistant.vue";
 import BoAgentAccess from "../components/BoAgentAccess.vue";
+import StorageSettings from "../components/StorageSettings.vue";
+import { childPath } from "../utils/workspacePaths";
 import MagicSettings from "../components/magic/MagicSettings.vue";
 import { useRoute } from "vue-router";
 const settingsRoute = useRoute();
-const magicPanel = ref(null);
+const storagePanel = ref(null);
+const magicInfo = ref(null);
+const solverPanel = ref(null);
+const showArchiveSettings = () => {
+  storagePanel.value?.showArchive();
+  scrollToSection("archive-settings");
+};
 
 const THEME_MODE_OPTIONS = [
   { label: "浅色模式", value: false },
@@ -1138,8 +1118,7 @@ const openAddonSetupModal = inject("openAddonSetupModal", null);
 const desktopWindow = isTauriDesktop();
 
 const sections = [
-  { id: "sec-sim", label: "仿真软件路径", icon: Cpu },
-  { id: "sec-magic", label: "MAGIC 求解与归档", icon: Activity },
+  { id: "sec-sim", label: "仿真软件", icon: Cpu },
   { id: "sec-storage", label: "数据与存储", icon: HardDrive },
   { id: "sec-llm", label: "后端 BO 顾问", icon: Bot },
   { id: "sec-chat-llm", label: "前端 AI 助手", icon: MessageSquare },
@@ -1975,7 +1954,9 @@ const applyResponse = (data) => {
   }
   Object.assign(form.addons, s.addons || {});
   Object.assign(runtime, r);
-  magicPanel.value?.refresh();
+  solverPanel.value?.refresh();
+  storagePanel.value?.refresh();
+  restartRequired.value = Boolean(r.path_restart_pending);
 
   addons.addons_dir = a.addons_dir || "";
   Object.assign(addons.pytorch, a.pytorch || {});
@@ -1984,6 +1965,32 @@ const applyResponse = (data) => {
   cstCheckState.ok = Boolean(r.cst_alive);
   cstCheckState.text = r.cst_detail || (r.cst_alive ? "CST 接口已就绪" : "尚未识别到可用 CST 路径");
 };
+
+// Refresh only fields saved by the wizard. Preserve unrelated edits, including unsaved keys.
+watch(inject("cstSetupResult", ref(null)), async result => {
+  if (!result || (result.skipped && !result.workspaceChanged)) return;
+  try {
+    const { data } = await axios.get("/api/settings");
+    const { settings: s, runtime: r } = data;
+    if (!result.skipped) {
+      form.cst_install_dir = s.cst_install_dir || r.cst_install_dir || "";
+      form.cst_python_path = s.cst_python_path || r.cst_python_path || "";
+      resetCstTrust();
+      cstCheckState.ok = Boolean(r.cst_alive);
+      cstCheckState.text = r.cst_detail || "";
+    }
+    Object.assign(runtime, r);
+    if (result.workspaceChanged) {
+      form.data_dir = s.data_dir || "";
+      form.db_path = s.db_path || "";
+      restartRequired.value = Boolean(r.path_restart_pending || result.restart_required);
+      storagePanel.value?.resetRoot();
+      await storagePanel.value?.loadLocations();
+    }
+  } catch {
+    message.warning("引导已保存，读取最新位置失败，请刷新状态。");
+  }
+});
 
 const fetchSettings = async () => {
   loading.value = true;
@@ -2207,6 +2214,7 @@ const executeWorkspaceImport = async () => {
     importPreview.value = null;
     window.dispatchEvent(new CustomEvent("hpm-workspace-changed"));
     await fetchSettings();
+    if (res.data.restart_required) restartRequired.value = true;
     if (typeof window !== "undefined" && typeof CustomEvent === "function") {
       window.dispatchEvent(new CustomEvent("hpm-llm-settings-updated"));
     }
@@ -2260,7 +2268,6 @@ const saveAllSettings = async () => {
       magic_exe_path: (form.magic_exe_path || "").trim(),
       magic_template_dir: (form.magic_template_dir || "").trim(),
       magic_runs_dir: (form.magic_runs_dir || "").trim(),
-      data_dir: form.data_dir.trim(),
       db_path: form.db_path.trim(),
       work_dir: form.work_dir.trim(),
       project_copy_mode: form.project_copy_mode,
@@ -2306,17 +2313,17 @@ const saveAllSettings = async () => {
       }));
     }
 
-    const migration = await magicPanel.value?.confirmChange(payload.magic_runs_dir);
+    const migration = await storagePanel.value?.confirmChange(payload.magic_runs_dir, payload);
     if (migration === false) return;
     if (migration) payload.magic_plan_id = migration;
     const res = await axios.post("/api/settings", payload);
-    restartRequired.value = Boolean(res.data.restart_required);
     if (res.data.cst_verification && !res.data.cst_verification.valid && form.cst_install_dir.trim()) {
       message.warning(`设置已保存，但 CST 路径未验证通过：${res.data.cst_verification.detail}`);
     } else {
       message.success(res.data.message || "设置已保存");
     }
     await fetchSettings();
+    if (res.data.restart_required) restartRequired.value = true;
     if (typeof window !== "undefined" && typeof CustomEvent === "function") {
       window.dispatchEvent(new CustomEvent("hpm-llm-settings-updated"));
     }
@@ -2341,6 +2348,7 @@ onMounted(() => {
   syncSection();
   fetchSettings().then(() => {
     if (settingsRoute.query.section === "magic") scrollToSection("sec-magic");
+    if (settingsRoute.query.section === "storage") scrollToSection("sec-storage");
   });
   window.addEventListener("hpm-addons-changed", refreshAddons);
   window.addEventListener("hpm-workspace-changed", invalidateAccess);
@@ -2659,15 +2667,9 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
 }
 
-.readonly-paths-box {
-  padding: 14px 16px;
-  border-radius: var(--radius-control);
-  background-color: var(--tray-bg);
-  box-shadow: var(--tray-shadow);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
+.legacy-template { font-size:var(--fs-caption); color:var(--text-secondary); }
+.legacy-template summary { cursor:pointer; }
+.legacy-template[open] summary { margin-bottom:10px; }
 
 .import-preview-box {
   margin-top: 6px;
@@ -2720,38 +2722,10 @@ onBeforeUnmount(() => {
   background-color: rgba(180, 83, 9, 0.1);
 }
 
-.readonly-title {
-  font-size: var(--fs-caption);
-  font-weight: 600;
-  color: var(--text-secondary);
-}
 
-.readonly-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 16px;
-}
 
-.ro-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
 
-.ro-item span {
-  font-size: 12.5px;
-  color: var(--text-muted);
-}
 
-.ro-item code {
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .text-danger-btn {
   appearance: none;
@@ -3074,8 +3048,7 @@ onBeforeUnmount(() => {
     white-space: nowrap;
   }
 
-  .field-grid-2,
-  .readonly-grid {
+  .field-grid-2 {
     grid-template-columns: 1fr;
   }
 }

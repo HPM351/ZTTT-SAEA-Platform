@@ -138,13 +138,14 @@ def check_installation(installer: Path, version: str, base_dir: Path | None = No
 
     local, roaming = Path(os.environ["LOCALAPPDATA"]), Path(os.environ["APPDATA"])
     if read(location) or read(key, "UninstallString") or any(p.exists() for p in (
-            local / product, local / "HPM_Opt", local / "com.hpmopt.lab", roaming / "com.hpmopt.lab")):
+            local / product, local / "HPM_Opt", local / "HPM-OPT-Lab-WeChat",
+            local / "com.hpmopt.lab", roaming / "com.hpmopt.lab")):
         raise RuntimeError("Existing installation or user data found")
 
     def exercise(temp, baseline=None, patch=None, capture=False):
         work = Path(temp).resolve()
         target = work / payload.APP.parent
-        probe = target / "data/saea_data.db"
+        probe = target / ("data" if baseline else "HPM_Data") / "saea_data.db"
         uninstaller = target / "uninstall.exe"
 
         def check_version(expected):
@@ -227,9 +228,11 @@ db.close()
                 target / "data/.env": b"TEST_VALUE=preserve",
                 target / "data/backups/run/summary.json": b'{"run":42}',
                 target / "data/window_state.json": b'{"x":128}',
+                target / "HPM_Data/magic_runs/example/archive.dat": b"workspace-probe",
                 work / "external/project.cst": b"project",
                 local / "HPM_Opt/bootstrap.json": json.dumps({"data_dir": str(target / "data")}).encode(),
                 local / "HPM_Opt/settings.json": b'{"legacy":"keep"}',
+                local / "HPM-OPT-Lab-WeChat/binding-v2.dpapi": b"opaque-binding-probe",
             }
             for path, content in preserved.items():
                 path.parent.mkdir(exist_ok=True, parents=True)

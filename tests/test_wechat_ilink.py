@@ -123,9 +123,30 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.login(TimeoutError(), BOUND).user, "test-owner")
         self.assertEqual(self.calls[1], self.calls[2])
 
+    def test_expired_qr_is_replaced_with_a_limit_and_resets_pin(self):
+        expired = {"status": "expired"}
+        new = dict(QR, qrcode="fresh-code")
+        self.pin.return_value = "0123"
+        self.assertEqual(self.login({"status": "need_verifycode"}, expired, new, BOUND).user, "test-owner")
+        last = parse_qs(urlsplit(self.calls[-1][2]).query)
+        self.assertNotIn("verify_code", last)
+        self.assertEqual(last["qrcode"], ["fresh-code"])
+        blocked = {"status": "verify_code_blocked"}
+        self.assertEqual(self.login(blocked, new, BOUND).user, "test-owner")
+        with self.assertRaises(ilink.Problem):
+            self.login(expired, new, blocked, new, expired)
+        self.assertFalse(self.queue)
+
+    def test_service_busy_is_retryable_and_minus_14_uses_one_hour(self):
+        for code in (-1, "-1", 429, 503):
+            with self.assertRaises(ilink.Transient):
+                ilink.check({"ret": code})
+        with self.assertRaises(ilink.Expired) as error:
+            ilink.check({"ret": -1, "errcode": -14})
+        self.assertEqual(error.exception.retry_after, 3600)
+
     def test_incomplete_login_never_creates_credentials(self):
-        for event in ({"status": "expired"}, {"status": "verify_code_blocked"},
-                      {"status": "binded_redirect"}, {"status": "unknown"}, {},
+        for event in ({"status": "binded_redirect"}, {"status": "unknown"}, {},
                       dict(BOUND, ilink_user_id=""), dict(BOUND, ilink_bot_id=None),
                       dict(BOUND, bot_token="invalid\r\nheader"), dict(BOUND, bot_token="无效")):
             with self.subTest(event=event), self.assertRaises(ilink.Problem):
@@ -169,6 +190,7 @@ class TransportTests(unittest.TestCase):
         cases = (
             (302, ilink.Problem), (401, ilink.Expired), (403, ilink.Expired),
             (429, ilink.Transient), (503, ilink.Transient),
+            ({"ret": -123}, ilink.Transient),
             (ssl.SSLCertVerificationError("fake-token"), ilink.Problem),
             (http.client.RemoteDisconnected("fake-token"), ilink.Transient),
             (TimeoutError("fake-token"), ilink.Transient), (b"", ilink.Problem),

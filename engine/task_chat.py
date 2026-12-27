@@ -20,7 +20,7 @@ from .optimization_agent import _get_llm
 
 logger = logging.getLogger(__name__)
 _DEFAULT_GET_LLM = _get_llm
-_chat_llm_cache: Dict[Tuple[str, str, str, str], Any] = {}
+_chat_llm_cache: Dict[Tuple[str, str, str, str, bool], Any] = {}
 _chat_llm_cache_lock = Lock()
 
 _EFFORT_LABELS = {
@@ -32,8 +32,8 @@ _EFFORT_LABELS = {
 }
 
 
-def _build_chat_openai(base_url: str, api_key: str, model: str, effort: str) -> Any:
-    cache_key = (base_url, api_key, model, effort)
+def _build_chat_openai(base_url: str, api_key: str, model: str, effort: str, *, short_turn=False) -> Any:
+    cache_key = (base_url, api_key, model, effort, short_turn)
     with _chat_llm_cache_lock:
         cached = _chat_llm_cache.get(cache_key)
         if cached is not None:
@@ -47,6 +47,9 @@ def _build_chat_openai(base_url: str, api_key: str, model: str, effort: str) -> 
         "temperature": 0,
         "max_retries": 2,
     }
+    if short_turn:
+        # The phone agent handles its own fallback chain and never overrides model reasoning.
+        kwargs.update(timeout=12, max_retries=0)
     if effort == "off":
         kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
     elif effort in {"low", "high", "max"}:

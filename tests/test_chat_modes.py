@@ -506,7 +506,7 @@ class ChatModeTests(unittest.TestCase):
 
 
 class AssistantDocsSettingTests(unittest.TestCase):
-    """文档保存位置是设置里的一项（设置页“数据与存储路径”）：改了立刻生效，不用重启；没定就是数据目录下的 assistant_docs。"""
+    """文档保存位置是设置里的一项（设置页“数据与存储 → 高级设置”）：改了立刻生效，不用重启；没定就是数据目录下的 assistant_docs。"""
 
     def test_the_setting_is_shown_and_saved_and_takes_effect_at_once(self):
         import project_config

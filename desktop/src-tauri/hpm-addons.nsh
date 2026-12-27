@@ -126,10 +126,10 @@ FunctionEnd
 ; 换成了下面的 un.HpmConfirmShow：先照原样建页，再把勾选框的文字说清楚、在下面加一行说明；卸载段里勾了才删数据目录。
 
 LangString HpmDeleteDataBox ${LANG_SIMPCHINESE} "同时删除数据目录、组件和旧程序备份"
-LangString HpmDeleteDataNote ${LANG_SIMPCHINESE} "数据目录在安装目录的 data 里，旧版本在 AppData\Local\HPM_Opt。删了恢复不了；不勾就原样留着，重新安装后还能接着用。"
+LangString HpmDeleteDataNote ${LANG_SIMPCHINESE} "删除安装目录内的 HPM_Data、data、AppData\Local\HPM_Opt 和本机微信绑定。不勾选可保留。"
 
 LangString HpmDeleteDataBox ${LANG_ENGLISH} "Also delete user data, components and program backups"
-LangString HpmDeleteDataNote ${LANG_ENGLISH} "It is the data subfolder of the install folder, previously AppData\Local\HPM_Opt. Deleting cannot be undone. Untick to keep it."
+LangString HpmDeleteDataNote ${LANG_ENGLISH} "Deletes local WeChat binding, HPM_Data and data in the install folder, and AppData\Local\HPM_Opt."
 
 !ifndef WS_CHILD
   !define WS_CHILD 0x40000000

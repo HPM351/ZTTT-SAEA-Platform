@@ -31,7 +31,7 @@ function assistant(overrides = {}) {
   };
   const handlers = vm.runInNewContext(setup + `
     ({ applyStatus, status, refreshStatus, preview, example, reply, change, pair, remember,
-       autoStart, pin, submitPin, schedule, command })`, {
+       autoStart, pin, submitPin, schedule, command, asking, trial, question, resetTrial, ask })`, {
     computed, ref, watch, axios, AbortController,
     useDocumentVisibility: () => ref("visible"), useElementVisibility: () => shown,
     onBeforeUnmount() {},
@@ -40,6 +40,58 @@ function assistant(overrides = {}) {
   });
   return { ...handlers, timers, requests, shown };
 }
+
+test("WechatAssistant defaults to reconnect, respects this-session-only and resets on forget", async () => {
+  const page = assistant();
+  page.applyStatus(state("idle", { can_save: true }));
+  await page.pair();
+  page.remember.value = false;
+  await page.pair();
+  await page.change("forget");
+  assert.equal(page.remember.value, true);
+  assert.equal(page.autoStart.value, true);
+  assert.deepEqual(page.requests, [
+    ["/api/wechat/pair", { remember: true, auto_start: true }],
+    ["/api/wechat/pair", { remember: false, auto_start: false }],
+    ["/api/wechat/forget", {}],
+  ]);
+});
+
+test("Local trial reuses a private thread, resets on demand and ignores late replies", async () => {
+  const pending = [];
+  const page = assistant({ post: (url, body, { signal }) => new Promise(resolve => {
+    assert.equal(url, "/api/wechat/ask");
+    pending.push({ body, signal, resolve: text => resolve({ data: { text } }) });
+  }) });
+  page.applyStatus(state("idle"));
+  assert.equal(pending.length, 0);
+  page.question.value = "  最近任务 ";
+  const first = page.ask();
+  await page.ask();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].body.text, "最近任务");
+  pending[0].resolve("1. 测试任务");
+  await first;
+  assert.equal(page.trial.value[0].answer, "1. 测试任务");
+  page.question.value = "进度 1";
+  const another = page.ask();
+  assert.equal(pending[0].body.conversation, pending[1].body.conversation);
+  page.resetTrial();
+  assert.equal(pending[1].signal.aborted, true);
+  page.question.value = "当前任务";
+  const last = page.ask();
+  assert.notEqual(pending[2].body.conversation, pending[0].body.conversation);
+  pending[1].resolve("旧数据");
+  await another;
+  assert.equal(page.trial.value.length, 0);
+  assert.equal(page.asking.value, true);
+  page.shown.value = false;
+  await nextTick();
+  pending[2].resolve("已关闭");
+  await last;
+  assert.equal(page.trial.value.length, 0);
+  assert.equal(page.asking.value, false);
+});
 
 test("WechatAssistant ignores stale status after stop and never polls while idle", async () => {
   let resolve;

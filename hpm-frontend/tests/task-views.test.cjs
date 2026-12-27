@@ -2140,7 +2140,7 @@ test("saving after typing a new CST folder sends that folder, not the previously
     desktop: {}, addons: {},
   };
   const page = loadHandlers("Settings", ["cstPathEdited", "resetCstTrust", "saveAllSettings"], {
-    magicPanel: ref(null), form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    storagePanel: ref(null), form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
     clearKeyPending: ref(false), restartRequired: ref(false),
     message, fetchSettings: async () => {},
     axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
@@ -2243,7 +2243,7 @@ test("全局保存沿用 MAGIC 迁移核对，取消时不发请求，确认时�
   let decision = false;
   const saving = ref(false);
   const page = loadHandlers("Settings", ["saveAllSettings"], {
-    magicPanel: ref({ confirmChange: async path => { checked.push(path); return decision; } }),
+    storagePanel: ref({ confirmChange: async path => { checked.push(path); return decision; } }),
     form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving,
     clearKeyPending: ref(false), restartRequired: ref(false), message, fetchSettings: async () => {},
     axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
@@ -2269,7 +2269,7 @@ test("saving sends one backup model, a cleared model as an empty string, and no 
     desktop: { minimize_to_tray: false, update_channel: "beta", update_url: "" }, addons: {},
   };
   const page = loadHandlers("Settings", ["saveAllSettings"], {
-    magicPanel: ref(null), form, desktopWindow: true, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    storagePanel: ref(null), form, desktopWindow: true, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
     clearKeyPending: ref(false), restartRequired: ref(false), message, fetchSettings: async () => {},
     axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },
   });
@@ -2354,9 +2354,10 @@ test("workspace migration binds the separate MAGIC archive to the exact preview"
 
 test("skipping CST applies an explicitly chosen database; reopening only for CST keeps the current database", async () => {
   const requests = [], events = [];
-  const initialDbSelection = ref(null);
+  const { setupLocation } = await import("../src/utils/workspacePaths.js");
+  const initialDbSelection = ref({mode:"new",root:"chosen-folder",path:""});
   const page = loadHandlers("CstSetupModal", ["buildDbPayload", "completeSetup", "skipForNow", "confirmAndEnter"], {
-    dbMode: ref("new"), existingDbPath: ref(""), newDbDir: ref("chosen-folder"),
+    setupLocation, dbMode: ref("existing"), existingDbPath: ref("archive.db"), newDbDir: ref("chosen-folder"),
     linkSiblingWorkspace: ref(true), submitting: ref(false), visible: ref(true), initialDbSelection,
     selectedPath: ref("test"), allowUnverifiedCst: ref(false), unverifiedTrustPath: ref(""), verifyFeedback: ref(null),
     window: { dispatchEvent: e => events.push(e.type) }, CustomEvent: class { constructor(type) { this.type = type; } },
@@ -2365,13 +2366,19 @@ test("skipping CST applies an explicitly chosen database; reopening only for CST
   }, "components");
   await page.skipForNow();
   assert.equal(requests[0].skip, true);
-  assert.equal(requests[0].db_mode, "new");
-  assert.equal(requests[0].db_path, "chosen-folder");
-  initialDbSelection.value = { mode: "new", path: "chosen-folder" };
+  assert.equal(requests[0].db_mode, "existing");
+  assert.equal(requests[0].db_path, "archive.db");
+  initialDbSelection.value = { mode: "existing", root: "chosen-folder", path: "archive.db" };
   assert.equal(page.buildDbPayload().db_mode, "keep");
   await page.skipForNow();
   assert.deepEqual(events, ["hpm-workspace-changed"]);
   page.newDbDir.value = "other-folder";
+  await page.confirmAndEnter();
+  assert.deepEqual(events, ["hpm-workspace-changed"]);
+  assert.equal(requests.at(-1).workspace_root,"other-folder/HPM_Data");
+  assert.equal(requests.at(-1).use_default_db, false);
+  page.newDbDir.value = "chosen-folder";
+  page.existingDbPath.value = "second.db";
   await page.confirmAndEnter();
   assert.deepEqual(events, ["hpm-workspace-changed", "hpm-workspace-changed"]);
   page.axios.post = async () => { throw new Error("failed"); };
@@ -2408,7 +2415,7 @@ test("the project copy setting offers three modes, warns about the source projec
     desktop: {}, addons: {},
   };
   const page = loadHandlers("Settings", ["PROJECT_COPY_OPTIONS", "PROJECT_COPY_HINTS", "projectCopyHint", "saveAllSettings"], {
-    magicPanel: ref(null), form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
+    storagePanel: ref(null), form, desktopWindow: false, cstTrustPath: ref(""), cstNeedsUnverifiedConfirm: ref(false), saving: ref(false),
     clearKeyPending: ref(false), restartRequired: ref(false),
     message, fetchSettings: async () => {}, computed: writableComputed,
     axios: { post: async (url, body) => { sent.push(body); return { data: { status: "success", message: "ok" } }; } },

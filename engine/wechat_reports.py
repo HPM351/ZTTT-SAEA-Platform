@@ -190,7 +190,7 @@ def _recent(db, records, live):
     return lines
 
 
-def _summary(db, task, query, live, now, title):
+def _summary(db, task, query, live, now, title, *, capture=None):
     kind = _kind(task)
     steps = home_summary._progress(db, [task])
     progress = _progress(task, kind, steps, live)
@@ -199,7 +199,7 @@ def _summary(db, task, query, live, now, title):
              f"创建于 {_clock(task.created_at)}"]
     if query in _RESULTS:
         from .wechat_results import render_result
-        lines.append(render_result(db, task, query))
+        lines.append(render_result(db, task, query, capture=capture))
         return lines
     age = None
     if task.id == live and task.created_at and task.created_at <= now:

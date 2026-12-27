@@ -191,8 +191,12 @@ def _previous(settings, exclude):
 
 
 @contextmanager
-def change_root(updates, current, confirmation):
+def change_root(updates, current, confirmation, *, switching_workspace=False):
     """Called inside the shared task/workspace admission guard. Commit before releasing rollback."""
+    if switching_workspace and updates.get("db_path") == "" and "magic_runs_dir" not in updates:
+        # A new database with its own default archive. Keep the old pair intact.
+        yield None
+        return
     if "data_dir" in updates and not current.get("magic_runs_dir") and not updates.get("magic_runs_dir"):
         # A general data directory change alone must never strand an existing MAGIC library.
         if store.root().exists():
@@ -337,7 +341,10 @@ def reveal(db, kind, run_id=None, attempt=None):
     else:
         dirs = {"archive": store.root(), "exports": store.root() / "exports",
                 "database": Path(database.DB_PATH).parent, "logs": paths.get_logs_dir(),
-                "settings": paths.get_settings_path().parent, "bo": paths.get_bo_runs_dir()}
+                "settings": paths.get_settings_path().parent, "bo": paths.get_bo_runs_dir(),
+                "program": paths.APP_ROOT, "data": paths.get_data_dir(), "configs": paths.get_configs_dir(),
+                "projects": paths.get_task_projects_dir(), "documents": paths.get_assistant_docs_dir(),
+                "errors": paths.get_error_packages_dir()}
         require(kind in dirs, "请选择设置中已有的文件位置")
         folder = dirs[kind]
     require(local(folder, file=False).is_dir(), "目录尚未生成或已移动，请先核对路径")

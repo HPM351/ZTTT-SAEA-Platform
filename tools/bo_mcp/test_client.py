@@ -186,7 +186,8 @@ class ClientTests(unittest.TestCase):
 
         cfg = SimpleNamespace(
             _default_user_app_dir=lambda: legacy,
-            _folder_in_use=lambda path: any(p != bootstrap for p in path.iterdir()),
+            existing_desktop_data_dir=lambda install, legacy: next(
+                (d for d in (legacy, install / "data", install / "HPM_Data") if (d / "settings.json").is_file()), None),
             read_bootstrap=lambda: read(bootstrap), _read_json_dict=read,
         )
         for folder in (legacy, install / "data", workspace):
@@ -228,6 +229,14 @@ class ClientTests(unittest.TestCase):
         bootstrap.unlink()
         (legacy / "settings.json").write_bytes(second.read_bytes())
         first.unlink()
+        self.assertEqual(launch(), {"cst_install_dir": old})
+        updated = install / "HPM_Data" / "settings.json"
+        updated.parent.mkdir()
+        updated.write_text(json.dumps(expected), encoding="utf-8-sig")
+        self.assertEqual(launch(), {"cst_install_dir": old})
+        (legacy / "settings.json").unlink()
+        self.assertEqual(launch(), expected)
+        first.write_bytes(second.read_bytes())
         self.assertEqual(launch(), {"cst_install_dir": old})
 
     def test_desktop_rejects_nonlocal_and_untrusted_environment_paths(self):

@@ -18,7 +18,7 @@ KB = "knowledge/kb_data/chroma.sqlite3"
 INDEX = {"data_level0.bin", "header.bin", "length.bin", "link_lists.bin", "index_metadata.pickle"}
 LOCAL = re.compile(
     r"(?:^|/)(?:\.ordewell|\.venv|node_modules|reports|experiments|error_packages|backups|"
-    r"assistant_docs|logs|magic_runs|task_projects|release_out|bo_drafts|agent-kit|__pycache__)/"
+    r"HPM_Data|assistant_docs|logs|magic_runs|task_projects|release_out|bo_drafts|agent-kit|__pycache__)/"
     r"|^(?:docs/bo_replay/|docs/cst_to_magic3d_handoff\.md$|configs/.*\.json$|desktop/src-tauri/(?:target|staging|gen)/)"
     r"|(?:^|/)(?:\.env(?!\.example$)(?:\..*)?|bootstrap\.json|app_settings\.json|window_state\.json|"
     r"observe_table\.txt|id_(?:rsa|ed25519|ecdsa)|\.npmrc|\.pypirc)$"

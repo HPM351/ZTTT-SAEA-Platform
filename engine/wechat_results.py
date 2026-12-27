@@ -196,16 +196,16 @@ def _trend(ranked, unit, step_name, minimize):
     return lines
 
 
-def render_result(db, task, query: str) -> str:
+def render_result(db, task, query: str, *, capture=None) -> str:
     """Only persisted samples belonging to this task may contribute to a reply."""
     try:
-        return _render(db, task, query)
+        return _render(db, task, query, capture=capture)
     except (KeyError, AttributeError, TypeError, OverflowError):
         # Malformed JSON shapes in older archives cannot establish a reliable ranking.
         return "任务配置或读数格式异常，暂无法比较。请在电脑端检查任务记录。"
 
 
-def _render(db, task, query):
+def _render(db, task, query, *, capture=None):
     config = _dict(task.config_json)
     sweep = task.id.startswith("sweep_")
     nn = task.id.startswith("nn_")
@@ -261,6 +261,8 @@ def _render(db, task, query):
         return f"已记录 {len(rows)} 条，暂无有效且可排序的仿真结果。"
 
     best, winner = ranked[0]
+    if capture and query in ("best", "params"):
+        capture(winner)
     direction = "越小越好" if minimize else "越大越好"
     summary = f"{label}  {_format(best, unit)}（{direction}）"
     if bo:
